@@ -100,6 +100,35 @@ func (v *vault) write(id string, record any) error {
 	return v.writeNamed(id+".box", vaultHeader+"/"+id, record)
 }
 
+func (v *vault) stat(id string) (os.FileInfo, error) {
+	info, err := os.Lstat(v.path(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+func (v *vault) writeWithMeta(id string, record any) (os.FileInfo, error) {
+	if err := v.write(id, record); err != nil {
+		return nil, err
+	}
+	return v.stat(id)
+}
+
+func (v *vault) readWithMeta(id string, dest any) (os.FileInfo, error) {
+	info, err := v.stat(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.read(id, dest); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
 func (v *vault) writeNamed(filename, aad string, record any) error {
 	if err := validateVaultFilename(filename); err != nil || aad == "" {
 		return ErrItem
@@ -457,21 +486,47 @@ func cleanupCopy(dst string, created bool, names []string) {
 	}
 }
 
-// directoryMu serializes handles in this process. macOS advisory locks are
-// per process, so a second flock in the same process does not exclude another
-// goroutine. The file lock still excludes other processes.
-var directoryMu sync.Mutex
-var directoryLocks = map[string]*sync.Mutex{}
+// directoryMu serializes handles in this process via reference-counted mutex
+// entries so ephemeral or multi-tenant vault paths do not leak memory. macOS
+// advisory locks are per process, so a second flock in the same process does
+// not exclude another goroutine. The file lock still excludes other processes.
+type dirLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
 
-func lockFor(dir string) *sync.Mutex {
+var (
+	directoryMu    sync.Mutex
+	directoryLocks = map[string]*dirLockEntry{}
+)
+
+func acquireDirLock(lockPath string) *dirLockEntry {
+	directoryMu.Lock()
+	entry, ok := directoryLocks[lockPath]
+	if !ok {
+		entry = &dirLockEntry{}
+		directoryLocks[lockPath] = entry
+	}
+	entry.refs++
+	directoryMu.Unlock()
+	entry.mu.Lock()
+	return entry
+}
+
+func releaseDirLock(lockPath string, entry *dirLockEntry) {
+	entry.mu.Unlock()
+	directoryMu.Lock()
+	entry.refs--
+	if entry.refs == 0 && directoryLocks[lockPath] == entry {
+		delete(directoryLocks, lockPath)
+	}
+	directoryMu.Unlock()
+}
+
+func directoryLockCount() int {
 	directoryMu.Lock()
 	defer directoryMu.Unlock()
-	mu, ok := directoryLocks[dir]
-	if !ok {
-		mu = &sync.Mutex{}
-		directoryLocks[dir] = mu
-	}
-	return mu
+	return len(directoryLocks)
 }
 
 func (v *vault) withLock(fn func() error) error {
@@ -480,9 +535,8 @@ func (v *vault) withLock(fn func() error) error {
 
 func (v *vault) withNamedLock(lockName string, fn func() error) error {
 	lockPath := filepath.Join(v.dir, lockName)
-	mu := lockFor(lockPath)
-	mu.Lock()
-	defer mu.Unlock()
+	entry := acquireDirLock(lockPath)
+	defer releaseDirLock(lockPath, entry)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -417,5 +418,304 @@ func TestGoalStoreLoadRejectsDivergentHead(t *testing.T) {
 	}
 	if _, err := store.View(id); !errors.Is(err, ErrCorruptStore) {
 		t.Fatalf("View with divergent Plan.Head got %v, want ErrCorruptStore", err)
+	}
+}
+
+func TestGoalPlanReadyTasksWithGates(t *testing.T) {
+	_, _, goals, attempts, coord, accords := gateTestStores(t)
+	pf := newProtocolFixture(t)
+	owner := protocolPublic(pf.owner)
+
+	goalID, err := goals.Create(GoalSpec{
+		Nonce:                "ready-tasks-with-gates",
+		Purpose:              "Schedule tasks across both TaskDependencies and AccordGate outcomes",
+		ConstraintsHash:      Hash("constraints"),
+		CompletionPolicyHash: Hash("completion"),
+		Planners:             []Public{owner},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fx := newAccordFixture(t)
+	fx.spec.Evidence = nil
+	fx.spec.Roles[0].Permissions = []AccordPermission{AccordPermitVote, AccordPermitResolve}
+	fx.spec.Rules.Veto.RequireEvidence = false
+	for i := range fx.spec.Options {
+		fx.spec.Options[i].Guard = OptionGuard{}
+	}
+	accordID := fx.spec.ID()
+	var canaryCommitment string
+	for _, o := range fx.spec.Options {
+		if o.ID == "canary-rollout" {
+			canaryCommitment = o.Binding.Commitment()
+		}
+	}
+	if canaryCommitment == "" {
+		t.Fatal("missing canary-rollout commitment")
+	}
+
+	releaseGate := AccordGate{
+		ID:             "release-gate",
+		GoalID:         goalID,
+		AccordID:       accordID,
+		Purpose:        "Select rollout disposition",
+		AllowedOptions: []string{"canary-rollout", "hold-release"},
+	}
+	auditGate := AccordGate{
+		ID:       "audit-gate",
+		GoalID:   goalID,
+		AccordID: Hash("audit-accord"),
+		Purpose:  "Secondary compliance sign-off",
+	}
+
+	tPrep := makeBranchTask(goalID, "prep", pf, owner, nil)
+	prepDep := []TaskDependency{{
+		Input:      "prep-out",
+		TaskID:     tPrep.ID(),
+		ProtocolID: Hash("prep-proto"),
+		Head:       Hash("prep-head"),
+		Slot:       "answer",
+		Digest:     Hash("prep-digest"),
+		Outcome:    TaskAccepted,
+	}}
+
+	tCanary := makeBranchTask(goalID, "deploy-canary", pf, owner, prepDep, TaskGateDependency{
+		GateID:             "release-gate",
+		RequiredPhase:      AccordPhaseDecided,
+		OptionID:           "canary-rollout",
+		ExpectedCommitment: canaryCommitment,
+	})
+	tCanaryWrongCommit := makeBranchTask(goalID, "deploy-canary-wrong-commit", pf, owner, prepDep, TaskGateDependency{
+		GateID:             "release-gate",
+		RequiredPhase:      AccordPhaseDecided,
+		OptionID:           "canary-rollout",
+		ExpectedCommitment: Hash("wrong-commitment"),
+	})
+	tHold := makeBranchTask(goalID, "hold-branch", pf, owner, prepDep, TaskGateDependency{
+		GateID:        "release-gate",
+		RequiredPhase: AccordPhaseDecided,
+		OptionID:      "hold-release",
+	})
+	tDeadlockVeto := makeBranchTask(goalID, "deadlock-veto-remediate", pf, owner, prepDep, TaskGateDependency{
+		GateID:                 "release-gate",
+		RequiredPhase:          AccordPhaseDeadlocked,
+		ExpectedDeadlockReason: DeadlockAllVetoed,
+	})
+	tExpired := makeBranchTask(goalID, "expired-fallback", pf, owner, prepDep, TaskGateDependency{
+		GateID:        "release-gate",
+		RequiredPhase: AccordPhaseExpired,
+	})
+
+	rev1 := PlanRevision{
+		GoalID:    goalID,
+		Head:      goalID,
+		Planner:   owner.ID(),
+		RequestID: "rev-1",
+		Gates:     []AccordGate{releaseGate},
+		Tasks:     []TaskSpec{tPrep, tCanary, tCanaryWrongCommit, tHold, tDeadlockVeto, tExpired},
+	}
+	head1, err := goals.Apply(rev1, Sign(pf.owner, PlanSignatureDomain, rev1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Revision 2 adds a second gate and a dual-gated task requiring BOTH release-gate and audit-gate.
+	tDualGate := makeBranchTask(
+		goalID,
+		"dual-gated-promote",
+		pf,
+		owner,
+		prepDep,
+		TaskGateDependency{GateID: "release-gate", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout"},
+		TaskGateDependency{GateID: "audit-gate", RequiredPhase: AccordPhaseDecided, OptionID: "approved"},
+	)
+	rev2 := PlanRevision{
+		GoalID:    goalID,
+		Head:      head1,
+		Planner:   owner.ID(),
+		RequestID: "rev-2",
+		Gates:     []AccordGate{auditGate},
+		Tasks:     []TaskSpec{tDualGate},
+	}
+	if _, err := goals.Apply(rev2, Sign(pf.owner, PlanSignatureDomain, rev2)); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := goals.View(goalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonces := func(ts []TaskSpec) []string {
+		out := make([]string, len(ts))
+		for i, x := range ts {
+			out[i] = x.Nonce
+		}
+		return out
+	}
+
+	// 1. Initially, only gate-free prep is ready.
+	completed := map[string]TaskOutcome{}
+	if got := nonces(plan.ReadyTasksWithGates(completed, nil)); !slices.Equal(got, []string{"prep"}) {
+		t.Fatalf("initial ReadyTasksWithGates = %v, want [prep]", got)
+	}
+
+	// 2. Completing prep unblocks task dependencies, so ReadyTasks returns all 6 downstream tasks,
+	// whereas ReadyTasksWithGates still blocks all 6 because release-gate and audit-gate are unresolved.
+	prepSpec, prepReq, prepSig := makeClaimForTask(t, pf, goalID, tPrep, "claim-prep", 1, 50)
+	prepLease, err := coord.Claim(prepReq, prepSig, prepSpec, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepRes, prepHead, prepDigest := completeTaskAttempt(t, pf, attempts, coord, prepLease, prepSpec, "prep-artifact", 5)
+	completed[tPrep.ID()] = prepRes.Outcome
+	if got := plan.ReadyTasksWithGates(completed, nil); len(got) != 0 {
+		t.Fatalf("expected 0 ready tasks while gates unresolved, got %v", nonces(got))
+	}
+
+	// 3. Real CoordinationStore.RecordAccord resolution for release-gate -> canary-rollout.
+	// Also add a third revision task pinned to the real prep handoff so Claim succeeds end-to-end.
+	tCanaryLive := makeBranchTask(goalID, "deploy-canary-live", pf, owner, []TaskDependency{{
+		Input:      "prep-live",
+		TaskID:     tPrep.ID(),
+		ProtocolID: prepLease.ProtocolID,
+		Head:       prepHead,
+		Slot:       "answer",
+		Digest:     prepDigest,
+		Outcome:    TaskAccepted,
+	}}, TaskGateDependency{
+		GateID:             "release-gate",
+		RequiredPhase:      AccordPhaseDecided,
+		OptionID:           "canary-rollout",
+		ExpectedCommitment: canaryCommitment,
+	})
+	rev3 := PlanRevision{
+		GoalID:    goalID,
+		Head:      plan.Head,
+		Planner:   owner.ID(),
+		RequestID: "rev-3",
+		Tasks:     []TaskSpec{tCanaryLive},
+	}
+	if _, err := goals.Apply(rev3, Sign(pf.owner, PlanSignatureDomain, rev3)); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = goals.View(goalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	accordHead, accordBundle := driveAccordInStore(t, accords, fx, "canary-rollout", nil, accordActor{})
+	recordedGate, err := coord.RecordAccord(goalID, "release-gate", accordBundle, accordHead)
+	if err != nil {
+		t.Fatalf("RecordAccord: %v", err)
+	}
+	gates := map[string]GateResolution{"release-gate": recordedGate}
+	readyDecided := plan.ReadyTasksWithGates(completed, gates)
+	if got := nonces(readyDecided); !slices.Equal(got, []string{"deploy-canary", "deploy-canary-live"}) {
+		t.Fatalf("after canary-rollout decided, ReadyTasksWithGates = %v, want [deploy-canary deploy-canary-live]", got)
+	}
+
+	// Verify the unblocked live task can immediately be claimed in CoordinationStore without ErrTaskDependency.
+	canarySpec, canaryReq, canarySig := makeClaimForTask(t, pf, goalID, tCanaryLive, "claim-canary-live", 1, 50)
+	if _, err := coord.Claim(canaryReq, canarySig, canarySpec, 6); err != nil {
+		t.Fatalf("Claim on ReadyTasksWithGates task failed: %v", err)
+	}
+
+	// Verify returned slices (including GateDependencies) are detached from GoalPlan.
+	readyDecided[0].GateDependencies[0].OptionID = "mutated-option"
+	if plan.ReadyTasksWithGates(completed, gates)[0].GateDependencies[0].OptionID != "canary-rollout" {
+		t.Fatal("ReadyTasksWithGates returned shared mutable GateDependencies slice")
+	}
+
+	// 4. Resolving audit-gate unlocks dual-gated-promote as well.
+	gates["audit-gate"] = GateResolution{
+		GoalID:          goalID,
+		GateID:          "audit-gate",
+		AccordID:        auditGate.AccordID,
+		Phase:           AccordPhaseDecided,
+		WinningOptionID: "approved",
+	}
+	if got := nonces(plan.ReadyTasksWithGates(completed, gates)); !slices.Equal(got, []string{"deploy-canary", "dual-gated-promote", "deploy-canary-live"}) {
+		t.Fatalf("after both gates decided, got %v", got)
+	}
+
+	// 5. Deadlocked and Expired gate outcomes unlock only their matching branches.
+	deadlockGates := map[string]GateResolution{
+		"release-gate": {
+			GoalID:         goalID,
+			GateID:         "release-gate",
+			AccordID:       accordID,
+			Phase:          AccordPhaseDeadlocked,
+			DeadlockReason: DeadlockAllVetoed,
+		},
+	}
+	if got := nonces(plan.ReadyTasksWithGates(completed, deadlockGates)); !slices.Equal(got, []string{"deadlock-veto-remediate"}) {
+		t.Fatalf("deadlocked (all_vetoed) got %v, want [deadlock-veto-remediate]", got)
+	}
+	wrongDeadlock := map[string]GateResolution{
+		"release-gate": {
+			GoalID:         goalID,
+			GateID:         "release-gate",
+			AccordID:       accordID,
+			Phase:          AccordPhaseDeadlocked,
+			DeadlockReason: DeadlockNoQuorum,
+		},
+	}
+	if got := plan.ReadyTasksWithGates(completed, wrongDeadlock); len(got) != 0 {
+		t.Fatalf("mismatched DeadlockReason unlocked tasks: %v", nonces(got))
+	}
+
+	expiredGates := map[string]GateResolution{
+		"release-gate": {
+			GoalID:   goalID,
+			GateID:   "release-gate",
+			AccordID: accordID,
+			Phase:    AccordPhaseExpired,
+		},
+	}
+	if got := nonces(plan.ReadyTasksWithGates(completed, expiredGates)); !slices.Equal(got, []string{"expired-fallback"}) {
+		t.Fatalf("expired gate got %v, want [expired-fallback]", got)
+	}
+
+	// 6. Fail-closed checks: wrong GoalID, wrong GateID, wrong AccordID, non-terminal Open phase,
+	// winning option outside gate.AllowedOptions, or forward/undeclared gate in a hand-built GoalPlan.
+	badResolutions := []struct {
+		name string
+		res  GateResolution
+	}{
+		{"wrong_goal_id", GateResolution{GoalID: Hash("other-goal"), GateID: "release-gate", AccordID: accordID, Phase: AccordPhaseDecided, WinningOptionID: "canary-rollout", WinningCommitment: canaryCommitment}},
+		{"wrong_gate_id", GateResolution{GoalID: goalID, GateID: "audit-gate", AccordID: accordID, Phase: AccordPhaseDecided, WinningOptionID: "canary-rollout", WinningCommitment: canaryCommitment}},
+		{"wrong_accord_id", GateResolution{GoalID: goalID, GateID: "release-gate", AccordID: Hash("other-accord"), Phase: AccordPhaseDecided, WinningOptionID: "canary-rollout", WinningCommitment: canaryCommitment}},
+		{"open_phase", GateResolution{GoalID: goalID, GateID: "release-gate", AccordID: accordID, Phase: AccordPhaseOpen}},
+		{"disallowed_option", GateResolution{GoalID: goalID, GateID: "release-gate", AccordID: accordID, Phase: AccordPhaseDecided, WinningOptionID: "full-rollout"}},
+		{"contradictory_deadlock_fields", GateResolution{GoalID: goalID, GateID: "release-gate", AccordID: accordID, Phase: AccordPhaseDeadlocked, WinningOptionID: "canary-rollout", DeadlockReason: DeadlockAllVetoed}},
+	}
+	for _, tc := range badResolutions {
+		if got := plan.ReadyTasksWithGates(completed, map[string]GateResolution{"release-gate": tc.res}); len(got) != 0 {
+			t.Fatalf("%s unexpectedly unlocked tasks: %v", tc.name, nonces(got))
+		}
+	}
+
+	// Forward gate reference in an unvalidated in-memory GoalPlan must fail closed.
+	forwardPlan := GoalPlan{
+		Spec: plan.Spec,
+		Head: plan.Head,
+		Revisions: []SignedPlanRevision{
+			{Revision: PlanRevision{
+				GoalID: goalID,
+				Tasks: []TaskSpec{makeBranchTask(goalID, "forward-task", pf, owner, nil, TaskGateDependency{
+					GateID: "late-gate", RequiredPhase: AccordPhaseExpired,
+				})},
+			}},
+			{Revision: PlanRevision{
+				GoalID: goalID,
+				Gates: []AccordGate{{
+					ID: "late-gate", GoalID: goalID, AccordID: accordID, Purpose: "Added after task",
+				}},
+			}},
+		},
+	}
+	if got := forwardPlan.ReadyTasksWithGates(nil, map[string]GateResolution{"late-gate": {Phase: AccordPhaseExpired}}); len(got) != 0 {
+		t.Fatalf("forward gate reference unlocked task: %v", nonces(got))
 	}
 }

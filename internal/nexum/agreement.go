@@ -558,7 +558,10 @@ func hashSignedReceipt(kind string, terms string, r Receipt) string {
 	return hex.EncodeToString(sum[:])
 }
 func canonicalReceiptBytes(r Receipt, terms string) []byte {
-	b, _ := json.Marshal(canonicalReceipt{r.Seq, r.At.UTC(), r.Action, string(r.Actor), r.Note, r.PrevHash, terms})
+	b, err := json.Marshal(canonicalReceipt{r.Seq, r.At.UTC(), r.Action, string(r.Actor), r.Note, r.PrevHash, terms})
+	if err != nil {
+		panic(fmt.Sprintf("nexum: cannot encode canonical receipt: %v", err))
+	}
 	return b
 }
 

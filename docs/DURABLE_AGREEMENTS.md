@@ -144,7 +144,11 @@ monotonic fence generations across restarts, separate OS processes opening the
 same vault, and copied handoff directories (`AdmissionSealed` reports the
 persisted gate state and generation). Pending quota counts non-terminal
 rows. A separate history bound refuses new admission when retained rows reach
-it. Neither bound deletes retained evidence to free a slot.
+it. Neither bound deletes retained evidence to free a slot. `Outbox` maintains a
+validated per-handle metadata index (`Outbox.Stats()`) to avoid redundant full-vault
+AEAD decrypts on unchanged `.box` files during `Enqueue`, `Due`, and `Unresolved`,
+and enforces per-action `KindAccord` bounds matching `nex.Accord` (up to `4 MiB`
+plus envelope overhead for sealed ballots and tallies).
 
 `CoordinationStore.Current` returns the latest lease, including one that a
 trusted height would treat as expired or finished. `StatusAt` derives

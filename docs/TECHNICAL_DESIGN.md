@@ -102,7 +102,8 @@ the agreement ID and command terms commitment. The client sets a 128-step bound.
 
 `spec` must be JSON-serializable; `New` returns an error when specification
 encoding fails. It retains the complete immutable definition for durable storage.
-The standalone `Hash` helper still panics on encoding failure. Cross-language
+Use `TryHash` for fallible hashing without panics; the standalone `Hash` helper
+retains its panic-on-encoding-failure signature for compatibility. Cross-language
 canonical encoding remains API work.
 
 Identity types expose byte slices. Callers must treat keys and admitted public

@@ -3,7 +3,9 @@ package adapter
 import (
 	"bytes"
 	"errors"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WillBeebe/nexum/v2/nex"
@@ -38,16 +40,52 @@ type admissionGateRecord struct {
 	Generation uint64 `json:"generation"`
 }
 
+// OutboxStats reports actual vault lock, box read/write, AEAD decrypt, and
+// metadata-index hit/miss counts for an Outbox handle.
+type OutboxStats struct {
+	LockAcquisitions int64
+	BoxReads         int64
+	AuthDecryptOps   int64
+	IndexHits        int64
+	IndexMisses      int64
+	BoxWrites        int64
+}
+
+type cachedBoxMeta struct {
+	info    os.FileInfo
+	tenant  string
+	status  string
+	nextTry time.Time
+}
+
+func sameBoxInfo(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
+}
+
 // Outbox retains exact signed commands until a verified result is recorded.
 type Outbox struct {
 	vault        *vault
 	Quota        int
 	HistoryLimit int
 	now          func() time.Time
-	// mu guards the in-process stopped latch; admission.gate persists the
-	// admission gate across processes sharing or copying the vault directory.
+	// mu guards the in-process stopped latch and clock callback; admission.gate
+	// persists the admission gate across processes sharing or copying the vault.
 	mu      sync.Mutex
 	stopped bool
+	// index caches validated per-box metadata under o.vault.withLock, avoiding
+	// O(N) full-vault AEAD decrypts and multi-megabyte JSON unmarshals on
+	// Enqueue, Due, and Unresolved when .box files are unchanged on disk.
+	index map[string]cachedBoxMeta
+
+	lockAcquisitions atomic.Int64
+	boxReads         atomic.Int64
+	authDecryptOps   atomic.Int64
+	indexHits        atomic.Int64
+	indexMisses      atomic.Int64
+	boxWrites        atomic.Int64
 }
 
 func OpenOutbox(dir string, key []byte) (*Outbox, error) {
@@ -55,7 +93,114 @@ func OpenOutbox(dir string, key []byte) (*Outbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Outbox{vault: v, Quota: DefaultQuota, now: time.Now}, nil
+	return &Outbox{
+		vault: v,
+		Quota: DefaultQuota,
+		now:   time.Now,
+		index: make(map[string]cachedBoxMeta),
+	}, nil
+}
+
+// Stats returns a snapshot of actual lock, box I/O, AEAD decrypt, and metadata
+// index counters for o.
+func (o *Outbox) Stats() OutboxStats {
+	if o == nil {
+		return OutboxStats{}
+	}
+	return OutboxStats{
+		LockAcquisitions: o.lockAcquisitions.Load(),
+		BoxReads:         o.boxReads.Load(),
+		AuthDecryptOps:   o.authDecryptOps.Load(),
+		IndexHits:        o.indexHits.Load(),
+		IndexMisses:      o.indexMisses.Load(),
+		BoxWrites:        o.boxWrites.Load(),
+	}
+}
+
+func (o *Outbox) withLock(fn func() error) error {
+	return o.vault.withLock(func() error {
+		o.lockAcquisitions.Add(1)
+		return fn()
+	})
+}
+
+func (o *Outbox) setIndexLocked(id string, info os.FileInfo, rec itemRecord) {
+	if o.index == nil {
+		o.index = make(map[string]cachedBoxMeta)
+	}
+	o.index[id] = cachedBoxMeta{
+		info:    info,
+		tenant:  rec.Item.Tenant,
+		status:  rec.Status,
+		nextTry: rec.NextTry,
+	}
+}
+
+func (o *Outbox) pruneIndexLocked(ids []string) {
+	if len(o.index) == 0 {
+		return
+	}
+	if len(o.index) <= len(ids) {
+		return
+	}
+	live := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		live[id] = struct{}{}
+	}
+	for id := range o.index {
+		if _, ok := live[id]; !ok {
+			delete(o.index, id)
+		}
+	}
+}
+
+func (o *Outbox) readBoxLocked(id string) (itemRecord, os.FileInfo, error) {
+	var stored itemRecord
+	info, err := o.vault.readWithMeta(id, &stored)
+	if errors.Is(err, ErrNotFound) {
+		delete(o.index, id)
+		return itemRecord{}, nil, err
+	}
+	o.boxReads.Add(1)
+	o.authDecryptOps.Add(1)
+	if err != nil {
+		delete(o.index, id)
+		return itemRecord{}, nil, err
+	}
+	return stored, info, nil
+}
+
+func (o *Outbox) writeBoxLocked(id string, rec itemRecord) error {
+	delete(o.index, id)
+	info, err := o.vault.writeWithMeta(id, rec)
+	if err != nil {
+		return err
+	}
+	o.boxWrites.Add(1)
+	o.setIndexLocked(id, info, rec)
+	return nil
+}
+
+func (o *Outbox) metaForIDLocked(id string) (cachedBoxMeta, *itemRecord, error) {
+	info, err := o.vault.stat(id)
+	if err != nil {
+		delete(o.index, id)
+		return cachedBoxMeta{}, nil, err
+	}
+	if entry, ok := o.index[id]; ok && sameBoxInfo(entry.info, info) {
+		o.indexHits.Add(1)
+		return entry, nil, nil
+	}
+	o.indexMisses.Add(1)
+	stored, readInfo, err := o.readBoxLocked(id)
+	if err != nil {
+		return cachedBoxMeta{}, nil, err
+	}
+	if err := validateStored(stored); err != nil {
+		return cachedBoxMeta{}, nil, err
+	}
+	o.setIndexLocked(id, readInfo, stored)
+	return o.index[id], &stored, nil
 }
 
 func (o *Outbox) SetNow(now func() time.Time) {
@@ -91,7 +236,7 @@ func (o *Outbox) StopAdmission() {
 		o.setStopped(true)
 		return
 	}
-	_ = o.vault.withLock(func() error {
+	_ = o.withLock(func() error {
 		o.setStopped(true)
 		gate, _, err := o.readAdmissionGateLocked()
 		if err != nil {
@@ -109,7 +254,7 @@ func (o *Outbox) SealAdmission(generation uint64) error {
 	if o == nil || o.vault == nil {
 		return ErrItem
 	}
-	return o.vault.withLock(func() error {
+	return o.withLock(func() error {
 		gate, exists, err := o.readAdmissionGateLocked()
 		if err != nil {
 			return err
@@ -136,7 +281,7 @@ func (o *Outbox) ResumeAdmission(generation uint64) error {
 	if o == nil || o.vault == nil {
 		return ErrItem
 	}
-	return o.vault.withLock(func() error {
+	return o.withLock(func() error {
 		gate, exists, err := o.readAdmissionGateLocked()
 		if err != nil {
 			return err
@@ -167,7 +312,7 @@ func (o *Outbox) AdmissionSealed() (bool, uint64, error) {
 		sealed bool
 		gen    uint64
 	)
-	err := o.vault.withLock(func() error {
+	err := o.withLock(func() error {
 		gate, exists, err := o.readAdmissionGateLocked()
 		if err != nil {
 			return err
@@ -222,7 +367,7 @@ func (o *Outbox) Enqueue(item OutboundItem) error {
 	}
 	item.Retry = item.Retry.normalized()
 	id := recordID(item.Tenant, item.OperationID)
-	return o.vault.withLock(func() error {
+	return o.withLock(func() error {
 		gate, exists, err := o.readAdmissionGateLocked()
 		if err != nil {
 			return err
@@ -235,9 +380,12 @@ func (o *Outbox) Enqueue(item OutboundItem) error {
 		} else if o.admissionStopped() {
 			return ErrAdmissionStopped
 		}
-		var existing itemRecord
-		err = o.vault.read(id, &existing)
+		existing, existingInfo, err := o.readBoxLocked(id)
 		if err == nil {
+			if err := validateStored(existing); err != nil {
+				return err
+			}
+			o.setIndexLocked(id, existingInfo, existing)
 			if existing.Item.Tenant != item.Tenant {
 				return ErrTenant
 			}
@@ -255,7 +403,7 @@ func (o *Outbox) Enqueue(item OutboundItem) error {
 		if err = o.enforceBounds(item.Tenant); err != nil {
 			return err
 		}
-		return o.vault.write(id, itemRecord{Version: Version, Item: item, Status: StatusPending})
+		return o.writeBoxLocked(id, itemRecord{Version: Version, Item: item, Status: StatusPending})
 	})
 }
 
@@ -267,14 +415,16 @@ func (o *Outbox) Get(tenant, operationID string) (RecordedItem, error) {
 	if err := validateID(operationID); err != nil {
 		return rec, err
 	}
-	err := o.vault.withLock(func() error {
-		var stored itemRecord
-		if err := o.vault.read(recordID(tenant, operationID), &stored); err != nil {
+	err := o.withLock(func() error {
+		id := recordID(tenant, operationID)
+		stored, info, err := o.readBoxLocked(id)
+		if err != nil {
 			return err
 		}
 		if err := validateStored(stored); err != nil {
 			return err
 		}
+		o.setIndexLocked(id, info, stored)
 		if stored.Item.Tenant != tenant {
 			return ErrTenant
 		}
@@ -290,24 +440,42 @@ func (o *Outbox) Due(tenant string) ([]RecordedItem, error) {
 	}
 	now := o.clock()
 	var out []RecordedItem
-	err := o.vault.withLock(func() error {
+	err := o.withLock(func() error {
 		ids, err := o.vault.listIDs()
 		if err != nil {
 			return err
 		}
+		o.pruneIndexLocked(ids)
 		for _, id := range ids {
+			meta, loaded, err := o.metaForIDLocked(id)
+			if err != nil {
+				return err
+			}
+			if meta.tenant != tenant || terminalOutbox(meta.status) {
+				continue
+			}
+			if !meta.nextTry.IsZero() && now.Before(meta.nextTry) {
+				continue
+			}
 			var stored itemRecord
-			if err = o.vault.read(id, &stored); err != nil {
-				return err
-			}
-			if err = validateStored(stored); err != nil {
-				return err
-			}
-			if stored.Item.Tenant != tenant || terminalOutbox(stored.Status) {
-				continue
-			}
-			if !stored.NextTry.IsZero() && now.Before(stored.NextTry) {
-				continue
+			if loaded != nil {
+				stored = *loaded
+			} else {
+				var info os.FileInfo
+				stored, info, err = o.readBoxLocked(id)
+				if err != nil {
+					return err
+				}
+				if err = validateStored(stored); err != nil {
+					return err
+				}
+				o.setIndexLocked(id, info, stored)
+				if stored.Item.Tenant != tenant || terminalOutbox(stored.Status) {
+					continue
+				}
+				if !stored.NextTry.IsZero() && now.Before(stored.NextTry) {
+					continue
+				}
 			}
 			out = append(out, recorded(stored))
 		}
@@ -321,21 +489,36 @@ func (o *Outbox) Unresolved(tenant string) ([]RecordedItem, error) {
 		return nil, err
 	}
 	var out []RecordedItem
-	err := o.vault.withLock(func() error {
+	err := o.withLock(func() error {
 		ids, err := o.vault.listIDs()
 		if err != nil {
 			return err
 		}
+		o.pruneIndexLocked(ids)
 		for _, id := range ids {
-			var stored itemRecord
-			if err = o.vault.read(id, &stored); err != nil {
+			meta, loaded, err := o.metaForIDLocked(id)
+			if err != nil {
 				return err
 			}
-			if err = validateStored(stored); err != nil {
-				return err
-			}
-			if stored.Item.Tenant != tenant || stored.Status == StatusResolved {
+			if meta.tenant != tenant || meta.status == StatusResolved {
 				continue
+			}
+			var stored itemRecord
+			if loaded != nil {
+				stored = *loaded
+			} else {
+				var info os.FileInfo
+				stored, info, err = o.readBoxLocked(id)
+				if err != nil {
+					return err
+				}
+				if err = validateStored(stored); err != nil {
+					return err
+				}
+				o.setIndexLocked(id, info, stored)
+				if stored.Item.Tenant != tenant || stored.Status == StatusResolved {
+					continue
+				}
 			}
 			out = append(out, recorded(stored))
 		}
@@ -366,15 +549,16 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 	if err := validateID(operationID); err != nil {
 		return resp, err
 	}
-	err := o.vault.withLock(func() error {
+	err := o.withLock(func() error {
 		id := recordID(tenant, operationID)
-		var stored itemRecord
-		if err := o.vault.read(id, &stored); err != nil {
+		stored, info, err := o.readBoxLocked(id)
+		if err != nil {
 			return err
 		}
 		if err := validateStored(stored); err != nil {
 			return err
 		}
+		o.setIndexLocked(id, info, stored)
 		if stored.Item.Tenant != tenant {
 			return ErrTenant
 		}
@@ -405,7 +589,7 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 				stored.Original = &copy
 				stored.NextTry = time.Time{}
 			}
-			if writeErr := o.vault.write(id, stored); writeErr != nil {
+			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
 				return writeErr
 			}
 			resp = got
@@ -414,7 +598,7 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 		if got.Kind == ResultUncertain || got.Kind == ResultRefused {
 			stored.Status = StatusUnknown
 			stored.Candidate = nil
-			if writeErr := o.vault.write(id, stored); writeErr != nil {
+			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
 				return writeErr
 			}
 			resp = got
@@ -426,7 +610,7 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 			stored.Candidate = nil
 			stored.Status = StatusConflict
 			stored.NextTry = time.Time{}
-			if writeErr := o.vault.write(id, stored); writeErr != nil {
+			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
 				return writeErr
 			}
 			resp = got
@@ -435,7 +619,7 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 		if !validCandidate(stored.Item, got) {
 			stored.Status = StatusUnknown
 			stored.Candidate = nil
-			if writeErr := o.vault.write(id, stored); writeErr != nil {
+			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
 				return writeErr
 			}
 			resp = got
@@ -444,7 +628,7 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 		copy := got
 		stored.Candidate = &copy
 		stored.Status = StatusAwaiting
-		if writeErr := o.vault.write(id, stored); writeErr != nil {
+		if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
 			return writeErr
 		}
 		resp = got
@@ -461,15 +645,16 @@ func (o *Outbox) RecordVerified(tenant, operationID string, resp AuthenticatedRe
 	if err := validateID(operationID); err != nil {
 		return err
 	}
-	return o.vault.withLock(func() error {
+	return o.withLock(func() error {
 		id := recordID(tenant, operationID)
-		var stored itemRecord
-		if err := o.vault.read(id, &stored); err != nil {
+		stored, info, err := o.readBoxLocked(id)
+		if err != nil {
 			return err
 		}
 		if err := validateStored(stored); err != nil {
 			return err
 		}
+		o.setIndexLocked(id, info, stored)
 		if stored.Item.Tenant != tenant || resp.Tenant != tenant {
 			return ErrTenant
 		}
@@ -507,7 +692,7 @@ func (o *Outbox) RecordVerified(tenant, operationID string, resp AuthenticatedRe
 		stored.NextTry = time.Time{}
 		stored.VerifiedSignature = append([]byte(nil), signature...)
 		stored.Authority = authority
-		return o.vault.write(id, stored)
+		return o.writeBoxLocked(id, stored)
 	})
 }
 
@@ -524,18 +709,16 @@ func (o *Outbox) enforceBounds(tenant string) error {
 	if err != nil {
 		return err
 	}
+	o.pruneIndexLocked(ids)
 	pending, total := 0, 0
 	for _, id := range ids {
-		var stored itemRecord
-		if err = o.vault.read(id, &stored); err != nil {
+		meta, _, err := o.metaForIDLocked(id)
+		if err != nil {
 			return err
 		}
-		if err = validateStored(stored); err != nil {
-			return err
-		}
-		if stored.Item.Tenant == tenant {
+		if meta.tenant == tenant {
 			total++
-			if !terminalOutbox(stored.Status) {
+			if !terminalOutbox(meta.status) {
 				pending++
 			}
 		}
@@ -555,13 +738,38 @@ func validKind(kind Kind) bool {
 	}
 }
 
+const (
+	maxDefaultSignedObjectBytes      = 64 << 10
+	maxAccordAttestSignedObjectBytes = (512 << 10) + 4096
+	maxAccordSealedSignedObjectBytes = (4 << 20) + 4096
+)
+
 func maxSignedObjectBytes(kind Kind) int {
 	if kind == KindAccord {
-		// nex.Accord permits 512 KiB commands for attest (and sealed votes);
-		// allow envelope overhead on top of the inner command cap.
-		return 512<<10 + 4096
+		// nex.Accord permits up to 4 MiB commands for 8-round sealed ballots
+		// and 32-option sealed tallies; allow SignedPayload envelope overhead.
+		return maxAccordSealedSignedObjectBytes
 	}
-	return 64 << 10
+	return maxDefaultSignedObjectBytes
+}
+
+func maxAccordActionSignedObjectBytes(cmd *nex.AccordCommand) int {
+	if cmd == nil {
+		return maxDefaultSignedObjectBytes + 4096
+	}
+	switch cmd.Action {
+	case "attest":
+		return maxAccordAttestSignedObjectBytes
+	case "vote":
+		if cmd.Vote != nil && cmd.Vote.Sealed != nil {
+			return maxAccordSealedSignedObjectBytes
+		}
+	case "resolve":
+		if cmd.Resolve != nil && cmd.Resolve.SealedTally != nil {
+			return maxAccordSealedSignedObjectBytes
+		}
+	}
+	return maxDefaultSignedObjectBytes + 4096
 }
 
 func validateItem(item OutboundItem) error {
@@ -601,6 +809,9 @@ func validateItem(item OutboundItem) error {
 		}
 	case KindAccord:
 		if payload.Accord == nil || payload.Accord.RequestID != item.OperationID || payload.Accord.AccordID != item.AgreementID || payload.Accord.Height == 0 {
+			return ErrItem
+		}
+		if len(item.SignedObject) > maxAccordActionSignedObjectBytes(payload.Accord) {
 			return ErrItem
 		}
 	default:

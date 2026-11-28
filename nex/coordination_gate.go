@@ -327,6 +327,15 @@ func (s *CoordinationStore) loadGateAuthenticatedCached(tx checkpointTx, goalID,
 	if json.Unmarshal(plainJSON, &cp) != nil || validateGateCheckpoint(cp, goalID, gateID, expectedAccordID, allowedOptions) != nil {
 		return GateResolution{}, false, ErrCorruptStore
 	}
+	s.putGateCacheLocked(key, cachedGateCheckpoint{
+		meta:        meta,
+		plainDigest: plainDigest,
+		resolution:  cp.Resolution,
+	})
+	return cp.Resolution, false, nil
+}
+
+func (s *CoordinationStore) putGateCacheLocked(key string, entry cachedGateCheckpoint) {
 	s.mu.Lock()
 	if s.gateCache == nil {
 		s.gateCache = make(map[string]cachedGateCheckpoint)
@@ -352,13 +361,8 @@ func (s *CoordinationStore) loadGateAuthenticatedCached(tx checkpointTx, goalID,
 		}
 		s.gateCacheOrder = append(s.gateCacheOrder, key)
 	}
-	s.gateCache[key] = cachedGateCheckpoint{
-		meta:        meta,
-		plainDigest: plainDigest,
-		resolution:  cp.Resolution,
-	}
+	s.gateCache[key] = entry
 	s.mu.Unlock()
-	return cp.Resolution, false, nil
 }
 
 func (s *CoordinationStore) invalidateGateCacheLocked(key string) {

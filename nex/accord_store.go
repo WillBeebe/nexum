@@ -88,7 +88,15 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, error) {
 		return nil, ErrCorruptStore
 	}
 
+	s.putCacheLocked(id, snapshotCachedAccord(meta, plainDigest, a))
+	return a, nil
+}
+
+func (s *AccordStore) putCacheLocked(id string, entry cachedAccord) {
 	s.mu.Lock()
+	if s.cache == nil {
+		s.cache = make(map[string]cachedAccord)
+	}
 	if _, existed := s.cache[id]; !existed {
 		if len(s.cacheOrder) >= maxCachedAccords*2 {
 			compacted := s.cacheOrder[:0]
@@ -110,9 +118,8 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, error) {
 		}
 		s.cacheOrder = append(s.cacheOrder, id)
 	}
-	s.cache[id] = snapshotCachedAccord(meta, plainDigest, a)
+	s.cache[id] = entry
 	s.mu.Unlock()
-	return a, nil
 }
 
 func snapshotCachedAccord(meta checkpointMeta, plainDigest [32]byte, a *Accord) cachedAccord {
@@ -177,6 +184,7 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 		return "", err
 	}
 	v := a.View()
+	var warm *cachedAccord
 	err = s.store.withLocked(v.ID, func(tx checkpointTx) error {
 		exists, err := tx.exists(v.ID)
 		if err != nil {
@@ -186,12 +194,21 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 			return ErrExists
 		}
 		s.invalidateCacheLocked(v.ID)
-		return s.store.writeWith(tx, v.ID, storedAccord{
+		meta, plainDigest, err := s.store.writeWithMeta(tx, v.ID, storedAccord{
 			Version: accordStoreVersion,
 			Bundle:  a.Bundle(),
 			Head:    v.Head,
 		})
+		if err != nil {
+			return err
+		}
+		entry := snapshotCachedAccord(meta, plainDigest, a)
+		warm = &entry
+		return nil
 	})
+	if err == nil && warm != nil {
+		s.putCacheLocked(v.ID, *warm)
+	}
 	return v.ID, err
 }
 
@@ -235,6 +252,7 @@ func (s *AccordStore) Prepare(id, actor, grant, scope, action, requestID string,
 // their original receipt hash without overwriting the current checkpoint.
 func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, height uint64) (string, error) {
 	var head string
+	var warm *cachedAccord
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
 		a, err := s.loadLocked(tx, id)
 		if err != nil {
@@ -253,12 +271,21 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 			return nil
 		}
 		s.invalidateCacheLocked(id)
-		return s.store.writeWith(tx, id, storedAccord{
+		meta, plainDigest, err := s.store.writeWithMeta(tx, id, storedAccord{
 			Version: accordStoreVersion,
 			Bundle:  a.Bundle(),
 			Head:    v.Head,
 		})
+		if err != nil {
+			return err
+		}
+		entry := snapshotCachedAccord(meta, plainDigest, a)
+		warm = &entry
+		return nil
 	})
+	if err == nil && warm != nil {
+		s.putCacheLocked(id, *warm)
+	}
 	return head, err
 }
 
@@ -283,6 +310,7 @@ func (s *AccordStore) Export(id string) (AccordBundle, error) {
 // lock, persisting at most one checkpoint replacement if the head advances.
 func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (AccordView, error) {
 	var out AccordView
+	var warm *cachedAccord
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
 		a, err := s.loadLocked(tx, id)
 		if err != nil {
@@ -313,15 +341,21 @@ func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (A
 			return nil
 		}
 		s.invalidateCacheLocked(id)
-		if err := s.store.writeWith(tx, id, storedAccord{
+		meta, plainDigest, err := s.store.writeWithMeta(tx, id, storedAccord{
 			Version: accordStoreVersion,
 			Bundle:  a.Bundle(),
 			Head:    v.Head,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		entry := snapshotCachedAccord(meta, plainDigest, a)
+		warm = &entry
 		out = v
 		return nil
 	})
+	if err == nil && warm != nil {
+		s.putCacheLocked(id, *warm)
+	}
 	return out, err
 }

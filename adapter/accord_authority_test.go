@@ -1184,3 +1184,300 @@ func TestAccordAuthorityFencedOwnerHandoffAndConcurrency(t *testing.T) {
 		}
 	})
 }
+
+func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
+	voter1 := newAccordActor(t)
+	voter2 := newAccordActor(t)
+	tallyAuth := newAccordActor(t)
+	respAuth, err := nex.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAuthPub := mustPublic(t, respAuth)
+
+	// 1024-bit Paillier keeps keygen/proofs fast under -race while a 32-option
+	// 8-round CDS94 sealed ballot still exceeds the old 516 KiB Outbox cap (>1.2 MiB).
+	tallyKey, err := nex.NewSealedTallyKey(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const numOptions = 32
+	opts := make([]nex.AccordOption, numOptions)
+	for i := 0; i < numOptions; i++ {
+		opts[i] = nex.AccordOption{
+			ID:       fmt.Sprintf("opt-%02d", i),
+			Title:    fmt.Sprintf("Candidate rollout plan %02d", i),
+			Priority: uint32(i + 1),
+			Binding: nex.OptionBinding{
+				Kind:           nex.BindingDisposition,
+				Disposition:    "continue",
+				ActionHash:     nex.Hash(fmt.Sprintf("sealed-max-act-%d", i)),
+				ParametersHash: nex.Hash(fmt.Sprintf("sealed-max-param-%d", i)),
+			},
+		}
+	}
+
+	scope := "release/sealed-max-32"
+	spec := nex.AccordSpec{
+		Version:      nex.AccordVersion,
+		Nonce:        "adapter-sealed-32-options",
+		Purpose:      "Verify 32-option Paillier sealed ballots and GMR tallies through Outbox",
+		Scope:        scope,
+		PolicyHash:   nex.Hash("sealed-max-policy"),
+		Participants: []nex.Public{voter1.pub, voter2.pub, tallyAuth.pub},
+		Roles: []nex.AccordRoleGrant{
+			{
+				ID: "voter-1", Actor: voter1.pub.ID(), Scope: scope,
+				DomainRoles: []string{"safety"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote},
+				Weight: 2, ExpiresAtHeight: 15, LimitsHash: nex.Hash("v1"),
+			},
+			{
+				ID: "voter-2", Actor: voter2.pub.ID(), Scope: scope,
+				DomainRoles: []string{"sre"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote},
+				Weight: 1, ExpiresAtHeight: 15, LimitsHash: nex.Hash("v2"),
+			},
+			{
+				ID: "tally-resolve", Actor: tallyAuth.pub.ID(), Scope: scope,
+				Permissions:     []nex.AccordPermission{nex.AccordPermitResolve},
+				ExpiresAtHeight: 20, LimitsHash: nex.Hash("tally"),
+			},
+		},
+		Options:         opts,
+		VoteByHeight:    10,
+		ResolveByHeight: 20,
+		Rules: nex.DecisionRules{
+			BallotMode:              nex.BallotSingleChoice,
+			BallotPrivacy:           nex.BallotPrivacySealedPaillier,
+			MinParticipationCount:   2,
+			MinParticipationWeight:  3,
+			MinApprovalCount:        2,
+			MinApprovalWeight:       3,
+			MinApprovalMarginWeight: 1,
+			MandatoryRoles:          []nex.RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}},
+			Veto:                    nex.VetoPolicy{Mode: nex.VetoDisabled},
+			TieBreak:                nex.TieBreakLowestPriority,
+		},
+		SealedTally: &nex.SealedTallyConfig{
+			PublicKey:      tallyKey.PublicKey(),
+			TallyAuthority: tallyAuth.pub.ID(),
+		},
+		MaxEvents: 32,
+	}
+
+	storeDir := filepath.Join(t.TempDir(), "sealed-accords")
+	store, err := nex.OpenAccordStore(storeDir, testKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	accordID, err := store.Create(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var curHeight atomic.Uint64
+	curHeight.Store(2)
+	auth := &AccordAuthority{
+		Tenant: tenant,
+		Store:  store,
+		Height: func() uint64 { return curHeight.Load() },
+	}
+
+	outboxDir := filepath.Join(t.TempDir(), "sealed-outbox")
+	outboxKey := testKey(t)
+	o, err := OpenOutbox(outboxDir, outboxKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const winningOpt = "opt-17"
+	castSealedViaOutbox := func(actor accordActor, grant, reqID string, height uint64) {
+		t.Helper()
+		curHeight.Store(height)
+		sealedBallot, err := nex.EncryptSealedBallot(
+			spec,
+			accordID,
+			actor.pub.ID(),
+			map[string]nex.BallotPosition{winningOpt: nex.BallotApprove},
+			nex.Hash("rationale:"+reqID),
+		)
+		if err != nil {
+			t.Fatalf("EncryptSealedBallot(%s): %v", reqID, err)
+		}
+		cmd, err := store.Prepare(accordID, actor.pub.ID(), grant, scope, "vote", reqID, height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Vote = &nex.VotePayload{Sealed: sealedBallot}
+		sig, err := nex.SignAccordCommand(actor.id, cmd)
+		if err != nil {
+			t.Fatalf("SignAccordCommand(%s): %v", reqID, err)
+		}
+		raw, err := EncodeAccord(cmd, sig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) <= maxAccordAttestSignedObjectBytes {
+			t.Fatalf("expected 32-option sealed vote (%d bytes) to exceed 516 KiB attest cap (%d bytes)", len(raw), maxAccordAttestSignedObjectBytes)
+		}
+		item := OutboundItem{
+			Version:      Version,
+			Tenant:       tenant,
+			AgreementID:  accordID,
+			OperationID:  reqID,
+			Kind:         KindAccord,
+			SignedObject: raw,
+			Destination:  "accord-authority-sealed",
+			CreatedAt:    time.Now().UTC(),
+		}
+		if err := o.Enqueue(item); err != nil {
+			t.Fatalf("Outbox.Enqueue(%s, %d bytes): %v", reqID, len(raw), err)
+		}
+		resp, err := o.Reconcile(tenant, reqID, auth)
+		if err != nil || resp.ReceiptHead == "" {
+			t.Fatalf("Outbox.Reconcile(%s): %+v %v", reqID, resp, err)
+		}
+		if err := o.RecordVerified(tenant, reqID, resp, respAuthPub, SignAuthorityResponse(respAuth, resp)); err != nil {
+			t.Fatalf("Outbox.RecordVerified(%s): %v", reqID, err)
+		}
+	}
+
+	castSealedViaOutbox(voter1, "voter-1", "sealed-vote-1", 2)
+	castSealedViaOutbox(voter2, "voter-2", "sealed-vote-2", 3)
+
+	// Reopen Outbox from disk to verify persisted >1 MiB vault records pass validateStored.
+	reopenedOutbox, err := OpenOutbox(outboxDir, outboxKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := reopenedOutbox.Get(tenant, "sealed-vote-1"); err != nil || rec.Status != StatusResolved {
+		t.Fatalf("reopened Outbox.Get(sealed-vote-1): %+v %v", rec, err)
+	}
+
+	// Tally all 32 options and submit the GMR-backed resolve command through Outbox (with lost-response retry).
+	preResolveBundle, err := store.Export(accordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tallyProof, err := tallyKey.TallyAccord(preResolveBundle)
+	if err != nil {
+		t.Fatalf("TallyAccord(32 options): %v", err)
+	}
+	curHeight.Store(10)
+	resCmd, err := store.Prepare(accordID, tallyAuth.pub.ID(), "tally-resolve", scope, "resolve", "sealed-resolve-32", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resCmd.Resolve = &nex.ResolvePayload{
+		ReasonHash:  nex.Hash("32-option-tally"),
+		SealedTally: tallyProof,
+	}
+	resSig, err := nex.SignAccordCommand(tallyAuth.id, resCmd)
+	if err != nil {
+		t.Fatalf("SignAccordCommand(resolve): %v", err)
+	}
+	resRaw, err := EncodeAccord(resCmd, resSig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resRaw) <= maxDefaultSignedObjectBytes+4096 {
+		t.Fatalf("expected 32-option sealed resolve (%d bytes) to exceed 68 KiB cap", len(resRaw))
+	}
+	resItem := OutboundItem{
+		Version:      Version,
+		Tenant:       tenant,
+		AgreementID:  accordID,
+		OperationID:  "sealed-resolve-32",
+		Kind:         KindAccord,
+		SignedObject: resRaw,
+		Destination:  "accord-authority-sealed",
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := reopenedOutbox.Enqueue(resItem); err != nil {
+		t.Fatalf("Outbox.Enqueue(sealed-resolve-32, %d bytes): %v", len(resRaw), err)
+	}
+	auth.DropNext = true
+	if _, err := reopenedOutbox.Reconcile(tenant, resItem.OperationID, auth); !errors.Is(err, ErrLostResponse) {
+		t.Fatalf("expected ErrLostResponse on dropped resolve response, got %v", err)
+	}
+	resResp, err := reopenedOutbox.Reconcile(tenant, resItem.OperationID, auth)
+	if err != nil || resResp.ReceiptHead == "" {
+		t.Fatalf("exact retry Reconcile(sealed-resolve-32): %+v %v", resResp, err)
+	}
+	if err := reopenedOutbox.RecordVerified(tenant, resItem.OperationID, resResp, respAuthPub, SignAuthorityResponse(respAuth, resResp)); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := auth.View(tenant, accordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Phase != string(nex.AccordPhaseDecided) || snap.WorkOutcome != winningOpt || snap.Head != resResp.ReceiptHead {
+		t.Fatalf("unexpected resolved ViewSnapshot: %+v", snap)
+	}
+	finalBundle, err := store.Export(accordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nex.VerifyAccordBundle(finalBundle, accordID, resResp.ReceiptHead); err != nil {
+		t.Fatalf("VerifyAccordBundle(32-option sealed): %v", err)
+	}
+
+	// Negative boundary checks:
+	// 1) Non-sealed Accord vote > (64 KiB + 4 KiB) must be rejected by Outbox.Enqueue.
+	oversizedPlainCmd := nex.AccordCommand{
+		RequestID: "oversized-plain-vote",
+		AccordID:  accordID,
+		Head:      accordID,
+		Actor:     voter1.pub.ID(),
+		GrantID:   "voter-1",
+		Scope:     scope,
+		Action:    "vote",
+		Height:    2,
+		Vote: &nex.VotePayload{
+			OptionID:      winningOpt,
+			Position:      nex.BallotApprove,
+			RationaleHash: strings.Repeat("a", maxDefaultSignedObjectBytes+8192),
+		},
+	}
+	oversizedPlainRaw, err := EncodeAccord(oversizedPlainCmd, nex.Sign(voter1.id, nex.AccordCommandDomain, oversizedPlainCmd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopenedOutbox.Enqueue(OutboundItem{
+		Version:      Version,
+		Tenant:       tenant,
+		AgreementID:  accordID,
+		OperationID:  "oversized-plain-vote",
+		Kind:         KindAccord,
+		SignedObject: oversizedPlainRaw,
+		Destination:  "accord-authority-sealed",
+	}); !errors.Is(err, ErrItem) {
+		t.Fatalf("expected ErrItem for oversized plaintext Accord vote (%d bytes), got %v", len(oversizedPlainRaw), err)
+	}
+
+	// 2) Sealed Accord payload > (4 MiB + 4 KiB) must be rejected before/at Outbox.Enqueue.
+	oversizedSealedCmd := oversizedPlainCmd
+	oversizedSealedCmd.RequestID = "oversized-sealed-vote"
+	oversizedSealedCmd.Vote = &nex.VotePayload{
+		Sealed: &nex.SealedBallotPayload{
+			RationaleHash:     nex.Hash("too-big"),
+			SingleChoiceProof: make([]byte, maxAccordSealedSignedObjectBytes),
+		},
+	}
+	oversizedSealedRaw, err := EncodeAccord(oversizedSealedCmd, nex.Sign(voter1.id, nex.AccordCommandDomain, oversizedSealedCmd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopenedOutbox.Enqueue(OutboundItem{
+		Version:      Version,
+		Tenant:       tenant,
+		AgreementID:  accordID,
+		OperationID:  "oversized-sealed-vote",
+		Kind:         KindAccord,
+		SignedObject: oversizedSealedRaw,
+		Destination:  "accord-authority-sealed",
+	}); !errors.Is(err, ErrItem) {
+		t.Fatalf("expected ErrItem for >4 MiB sealed Accord vote (%d bytes), got %v", len(oversizedSealedRaw), err)
+	}
+}

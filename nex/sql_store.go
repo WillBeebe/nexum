@@ -117,7 +117,7 @@ func OpenSQLGoalStore(ctx context.Context, db *sql.DB, dialect SQLDialect, names
 	if err != nil {
 		return nil, err
 	}
-	return &GoalStore{store: s}, nil
+	return &GoalStore{store: s, cache: make(map[string]cachedGoal)}, nil
 }
 
 // OpenSQLCoordinationStore opens an encrypted SQL-backed CoordinationStore.

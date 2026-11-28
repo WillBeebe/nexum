@@ -172,7 +172,19 @@ func (s *CoordinationStore) loadAuthenticatedCached(tx checkpointTx, goalID, tas
 	if json.Unmarshal(plainJSON, &state) != nil || validateTaskCheckpoint(state, goalID, taskID) != nil {
 		return taskCheckpoint{}, false, ErrCorruptStore
 	}
+	s.putTaskCacheLocked(taskID, cachedTaskCheckpoint{
+		meta:        meta,
+		plainDigest: plainDigest,
+		state:       cloneTaskCheckpoint(state),
+	})
+	return state, false, nil
+}
+
+func (s *CoordinationStore) putTaskCacheLocked(taskID string, entry cachedTaskCheckpoint) {
 	s.mu.Lock()
+	if s.cache == nil {
+		s.cache = make(map[string]cachedTaskCheckpoint)
+	}
 	if _, existed := s.cache[taskID]; !existed {
 		if len(s.cacheOrder) >= maxCachedTasks*2 {
 			compacted := s.cacheOrder[:0]
@@ -194,13 +206,8 @@ func (s *CoordinationStore) loadAuthenticatedCached(tx checkpointTx, goalID, tas
 		}
 		s.cacheOrder = append(s.cacheOrder, taskID)
 	}
-	s.cache[taskID] = cachedTaskCheckpoint{
-		meta:        meta,
-		plainDigest: plainDigest,
-		state:       cloneTaskCheckpoint(state),
-	}
+	s.cache[taskID] = entry
 	s.mu.Unlock()
-	return state, false, nil
 }
 
 // validateTaskCheckpoint checks every retained result, not only the current
@@ -429,6 +436,27 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 		out[i].DependenciesMismatch = taskDepsMismatch || gatesMismatch
 	}
 	return out, cacheMissValidations, nil
+}
+
+// ReadyTasks returns detached copies of all unclaimed or reclaimable tasks in
+// goalID whose declared task Dependencies and AccordGate GateDependencies are
+// satisfied without mismatch at height, in deterministic plan order.
+func (s *CoordinationStore) ReadyTasks(goalID string, height uint64) ([]TaskSpec, error) {
+	if s == nil {
+		return nil, ErrTaskResult
+	}
+	discovered, _, err := s.DiscoverGoal(goalID, height)
+	if err != nil {
+		return nil, err
+	}
+	var ready []TaskSpec
+	for _, d := range discovered {
+		if (d.Status == "unclaimed" || d.Status == "reclaimable") &&
+			d.DependenciesReady && !d.DependenciesMismatch {
+			ready = append(ready, cloneTaskSpec(d.Task))
+		}
+	}
+	return ready, nil
 }
 
 // Result loads a committed handoff by its attempt ID. It remains available

@@ -6,16 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v2/internal/nexum"
 )
 
-// Contract is owned by a trusted local adapter. Callers must serialize access.
-// Signatures bind immutable terms and the current receipt head. Actual currency
-// custody and cross-process identity admission remain application responsibilities.
+// Contract is owned by a trusted local adapter. In-process access on a single
+// *Contract is serialized by an internal mutex; head compare-and-swap still
+// governs competing commands. Signatures bind immutable terms and the current
+// receipt head. Actual currency custody and cross-process identity admission
+// remain application responsibilities.
 type Contract struct {
+	mu            sync.Mutex
 	agreement     *nexum.Agreement
 	terms         string
 	buyer, seller Public
@@ -95,16 +99,33 @@ func clonePublic(p Public) Public {
 	return p
 }
 
-func (c *Contract) ID() string { return c.terms }
+func (c *Contract) ID() string {
+	if c == nil {
+		return ""
+	}
+	return c.terms
+}
 
 // Agreed reports that seller consent was recorded. Rejection and expiry do
 // not erase that fact.
-func (c *Contract) Agreed() bool { return c != nil && c.agreed }
+func (c *Contract) Agreed() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.agreed
+}
 
 // Phase is the current wrapper phase. It is derived from status plus whether
 // consent is the latest open decision, not a second stored lifecycle.
 func (c *Contract) Phase() string {
-	if c == nil || c.agreement == nil {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.agreement == nil {
 		return ""
 	}
 	if c.agreement.Status == nexum.StatusLocked && c.agreed {
@@ -118,15 +139,49 @@ func (c *Contract) ConsentHistory() []ConsentEvent {
 	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return append([]ConsentEvent(nil), c.consent...)
 }
-func (c *Contract) Command(action, evidence string) Command {
-	return Command{c.terms, c.Head(), action, evidence}
+
+func (c *Contract) headLocked() string {
+	if c == nil || c.agreement == nil || len(c.agreement.Receipts) == 0 {
+		return ""
+	}
+	r := c.agreement.Receipts
+	return r[len(r)-1].Hash
 }
-func (c *Contract) Head() string          { r := c.agreement.Receipts; return r[len(r)-1].Hash }
-func (c *Contract) Status() nexum.Status  { return c.agreement.Status }
-func (c *Contract) VerifyReceipts() error { return c.agreement.VerifyReceipts() }
+
+func (c *Contract) Command(action, evidence string) Command {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Command{c.terms, c.headLocked(), action, evidence}
+}
+
+func (c *Contract) Head() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.headLocked()
+}
+
+func (c *Contract) Status() nexum.Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.agreement.Status
+}
+
+func (c *Contract) VerifyReceipts() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.agreement.VerifyReceipts()
+}
+
 func (c *Contract) Apply(cmd Command, sig []byte, now time.Time) error {
+	if c == nil {
+		return errors.New("nex: nil contract")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err := Verify(c.signer(cmd.Action), "contract", cmd, sig); err != nil {
 		return err
 	}
@@ -142,7 +197,7 @@ func (c *Contract) signer(action string) Public {
 
 func (c *Contract) applyVerified(cmd Command, sig []byte, now time.Time) error {
 	a := c.agreement
-	if cmd.Terms != c.terms || cmd.Head != c.Head() {
+	if a == nil || cmd.Terms != c.terms || cmd.Head != c.headLocked() {
 		return errors.New("stale or foreign command")
 	}
 	if cmd.Action == "expire" {
@@ -150,7 +205,7 @@ func (c *Contract) applyVerified(cmd Command, sig []byte, now time.Time) error {
 			return err
 		}
 		if c.agreed {
-			c.consent = append(c.consent, ConsentEvent{Action: "expire", Head: c.Head()})
+			c.consent = append(c.consent, ConsentEvent{Action: "expire", Head: c.headLocked()})
 		}
 		return nil
 	}
@@ -171,7 +226,7 @@ func (c *Contract) applyVerified(cmd Command, sig []byte, now time.Time) error {
 			return err
 		}
 		c.agreed = true
-		c.consent = append(c.consent, ConsentEvent{Action: "agree", Head: c.Head()})
+		c.consent = append(c.consent, ConsentEvent{Action: "agree", Head: c.headLocked()})
 		return nil
 	case "settle":
 		if !c.agreed || cmd.Evidence == "" || a.Status != nexum.StatusLocked {
@@ -184,7 +239,7 @@ func (c *Contract) applyVerified(cmd Command, sig []byte, now time.Time) error {
 			return err
 		}
 		if c.agreed {
-			c.consent = append(c.consent, ConsentEvent{Action: "reject", Head: c.Head()})
+			c.consent = append(c.consent, ConsentEvent{Action: "reject", Head: c.headLocked()})
 		}
 		return nil
 	default:

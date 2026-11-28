@@ -1,5 +1,57 @@
 # Changelog
 
+## v2.3.0
+
+### Pre-scale storage, cache, and lock cleanup (`adapter`, `nex`)
+
+- **`adapter.Outbox` 4 MiB sealed-Accord alignment & metadata index:** Raised
+  the pre-decode `KindAccord` bound in `maxSignedObjectBytes` to `(4 << 20) + 4096`
+  and added per-action enforcement (`maxAccordActionSignedObjectBytes`) inside
+  `validateItem` so `Outbox.Enqueue` mirrors `nex.Accord`'s caps (`64 KiB + 4 KiB`
+  plaintext, `512 KiB + 4 KiB` `attest`, `4 MiB + 4 KiB` sealed `vote`/`resolve`).
+  Added a validated per-handle `os.FileInfo` metadata index on `Outbox` (with
+  `Outbox.Stats()`) eliminating redundant $O(N)$ full-vault AEAD decrypts and
+  JSON unmarshals across untouched `.box` files during warm `Enqueue`, `Due`,
+  and `Unresolved` calls while preserving cross-handle/cross-process invalidation.
+- **Reference-counted vault directory locks (`adapter`):** Replaced immortal
+  entries in `directoryLocks` with reference-counted mutex entries so ephemeral
+  and multi-tenant vault paths release memory cleanly when idle.
+- **Write-path cache warming & 256-entry `GoalStore` cache (`nex`):** Upgraded
+  `GoalStore` from a single-slot pointer to a bounded `256`-entry authenticated
+  FIFO cache (`maxCachedGoals = 256`, with detached `GoalStore.View` clones) so
+  multi-goal workloads do not thrash. Switched `GoalStore` (`Create`, `Apply`),
+  `AccordStore` (`Create`, `Apply`, `Transact`), and `ProtocolStore` (`Create`,
+  `Apply`, `Transact`) to warm their authenticated caches via `writeWithMeta`
+  strictly after durable commit succeeds (turning $O(V^2)$ sequential
+  sealed-ballot replay into $O(V)$ while leaving caches invalidated on uncertain
+  SQL commits and retaining per-read AEAD authentication).
+
+### Gate-aware scheduling, concurrency safety, and defensive APIs (`nex`, `internal/nexum`)
+
+- **Gate-aware DAG scheduling (`nex`):** Added
+  `GoalPlan.ReadyTasksWithGates(completed map[string]TaskOutcome, gates map[string]GateResolution) []TaskSpec`
+  (enforcing declared non-forward `AccordGate` definitions, `AllowedOptions`,
+  terminal `GateResolution` binding, commitments, and deadlock reasons) and
+  store-backed `(*CoordinationStore).ReadyTasks(goalID string, height uint64) ([]TaskSpec, error)`
+  returning detached unclaimed/reclaimable tasks whose task and gate dependencies
+  are satisfied without mismatch.
+- **Goroutine-safe `*nex.Contract` & fallible `nex.TryHash`:** Added an internal
+  `sync.Mutex` to `nex.Contract` serializing concurrent in-process access while
+  preserving head compare-and-swap semantics. Added `nex.TryHash(v any) (string, error)`
+  alongside `nex.Hash`, and hardened `canonicalReceiptBytes` in `internal/nexum`
+  to fail loudly rather than discarding `json.Marshal` errors.
+
+### Codebase decomposition & scale benchmarks (`nex`, `adapter`)
+
+- **Internal file decomposition (zero API changes):** Split `nex/accord.go`
+  into `nex/accord.go`, `nex/accord_authorize.go`, `nex/accord_validate.go`, and
+  `nex/accord_clone.go`, and split `adapter/coordinator_sql.go` into
+  `adapter/coordinator_sql.go` and `adapter/coordinator_sql_row.go`.
+- **Regression & scale benchmarks:** Added `TestAccordAuthorityMaxOptionSealedBallotAndTally`
+  (32-option CDS94 ballots & GMR tallies through `Outbox`),
+  `TestGoalPlanReadyTasksWithGates`, `adapter/scale_bench_test.go`, and
+  `nex/scale_bench_test.go`.
+
 ## v2.2.0
 
 ### Fine-grained DAG scheduling (`nex`)
