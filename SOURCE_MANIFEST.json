@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "6c242a981621fc1cbe25dc2fdd693c2f1b573a786779c0780a66c14c0e423c02"
+    "sha256": "d464bf3b7357492944fb834b6542d233165527db0b6fe96a07ca11177300a3a0"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "4f49dd4222cc9a03bfc80fd248ea0aff391f3f21db9f9a9f84c729642e039490"
+    "sha256": "37829c05984899c6fb8c56c41d05bb01fc9618fda3248d0dee9584494b19086b"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -105,7 +105,7 @@
   },
   {
     "path": "adapter/outbox.go",
-    "sha256": "7d21bc210af04dbbe09055877b7d9e5ae365ccbe70541e24661f54f9fabef64e"
+    "sha256": "c866c4e535599c461c1610acb24a6a91a5f6a4c8ea390a8ea1626b6255256997"
   },
   {
     "path": "adapter/outbox_terminal_test.go",
@@ -121,7 +121,7 @@
   },
   {
     "path": "adapter/scale_bench_test.go",
-    "sha256": "00ab188112f66399a15d8a27d5581b29d1581d4532aead026cc5008c2b16d45f"
+    "sha256": "a11de9841404853888c6ee462d29cb7314c7767a820d6337f0023576a990827c"
   },
   {
     "path": "adapter/sql_coordinator_v202_regression_test.go",
@@ -145,7 +145,7 @@
   },
   {
     "path": "docs/INSTALL.md",
-    "sha256": "34ac00490f97b743bcf4828d4481fa556a19d2bbcb6e8993ac360832cb999c63"
+    "sha256": "d11b44b3e1460b3016db25f849cff2209d163114fbce6c2324b2f70785bb3993"
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
@@ -153,7 +153,7 @@
   },
   {
     "path": "examples/README.md",
-    "sha256": "bf38649e87e84d42b564d6df5a77dcae32d641062e6ab9b04e02fdb84b06e739"
+    "sha256": "72e3eaf6878603c4d3560099d4839cc7b8f624dcb8a0e55f3c82aab470ad4705"
   },
   {
     "path": "examples/accord/README.md",
@@ -497,7 +497,7 @@
   },
   {
     "path": "nex/accord_store.go",
-    "sha256": "3702f06f266ca2710a379f54f3ec50d7479b3f6e8514d3870d599d41fd6056d8"
+    "sha256": "123abf3ddfcc5a740ba11e321b0ff858ec07ddaeff1780497738a5721fa53984"
   },
   {
     "path": "nex/accord_test.go",
@@ -525,7 +525,7 @@
   },
   {
     "path": "nex/coordination.go",
-    "sha256": "6213b1ac86d2ec2c2f4d39c0b4b3863f31a1e7a863ea72175c523b72a991bc95"
+    "sha256": "52a5ee2a31d36e784998e543074759bbc886f96151adc20f7da247b6f7634c5f"
   },
   {
     "path": "nex/coordination_checkpoint_test.go",
@@ -533,7 +533,7 @@
   },
   {
     "path": "nex/coordination_gate.go",
-    "sha256": "94078665b650765b9862a33e1edbc06bb0ebbcb0c51f97b883cb6e7644bb7871"
+    "sha256": "b234b87153da837c641bf6e29785ba6d3ba82b85d2a9dc3e70c58d42c4cc6f01"
   },
   {
     "path": "nex/coordination_gate_test.go",
@@ -541,7 +541,7 @@
   },
   {
     "path": "nex/coordination_plan.go",
-    "sha256": "acb1b6393e704a43a44cb0772e8c4a1cb788eb4066a0881210c46fe624b0f558"
+    "sha256": "104359722c5dba1fe5e25080a0e0097c79d50914a90e1c8cdf5cf40da3da2fba"
   },
   {
     "path": "nex/coordination_plan_test.go",
@@ -585,7 +585,7 @@
   },
   {
     "path": "nex/protocol_store.go",
-    "sha256": "a965c3b2f4bea9f4b725e404a157ad2d9e8d768d85fbaf3e61132c1b3d3ea256"
+    "sha256": "e55b1fc1e8b91c37c0b0804c2c3a5dfe289d8c9cdca2377b315829992c75a079"
   },
   {
     "path": "nex/protocol_test.go",
@@ -605,11 +605,11 @@
   },
   {
     "path": "nex/scale_bench_test.go",
-    "sha256": "c9d910f2a28b86b5a5f950792f0c5fea8313c6c51ce24033a7041a2754c21197"
+    "sha256": "b02b33ed2e48d41a4e0098c4a627b69ca1936c3a2f0ba0d0aa104b684001545f"
   },
   {
     "path": "nex/sql_store.go",
-    "sha256": "c3676ab1a1064b92c12c0e3485917495b1793a81db3844ba1ce63992e24cef69"
+    "sha256": "95791537128f3cafb68eb69a1d6e502d2c4458fc60fb4b9e175f936232cc1d28"
   },
   {
     "path": "nex/sql_store_test.go",
@@ -617,7 +617,7 @@
   },
   {
     "path": "nex/store.go",
-    "sha256": "2ec90dbac9805466412a64fba37ff9d9ba470ce56bc0bb7b85f7dbe8e881d4f8"
+    "sha256": "d141dbe7de2e9e9d18dbfa973555f6dd733402f17ff2adea037d469e7fe3a36c"
   },
   {
     "path": "nex/store_lock_other.go",
@@ -677,7 +677,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "ce184545d33eca6b9a0a29011815e8fad7cb3c2026f1d2a0afbce4cbdcc92105"
+    "sha256": "2b94e63391981f7106c05261e2992db2835f0bd4afe5259d03637b5c7a3ad83f"
   },
   {
     "path": "site/build.py",
@@ -693,7 +693,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "c52a87c486a0404b355f434244ebd81f20c7e5c007224c4408f5fad41faea2c3"
+    "sha256": "01671367d0c9bd5c34fea82178c3a067abead2ffe9077386de803f0a3cab4a6a"
   },
   {
     "path": "site/site.js",

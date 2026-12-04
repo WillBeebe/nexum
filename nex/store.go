@@ -111,11 +111,16 @@ func (m checkpointMeta) same(other checkpointMeta) bool {
 	return m.version > 0 && m.version == other.version
 }
 
+func (m checkpointMeta) isNewerSQLThan(other checkpointMeta) bool {
+	return m.exists && other.exists && m.fileInfo == nil && other.fileInfo == nil && m.version > other.version
+}
+
 type checkpointTx interface {
 	exists(id string) (bool, error)
 	stat(id string) (checkpointMeta, error)
 	readRaw(id string) ([]byte, checkpointMeta, error)
 	writeRaw(id string, data []byte) error
+	onCommit(fn func())
 }
 
 type checkpointBackend interface {
@@ -544,11 +549,18 @@ func (b *localCheckpointBackend) withLock(id string, fn func(checkpointTx) error
 	}
 	s.lockWaitNanos.Add(time.Since(waitStart).Nanoseconds())
 	s.lockAcquisitions.Add(1)
-	return fn(localCheckpointTx{store: s})
+	tx := &localCheckpointTx{store: s}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	for _, cb := range tx.afterCommit {
+		cb()
+	}
+	return nil
 }
 
 func (b *localCheckpointBackend) directTx() checkpointTx {
-	return localCheckpointTx{store: b.store}
+	return &localCheckpointTx{store: b.store, direct: true}
 }
 
 func (b *localCheckpointBackend) syncDir() error {
@@ -561,10 +573,23 @@ func (b *localCheckpointBackend) syncDir() error {
 }
 
 type localCheckpointTx struct {
-	store *Store
+	store       *Store
+	direct      bool
+	afterCommit []func()
 }
 
-func (tx localCheckpointTx) exists(id string) (bool, error) {
+func (tx *localCheckpointTx) onCommit(fn func()) {
+	if fn == nil {
+		return
+	}
+	if tx.direct {
+		fn()
+		return
+	}
+	tx.afterCommit = append(tx.afterCommit, fn)
+}
+
+func (tx *localCheckpointTx) exists(id string) (bool, error) {
 	if _, err := os.Lstat(tx.store.path(id)); err == nil {
 		return true, nil
 	} else if errors.Is(err, os.ErrNotExist) {
@@ -574,7 +599,7 @@ func (tx localCheckpointTx) exists(id string) (bool, error) {
 	}
 }
 
-func (tx localCheckpointTx) stat(id string) (checkpointMeta, error) {
+func (tx *localCheckpointTx) stat(id string) (checkpointMeta, error) {
 	info, err := os.Lstat(tx.store.path(id))
 	if errors.Is(err, os.ErrNotExist) {
 		return checkpointMeta{}, nil
@@ -585,7 +610,7 @@ func (tx localCheckpointTx) stat(id string) (checkpointMeta, error) {
 	return checkpointMeta{exists: true, fileInfo: info}, nil
 }
 
-func (tx localCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) {
+func (tx *localCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) {
 	info, err := os.Lstat(tx.store.path(id))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, checkpointMeta{}, ErrNotFound
@@ -608,7 +633,7 @@ func (tx localCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) {
 	return data, checkpointMeta{exists: true, fileInfo: info}, nil
 }
 
-func (tx localCheckpointTx) writeRaw(id string, data []byte) error {
+func (tx *localCheckpointTx) writeRaw(id string, data []byte) error {
 	s := tx.store
 	f, err := os.CreateTemp(s.dir, ".pending-")
 	if err != nil {

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -129,6 +130,91 @@ func TestOutboxMetadataIndexScaleAndCrossHandleSync(t *testing.T) {
 	}
 	if delta := o1.Stats().AuthDecryptOps - beforeBackoffDue.AuthDecryptOps; delta != 39 {
 		t.Fatalf("Due during backoff decrypted %d boxes, want 39 (skipping backed-off + resolved + tenant-b)", delta)
+	}
+}
+
+func TestOutboxIndexPrunesDeletedKeysWhenCountNonDecreasing(t *testing.T) {
+	w := newStoreWorld(t)
+	key := testKey(t)
+	dir := filepath.Join(t.TempDir(), "outbox-prune")
+	o1, err := OpenOutbox(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2, err := OpenOutbox(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := w.now
+	o1.SetNow(func() time.Time { return now })
+	o2.SetNow(func() time.Time { return now })
+
+	makeItem := func(opID string) OutboundItem {
+		t.Helper()
+		op, err := w.store.Prepare(w.contract.ID(), opID, "lock", "checked")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := EncodeOperation(op, nex.Sign(w.buyer, "operation", op), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return OutboundItem{
+			Version:      Version,
+			Tenant:       "tenant-a",
+			AgreementID:  w.contract.ID(),
+			OperationID:  opID,
+			Kind:         KindAgreement,
+			SignedObject: raw,
+			Destination:  "authority-1",
+			CreatedAt:    now,
+		}
+	}
+
+	for _, opID := range []string{"op-1", "op-2", "op-3"} {
+		if err := o1.Enqueue(makeItem(opID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id1 := recordID("tenant-a", "op-1")
+	id2 := recordID("tenant-a", "op-2")
+
+	// Case 1: equal count (delete 1, add 1 -> len(o1.index) == len(ids) == 3).
+	if err := os.Remove(o1.vault.path(id1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := o2.Enqueue(makeItem("op-4")); err != nil {
+		t.Fatal(err)
+	}
+	due, err := o1.Due("tenant-a")
+	if err != nil || len(due) != 3 {
+		t.Fatalf("Due after 1-for-1 replacement: len=%d err=%v", len(due), err)
+	}
+	if _, leaked := o1.index[id1]; leaked {
+		t.Fatalf("stale deleted key %s leaked in o1.index when len(index)==len(ids)", id1)
+	}
+	if len(o1.index) != 3 {
+		t.Fatalf("o1.index len = %d, want 3", len(o1.index))
+	}
+
+	// Case 2: growing count (delete 1, add 2 -> len(o1.index) < len(ids)).
+	if err := os.Remove(o1.vault.path(id2)); err != nil {
+		t.Fatal(err)
+	}
+	for _, opID := range []string{"op-5", "op-6"} {
+		if err := o2.Enqueue(makeItem(opID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unres, err := o1.Unresolved("tenant-a")
+	if err != nil || len(unres) != 4 {
+		t.Fatalf("Unresolved after 1-for-2 replacement: len=%d err=%v", len(unres), err)
+	}
+	if _, leaked := o1.index[id2]; leaked {
+		t.Fatalf("stale deleted key %s leaked in o1.index when len(index)<len(ids)", id2)
+	}
+	if len(o1.index) != 4 {
+		t.Fatalf("o1.index len = %d, want 4", len(o1.index))
 	}
 }
 

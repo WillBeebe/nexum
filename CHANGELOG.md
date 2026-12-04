@@ -1,5 +1,25 @@
 # Changelog
 
+## v2.3.1
+
+### Storage cache & Outbox index bug fixes (`adapter`, `nex`)
+
+- **Exact `adapter.Outbox` metadata index pruning (`adapter`):** Fixed
+  `pruneIndexLocked` to verify exact key membership against the live directory
+  listing instead of early-returning when `len(o.index) <= len(ids)`. Externally
+  removed `.box` keys are now pruned even when new files keep the total count
+  unchanged or growing, while keeping steady-state lookups allocation-free
+  (`TestOutboxIndexPrunesDeletedKeysWhenCountNonDecreasing`).
+- **Post-commit cache warming & SQL monotonic guard (`nex`):** Moved write-path
+  cache warming in `GoalStore` (`Create`, `Apply`), `AccordStore` (`Create`,
+  `Apply`, `Transact`), and `ProtocolStore` (`Create`, `Apply`, `Transact`) onto
+  an internal `checkpointTx.onCommit` callback that runs under the local per-ID
+  lock and strictly after `sqlTx.Commit()` succeeds (never on rollback or
+  `ErrCommitUncertain`). Added a SQL version monotonicity guard across
+  `GoalStore`, `AccordStore`, `ProtocolStore`, and `CoordinationStore` caches so
+  concurrent writers cannot overwrite a newer cached SQL checkpoint version with
+  an older one (`TestStorePostCommitCacheWarmingAndSQLMonotonicGuard`).
+
 ## v2.3.0
 
 ### Pre-scale storage, cache, and lock cleanup (`adapter`, `nex`)

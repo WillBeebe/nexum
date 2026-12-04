@@ -4,7 +4,7 @@ Nexum is an agreement framework for agents. **nex** is its Go client and local
 command-line demonstration. Agents sign commands that bind agreement terms and
 the current receipt head; the kernel enforces the permitted transitions.
 
-Experimental release **v2.3.0**, licensed under [Apache-2.0](LICENSE).
+Experimental release **v2.3.1**, licensed under [Apache-2.0](LICENSE).
 The source and tagged Go module are publicly available.
 
 See [Go installation and downstream usage](docs/INSTALL.md) for library imports,
@@ -32,7 +32,7 @@ go run ./examples/policy-graph
 The five collaboration labs plus the return, reconcile, coordination, accord,
 and policy-graph examples use the real Nexum implementation through `nex`. They
 need no hosted service, model key or GPU. The Go import path is
-`github.com/WillBeebe/nexum/v2/nex`. Pin `v2.3.0` for this release. See
+`github.com/WillBeebe/nexum/v2/nex`. Pin `v2.3.1` for this release. See
 [the design](docs/TECHNICAL_DESIGN.md) for API usage, architecture, trust
 boundaries and known limitations.
 
@@ -97,7 +97,10 @@ scheduling alongside store, coordination, outbox, and Paillier hardening. Versio
 2.3.0 adds `GoalPlan.ReadyTasksWithGates`, `CoordinationStore.ReadyTasks`,
 `nex.TryHash`, goroutine-safe `*nex.Contract`, `Outbox` 4 MiB sealed-Accord cap
 alignment and metadata indexing (`OutboxStats`), reference-counted vault locks,
-write-warmed store caches, and a 256-entry `GoalStore` cache. See [durable agreements](docs/DURABLE_AGREEMENTS.md),
+write-warmed store caches, and a 256-entry `GoalStore` cache. Version 2.3.1
+hardens `Outbox` metadata-index pruning on non-decreasing file counts and moves
+store cache warming onto lock-scoped post-commit hooks with SQL monotonic
+version guards. See [durable agreements](docs/DURABLE_AGREEMENTS.md),
 `go run ./examples/durable-retry`, `go run ./examples/reconcile-handoff`,
 `go run ./examples/coordination`, `go run ./examples/accord`, and
 `go run ./examples/policy-graph`.

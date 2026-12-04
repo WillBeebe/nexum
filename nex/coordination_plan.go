@@ -540,7 +540,12 @@ func (s *GoalStore) putCacheLocked(id string, entry cachedGoal) {
 	if s.cache == nil {
 		s.cache = make(map[string]cachedGoal)
 	}
-	if _, existed := s.cache[id]; !existed {
+	if prev, existed := s.cache[id]; existed {
+		if prev.meta.isNewerSQLThan(entry.meta) {
+			s.mu.Unlock()
+			return
+		}
+	} else {
 		if len(s.cacheOrder) >= maxCachedGoals*2 {
 			compacted := s.cacheOrder[:0]
 			seen := make(map[string]struct{}, len(s.cache))
@@ -689,7 +694,6 @@ func (s *GoalStore) Create(spec GoalSpec) (string, error) {
 	}
 	record := newGoalRecord(specCopy)
 	id := record.Plan.Head
-	var warm *cachedGoal
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
 		exists, err := tx.exists(id)
 		if err != nil {
@@ -711,12 +715,11 @@ func (s *GoalStore) Create(spec GoalSpec) (string, error) {
 			plainDigest: plainDigest,
 			record:      cloneGoalRecord(record),
 		}
-		warm = &entry
+		tx.onCommit(func() {
+			s.putCacheLocked(id, entry)
+		})
 		return nil
 	})
-	if err == nil && warm != nil {
-		s.putCacheLocked(id, *warm)
-	}
 	return id, err
 }
 
@@ -759,7 +762,6 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 	rev = clonePlanRevision(rev)
 	sig := slices.Clone(signature)
 	var head string
-	var warm *cachedGoal
 	err := s.store.withLocked(rev.GoalID, func(tx checkpointTx) error {
 		loaded, err := s.loadAuthenticatedCached(tx, rev.GoalID)
 		if err != nil {
@@ -784,12 +786,11 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 			plainDigest: plainDigest,
 			record:      record,
 		}
-		warm = &entry
+		tx.onCommit(func() {
+			s.putCacheLocked(rev.GoalID, entry)
+		})
 		return nil
 	})
-	if err == nil && warm != nil {
-		s.putCacheLocked(rev.GoalID, *warm)
-	}
 	return head, err
 }
 

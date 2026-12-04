@@ -2,6 +2,7 @@ package nex
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -408,6 +409,275 @@ func TestContractConcurrentRaceAndTryHash(t *testing.T) {
 	if err := c.VerifyReceipts(); err != nil {
 		t.Fatalf("final VerifyReceipts failed: %v", err)
 	}
+}
+
+func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
+	t.Run("SQLMonotonicVersionGuardAcrossStores", func(t *testing.T) {
+		id := Hash("monotonic-cache-id")
+		v5 := checkpointMeta{exists: true, version: 5}
+		v4 := checkpointMeta{exists: true, version: 4}
+		v6 := checkpointMeta{exists: true, version: 6}
+
+		// AccordStore
+		as := &AccordStore{cache: make(map[string]cachedAccord)}
+		as.putCacheLocked(id, cachedAccord{meta: v5, plainDigest: [32]byte{5}})
+		as.putCacheLocked(id, cachedAccord{meta: v4, plainDigest: [32]byte{4}})
+		if got := as.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+			t.Fatalf("AccordStore cache regressed from v5 to %+v", got.meta)
+		}
+		as.putCacheLocked(id, cachedAccord{meta: v6, plainDigest: [32]byte{6}})
+		if got := as.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+			t.Fatalf("AccordStore cache did not advance to v6: %+v", got.meta)
+		}
+
+		// ProtocolStore
+		ps := &ProtocolStore{cache: make(map[string]cachedProtocol)}
+		ps.putCacheLocked(id, cachedProtocol{meta: v5, plainDigest: [32]byte{5}})
+		ps.putCacheLocked(id, cachedProtocol{meta: v4, plainDigest: [32]byte{4}})
+		if got := ps.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+			t.Fatalf("ProtocolStore cache regressed from v5 to %+v", got.meta)
+		}
+		ps.putCacheLocked(id, cachedProtocol{meta: v6, plainDigest: [32]byte{6}})
+		if got := ps.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+			t.Fatalf("ProtocolStore cache did not advance to v6: %+v", got.meta)
+		}
+
+		// GoalStore
+		gs := &GoalStore{cache: make(map[string]cachedGoal)}
+		gs.putCacheLocked(id, cachedGoal{meta: v5, plainDigest: [32]byte{5}})
+		gs.putCacheLocked(id, cachedGoal{meta: v4, plainDigest: [32]byte{4}})
+		if got := gs.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+			t.Fatalf("GoalStore cache regressed from v5 to %+v", got.meta)
+		}
+		gs.putCacheLocked(id, cachedGoal{meta: v6, plainDigest: [32]byte{6}})
+		if got := gs.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+			t.Fatalf("GoalStore cache did not advance to v6: %+v", got.meta)
+		}
+
+		// CoordinationStore (task & gate caches)
+		cs := &CoordinationStore{
+			cache:     make(map[string]cachedTaskCheckpoint),
+			gateCache: make(map[string]cachedGateCheckpoint),
+		}
+		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v5, plainDigest: [32]byte{5}})
+		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v4, plainDigest: [32]byte{4}})
+		if got := cs.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+			t.Fatalf("CoordinationStore task cache regressed from v5 to %+v", got.meta)
+		}
+		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v6, plainDigest: [32]byte{6}})
+		if got := cs.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+			t.Fatalf("CoordinationStore task cache did not advance to v6: %+v", got.meta)
+		}
+		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v5, plainDigest: [32]byte{5}})
+		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v4, plainDigest: [32]byte{4}})
+		if got := cs.gateCache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+			t.Fatalf("CoordinationStore gate cache regressed from v5 to %+v", got.meta)
+		}
+		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v6, plainDigest: [32]byte{6}})
+		if got := cs.gateCache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+			t.Fatalf("CoordinationStore gate cache did not advance to v6: %+v", got.meta)
+		}
+	})
+
+	t.Run("SQLFailedCommitLeavesCacheEmptyAndSuccessWarmsUnderLock", func(t *testing.T) {
+		ctx := context.Background()
+		key := bytes.Repeat([]byte{77}, 32)
+		for _, dialect := range []SQLDialect{SQLDialectPostgres, SQLDialectSQLite} {
+			t.Run(string(dialect), func(t *testing.T) {
+				db, backing := newTestSQLDB(t, dialect)
+				ps, err := OpenSQLProtocolStore(ctx, db, dialect, "proto-oncommit", key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gs, err := OpenSQLGoalStore(ctx, db, dialect, "goal-oncommit", key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				as, err := OpenSQLAccordStore(ctx, db, dialect, "accord-oncommit", key)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// 1. ProtocolStore: inject SQL commit failure -> ErrCommitUncertain, cache must stay empty.
+				pf := newProtocolFixture(t)
+				pid, err := ps.Create(pf.spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				admitCmd, err := ps.Prepare(pid, protocolPublic(pf.owner).ID(), "", "", "admit", "admit-fail", 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				backing.dataMu.Lock()
+				backing.failNextCommit = errors.New("injected sql commit failure")
+				backing.dataMu.Unlock()
+				if _, err := ps.Apply(pid, admitCmd, Sign(pf.owner, "protocol", admitCmd), 1); !errors.Is(err, ErrCommitUncertain) {
+					t.Fatalf("ProtocolStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
+				}
+				ps.mu.Lock()
+				_, protoCached := ps.cache[pid]
+				ps.mu.Unlock()
+				if protoCached {
+					t.Fatal("ProtocolStore warmed cache despite failed SQL commit")
+				}
+				// Retry succeeds and warms cache; subsequent View must be a cache hit.
+				if _, err := ps.Apply(pid, admitCmd, Sign(pf.owner, "protocol", admitCmd), 1); err != nil {
+					t.Fatalf("ProtocolStore.Apply retry failed: %v", err)
+				}
+				beforeP := ps.Stats()
+				if _, err := ps.View(pid); err != nil {
+					t.Fatal(err)
+				}
+				if afterP := ps.Stats(); afterP.CacheMisses != beforeP.CacheMisses || afterP.CacheHits != beforeP.CacheHits+1 {
+					t.Fatalf("ProtocolStore View after committed write did not hit warm cache: before=%+v after=%+v", beforeP, afterP)
+				}
+
+				// 2. GoalStore: inject SQL commit failure on Apply -> cache must stay empty.
+				owner := protocolPublic(pf.owner)
+				gid, err := gs.Create(GoalSpec{
+					Nonce: "sql-commit-goal", Purpose: "test",
+					ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"),
+					Planners: []Public{owner},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ts := TaskSpec{
+					GoalID: gid, Nonce: "t1", Purpose: "work", Scope: "s/1",
+					SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"), FailurePolicyHash: Hash("f"),
+					Authority: owner, Outputs: []string{"out"},
+				}
+				rev := PlanRevision{GoalID: gid, Head: gid, Planner: owner.ID(), RequestID: "r1", Tasks: []TaskSpec{ts}}
+				revSig := Sign(pf.owner, PlanSignatureDomain, rev)
+				backing.dataMu.Lock()
+				backing.failNextCommit = errors.New("injected goal commit failure")
+				backing.dataMu.Unlock()
+				if _, err := gs.Apply(rev, revSig); !errors.Is(err, ErrCommitUncertain) {
+					t.Fatalf("GoalStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
+				}
+				gs.mu.Lock()
+				_, goalCached := gs.cache[gid]
+				gs.mu.Unlock()
+				if goalCached {
+					t.Fatal("GoalStore warmed cache despite failed SQL commit")
+				}
+				if _, err := gs.Apply(rev, revSig); err != nil {
+					t.Fatalf("GoalStore.Apply retry failed: %v", err)
+				}
+				beforeG := gs.Stats()
+				if _, err := gs.View(gid); err != nil {
+					t.Fatal(err)
+				}
+				if afterG := gs.Stats(); afterG.CacheMisses != beforeG.CacheMisses || afterG.CacheHits != beforeG.CacheHits+1 {
+					t.Fatalf("GoalStore View after committed write did not hit warm cache: before=%+v after=%+v", beforeG, afterG)
+				}
+
+				// 3. AccordStore: inject SQL commit failure on Apply -> cache must stay empty.
+				fx := newAccordFixture(t)
+				fx.spec.Evidence = nil
+				fx.spec.Roles[0].Permissions = []AccordPermission{AccordPermitVote, AccordPermitResolve}
+				for i := range fx.spec.Options {
+					fx.spec.Options[i].Guard = OptionGuard{}
+				}
+				aid, err := as.Create(fx.spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vCmd, err := as.Prepare(aid, fx.safety.pub.ID(), "safety-vote", fx.spec.Scope, "vote", "v-fail", 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vCmd.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
+				vSig, err := SignAccordCommand(fx.safety.id, vCmd)
+				if err != nil {
+					t.Fatal(err)
+				}
+				backing.dataMu.Lock()
+				backing.failNextCommit = errors.New("injected accord commit failure")
+				backing.dataMu.Unlock()
+				if _, err := as.Apply(aid, vCmd, vSig, 2); !errors.Is(err, ErrCommitUncertain) {
+					t.Fatalf("AccordStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
+				}
+				as.mu.Lock()
+				_, accordCached := as.cache[aid]
+				as.mu.Unlock()
+				if accordCached {
+					t.Fatal("AccordStore warmed cache despite failed SQL commit")
+				}
+				if _, err := as.Apply(aid, vCmd, vSig, 2); err != nil {
+					t.Fatalf("AccordStore.Apply retry failed: %v", err)
+				}
+				beforeA := as.Stats()
+				if _, err := as.View(aid); err != nil {
+					t.Fatal(err)
+				}
+				if afterA := as.Stats(); afterA.CacheMisses != beforeA.CacheMisses || afterA.CacheHits != beforeA.CacheHits+1 {
+					t.Fatalf("AccordStore View after committed write did not hit warm cache: before=%+v after=%+v", beforeA, afterA)
+				}
+			})
+		}
+	})
+
+	t.Run("ConcurrentLocalWritesKeepNewestCached", func(t *testing.T) {
+		key := bytes.Repeat([]byte{79}, 32)
+		ps, err := OpenProtocolStore(filepath.Join(t.TempDir(), "proto-conc"), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pf := newProtocolFixture(t)
+		pid, err := ps.Create(pf.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Run concurrent readers + sequential writers across goroutines to exercise onCommit under -race.
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						if _, err := ps.View(pid); err != nil {
+							t.Errorf("concurrent View failed: %v", err)
+							return
+						}
+					}
+				}
+			}()
+		}
+		for i, who := range []Identity{pf.owner, pf.worker, pf.witness} {
+			cmd, err := ps.Prepare(pid, protocolPublic(who).ID(), "", "", "admit", fmt.Sprintf("conc-%d", i), uint64(i+1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ps.Apply(pid, cmd, Sign(who, "protocol", cmd), uint64(i+1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitCmd, err := ps.Prepare(pid, protocolPublic(pf.owner).ID(), "owner", pf.spec.Scope, "commit", "conc-commit", 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ps.Apply(pid, commitCmd, Sign(pf.owner, "protocol", commitCmd), 4); err != nil {
+			t.Fatal(err)
+		}
+		close(stop)
+		wg.Wait()
+
+		before := ps.Stats()
+		v, err := ps.View(pid)
+		if err != nil || v.Phase != "working" {
+			t.Fatalf("final View: phase=%q err=%v", v.Phase, err)
+		}
+		if after := ps.Stats(); after.CacheMisses != before.CacheMisses || after.CacheHits != before.CacheHits+1 {
+			t.Fatalf("final View missed warm cache after concurrent access: before=%+v after=%+v", before, after)
+		}
+	})
 }
 
 func BenchmarkGoalStoreMultiGoalCache(b *testing.B) {

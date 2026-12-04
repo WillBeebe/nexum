@@ -185,7 +185,12 @@ func (s *CoordinationStore) putTaskCacheLocked(taskID string, entry cachedTaskCh
 	if s.cache == nil {
 		s.cache = make(map[string]cachedTaskCheckpoint)
 	}
-	if _, existed := s.cache[taskID]; !existed {
+	if prev, existed := s.cache[taskID]; existed {
+		if prev.meta.isNewerSQLThan(entry.meta) {
+			s.mu.Unlock()
+			return
+		}
+	} else {
 		if len(s.cacheOrder) >= maxCachedTasks*2 {
 			compacted := s.cacheOrder[:0]
 			seen := make(map[string]struct{}, len(s.cache))

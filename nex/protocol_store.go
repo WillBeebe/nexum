@@ -94,7 +94,12 @@ func (s *ProtocolStore) putCacheLocked(id string, entry cachedProtocol) {
 	if s.cache == nil {
 		s.cache = make(map[string]cachedProtocol)
 	}
-	if _, existed := s.cache[id]; !existed {
+	if prev, existed := s.cache[id]; existed {
+		if prev.meta.isNewerSQLThan(entry.meta) {
+			s.mu.Unlock()
+			return
+		}
+	} else {
 		if len(s.cacheOrder) >= maxCachedProtocols*2 {
 			compacted := s.cacheOrder[:0]
 			seen := make(map[string]struct{}, len(s.cache))
@@ -186,15 +191,19 @@ func (s *ProtocolStore) Create(spec ProtocolSpec) (string, error) {
 		return "", err
 	}
 	v := p.View()
-	var warm *cachedProtocol
 	err = s.store.withLocked(v.ID, func(tx checkpointTx) error {
-		var cerr error
-		warm, cerr = s.createInTx(tx, p)
-		return cerr
+		warm, cerr := s.createInTx(tx, p)
+		if cerr != nil {
+			return cerr
+		}
+		if warm != nil {
+			entry := *warm
+			tx.onCommit(func() {
+				s.putCacheLocked(v.ID, entry)
+			})
+		}
+		return nil
 	})
-	if err == nil && warm != nil {
-		s.putCacheLocked(v.ID, *warm)
-	}
 	return v.ID, err
 }
 func (s *ProtocolStore) View(id string) (ProtocolView, error) {
@@ -231,7 +240,6 @@ func (s *ProtocolStore) ApplyV1(id string, c ProtocolCommand, signature []byte, 
 
 func (s *ProtocolStore) apply(id string, c ProtocolCommand, signature []byte, height uint64, v1Only bool) (string, error) {
 	var head string
-	var warm *cachedProtocol
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
 		p, err := s.loadLocked(tx, id)
 		if err != nil {
@@ -274,12 +282,11 @@ func (s *ProtocolStore) apply(id string, c ProtocolCommand, signature []byte, he
 			events:      cloneProtocol(p.events),
 			view:        cloneProtocol(p.view),
 		}
-		warm = &entry
+		tx.onCommit(func() {
+			s.putCacheLocked(id, entry)
+		})
 		return nil
 	})
-	if err == nil && warm != nil {
-		s.putCacheLocked(id, *warm)
-	}
 	return head, err
 }
 func (s *ProtocolStore) Export(id string) (ProtocolBundle, error) {
@@ -300,7 +307,6 @@ func (s *ProtocolStore) Export(id string) (ProtocolBundle, error) {
 
 func (s *ProtocolStore) Transact(id string, height uint64, steps ...ProtocolStep) (ProtocolView, error) {
 	var out ProtocolView
-	var warm *cachedProtocol
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
 		p, err := s.loadLocked(tx, id)
 		if err != nil {
@@ -342,12 +348,11 @@ func (s *ProtocolStore) Transact(id string, height uint64, steps ...ProtocolStep
 			events:      cloneProtocol(p.events),
 			view:        cloneProtocol(p.view),
 		}
-		warm = &entry
+		tx.onCommit(func() {
+			s.putCacheLocked(id, entry)
+		})
 		out = v
 		return nil
 	})
-	if err == nil && warm != nil {
-		s.putCacheLocked(id, *warm)
-	}
 	return out, err
 }

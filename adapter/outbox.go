@@ -140,7 +140,13 @@ func (o *Outbox) pruneIndexLocked(ids []string) {
 	if len(o.index) == 0 {
 		return
 	}
-	if len(o.index) <= len(ids) {
+	matched := 0
+	for _, id := range ids {
+		if _, ok := o.index[id]; ok {
+			matched++
+		}
+	}
+	if matched == len(o.index) {
 		return
 	}
 	live := make(map[string]struct{}, len(ids))

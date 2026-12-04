@@ -340,7 +340,12 @@ func (s *CoordinationStore) putGateCacheLocked(key string, entry cachedGateCheck
 	if s.gateCache == nil {
 		s.gateCache = make(map[string]cachedGateCheckpoint)
 	}
-	if _, existed := s.gateCache[key]; !existed {
+	if prev, existed := s.gateCache[key]; existed {
+		if prev.meta.isNewerSQLThan(entry.meta) {
+			s.mu.Unlock()
+			return
+		}
+	} else {
 		if len(s.gateCacheOrder) >= maxCachedGates*2 {
 			compacted := s.gateCacheOrder[:0]
 			seen := make(map[string]struct{}, len(s.gateCache))

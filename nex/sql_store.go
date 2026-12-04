@@ -278,6 +278,9 @@ func (b *sqlCheckpointBackend) withLock(id string, fn func(checkpointTx) error) 
 		return err
 	}
 	committed = true
+	for _, cb := range stx.afterCommit {
+		cb()
+	}
 	return nil
 }
 
@@ -287,10 +290,22 @@ type sqlQueryExecutor interface {
 }
 
 type sqlCheckpointTx struct {
-	backend *sqlCheckpointBackend
-	tx      *sql.Tx
-	parent  *sqlCheckpointTx
-	wrote   bool
+	backend     *sqlCheckpointBackend
+	tx          *sql.Tx
+	parent      *sqlCheckpointTx
+	wrote       bool
+	afterCommit []func()
+}
+
+func (tx *sqlCheckpointTx) onCommit(fn func()) {
+	if fn == nil {
+		return
+	}
+	if tx.parent != nil {
+		tx.parent.onCommit(fn)
+		return
+	}
+	tx.afterCommit = append(tx.afterCommit, fn)
 }
 
 func (tx *sqlCheckpointTx) exists(id string) (bool, error) {
@@ -334,6 +349,12 @@ func (tx *sqlDirectTx) readRaw(id string) ([]byte, checkpointMeta, error) {
 
 func (tx *sqlDirectTx) writeRaw(id string, data []byte) error {
 	return sqlWriteRaw(tx.backend, tx.backend.db, id, data)
+}
+
+func (tx *sqlDirectTx) onCommit(fn func()) {
+	if fn != nil {
+		fn()
+	}
 }
 
 func sqlExists(b *sqlCheckpointBackend, exec sqlQueryExecutor, id string) (bool, error) {
