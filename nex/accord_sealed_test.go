@@ -916,3 +916,77 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestSealedTallyKey_ExportRestoreAndTally(t *testing.T) {
+	key, err := NewSealedTallyKey(2048)
+	if err != nil {
+		t.Fatalf("NewSealedTallyKey: %v", err)
+	}
+
+	// Nil receiver fails closed.
+	var nilKey *SealedTallyKey
+	if _, err := nilKey.ExportPrivateState(); !errors.Is(err, ErrAccordAuthority) {
+		t.Fatalf("nil ExportPrivateState: got %v, want ErrAccordAuthority", err)
+	}
+
+	// Export -> JSON round-trip -> Restore preserves exact public modulus.
+	state, err := key.ExportPrivateState()
+	if err != nil {
+		t.Fatalf("ExportPrivateState: %v", err)
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshal SealedTallyPrivateState: %v", err)
+	}
+	var decoded SealedTallyPrivateState
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal SealedTallyPrivateState: %v", err)
+	}
+	restored, err := RestoreSealedTallyKey(decoded)
+	if err != nil {
+		t.Fatalf("RestoreSealedTallyKey: %v", err)
+	}
+	if !bytes.Equal(restored.PublicKey(), key.PublicKey()) {
+		t.Fatalf("restored PublicKey mismatch")
+	}
+
+	// Mutating exported slices must not corrupt the original key or restored key.
+	state.Lambda[0] ^= 0xff
+	if _, err := RestoreSealedTallyKey(state); !errors.Is(err, ErrCorruptStore) {
+		t.Fatalf("tampered Lambda accepted: %v", err)
+	}
+	badVer := decoded
+	badVer.Version = 99
+	if _, err := RestoreSealedTallyKey(badVer); !errors.Is(err, ErrCorruptStore) {
+		t.Fatalf("bad version accepted: %v", err)
+	}
+
+	// End-to-end sealed Accord tallied exclusively by the restored key.
+	sf := newSealedAccordFixture(t, key)
+	sf.fx.spec.Rules.MinParticipationCount = 1
+	sf.fx.spec.Rules.MinParticipationWeight = 1
+	sf.fx.spec.Rules.MinApprovalCount = 1
+	sf.fx.spec.Rules.MinApprovalWeight = 1
+	sf.fx.spec.Rules.MinApprovalMarginWeight = 0
+	sf.fx.spec.Rules.MandatoryRoles = nil
+	sf.fx.spec.Evidence = nil
+	for i := range sf.fx.spec.Options {
+		sf.fx.spec.Options[i].Guard = OptionGuard{}
+		sf.fx.spec.Options[i].ExtraMandatoryRoles = nil
+	}
+	a, err := NewAccord(sf.fx.spec)
+	if err != nil {
+		t.Fatalf("NewAccord: %v", err)
+	}
+	castSealedVote(t, a, sf.fx.sre, "sre-vote", 2, "restore-v1", map[string]BallotPosition{
+		"canary-rollout": BallotApprove,
+	}, "approve canary")
+	finalHead := resolveSealedAccord(t, a, restored, sf.tally, "tally-resolve", 10, "restore-res")
+	view, err := VerifyAccordBundle(a.Bundle(), a.View().ID, finalHead)
+	if err != nil {
+		t.Fatalf("VerifyAccordBundle after restored tally: %v", err)
+	}
+	if view.Outcome == nil || view.Outcome.WinningOptionID != "canary-rollout" {
+		t.Fatalf("unexpected outcome: %+v", view.Outcome)
+	}
+}

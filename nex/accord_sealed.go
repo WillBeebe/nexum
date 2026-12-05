@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	sealedProofDomainPrefix = "github.com/WillBeebe/nexum/v2/accord/sealed-proof/v1\x00"
-	sealedSlotApprove       = "approve"
-	sealedSlotDissent       = "dissent"
-	sealedSlotExclusive     = "exclusive"
-	sealedSlotSingleChoice  = "single_choice"
+	sealedProofDomainPrefix         = "github.com/WillBeebe/nexum/v2/accord/sealed-proof/v1\x00"
+	sealedSlotApprove               = "approve"
+	sealedSlotDissent               = "dissent"
+	sealedSlotExclusive             = "exclusive"
+	sealedSlotSingleChoice          = "single_choice"
+	sealedTallyKeyCheckpointVersion = 1
 )
 
 // SealedTallyConfig configures Paillier threshold/authority tallying for a
@@ -121,6 +122,47 @@ func (k *SealedTallyKey) PublicKey() []byte {
 		return nil
 	}
 	return k.p.N().Bytes()
+}
+
+// SealedTallyPrivateState holds secret Paillier key material for encrypted
+// local checkpoints only. Never emit in public receipts, bundles, or logs.
+type SealedTallyPrivateState struct {
+	Version int    `json:"version"`
+	N       []byte `json:"n"`
+	Lambda  []byte `json:"lambda"`
+	Mu      []byte `json:"mu"`
+}
+
+// ExportPrivateState returns a detached copy of the Paillier private key
+// suitable for encryption inside an application-owned vault.
+func (k *SealedTallyKey) ExportPrivateState() (SealedTallyPrivateState, error) {
+	if k == nil || k.p == nil {
+		return SealedTallyPrivateState{}, ErrAccordAuthority
+	}
+	ps := k.p.PrivateState()
+	return SealedTallyPrivateState{
+		Version: sealedTallyKeyCheckpointVersion,
+		N:       slices.Clone(ps.N),
+		Lambda:  slices.Clone(ps.Lambda),
+		Mu:      slices.Clone(ps.Mu),
+	}, nil
+}
+
+// RestoreSealedTallyKey validates and reconstructs a SealedTallyKey from
+// an encrypted checkpoint state.
+func RestoreSealedTallyKey(state SealedTallyPrivateState) (*SealedTallyKey, error) {
+	if state.Version != sealedTallyKeyCheckpointVersion {
+		return nil, ErrCorruptStore
+	}
+	p, err := he.RestorePrivate(he.PrivateState{
+		N:      state.N,
+		Lambda: state.Lambda,
+		Mu:     state.Mu,
+	})
+	if err != nil {
+		return nil, ErrCorruptStore
+	}
+	return &SealedTallyKey{p: p}, nil
 }
 
 // EncryptSealedBallot encrypts a voter's per-option positions using only the
