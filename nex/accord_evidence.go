@@ -89,6 +89,11 @@ const (
 // EvidencePredicate evaluates one verified property of a declared EvidenceSlot.
 // Unused fields MUST be zero/empty. Missing evidence fails closed (false) on
 // every operator except GuardNotAttested.
+//
+// For GuardDispositionIn, Dispositions matches against the upstream protocol's
+// ReturnManifest.Disposition and therefore permits only the four protocol
+// dispositions: DispositionContinue, DispositionRetry, DispositionRenegotiate,
+// and DispositionRefuse.
 type EvidencePredicate struct {
 	EvidenceID    string        `json:"evidence_id"`
 	Op            GuardOp       `json:"op"`
@@ -203,12 +208,7 @@ func validProtocolDispositions(dispositions []string) bool {
 	}
 	seen := make(map[string]bool, len(dispositions))
 	for _, d := range dispositions {
-		switch d {
-		case "continue", "retry", "renegotiate", "refuse":
-		default:
-			return false
-		}
-		if seen[d] {
+		if !allowedProtocolDisposition(d) || seen[d] {
 			return false
 		}
 		seen[d] = true

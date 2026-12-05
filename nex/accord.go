@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -92,6 +93,13 @@ const (
 
 // OptionBinding commits an option to an enforceable downstream ProtocolSpec,
 // TaskSpec, or policy disposition.
+//
+// When Kind is BindingDisposition, Disposition accepts all six named
+// disposition constants: DispositionContinue, DispositionRetry,
+// DispositionRenegotiate, DispositionRefuse, DispositionHold, and
+// DispositionRemediate (unlike ReturnRequirements.AllowedDisposition,
+// ReturnManifest.Disposition, and GuardDispositionIn, which accept only the
+// first four protocol dispositions).
 type OptionBinding struct {
 	Kind           BindingKind   `json:"kind"`
 	ProtocolSpec   *ProtocolSpec `json:"protocol_spec,omitempty"`
@@ -375,8 +383,11 @@ func SignAccordCommand(id Identity, cmd AccordCommand) ([]byte, error) {
 	if _, err := id.Public(); err != nil {
 		return nil, err
 	}
-	if !validAccordCommandStrings(cmd) || !accordCommandShape(cmd) {
-		return nil, ErrAccordSpec
+	if !validAccordCommandStrings(cmd) {
+		return nil, fmt.Errorf("%w: invalid UTF-8 or control character in AccordCommand", ErrAccordSpec)
+	}
+	if err := validateAccordCommandShape(cmd); err != nil {
+		return nil, err
 	}
 	if err := checkAccordCommandSize(cmd); err != nil {
 		return nil, err
@@ -442,11 +453,11 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 
 	// 1. Recursive UTF-8 + NUL/control validation BEFORE any JSON marshal/len/Hash.
 	if !validAccordCommandStrings(cmd) {
-		return "", ErrAccordSpec
+		return "", fmt.Errorf("%w: invalid UTF-8 or control character in AccordCommand", ErrAccordSpec)
 	}
 	// 2. Shape + RequestID + Height > 0.
-	if !accordCommandShape(cmd) {
-		return "", ErrAccordSpec
+	if err := validateAccordCommandShape(cmd); err != nil {
+		return "", err
 	}
 	// 3. Serialized JSON byte bound.
 	if err := checkAccordCommandSize(cmd); err != nil {
@@ -513,7 +524,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 		}
 		for _, existing := range v.Options {
 			if existing.Option.ID == opt.ID {
-				return "", ErrAccordSpec
+				return "", fmt.Errorf("%w: duplicate AccordOption.ID %q", ErrAccordSpec, opt.ID)
 			}
 		}
 		v.Options = append(v.Options, RecordedOption{
@@ -558,10 +569,16 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 		}
 		vp := cmd.Vote
 		if vp.Sealed != nil {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: VotePayload.Sealed is not allowed when BallotPrivacy is not sealed_paillier", ErrAccordSpec)
 		}
-		if !validAccordID(vp.OptionID) || !allowedBallotPosition(vp.Position) || !protocolHash(vp.RationaleHash) {
-			return "", ErrAccordSpec
+		if !validAccordID(vp.OptionID) {
+			return "", fmt.Errorf("%w: VotePayload.OptionID must be 1..128 non-whitespace valid UTF-8 bytes", ErrAccordSpec)
+		}
+		if !allowedBallotPosition(vp.Position) {
+			return "", fmt.Errorf("%w: invalid VotePayload.Position %s (allowed: approve, dissent, abstain)", ErrAccordSpec, shortQuote(string(vp.Position)))
+		}
+		if !protocolHash(vp.RationaleHash) {
+			return "", fmt.Errorf("%w: VotePayload.RationaleHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
 		}
 		if !hasRecordedOption(v.Options, vp.OptionID) {
 			return "", ErrAccordPhase
@@ -611,9 +628,14 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 			return "", ErrAccordAuthority
 		}
 		vp := cmd.Veto
-		if !validAccordID(vp.OptionID) || !protocolHash(vp.ReasonHash) ||
-			!uniqueStrings(vp.EvidenceIDs, maxAccordVetoEvidence, validAccordID) {
-			return "", ErrAccordSpec
+		if !validAccordID(vp.OptionID) {
+			return "", fmt.Errorf("%w: VetoPayload.OptionID must be 1..128 non-whitespace valid UTF-8 bytes", ErrAccordSpec)
+		}
+		if !protocolHash(vp.ReasonHash) {
+			return "", fmt.Errorf("%w: VetoPayload.ReasonHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
+		}
+		if !uniqueStrings(vp.EvidenceIDs, maxAccordVetoEvidence, validAccordID) {
+			return "", fmt.Errorf("%w: VetoPayload.EvidenceIDs must contain at most %d unique valid IDs", ErrAccordSpec, maxAccordVetoEvidence)
 		}
 		if !hasRecordedOption(v.Options, vp.OptionID) {
 			return "", ErrAccordPhase
@@ -625,7 +647,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 		}
 		if a.spec.Rules.BallotPrivacy != BallotPrivacySealedPaillier {
 			if len(vp.DissentRandomness) != 0 {
-				return "", ErrAccordSpec
+				return "", fmt.Errorf("%w: VetoPayload.DissentRandomness is not allowed when BallotPrivacy is not sealed_paillier", ErrAccordSpec)
 			}
 			for _, existingVote := range v.Votes {
 				if existingVote.Actor == cmd.Actor && existingVote.OptionID == vp.OptionID &&
@@ -683,7 +705,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 			return "", ErrAccordPhase
 		}
 		if !protocolHash(cmd.Resolve.ReasonHash) {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: ResolvePayload.ReasonHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
 		}
 		if a.spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier {
 			outcome, err := a.applySealedResolve(v, cmd, height)
@@ -695,7 +717,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 			break
 		}
 		if cmd.Resolve.SealedTally != nil {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: ResolvePayload.SealedTally is not allowed when BallotPrivacy is not sealed_paillier", ErrAccordSpec)
 		}
 		outcome := evaluateAccordOutcome(a.spec, v, cmd.Actor, height, cmd.Resolve.ReasonHash)
 		v.Outcome = &outcome
@@ -706,7 +728,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 			return "", ErrAccordPhase
 		}
 		if !protocolHash(cmd.Expire.ReasonHash) {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: ExpirePayload.ReasonHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
 		}
 		outcome := evaluateExpiredOutcome(a.spec, v, cmd.Actor, height, cmd.Expire.ReasonHash)
 		v.Outcome = &outcome

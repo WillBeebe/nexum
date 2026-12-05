@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"unicode/utf8"
@@ -43,9 +44,47 @@ type ResourceUse struct {
 	Used     uint64
 	Unknown  bool // Unknown usage is evidence of uncertainty, never a fresh allowance.
 }
+
+// Disposition values identify allowed post-protocol return dispositions and
+// Accord OptionBinding policy dispositions.
+//
+// Protocol return requirements (ReturnRequirements.AllowedDisposition,
+// ReturnManifest.Disposition, and Accord GuardDispositionIn predicates) permit
+// only the four protocol dispositions: DispositionContinue, DispositionRetry,
+// DispositionRenegotiate, and DispositionRefuse.
+//
+// Accord policy bindings (OptionBinding.Disposition and
+// AuthorizeDispositionFromAccord) permit all six dispositions, adding
+// DispositionHold and DispositionRemediate.
+const (
+	DispositionContinue    = "continue"
+	DispositionRetry       = "retry"
+	DispositionRenegotiate = "renegotiate"
+	DispositionRefuse      = "refuse"
+	DispositionHold        = "hold"
+	DispositionRemediate   = "remediate"
+)
+
+// ReturnRequirements declares required artifact slots and allowed dispositions
+// for closing out a Protocol agreement.
+//
+// In ProtocolVersionV2, a WorkCompleted report must declare every slot in
+// SuccessArtifacts in WorkReport.Manifest.Outputs prior to review. When
+// Resolution.Outcome is "accept", ReturnManifest.Artifacts must supply every
+// SuccessArtifacts slot and every returned artifact must match a reviewed
+// (Name, Digest) entry in WorkReport.Manifest.Outputs. When Resolution.Outcome
+// is "reject" or "breach" (including when a WorkCompleted report is rejected),
+// ReturnManifest.Artifacts must instead supply every FailureArtifacts slot and
+// is not restricted to WorkReport.Manifest.Outputs; CoordinationStore.Finalize
+// projects TaskRejected handoffs strictly to TaskSpec.FailureOutputs.
+//
+// AllowedDisposition permits only the four protocol dispositions:
+// DispositionContinue, DispositionRetry, DispositionRenegotiate, and
+// DispositionRefuse. Accord-only dispositions (DispositionHold and
+// DispositionRemediate) are rejected in ProtocolSpec validation.
 type ReturnRequirements struct {
 	SuccessArtifacts, FailureArtifacts []string
-	AllowedDisposition                 []string // continue | retry | renegotiate | refuse
+	AllowedDisposition                 []string // DispositionContinue | DispositionRetry | DispositionRenegotiate | DispositionRefuse
 	AllowSuccessors                    bool
 }
 type ProtocolSpec struct {
@@ -99,6 +138,17 @@ type Resolution struct {
 	ReasonHash string
 }
 type ReturnArtifact struct{ ID, Commitment, ReuseRestrictions string }
+
+// ReturnManifest closes out a resolved Protocol agreement with commitments to
+// the resolution, recorded reviews, evidence, resource use, required artifacts,
+// and an allowed protocol disposition (DispositionContinue, DispositionRetry,
+// DispositionRenegotiate, or DispositionRefuse).
+//
+// Artifacts must cover ProtocolSpec.Return.SuccessArtifacts when
+// Resolution.Outcome is "accept" (and in ProtocolVersionV2, every entry must
+// match WorkReport.Manifest.Outputs), or ProtocolSpec.Return.FailureArtifacts
+// when Resolution.Outcome is "reject" or "breach" (without requiring those
+// failure slots to have appeared in WorkReport.Manifest.Outputs).
 type ReturnManifest struct {
 	ResolutionHash, ReviewsHash string
 	Evidence                    []string
@@ -163,6 +213,12 @@ func protocolHash(s string) bool {
 	return e == nil && len(b) == 32 && hex.EncodeToString(b) == s
 }
 func small(s string) bool { return len(s) > 0 && len(s) <= 4096 && utf8.ValidString(s) }
+func shortQuote(s string) string {
+	if len(s) <= 64 {
+		return fmt.Sprintf("%q", s)
+	}
+	return fmt.Sprintf("(len=%d)", len(s))
+}
 
 func validNamedArtifactsUTF8(arts []NamedArtifact) bool {
 	for _, a := range arts {
@@ -351,6 +407,14 @@ func uniqueStrings(ss []string, max int, valid func(string) bool) bool {
 func allowedPermission(p ProtocolPermission) bool {
 	return p == PermitCommit || p == PermitWork || p == PermitReview || p == PermitDecide || p == PermitReturn
 }
+func allowedProtocolDisposition(d string) bool {
+	switch d {
+	case DispositionContinue, DispositionRetry, DispositionRenegotiate, DispositionRefuse:
+		return true
+	default:
+		return false
+	}
+}
 func hasPermission(g RoleGrant, p ProtocolPermission) bool {
 	for _, v := range g.Permissions {
 		if v == p {
@@ -360,29 +424,80 @@ func hasPermission(g RoleGrant, p ProtocolPermission) bool {
 	return false
 }
 func (s ProtocolSpec) validate() error {
-	if !validProtocolSpecUTF8(s) || !small(s.Scope) {
-		return ErrProtocolSpec
+	if !validProtocolSpecUTF8(s) {
+		return fmt.Errorf("%w: invalid UTF-8 in ProtocolSpec", ErrProtocolSpec)
+	}
+	if !small(s.Scope) {
+		return fmt.Errorf("%w: Scope must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec)
 	}
 	v2 := s.Version == ProtocolVersionV2
-	if (s.Version != ProtocolVersion && !v2) || !small(s.Nonce) || !small(s.Purpose) || !small(s.IntendedOutcome) || !protocolHash(s.SpecificationHash) || !protocolHash(s.AcceptanceHash) || !protocolHash(s.FailurePolicyHash) || s.WorkByHeight == 0 || s.ReturnByHeight <= s.WorkByHeight || s.MaxEvents < 8 || s.MaxEvents > 1024 || len(s.Participants) < 2 || len(s.Participants) > 16 || len(s.Roles) == 0 || len(s.Roles) > 64 || len(s.Resources) > 16 {
-		return ErrProtocolSpec
+	if s.Version != ProtocolVersion && !v2 {
+		return fmt.Errorf("%w: unsupported Version %d (want %d or %d)", ErrProtocolSpec, s.Version, ProtocolVersion, ProtocolVersionV2)
+	}
+	if !small(s.Nonce) {
+		return fmt.Errorf("%w: Nonce must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec)
+	}
+	if !small(s.Purpose) {
+		return fmt.Errorf("%w: Purpose must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec)
+	}
+	if !small(s.IntendedOutcome) {
+		return fmt.Errorf("%w: IntendedOutcome must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec)
+	}
+	if !protocolHash(s.SpecificationHash) {
+		return fmt.Errorf("%w: SpecificationHash must be a 64-char lowercase hex SHA-256", ErrProtocolSpec)
+	}
+	if !protocolHash(s.AcceptanceHash) {
+		return fmt.Errorf("%w: AcceptanceHash must be a 64-char lowercase hex SHA-256", ErrProtocolSpec)
+	}
+	if !protocolHash(s.FailurePolicyHash) {
+		return fmt.Errorf("%w: FailurePolicyHash must be a 64-char lowercase hex SHA-256", ErrProtocolSpec)
+	}
+	if s.WorkByHeight == 0 {
+		return fmt.Errorf("%w: WorkByHeight must be > 0", ErrProtocolSpec)
+	}
+	if s.ReturnByHeight <= s.WorkByHeight {
+		return fmt.Errorf("%w: ReturnByHeight (%d) must be > WorkByHeight (%d)", ErrProtocolSpec, s.ReturnByHeight, s.WorkByHeight)
+	}
+	if s.MaxEvents < 8 || s.MaxEvents > 1024 {
+		return fmt.Errorf("%w: MaxEvents (%d) must be in [8, 1024]", ErrProtocolSpec, s.MaxEvents)
+	}
+	if len(s.Participants) < 2 || len(s.Participants) > 16 {
+		return fmt.Errorf("%w: Participants count (%d) must be in [2, 16]", ErrProtocolSpec, len(s.Participants))
+	}
+	if len(s.Roles) == 0 || len(s.Roles) > 64 {
+		return fmt.Errorf("%w: Roles count (%d) must be in [1, 64]", ErrProtocolSpec, len(s.Roles))
+	}
+	if len(s.Resources) > 16 {
+		return fmt.Errorf("%w: Resources count (%d) exceeds maximum 16", ErrProtocolSpec, len(s.Resources))
 	}
 	if s.TaskID != "" || s.Generation != 0 {
-		if !v2 || !protocolHash(s.TaskID) || s.Generation == 0 {
-			return ErrProtocolSpec
+		if !v2 {
+			return fmt.Errorf("%w: TaskID/Generation binding requires ProtocolVersionV2", ErrProtocolSpec)
+		}
+		if !protocolHash(s.TaskID) {
+			return fmt.Errorf("%w: TaskID must be a 64-char lowercase hex SHA-256 when task-bound", ErrProtocolSpec)
+		}
+		if s.Generation == 0 {
+			return fmt.Errorf("%w: Generation must be > 0 when TaskID is set", ErrProtocolSpec)
 		}
 	}
 	if v2 && s.WorkByHeight < 2 {
-		return ErrProtocolSpec
+		return fmt.Errorf("%w: v2 WorkByHeight (%d) must be >= 2", ErrProtocolSpec, s.WorkByHeight)
 	}
 	if s.DissentPolicy != "record" && s.DissentPolicy != "block" {
-		return ErrProtocolSpec
+		return fmt.Errorf("%w: DissentPolicy %s must be \"record\" or \"block\"", ErrProtocolSpec, shortQuote(s.DissentPolicy))
 	}
 	parties := map[string]bool{}
 	signingKeys := map[string]bool{}
-	for _, p := range s.Participants {
-		if p.Validate() != nil || parties[p.ID()] || (v2 && signingKeys[string(p.Signing)]) {
-			return ErrProtocolSpec
+	for i, p := range s.Participants {
+		if p.Validate() != nil {
+			return fmt.Errorf("%w: Participants[%d] invalid public key", ErrProtocolSpec, i)
+		}
+		if parties[p.ID()] {
+			return fmt.Errorf("%w: duplicate participant ID at Participants[%d]", ErrProtocolSpec, i)
+		}
+		if v2 && signingKeys[string(p.Signing)] {
+			return fmt.Errorf("%w: duplicate participant signing key at Participants[%d]", ErrProtocolSpec, i)
 		}
 		parties[p.ID()] = true
 		if v2 {
@@ -390,25 +505,58 @@ func (s ProtocolSpec) validate() error {
 		}
 	}
 	if !parties[s.Initiator] {
-		return ErrProtocolSpec
+		return fmt.Errorf("%w: Initiator must be listed in Participants", ErrProtocolSpec)
 	}
 	ids := map[string]bool{}
 	workers := map[string]bool{}
 	reviewers := map[string]bool{}
 	deciders := map[string]bool{}
 	canCommit, canReturn, canClose := false, false, false
-	for _, g := range s.Roles {
+	for i, g := range s.Roles {
 		if g.Scope != s.Scope {
-			return ErrProtocolSpec
+			return fmt.Errorf("%w: Roles[%d].Scope does not match ProtocolSpec.Scope", ErrProtocolSpec, i)
 		}
-		if !small(g.ID) || ids[g.ID] || !parties[g.Actor] || !small(g.Label) || !small(g.Scope) || g.ExpiresAtHeight == 0 || (v2 && g.ExpiresAtHeight < 2) || g.ExpiresAtHeight > s.ReturnByHeight || !protocolHash(g.LimitsHash) || !protocolHash(g.EvidenceObligation) || len(g.Permissions) == 0 || len(g.Permissions) > 5 {
-			return ErrProtocolSpec
+		if !small(g.ID) {
+			return fmt.Errorf("%w: Roles[%d].ID must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec, i)
+		}
+		if ids[g.ID] {
+			return fmt.Errorf("%w: duplicate RoleGrant.ID %s at Roles[%d]", ErrProtocolSpec, shortQuote(g.ID), i)
+		}
+		if !parties[g.Actor] {
+			return fmt.Errorf("%w: RoleGrant %s Actor is not in Participants", ErrProtocolSpec, shortQuote(g.ID))
+		}
+		if !small(g.Label) {
+			return fmt.Errorf("%w: RoleGrant %s Label must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec, shortQuote(g.ID))
+		}
+		if !small(g.Scope) {
+			return fmt.Errorf("%w: RoleGrant %s Scope must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec, shortQuote(g.ID))
+		}
+		if g.ExpiresAtHeight == 0 {
+			return fmt.Errorf("%w: RoleGrant %s ExpiresAtHeight must be > 0", ErrProtocolSpec, shortQuote(g.ID))
+		}
+		if v2 && g.ExpiresAtHeight < 2 {
+			return fmt.Errorf("%w: RoleGrant %s ExpiresAtHeight (%d) must be >= 2 for v2", ErrProtocolSpec, shortQuote(g.ID), g.ExpiresAtHeight)
+		}
+		if g.ExpiresAtHeight > s.ReturnByHeight {
+			return fmt.Errorf("%w: RoleGrant %s ExpiresAtHeight (%d) > ReturnByHeight (%d)", ErrProtocolSpec, shortQuote(g.ID), g.ExpiresAtHeight, s.ReturnByHeight)
+		}
+		if !protocolHash(g.LimitsHash) {
+			return fmt.Errorf("%w: RoleGrant %s LimitsHash must be a 64-char lowercase hex SHA-256", ErrProtocolSpec, shortQuote(g.ID))
+		}
+		if !protocolHash(g.EvidenceObligation) {
+			return fmt.Errorf("%w: RoleGrant %s EvidenceObligation must be a 64-char lowercase hex SHA-256", ErrProtocolSpec, shortQuote(g.ID))
+		}
+		if len(g.Permissions) == 0 || len(g.Permissions) > 5 {
+			return fmt.Errorf("%w: RoleGrant %s Permissions count (%d) must be in [1, 5]", ErrProtocolSpec, shortQuote(g.ID), len(g.Permissions))
 		}
 		ids[g.ID] = true
 		seen := map[ProtocolPermission]bool{}
 		for _, p := range g.Permissions {
-			if !allowedPermission(p) || seen[p] {
-				return ErrProtocolSpec
+			if !allowedPermission(p) {
+				return fmt.Errorf("%w: RoleGrant %s has unknown permission %s", ErrProtocolSpec, shortQuote(g.ID), shortQuote(string(p)))
+			}
+			if seen[p] {
+				return fmt.Errorf("%w: RoleGrant %s has duplicate permission %q", ErrProtocolSpec, shortQuote(g.ID), p)
 			}
 			seen[p] = true
 		}
@@ -429,31 +577,58 @@ func (s ProtocolSpec) validate() error {
 			canClose = canClose || g.ExpiresAtHeight == s.ReturnByHeight
 		}
 	}
-	if !canCommit || !canReturn || (v2 && !canClose) || len(workers) == 0 || len(deciders) == 0 {
-		return ErrProtocolSpec
+	if !canCommit {
+		return fmt.Errorf("%w: Initiator must hold a RoleGrant with PermitCommit", ErrProtocolSpec)
 	}
-	if int(s.MaxEvents) < len(s.Participants)+len(reviewers)+4 {
-		return ErrProtocolSpec
+	if !canReturn {
+		return fmt.Errorf("%w: at least one RoleGrant must have PermitReturn", ErrProtocolSpec)
+	}
+	if v2 && !canClose {
+		return fmt.Errorf("%w: v2 requires a PermitReturn RoleGrant with ExpiresAtHeight == ReturnByHeight (%d)", ErrProtocolSpec, s.ReturnByHeight)
+	}
+	if len(workers) == 0 {
+		return fmt.Errorf("%w: at least one RoleGrant must have PermitWork", ErrProtocolSpec)
+	}
+	if len(deciders) == 0 {
+		return fmt.Errorf("%w: at least one RoleGrant must have PermitDecide", ErrProtocolSpec)
+	}
+	if minEvents := len(s.Participants) + len(reviewers) + 4; int(s.MaxEvents) < minEvents {
+		return fmt.Errorf("%w: MaxEvents (%d) must be >= %d (participants + reviewers + 4)", ErrProtocolSpec, s.MaxEvents, minEvents)
 	}
 	// Labels never supply authority. Review/decision independence is identity based.
 	for p := range workers {
 		if reviewers[p] || deciders[p] {
-			return ErrProtocolSpec
+			return fmt.Errorf("%w: worker actor cannot also hold PermitReview or PermitDecide", ErrProtocolSpec)
 		}
 	}
 	if !uniqueStrings(s.RequiredWitnesses, 16, func(p string) bool { return reviewers[p] }) {
-		return ErrProtocolSpec
+		return fmt.Errorf("%w: RequiredWitnesses must contain at most 16 unique actors holding PermitReview", ErrProtocolSpec)
 	}
 	resources := map[string]bool{}
-	for _, r := range s.Resources {
-		if !small(r.Resource) || r.Maximum == 0 || resources[r.Resource] {
-			return ErrProtocolSpec
+	for i, r := range s.Resources {
+		if !small(r.Resource) {
+			return fmt.Errorf("%w: Resources[%d].Resource must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec, i)
+		}
+		if r.Maximum == 0 {
+			return fmt.Errorf("%w: Resources[%d] (%s) Maximum must be > 0", ErrProtocolSpec, i, shortQuote(r.Resource))
+		}
+		if resources[r.Resource] {
+			return fmt.Errorf("%w: duplicate resource limit %s", ErrProtocolSpec, shortQuote(r.Resource))
 		}
 		resources[r.Resource] = true
 	}
 	validID := func(v string) bool { return len(v) > 0 && len(v) <= 128 && utf8.ValidString(v) }
-	if !uniqueStrings(s.Return.SuccessArtifacts, 32, validID) || !uniqueStrings(s.Return.FailureArtifacts, 32, validID) || len(s.Return.AllowedDisposition) == 0 || !uniqueStrings(s.Return.AllowedDisposition, 4, func(v string) bool { return v == "continue" || v == "retry" || v == "renegotiate" || v == "refuse" }) {
-		return ErrProtocolSpec
+	if !uniqueStrings(s.Return.SuccessArtifacts, 32, validID) {
+		return fmt.Errorf("%w: Return.SuccessArtifacts must contain at most 32 unique 1..128-byte UTF-8 slot names", ErrProtocolSpec)
+	}
+	if !uniqueStrings(s.Return.FailureArtifacts, 32, validID) {
+		return fmt.Errorf("%w: Return.FailureArtifacts must contain at most 32 unique 1..128-byte UTF-8 slot names", ErrProtocolSpec)
+	}
+	if len(s.Return.AllowedDisposition) == 0 {
+		return fmt.Errorf("%w: Return.AllowedDisposition must not be empty", ErrProtocolSpec)
+	}
+	if !uniqueStrings(s.Return.AllowedDisposition, 4, allowedProtocolDisposition) {
+		return fmt.Errorf("%w: Return.AllowedDisposition entries must be unique values in {continue, retry, renegotiate, refuse}", ErrProtocolSpec)
 	}
 	return nil
 }
@@ -548,30 +723,48 @@ func validateReport(r WorkReport, s ProtocolSpec) error {
 	switch r.Outcome {
 	case WorkCompleted, WorkAttempted, WorkRejected, WorkFailedSafely, WorkViolated, WorkSpecDefect, WorkUnreported:
 	default:
-		return ErrProtocolEvidence
+		return fmt.Errorf("%w: unknown WorkReport.Outcome %s", ErrProtocolEvidence, shortQuote(string(r.Outcome)))
 	}
-	if !small(r.Stage) || !protocolHash(r.ReasonHash) || len(r.Evidence) == 0 || !uniqueStrings(r.Evidence, 64, protocolHash) || len(r.Resources) != len(s.Resources) || len(r.BreachClaims) > 16 {
-		return ErrProtocolEvidence
+	if !small(r.Stage) {
+		return fmt.Errorf("%w: WorkReport.Stage must be 1..4096 valid UTF-8 bytes", ErrProtocolEvidence)
+	}
+	if !protocolHash(r.ReasonHash) {
+		return fmt.Errorf("%w: WorkReport.ReasonHash must be a 64-char lowercase hex SHA-256", ErrProtocolEvidence)
+	}
+	if len(r.Evidence) == 0 || !uniqueStrings(r.Evidence, 64, protocolHash) {
+		return fmt.Errorf("%w: WorkReport.Evidence must contain 1..64 unique SHA-256 hashes", ErrProtocolEvidence)
+	}
+	if len(r.Resources) != len(s.Resources) {
+		return fmt.Errorf("%w: WorkReport.Resources count (%d) does not match spec Resources count (%d)", ErrProtocolEvidence, len(r.Resources), len(s.Resources))
+	}
+	if len(r.BreachClaims) > 16 {
+		return fmt.Errorf("%w: WorkReport.BreachClaims count (%d) exceeds maximum 16", ErrProtocolEvidence, len(r.BreachClaims))
 	}
 	used := map[string]uint64{}
 	for _, u := range r.Resources {
-		if u.Unknown && (u.Used != 0 || r.Outcome == WorkCompleted) {
-			return ErrProtocolEvidence
+		if u.Unknown && u.Used != 0 {
+			return fmt.Errorf("%w: WorkReport.Resources %s with Unknown=true must have Used == 0", ErrProtocolEvidence, shortQuote(u.Resource))
+		}
+		if u.Unknown && r.Outcome == WorkCompleted {
+			return fmt.Errorf("%w: WorkReport.Resources %s cannot be Unknown on completed outcome", ErrProtocolEvidence, shortQuote(u.Resource))
 		}
 		if _, ok := used[u.Resource]; ok {
-			return ErrProtocolEvidence
+			return fmt.Errorf("%w: duplicate WorkReport.Resources entry %s", ErrProtocolEvidence, shortQuote(u.Resource))
 		}
 		used[u.Resource] = u.Used
 	}
 	for _, limit := range s.Resources {
 		n, ok := used[limit.Resource]
-		if !ok || n > limit.Maximum {
-			return ErrProtocolEvidence
+		if !ok {
+			return fmt.Errorf("%w: WorkReport.Resources missing declared resource %s", ErrProtocolEvidence, shortQuote(limit.Resource))
+		}
+		if n > limit.Maximum {
+			return fmt.Errorf("%w: WorkReport.Resources %s Used (%d) exceeds Maximum (%d)", ErrProtocolEvidence, shortQuote(limit.Resource), n, limit.Maximum)
 		}
 	}
-	for _, claim := range r.BreachClaims {
+	for i, claim := range r.BreachClaims {
 		if !protocolHash(claim.EvidenceHash) {
-			return ErrProtocolEvidence
+			return fmt.Errorf("%w: WorkReport.BreachClaims[%d].EvidenceHash must be a 64-char lowercase hex SHA-256", ErrProtocolEvidence, i)
 		}
 		found := false
 		for _, actor := range s.Participants {
@@ -580,14 +773,32 @@ func validateReport(r WorkReport, s ProtocolSpec) error {
 			}
 		}
 		if !found {
-			return ErrProtocolEvidence
+			return fmt.Errorf("%w: WorkReport.BreachClaims[%d].Actor is not in Participants", ErrProtocolEvidence, i)
 		}
 	}
 	return nil
 }
 func validateReturn(m ReturnManifest, v ProtocolView, s ProtocolSpec) error {
-	if m.ResolutionHash != Hash(v.Resolution) || m.ReviewsHash != Hash(v.Reviews) || !small(m.Uncertainty) || len(m.SafeAssumptions) == 0 || !uniqueStrings(m.SafeAssumptions, 32, small) || !uniqueStrings(m.Evidence, 128, protocolHash) || !sameResourceUse(m.Resources, v.Report.Resources) || len(m.Artifacts) > 64 {
-		return ErrProtocolEvidence
+	if m.ResolutionHash != Hash(v.Resolution) {
+		return fmt.Errorf("%w: ReturnManifest.ResolutionHash does not match recorded resolution", ErrProtocolEvidence)
+	}
+	if m.ReviewsHash != Hash(v.Reviews) {
+		return fmt.Errorf("%w: ReturnManifest.ReviewsHash does not match recorded reviews", ErrProtocolEvidence)
+	}
+	if !small(m.Uncertainty) {
+		return fmt.Errorf("%w: ReturnManifest.Uncertainty must be 1..4096 valid UTF-8 bytes", ErrProtocolEvidence)
+	}
+	if len(m.SafeAssumptions) == 0 || !uniqueStrings(m.SafeAssumptions, 32, small) {
+		return fmt.Errorf("%w: ReturnManifest.SafeAssumptions must contain 1..32 unique non-empty strings", ErrProtocolEvidence)
+	}
+	if !uniqueStrings(m.Evidence, 128, protocolHash) {
+		return fmt.Errorf("%w: ReturnManifest.Evidence must contain at most 128 unique SHA-256 hashes", ErrProtocolEvidence)
+	}
+	if !sameResourceUse(m.Resources, v.Report.Resources) {
+		return fmt.Errorf("%w: ReturnManifest.Resources must match WorkReport.Resources", ErrProtocolEvidence)
+	}
+	if len(m.Artifacts) > 64 {
+		return fmt.Errorf("%w: ReturnManifest.Artifacts count (%d) exceeds maximum 64", ErrProtocolEvidence, len(m.Artifacts))
 	}
 	evidence := map[string]bool{}
 	for _, h := range m.Evidence {
@@ -595,25 +806,41 @@ func validateReturn(m ReturnManifest, v ProtocolView, s ProtocolSpec) error {
 	}
 	for _, h := range v.Report.Evidence {
 		if !evidence[h] {
-			return ErrProtocolEvidence
+			return fmt.Errorf("%w: ReturnManifest.Evidence missing WorkReport.Evidence entry %s", ErrProtocolEvidence, h)
 		}
 	}
 	artifacts := map[string]bool{}
-	for _, a := range m.Artifacts {
-		if !small(a.ID) || artifacts[a.ID] || !protocolHash(a.Commitment) || !small(a.ReuseRestrictions) {
-			return ErrProtocolEvidence
+	for i, a := range m.Artifacts {
+		if !small(a.ID) {
+			return fmt.Errorf("%w: ReturnManifest.Artifacts[%d].ID must be 1..4096 valid UTF-8 bytes", ErrProtocolEvidence, i)
+		}
+		if artifacts[a.ID] {
+			return fmt.Errorf("%w: duplicate ReturnManifest.Artifacts ID %s", ErrProtocolEvidence, shortQuote(a.ID))
+		}
+		if !protocolHash(a.Commitment) {
+			return fmt.Errorf("%w: ReturnManifest.Artifacts %s Commitment must be a 64-char lowercase hex SHA-256", ErrProtocolEvidence, shortQuote(a.ID))
+		}
+		if !small(a.ReuseRestrictions) {
+			return fmt.Errorf("%w: ReturnManifest.Artifacts %s ReuseRestrictions must be 1..4096 valid UTF-8 bytes", ErrProtocolEvidence, shortQuote(a.ID))
 		}
 		artifacts[a.ID] = true
 	}
+	slotField := "FailureArtifacts"
 	required := s.Return.FailureArtifacts
 	if v.Resolution.Outcome == "accept" {
+		slotField = "SuccessArtifacts"
 		required = s.Return.SuccessArtifacts
 	}
 	for _, a := range required {
 		if !artifacts[a] {
-			return ErrProtocolEvidence
+			return fmt.Errorf("%w: ReturnManifest.Artifacts missing required %s slot %q", ErrProtocolEvidence, slotField, a)
 		}
 	}
+	// On "accept" in v2, every returned artifact must match a reviewed (Name, Digest)
+	// in WorkReport.Manifest.Outputs. On "reject" or "breach", validateReturnedOutputs
+	// is intentionally skipped because non-completed reports may have Manifest == nil
+	// and a rejected WorkCompleted report committed SuccessArtifacts before review,
+	// whereas reject/breach closeouts must supply FailureArtifacts.
 	if s.Version == ProtocolVersionV2 && v.Resolution.Outcome == "accept" {
 		if err := validateReturnedOutputs(m, v.Report.Manifest); err != nil {
 			return err
@@ -626,16 +853,22 @@ func validateReturn(m ReturnManifest, v ProtocolView, s ProtocolSpec) error {
 		}
 	}
 	if !allowed {
-		return ErrProtocolEvidence
+		return fmt.Errorf("%w: ReturnManifest.Disposition %s not in AllowedDisposition", ErrProtocolEvidence, shortQuote(m.Disposition))
 	}
-	if (!s.Return.AllowSuccessors && len(m.SuccessorSpecs) > 0) || !uniqueStrings(m.SuccessorSpecs, 16, protocolHash) {
-		return ErrProtocolEvidence
+	if !s.Return.AllowSuccessors && len(m.SuccessorSpecs) > 0 {
+		return fmt.Errorf("%w: ReturnManifest.SuccessorSpecs not permitted when AllowSuccessors is false", ErrProtocolEvidence)
+	}
+	if !uniqueStrings(m.SuccessorSpecs, 16, protocolHash) {
+		return fmt.Errorf("%w: ReturnManifest.SuccessorSpecs must contain at most 16 unique SHA-256 hashes", ErrProtocolEvidence)
 	}
 	return nil
 }
-func commandShape(c ProtocolCommand) bool {
-	if !small(c.RequestID) || c.Height == 0 {
-		return false
+func validateProtocolCommandShape(c ProtocolCommand) error {
+	if !small(c.RequestID) {
+		return fmt.Errorf("%w: ProtocolCommand.RequestID must be 1..4096 valid UTF-8 bytes", ErrProtocolSpec)
+	}
+	if c.Height == 0 {
+		return fmt.Errorf("%w: ProtocolCommand.Height must be > 0", ErrProtocolSpec)
 	}
 	n := 0
 	for _, b := range []bool{c.Report != nil, c.Review != nil, c.Resolution != nil, c.Return != nil, c.Incomplete != nil} {
@@ -645,19 +878,53 @@ func commandShape(c ProtocolCommand) bool {
 	}
 	switch c.Action {
 	case "admit", "commit":
-		return n == 0
+		if n != 0 {
+			return fmt.Errorf("%w: action %q must not include a payload", ErrProtocolSpec, c.Action)
+		}
+		return nil
 	case "report", "failure":
-		return n == 1 && c.Report != nil
+		if c.Report == nil {
+			return fmt.Errorf("%w: action %q requires Report payload", ErrProtocolSpec, c.Action)
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: action %q must set only Report payload (got %d payloads)", ErrProtocolSpec, c.Action, n)
+		}
+		return nil
 	case "review":
-		return n == 1 && c.Review != nil
+		if c.Review == nil {
+			return fmt.Errorf("%w: action \"review\" requires Review payload", ErrProtocolSpec)
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: action \"review\" must set only Review payload (got %d payloads)", ErrProtocolSpec, n)
+		}
+		return nil
 	case "resolve":
-		return n == 1 && c.Resolution != nil
+		if c.Resolution == nil {
+			return fmt.Errorf("%w: action \"resolve\" requires Resolution payload", ErrProtocolSpec)
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: action \"resolve\" must set only Resolution payload (got %d payloads)", ErrProtocolSpec, n)
+		}
+		return nil
 	case "return":
-		return n == 1 && c.Return != nil
+		if c.Return == nil {
+			return fmt.Errorf("%w: action \"return\" requires Return payload", ErrProtocolSpec)
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: action \"return\" must set only Return payload (got %d payloads)", ErrProtocolSpec, n)
+		}
+		return nil
 	case "incomplete":
-		return n == 1 && c.Incomplete != nil
+		if c.Incomplete == nil {
+			return fmt.Errorf("%w: action \"incomplete\" requires Incomplete payload", ErrProtocolSpec)
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: action \"incomplete\" must set only Incomplete payload (got %d payloads)", ErrProtocolSpec, n)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown ProtocolCommand.Action %s", ErrProtocolSpec, shortQuote(c.Action))
 	}
-	return false
 }
 
 // Apply verifies identity and declared scope before mutation. Hosts serialize
@@ -666,20 +933,32 @@ func commandShape(c ProtocolCommand) bool {
 func (p *Protocol) Apply(c ProtocolCommand, signature []byte, height uint64) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !validProtocolCommandUTF8(c) || !commandShape(c) {
-		return "", ErrProtocolSpec
+	if !validProtocolCommandUTF8(c) {
+		return "", fmt.Errorf("%w: invalid UTF-8 in ProtocolCommand", ErrProtocolSpec)
+	}
+	if err := validateProtocolCommandShape(c); err != nil {
+		return "", err
 	}
 	raw, err := json.Marshal(c)
-	if err != nil || len(raw) > 64<<10 {
-		return "", ErrProtocolSpec
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to encode ProtocolCommand: %v", ErrProtocolSpec, err)
+	}
+	if len(raw) > 64<<10 {
+		return "", fmt.Errorf("%w: encoded ProtocolCommand size (%d) exceeds 65536 bytes", ErrProtocolSpec, len(raw))
 	}
 	c = cloneProtocol(c)
-	if !validProtocolCommandUTF8(c) || !commandShape(c) {
-		return "", ErrProtocolSpec
+	if !validProtocolCommandUTF8(c) {
+		return "", fmt.Errorf("%w: invalid UTF-8 in ProtocolCommand", ErrProtocolSpec)
+	}
+	if err := validateProtocolCommandShape(c); err != nil {
+		return "", err
 	}
 	raw, err = json.Marshal(c)
-	if err != nil || len(raw) > 64<<10 {
-		return "", ErrProtocolSpec
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to encode ProtocolCommand: %v", ErrProtocolSpec, err)
+	}
+	if len(raw) > 64<<10 {
+		return "", fmt.Errorf("%w: encoded ProtocolCommand size (%d) exceeds 65536 bytes", ErrProtocolSpec, len(raw))
 	}
 	signature = append([]byte(nil), signature...)
 	actor, ok := p.public(c.Actor)
@@ -754,8 +1033,11 @@ func (p *Protocol) Apply(c ProtocolCommand, signature []byte, height uint64) (st
 		if v.Phase != "review" {
 			return "", ErrProtocolPhase
 		}
-		if c.Review.ReportHash != Hash(v.Report) || !protocolHash(c.Review.AssessmentHash) {
-			return "", ErrProtocolEvidence
+		if c.Review.ReportHash != Hash(v.Report) {
+			return "", fmt.Errorf("%w: WitnessReview.ReportHash does not match recorded report", ErrProtocolEvidence)
+		}
+		if !protocolHash(c.Review.AssessmentHash) {
+			return "", fmt.Errorf("%w: WitnessReview.AssessmentHash must be a 64-char lowercase hex SHA-256", ErrProtocolEvidence)
 		}
 		for _, r := range v.Reviews {
 			if r.Actor == c.Actor {
@@ -767,26 +1049,29 @@ func (p *Protocol) Apply(c ProtocolCommand, signature []byte, height uint64) (st
 		if v.Phase != "review" {
 			return "", ErrProtocolPhase
 		}
-		if c.Resolution.ReportHash != Hash(v.Report) || !protocolHash(c.Resolution.ReasonHash) {
-			return "", ErrProtocolEvidence
+		if c.Resolution.ReportHash != Hash(v.Report) {
+			return "", fmt.Errorf("%w: Resolution.ReportHash does not match recorded report", ErrProtocolEvidence)
+		}
+		if !protocolHash(c.Resolution.ReasonHash) {
+			return "", fmt.Errorf("%w: Resolution.ReasonHash must be a 64-char lowercase hex SHA-256", ErrProtocolEvidence)
 		}
 		outcome := c.Resolution.Outcome
 		if outcome != "accept" && outcome != "reject" && outcome != "breach" {
-			return "", ErrProtocolEvidence
+			return "", fmt.Errorf("%w: Resolution.Outcome %s must be \"accept\", \"reject\", or \"breach\"", ErrProtocolEvidence, shortQuote(outcome))
 		}
 		if outcome == "accept" && v.Report.Outcome != WorkCompleted {
-			return "", ErrProtocolEvidence
+			return "", fmt.Errorf("%w: Resolution.Outcome \"accept\" requires WorkReport.Outcome %q (got %q)", ErrProtocolEvidence, WorkCompleted, v.Report.Outcome)
 		}
 		seen := map[string]bool{}
 		for _, r := range v.Reviews {
 			seen[r.Actor] = true
 			if r.Review.Dissent && p.spec.DissentPolicy == "block" && outcome == "accept" {
-				return "", ErrProtocolEvidence
+				return "", fmt.Errorf("%w: Resolution.Outcome \"accept\" blocked by witness dissent under DissentPolicy \"block\"", ErrProtocolEvidence)
 			}
 		}
 		for _, a := range p.spec.RequiredWitnesses {
 			if !seen[a] {
-				return "", ErrProtocolEvidence
+				return "", fmt.Errorf("%w: missing required witness review from actor %s", ErrProtocolEvidence, a)
 			}
 		}
 		v.Resolution = c.Resolution

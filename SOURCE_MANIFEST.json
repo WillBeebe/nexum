@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "37829c05984899c6fb8c56c41d05bb01fc9618fda3248d0dee9584494b19086b"
+    "sha256": "038e0d46be1eae7869d5a47f6e0a9728706d9d24353cacf04dbea817cc206277"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -141,7 +141,7 @@
   },
   {
     "path": "docs/DURABLE_AGREEMENTS.md",
-    "sha256": "20ec28d237956a458fbf017de6815d2f3521af631e67da8222f58d87e65a986e"
+    "sha256": "b7d77ffa52687b1d2710185f7564672a2cf741a3c1a1d51b50ee6ce5104cef60"
   },
   {
     "path": "docs/INSTALL.md",
@@ -149,11 +149,11 @@
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
-    "sha256": "78901ea0df1d09a8026b3978aacd89589dbd761cca6896e09739d0e3823f6851"
+    "sha256": "310175ca9d6134ad6587cc690031bce5a339f15a50150eed819ea3a3cb3c118d"
   },
   {
     "path": "examples/README.md",
-    "sha256": "72e3eaf6878603c4d3560099d4839cc7b8f624dcb8a0e55f3c82aab470ad4705"
+    "sha256": "ce71490807519c010e7f30b3a44e6d378db4069d570f07da733e347ac267aa59"
   },
   {
     "path": "examples/accord/README.md",
@@ -194,6 +194,22 @@
   {
     "path": "examples/coordination/main_test.go",
     "sha256": "73e604e95c5ef519e1521908d78960fdbc3033429cc44d3f179fd5b0839f8d06"
+  },
+  {
+    "path": "examples/dag-orchestrator/README.md",
+    "sha256": "93a83ec12adcf7b01dd390e187b6c777181cab529d3d03daf4358fb67618171e"
+  },
+  {
+    "path": "examples/dag-orchestrator/ledger.go",
+    "sha256": "35251993f53cf793308ed64bad9a1cbbf4fefc271edbfa4c589a3f5f375194a9"
+  },
+  {
+    "path": "examples/dag-orchestrator/main.go",
+    "sha256": "389ef5f2c7069eab7b283740ccabfec438822530b5e47573a3e1c82d521b5bd1"
+  },
+  {
+    "path": "examples/dag-orchestrator/main_test.go",
+    "sha256": "a2756e3bc026f2ae8c5ae5ff13cd08dd07479c36262097422cda521549e24eb0"
   },
   {
     "path": "examples/delegation/main.go",
@@ -465,7 +481,7 @@
   },
   {
     "path": "nex/accord.go",
-    "sha256": "02fb0224d7659640a17287590c81ab17c4b8f7f217dd417ac0855588abdbeeab"
+    "sha256": "32fa0bb5f32e8b8079edd991806ce6ac64badbe344e524eb085caca1049fc835"
   },
   {
     "path": "nex/accord_adversarial_test.go",
@@ -481,7 +497,7 @@
   },
   {
     "path": "nex/accord_evidence.go",
-    "sha256": "2443c36f6a22487a12b047a5048562b34de94f9349a1eedf06496cd414bd673d"
+    "sha256": "739d218c2aaffc5525a485da7284e2fc3c0bb5bb40dc06891177fd78b1cefbdc"
   },
   {
     "path": "nex/accord_rules.go",
@@ -505,7 +521,7 @@
   },
   {
     "path": "nex/accord_validate.go",
-    "sha256": "753a9b523d75e6a269b04f9cc1450067856c3adbab24852e4b0148a07966f2ff"
+    "sha256": "ec4aa6ce047a5516090ba492f6d5cee915e26650b969011f3e5156a810a84b03"
   },
   {
     "path": "nex/contract.go",
@@ -549,7 +565,7 @@
   },
   {
     "path": "nex/coordination_test.go",
-    "sha256": "cb65a659913ec6004cf4f7ad9fbaa40a087c483bc5157313af3d0459b6f10717"
+    "sha256": "d1ebce75baffb2c51074df0c94d5fde60942934956d972c6062edb88c2abc0bb"
   },
   {
     "path": "nex/discover_goal_v202_regression_test.go",
@@ -581,7 +597,7 @@
   },
   {
     "path": "nex/protocol.go",
-    "sha256": "b33e1cff3216a544a50e75dfd8c2008cb0717c787d24e3c1b383299f6b7960ea"
+    "sha256": "c6cc84438a7001606a500a17517271d5727d781e4e42c1cb620d1b606c9bc72a"
   },
   {
     "path": "nex/protocol_store.go",
@@ -593,7 +609,7 @@
   },
   {
     "path": "nex/protocol_v2.go",
-    "sha256": "837e3aee57377853b0d42bb0fcfcd13e4a892daf5e38045b66c7944de6db391f"
+    "sha256": "6b705a0d94bc94e0d8f1096cc69f827c124cb68edb5360c44805f2058af69378"
   },
   {
     "path": "nex/protocol_v202_regression_test.go",
@@ -601,7 +617,7 @@
   },
   {
     "path": "nex/protocol_v2_test.go",
-    "sha256": "ff33bcc59dd7562489f60dab792ff1f3a60ff1e6fa5e3eced8de38246630f064"
+    "sha256": "f798021d72b767f6e2cc2ddfa5b73091ca88f2b9c3c80b2e6f97ade398eea99d"
   },
   {
     "path": "nex/scale_bench_test.go",
@@ -634,6 +650,10 @@
   {
     "path": "nex/v210_adversarial_test.go",
     "sha256": "647656218a2c8f4b0e2c2e74268c25b35cba27936ce6b4700bedf6baeabcc22a"
+  },
+  {
+    "path": "nex/validation_errors_test.go",
+    "sha256": "e62927b242d075e27003246fef6955266e825dfc9b6742b2069687ba294141ef"
   },
   {
     "path": "quarry/keccak/LICENSE",

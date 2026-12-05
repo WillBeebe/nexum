@@ -2,9 +2,11 @@ package nex
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -731,5 +733,341 @@ func TestCoordinationDownstreamDependencyEnforcementAndRejection(t *testing.T) {
 	}
 	if got, err := VerifyTaskHandoff(downHandoff, downstreamOK.ID(), Hash(downHandoff.Result)); err != nil || got.Outcome != TaskAccepted {
 		t.Fatalf("VerifyTaskHandoff downstream = (%+v, %v)", got, err)
+	}
+}
+
+func TestCoordinationV2CompletedWorkRejectedDistinctSlotsHandoff(t *testing.T) {
+	cases := []struct {
+		name               string
+		includeAuditOutput bool
+	}{
+		{name: "partial_only", includeAuditOutput: false},
+		{name: "partial_with_audit_output", includeAuditOutput: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProtocolFixture(t)
+			dir := t.TempDir()
+			key := bytes.Repeat([]byte{53}, 32)
+			goals, err := OpenGoalStore(filepath.Join(dir, "goals"), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts, err := OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			coord, err := OpenCoordinationStore(filepath.Join(dir, "tasks"), key, goals, attempts)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			owner := protocolPublic(f.owner)
+			workerID := protocolPublic(f.worker).ID()
+			goalID, err := goals.Create(GoalSpec{
+				Nonce:                "v2-reject-" + tc.name,
+				Purpose:              "Verify v2 completed-work rejection with distinct output/partial slots",
+				ConstraintsHash:      Hash("constraints"),
+				CompletionPolicyHash: Hash("completion-policy"),
+				Planners:             []Public{owner},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			task := TaskSpec{
+				GoalID:            goalID,
+				Nonce:             "distinct-slots-task",
+				Purpose:           f.spec.Purpose,
+				Scope:             f.spec.Scope,
+				SpecificationHash: f.spec.SpecificationHash,
+				AcceptanceHash:    f.spec.AcceptanceHash,
+				FailurePolicyHash: f.spec.FailurePolicyHash,
+				Authority:         owner,
+				Outputs:           []string{"output"},
+				FailureOutputs:    []string{"partial"},
+			}
+			rev1 := PlanRevision{
+				GoalID:    goalID,
+				Head:      goalID,
+				Planner:   owner.ID(),
+				RequestID: "plan-1",
+				Tasks:     []TaskSpec{task},
+			}
+			planHead, err := goals.Apply(rev1, Sign(f.owner, PlanSignatureDomain, rev1))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			spec := cloneProtocol(f.spec)
+			spec.Version = ProtocolVersionV2
+			spec.TaskID = task.ID()
+			spec.Generation = 1
+			spec.Nonce = "attempt-reject-" + tc.name
+			spec.DissentPolicy = "block"
+			spec.Return = ReturnRequirements{
+				SuccessArtifacts:   []string{"output"},
+				FailureArtifacts:   []string{"partial"},
+				AllowedDisposition: []string{DispositionContinue, DispositionRetry, DispositionRenegotiate, DispositionRefuse},
+				AllowSuccessors:    true,
+			}
+
+			protoCheck, err := NewProtocol(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := ClaimRequest{
+				GoalID:             goalID,
+				TaskID:             task.ID(),
+				WorkerID:           workerID,
+				RequestID:          "claim-1",
+				ProtocolID:         protoCheck.View().ID,
+				ExpectedGeneration: 0,
+				LeaseUntilHeight:   41,
+			}
+			claimSig := Sign(f.owner, ClaimSignatureDomain, req)
+			lease, err := coord.Claim(req, claimSig, spec, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			fAttempt := f
+			fAttempt.spec = spec
+			p := enterProtocol(t, fAttempt)
+
+			outputRef := testArtifactRef("candidate output bytes rejected by review")
+			partialRef := testArtifactRef("diagnostic partial failure artifact")
+
+			// Worker reports WorkCompleted with SuccessArtifacts ("output") in Manifest.Outputs.
+			protocolApply(t, p, f.worker, "worker", "report", func(c *ProtocolCommand) {
+				c.Report = &WorkReport{
+					Outcome:    WorkCompleted,
+					Stage:      "work",
+					ReasonHash: Hash("completed-work"),
+					Evidence:   []string{outputRef.Digest},
+					Manifest: &EvidenceManifest{
+						MethodHash: Hash("method"),
+						Outputs:    []NamedArtifact{{Name: "output", Ref: outputRef}},
+					},
+				}
+			})
+
+			// Witness dissents and decider resolves "reject".
+			reviewProtocol(t, p, fAttempt, true)
+			resolveProtocol(t, p, fAttempt, "reject")
+
+			// Returning only "output" without required FailureArtifacts ("partial") fails.
+			vBeforeReturn := p.View()
+			badReturn := p.Prepare(owner.ID(), "owner", spec.Scope, "return", "return-output-only", vBeforeReturn.Height+1)
+			badReturn.Return = &ReturnManifest{
+				ResolutionHash:  Hash(vBeforeReturn.Resolution),
+				ReviewsHash:     Hash(vBeforeReturn.Reviews),
+				Evidence:        append([]string(nil), vBeforeReturn.Report.Evidence...),
+				Resources:       vBeforeReturn.Report.Resources,
+				Uncertainty:     "work rejected after dissent",
+				SafeAssumptions: []string{"do not accept output"},
+				Artifacts:       []ReturnArtifact{{ID: "output", Commitment: outputRef.Digest, ReuseRestrictions: "rejected"}},
+				Disposition:     DispositionRetry,
+			}
+			rejectProtocolCommand(t, p, f.owner, badReturn, ErrProtocolEvidence)
+
+			// Close out with FailureArtifacts ("partial"), optionally keeping "output" as an audit entry.
+			returnArtifacts := []ReturnArtifact{
+				{ID: "partial", Commitment: partialRef.Digest, ReuseRestrictions: "diagnostic partial only"},
+			}
+			if tc.includeAuditOutput {
+				returnArtifacts = append(returnArtifacts, ReturnArtifact{
+					ID:                "output",
+					Commitment:        outputRef.Digest,
+					ReuseRestrictions: "rejected candidate; do not reuse",
+				})
+			}
+			protocolApply(t, p, f.owner, "owner", "return", func(c *ProtocolCommand) {
+				cur := p.View()
+				c.Return = &ReturnManifest{
+					ResolutionHash:  Hash(cur.Resolution),
+					ReviewsHash:     Hash(cur.Reviews),
+					Evidence:        append(append([]string(nil), cur.Report.Evidence...), partialRef.Digest),
+					Resources:       cur.Report.Resources,
+					Uncertainty:     "work rejected after witness dissent",
+					SafeAssumptions: []string{"only partial diagnostic artifact returned"},
+					Artifacts:       returnArtifacts,
+					Disposition:     DispositionRetry,
+				}
+			})
+
+			for _, ev := range p.Bundle().Events {
+				if _, err := attempts.Apply(req.ProtocolID, ev.Command, ev.Signature, ev.Command.Height); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			finalView := p.View()
+			res, err := coord.Finalize(lease, finalView.Head, finalView.Height)
+			if err != nil {
+				t.Fatalf("Finalize rejected v2 attempt failed: %v", err)
+			}
+			wantArtifacts := []TaskArtifact{{Slot: "partial", Digest: partialRef.Digest}}
+			if res.Outcome != TaskRejected || !reflect.DeepEqual(res.Artifacts, wantArtifacts) {
+				t.Fatalf("Finalize result = %+v, want outcome=%s artifacts=%+v", res, TaskRejected, wantArtifacts)
+			}
+
+			// Task becomes immediately reclaimable before LeaseUntilHeight.
+			status, err := coord.StatusAt(goalID, task.ID(), finalView.Height)
+			if err != nil || status != "reclaimable" {
+				t.Fatalf("StatusAt = (%q, %v), want reclaimable", status, err)
+			}
+
+			// ExportHandoff + wire JSON round-trip + offline VerifyTaskHandoff.
+			handoff, err := coord.ExportHandoff(req, claimSig)
+			if err != nil {
+				t.Fatalf("ExportHandoff failed: %v", err)
+			}
+			wire, err := json.Marshal(handoff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded TaskHandoff
+			if err := json.Unmarshal(wire, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			verified, err := VerifyTaskHandoff(decoded, task.ID(), Hash(res))
+			if err != nil {
+				t.Fatalf("VerifyTaskHandoff failed: %v", err)
+			}
+			if !reflect.DeepEqual(verified, res) {
+				t.Fatalf("VerifyTaskHandoff = %+v, want %+v", verified, res)
+			}
+
+			// Verify downstream dependency routing and Accord attestation on the rejected handoff.
+			if !tc.includeAuditOutput {
+				remediateTask := TaskSpec{
+					GoalID:            goalID,
+					Nonce:             "remediate-from-partial",
+					Purpose:           "Inspect partial diagnostic output from rejected attempt",
+					Scope:             f.spec.Scope,
+					SpecificationHash: f.spec.SpecificationHash,
+					AcceptanceHash:    f.spec.AcceptanceHash,
+					FailurePolicyHash: f.spec.FailurePolicyHash,
+					Authority:         owner,
+					Outputs:           []string{"output"},
+					FailureOutputs:    []string{"partial"},
+					Dependencies: []TaskDependency{{
+						Input:      "rejected_partial",
+						TaskID:     task.ID(),
+						ProtocolID: req.ProtocolID,
+						Head:       res.Head,
+						Slot:       "partial",
+						Digest:     partialRef.Digest,
+						Outcome:    TaskRejected,
+					}},
+				}
+				blockedSuccessTask := TaskSpec{
+					GoalID:            goalID,
+					Nonce:             "requires-accepted-output",
+					Purpose:           "Consume accepted output",
+					Scope:             f.spec.Scope,
+					SpecificationHash: f.spec.SpecificationHash,
+					AcceptanceHash:    f.spec.AcceptanceHash,
+					FailurePolicyHash: f.spec.FailurePolicyHash,
+					Authority:         owner,
+					Outputs:           []string{"output"},
+					FailureOutputs:    []string{"partial"},
+					Dependencies: []TaskDependency{{
+						Input:      "accepted_output",
+						TaskID:     task.ID(),
+						ProtocolID: req.ProtocolID,
+						Head:       res.Head,
+						Slot:       "output",
+						Digest:     outputRef.Digest,
+						Outcome:    TaskAccepted,
+					}},
+				}
+				rev2 := PlanRevision{
+					GoalID:    goalID,
+					Head:      planHead,
+					Planner:   owner.ID(),
+					RequestID: "plan-2",
+					Tasks:     []TaskSpec{remediateTask, blockedSuccessTask},
+				}
+				if _, err := goals.Apply(rev2, Sign(f.owner, PlanSignatureDomain, rev2)); err != nil {
+					t.Fatal(err)
+				}
+
+				discovered, _, err := coord.DiscoverGoal(goalID, finalView.Height)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(discovered) != 3 {
+					t.Fatalf("discovered %d tasks, want 3", len(discovered))
+				}
+				if !discovered[1].DependenciesReady || discovered[1].DependenciesMismatch {
+					t.Fatalf("remediateTask discovery = %+v, want ready without mismatch", discovered[1])
+				}
+				if discovered[2].DependenciesReady || !discovered[2].DependenciesMismatch {
+					t.Fatalf("blockedSuccessTask discovery = %+v, want not ready with mismatch", discovered[2])
+				}
+
+				// Attest the verified TaskRejected handoff into an Accord and verify derived facts/guards.
+				fx := newAccordFixture(t)
+				fx.spec.Roles = append(fx.spec.Roles, AccordRoleGrant{
+					ID: "release-attest", Actor: fx.release.pub.ID(), Scope: fx.spec.Scope,
+					Permissions: []AccordPermission{AccordPermitAttest}, ExpiresAtHeight: 10, LimitsHash: Hash("att"),
+				})
+				fx.spec.Evidence = []EvidenceSlot{{
+					ID:                 "rejected-work",
+					Kind:               EvidenceTaskHandoff,
+					GoalID:             goalID,
+					TaskID:             task.ID(),
+					ExpectedAuthority:  owner.ID(),
+					ExpectedResultHash: Hash(res),
+					MinGeneration:      1,
+					RequiredAttester:   fx.release.pub.ID(),
+				}}
+				fx.spec.Options = []AccordOption{{
+					ID:    "remediate-opt",
+					Title: "Remediate rejected attempt",
+					Guard: OptionGuard{AllOf: []EvidencePredicate{
+						{EvidenceID: "rejected-work", Op: GuardOutcomeIn, Outcomes: []TaskOutcome{TaskRejected}},
+						{EvidenceID: "rejected-work", Op: GuardArtifactSlot, Outcomes: []TaskOutcome{TaskRejected}, Slot: "partial", Digest: partialRef.Digest},
+						{EvidenceID: "rejected-work", Op: GuardDispositionIn, Dispositions: []string{DispositionRetry}},
+						{EvidenceID: "rejected-work", Op: GuardHasWitnessDissent},
+					}},
+					Binding: OptionBinding{
+						Kind:        BindingDisposition,
+						Disposition: DispositionRemediate,
+						ActionHash:  Hash("remediate-action"),
+					},
+				}}
+				acc, err := NewAccord(fx.spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				attCmd := acc.Prepare(fx.release.pub.ID(), "release-attest", fx.spec.Scope, "attest", "att-rej", 1)
+				attCmd.Attest = &AttestPayload{EvidenceID: "rejected-work", Handoff: &decoded}
+				attSig, err := SignAccordCommand(fx.release.id, attCmd)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := acc.Apply(attCmd, attSig, 1); err != nil {
+					t.Fatalf("Accord attest rejected handoff failed: %v", err)
+				}
+				accView := acc.View()
+				if len(accView.Evidence) != 1 {
+					t.Fatalf("expected 1 evidence fact, got %+v", accView.Evidence)
+				}
+				fact := accView.Evidence[0]
+				if fact.Outcome != TaskRejected || fact.WorkOutcome != WorkCompleted ||
+					fact.ResolutionOutcome != "reject" || fact.Disposition != DispositionRetry ||
+					!reflect.DeepEqual(fact.Artifacts, wantArtifacts) || len(fact.ArtifactRefs) != 0 {
+					t.Fatalf("unexpected verified evidence fact: %+v", fact)
+				}
+				guards := acc.EvaluateGuards()
+				if len(guards) != 1 || !guards[0].Passed {
+					t.Fatalf("expected remediate-opt guard to pass, got %+v", guards)
+				}
+			}
+		})
 	}
 }

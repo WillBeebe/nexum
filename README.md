@@ -27,10 +27,12 @@ go run ./examples/reconcile-handoff
 go run ./examples/coordination
 go run ./examples/accord
 go run ./examples/policy-graph
+go run ./examples/dag-orchestrator
 ```
 
 The five collaboration labs plus the return, reconcile, coordination, accord,
-and policy-graph examples use the real Nexum implementation through `nex`. They
+policy-graph, and dag-orchestrator examples use the real Nexum implementation
+through `nex`. They
 need no hosted service, model key or GPU. The Go import path is
 `github.com/WillBeebe/nexum/v2/nex`. Pin `v2.3.1` for this release. See
 [the design](docs/TECHNICAL_DESIGN.md) for API usage, architecture, trust
@@ -102,5 +104,5 @@ hardens `Outbox` metadata-index pruning on non-decreasing file counts and moves
 store cache warming onto lock-scoped post-commit hooks with SQL monotonic
 version guards. See [durable agreements](docs/DURABLE_AGREEMENTS.md),
 `go run ./examples/durable-retry`, `go run ./examples/reconcile-handoff`,
-`go run ./examples/coordination`, `go run ./examples/accord`, and
-`go run ./examples/policy-graph`.
+`go run ./examples/coordination`, `go run ./examples/accord`,
+`go run ./examples/policy-graph`, and `go run ./examples/dag-orchestrator`.
