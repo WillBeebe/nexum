@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.4.1
+
+### Runtime byte-bounded store caches & observability (`nex`)
+
+- Replaced duplicated FIFO store caches with a generic generation-tagged `boundedCache[V]` (`nex/cache_limits.go`), plumbed `writeWithMeta` plaintext lengths across commit/load paths, exported nil-safe `SetCacheLimits` and `SetGateCacheLimits`, and populated `CacheEntries`, `CacheBytes`, and `CacheEvictions` in `StoreStats`.
+
+## v2.4.0
+
+### Verification fast paths & coordination extensions (`nex`, `internal/he`, `internal/message`)
+
+- Added cached `Public.Validate`, `block_fast` witness dissent, upfront `PlannedDependencies`, `ExecutionAttestation`, Paillier sealed-Accord fast paths, and batch handoff verification.
+
 ## v2.3.1
 
 ### Storage cache & Outbox index bug fixes (`adapter`, `nex`)

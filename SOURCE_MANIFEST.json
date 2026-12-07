@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "d464bf3b7357492944fb834b6542d233165527db0b6fe96a07ca11177300a3a0"
+    "sha256": "4abdba5c34260f7ad14cbee0f00909849d47ead039c7f8a60fe9afb122667ff0"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "37829c05984899c6fb8c56c41d05bb01fc9618fda3248d0dee9584494b19086b"
+    "sha256": "4f2488f815c6ead74f91db147c6a56343d9c81c27ef212c96623c239237fd3bb"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -145,7 +145,7 @@
   },
   {
     "path": "docs/INSTALL.md",
-    "sha256": "d11b44b3e1460b3016db25f849cff2209d163114fbce6c2324b2f70785bb3993"
+    "sha256": "3623e2957dd4809dbf9b041dbd49ad9d1c70197833eb37ca854d0a5452a64dfb"
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
@@ -153,7 +153,7 @@
   },
   {
     "path": "examples/README.md",
-    "sha256": "72e3eaf6878603c4d3560099d4839cc7b8f624dcb8a0e55f3c82aab470ad4705"
+    "sha256": "af28106ef0cdb88aa52928fb5d2141e847866796e32c6132b67b138721d5ae32"
   },
   {
     "path": "examples/accord/README.md",
@@ -689,7 +689,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "2b94e63391981f7106c05261e2992db2835f0bd4afe5259d03637b5c7a3ad83f"
+    "sha256": "3519e728f3cf726a4357daa0d9044c306e576b251af77d031403a6bcd06e73bd"
   },
   {
     "path": "site/build.py",
@@ -705,7 +705,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "01671367d0c9bd5c34fea82178c3a067abead2ffe9077386de803f0a3cab4a6a"
+    "sha256": "6d9f246fa788c6afef8d9c98666599488d2841d7d324ccdc4962d4c87ef88ff6"
   },
   {
     "path": "site/site.js",

@@ -1,4 +1,4 @@
-# Collaboration examples — Nexum v2.3.1
+# Collaboration examples — Nexum v2.4.1
 
 Run from the repository root with Go 1.25 or newer:
 

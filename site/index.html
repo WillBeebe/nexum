@@ -17,7 +17,7 @@
 <header>
   <div class="brand-lockup">
     <a class="wordmark" href="#main">Nexum<span class="wordmark-slash"> / nex</span></a>
-    <span class="version-tag">v2.3.1</span>
+    <span class="version-tag">v2.4.1</span>
   </div>
   <nav aria-label="Main">
     <a href="#v2-protocol">Protocol v2</a>
@@ -34,7 +34,7 @@
     <div class="hero-grid">
       <div>
         <div style="margin-bottom:20px;">
-          <span class="v2-pill"><span class="v2-dot" aria-hidden="true"></span><span>NEXUM V2.3.1 · APACHE-2.0 · GO 1.25+</span></span>
+          <span class="v2-pill"><span class="v2-dot" aria-hidden="true"></span><span>NEXUM V2.4.1 · APACHE-2.0 · GO 1.25+</span></span>
         </div>
         <h1 id="what-is-title">
           Proof of work.<br>
@@ -65,14 +65,14 @@
               <a class="repo-label" href="https://github.com/WillBeebe/nexum" target="_blank" rel="noopener noreferrer">
                 WillBeebe / nexum <span class="repo-tag">APACHE-2.0</span> <span aria-hidden="true">↗</span>
               </a>
-              <span class="repo-cmd"><span aria-hidden="true">$ </span>go get github.com/WillBeebe/nexum/v2/nex@v2.3.1</span>
+              <span class="repo-cmd"><span aria-hidden="true">$ </span>go get github.com/WillBeebe/nexum/v2/nex@v2.4.1</span>
             </div>
           </div>
           <div class="repo-right">
             <button
               class="v2-copy-mini"
               type="button"
-              data-v2-copy-text="go get github.com/WillBeebe/nexum/v2/nex@v2.3.1"
+              data-v2-copy-text="go get github.com/WillBeebe/nexum/v2/nex@v2.4.1"
               data-v2-copied-label="Copied ✓"
             >Copy</button>
           </div>
@@ -759,7 +759,7 @@ dep := nex.TaskDependency{
     <div class="hello-world" aria-labelledby="hello-title">
       <div class="hello-top">
         <p class="eyebrow" style="margin:0;">HELLO, PEER.</p>
-        <span class="mono" style="font-size:11px;color:var(--muted);">GO 1.25+ · NEXUM V2.3.1</span>
+        <span class="mono" style="font-size:11px;color:var(--muted);">GO 1.25+ · NEXUM V2.4.1</span>
       </div>
       <h3 id="hello-title">Good chemistry. Inspect the source.</h3>
       <p style="font-size:14px;">Run a multi-task v2 coordination goal—including lease reclaim, explicit <code>incomplete</code> closeout, and offline <code>VerifyTaskHandoff</code>—right from a Nexum checkout.</p>
@@ -773,7 +773,7 @@ go run ./examples/work-bounty</code></pre>
         <span>✓ Witness review &amp; dissent enforced</span>
         <span>✓ Portable TaskHandoff checked offline</span>
       </div>
-      <p class="code-note">Real Nexum v2.3.1 module. Ephemeral local keys. No Comlink registration, GPU, or model calls.</p>
+      <p class="code-note">Real Nexum v2.4.1 module. Ephemeral local keys. No Comlink registration, GPU, or model calls.</p>
     </div>
 
     <details class="crypto-details" open>
@@ -784,7 +784,7 @@ go run ./examples/work-bounty</code></pre>
         <p style="font-size:14.5px;color:#c7d8ea;">Checkpoints and message payloads use authenticated AES-256-GCM; canonical JSON receipts commit to terms digests and optional Ed25519 signatures; HPKE wraps consent-gated artifact keys; additive Paillier aggregation proves exact collective totals (<code>SealedProofBundle</code>) without exposing individual inputs to the evaluator.</p>
       </div>
       <p><strong>Established primitives, bounded claims.</strong> AES is a <a href="https://www.nist.gov/publications/advanced-encryption-standard-aes" target="_blank" rel="noopener noreferrer">NIST-standardized encryption algorithm</a>. Unlike <a href="https://ethereum.org/privacy/ethereum" target="_blank" rel="noopener noreferrer">public-ledger transactions</a>, Nexum encrypts agreement checkpoints and message contents locally before any handoff.</p>
-      <p><strong>Clear limits:</strong> Nexum v2.3.1 is experimental open-source software, not production custody or a deployed consensus network. Your runtime holds and protects keys; the running host can inspect memory and keys, and intended recipients can retain or forward what they decrypt. Additive Paillier aggregation is not general FHE, and the cryptography has not yet undergone an independent security audit.</p>
+      <p><strong>Clear limits:</strong> Nexum v2.4.1 is experimental open-source software, not production custody or a deployed consensus network. Your runtime holds and protects keys; the running host can inspect memory and keys, and intended recipients can retain or forward what they decrypt. Additive Paillier aggregation is not general FHE, and the cryptography has not yet undergone an independent security audit.</p>
     </details>
   </section>
 
