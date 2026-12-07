@@ -33,13 +33,13 @@ type cachedAccord struct {
 }
 
 // AccordStore persists Accord histories through AES-256-GCM authenticated
-// local checkpoints, per-accord OS file locks, and a bounded 256-entry cache.
+// local checkpoints, per-accord OS file locks, and a bounded authenticated cache
+// (512 entries by default, configurable via SetCacheLimits).
 // Use a separate private directory from Contract, Protocol, Goal, and Coordination stores.
 type AccordStore struct {
-	store      *Store
-	mu         sync.Mutex
-	cache      map[string]cachedAccord
-	cacheOrder []string
+	store *Store
+	mu    sync.Mutex
+	cache boundedCache[cachedAccord]
 }
 
 // OpenAccordStore opens or creates a private (0700) encrypted Accord store.
@@ -48,7 +48,17 @@ func OpenAccordStore(dir string, key []byte) (*AccordStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &AccordStore{store: s, cache: make(map[string]cachedAccord)}, nil
+	return &AccordStore{store: s}, nil
+}
+
+// SetCacheLimits configures the accord cache's entry and approximate-byte bounds.
+func (s *AccordStore) SetCacheLimits(maxEntries int, maxBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cache.setLimits(maxEntries, maxBytes, maxCachedAccords)
+	s.mu.Unlock()
 }
 
 // Stats returns lock, encrypted checkpoint read/write, AEAD decrypt, replay
@@ -57,7 +67,14 @@ func (s *AccordStore) Stats() StoreStats {
 	if s == nil || s.store == nil {
 		return StoreStats{}
 	}
-	return s.store.Stats()
+	st := s.store.Stats()
+	s.mu.Lock()
+	cs := s.cache.stats()
+	s.mu.Unlock()
+	st.CacheEntries = cs.entries
+	st.CacheBytes = cs.bytes
+	st.CacheEvictions = cs.evictions
+	return st
 }
 
 // loadLocked authenticates and loads accord id; callers MUST hold s.store.withLocked(id, ...).
@@ -72,7 +89,7 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, err
 	plainDigest := sha256.Sum256(plainJSON)
 
 	s.mu.Lock()
-	entry, hit := s.cache[id]
+	entry, hit := s.cache.get(id)
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
@@ -91,42 +108,13 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, err
 		return nil, false, ErrCorruptStore
 	}
 
-	s.putCacheLocked(id, snapshotCachedAccord(meta, plainDigest, a))
+	s.putCacheLocked(id, snapshotCachedAccord(meta, plainDigest, a), len(plainJSON))
 	return a, false, nil
 }
 
-func (s *AccordStore) putCacheLocked(id string, entry cachedAccord) {
+func (s *AccordStore) putCacheLocked(id string, entry cachedAccord, plainLen int) {
 	s.mu.Lock()
-	if s.cache == nil {
-		s.cache = make(map[string]cachedAccord)
-	}
-	if prev, existed := s.cache[id]; existed {
-		if prev.meta.isNewerSQLThan(entry.meta) {
-			s.mu.Unlock()
-			return
-		}
-	} else {
-		if len(s.cacheOrder) >= maxCachedAccords*2 {
-			compacted := s.cacheOrder[:0]
-			seen := make(map[string]struct{}, len(s.cache))
-			for _, k := range s.cacheOrder {
-				if _, live := s.cache[k]; live {
-					if _, dup := seen[k]; !dup {
-						seen[k] = struct{}{}
-						compacted = append(compacted, k)
-					}
-				}
-			}
-			s.cacheOrder = compacted
-		}
-		for len(s.cache) >= maxCachedAccords && len(s.cacheOrder) > 0 {
-			evict := s.cacheOrder[0]
-			s.cacheOrder = s.cacheOrder[1:]
-			delete(s.cache, evict)
-		}
-		s.cacheOrder = append(s.cacheOrder, id)
-	}
-	s.cache[id] = entry
+	s.cache.put(id, entry, entry.meta, cacheEntryBytes(plainLen), maxCachedAccords)
 	s.mu.Unlock()
 }
 
@@ -183,7 +171,7 @@ func restoreCachedAccord(entry cachedAccord) *Accord {
 // invalidateCacheLocked drops the cached entry for id. Callers MUST hold s.store.withLock(id, ...).
 func (s *AccordStore) invalidateCacheLocked(id string) {
 	s.mu.Lock()
-	delete(s.cache, id)
+	s.cache.delete(id)
 	s.mu.Unlock()
 }
 
@@ -203,7 +191,7 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 			return ErrExists
 		}
 		s.invalidateCacheLocked(v.ID)
-		meta, plainDigest, err := s.store.writeWithMeta(tx, v.ID, storedAccord{
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, v.ID, storedAccord{
 			Version: accordStoreVersion,
 			Bundle:  a.Bundle(),
 			Head:    v.Head,
@@ -213,7 +201,7 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 		}
 		entry := snapshotCachedAccord(meta, plainDigest, a)
 		tx.onCommit(func() {
-			s.putCacheLocked(v.ID, entry)
+			s.putCacheLocked(v.ID, entry, plainLen)
 		})
 		return nil
 	})
@@ -278,7 +266,7 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 			return nil
 		}
 		s.invalidateCacheLocked(id)
-		meta, plainDigest, err := s.store.writeWithMeta(tx, id, storedAccord{
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedAccord{
 			Version: accordStoreVersion,
 			Bundle:  a.Bundle(),
 			Head:    v.Head,
@@ -288,7 +276,7 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 		}
 		entry := snapshotCachedAccord(meta, plainDigest, a)
 		tx.onCommit(func() {
-			s.putCacheLocked(id, entry)
+			s.putCacheLocked(id, entry, plainLen)
 		})
 		return nil
 	})
@@ -346,7 +334,7 @@ func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (A
 			return nil
 		}
 		s.invalidateCacheLocked(id)
-		meta, plainDigest, err := s.store.writeWithMeta(tx, id, storedAccord{
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedAccord{
 			Version: accordStoreVersion,
 			Bundle:  a.Bundle(),
 			Head:    v.Head,
@@ -356,7 +344,7 @@ func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (A
 		}
 		entry := snapshotCachedAccord(meta, plainDigest, a)
 		tx.onCommit(func() {
-			s.putCacheLocked(id, entry)
+			s.putCacheLocked(id, entry, plainLen)
 		})
 		out = v
 		return nil

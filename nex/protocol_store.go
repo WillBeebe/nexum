@@ -14,10 +14,9 @@ import (
 const maxCachedProtocols = 1024
 
 type ProtocolStore struct {
-	store      *Store
-	mu         sync.Mutex
-	cache      map[string]cachedProtocol
-	cacheOrder []string
+	store *Store
+	mu    sync.Mutex
+	cache boundedCache[cachedProtocol]
 }
 
 type cachedProtocol struct {
@@ -45,14 +44,31 @@ func OpenProtocolStore(dir string, key []byte) (*ProtocolStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ProtocolStore{store: s, cache: make(map[string]cachedProtocol)}, nil
+	return &ProtocolStore{store: s}, nil
+}
+
+// SetCacheLimits configures the protocol cache's entry and approximate-byte bounds.
+func (s *ProtocolStore) SetCacheLimits(maxEntries int, maxBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cache.setLimits(maxEntries, maxBytes, maxCachedProtocols)
+	s.mu.Unlock()
 }
 
 func (s *ProtocolStore) Stats() StoreStats {
 	if s == nil || s.store == nil {
 		return StoreStats{}
 	}
-	return s.store.Stats()
+	st := s.store.Stats()
+	s.mu.Lock()
+	cs := s.cache.stats()
+	s.mu.Unlock()
+	st.CacheEntries = cs.entries
+	st.CacheBytes = cs.bytes
+	st.CacheEvictions = cs.evictions
+	return st
 }
 
 // loadLocked authenticates and loads protocol id; callers MUST hold s.store.withLocked(id, ...) across the entire call.
@@ -67,7 +83,7 @@ func (s *ProtocolStore) loadLockedOpts(tx checkpointTx, id string, updateCache b
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
-	entry, hit := s.cache[id]
+	entry, hit := s.cache.get(id)
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
@@ -84,66 +100,37 @@ func (s *ProtocolStore) loadLockedOpts(tx checkpointTx, id string, updateCache b
 		return nil, false, ErrCorruptStore
 	}
 	if updateCache {
-		s.putCacheLocked(id, cachedProtocol{meta: meta, plainDigest: plainDigest, spec: cloneProtocol(p.spec), events: cloneProtocol(p.events), view: cloneProtocol(p.view)})
+		s.putCacheLocked(id, cachedProtocol{meta: meta, plainDigest: plainDigest, spec: cloneProtocol(p.spec), events: cloneProtocol(p.events), view: cloneProtocol(p.view)}, len(plainJSON))
 	}
 	return p, false, nil
 }
 
-func (s *ProtocolStore) putCacheLocked(id string, entry cachedProtocol) {
+func (s *ProtocolStore) putCacheLocked(id string, entry cachedProtocol, plainLen int) {
 	s.mu.Lock()
-	if s.cache == nil {
-		s.cache = make(map[string]cachedProtocol)
-	}
-	if prev, existed := s.cache[id]; existed {
-		if prev.meta.isNewerSQLThan(entry.meta) {
-			s.mu.Unlock()
-			return
-		}
-	} else {
-		if len(s.cacheOrder) >= maxCachedProtocols*2 {
-			compacted := s.cacheOrder[:0]
-			seen := make(map[string]struct{}, len(s.cache))
-			for _, k := range s.cacheOrder {
-				if _, live := s.cache[k]; live {
-					if _, dup := seen[k]; !dup {
-						seen[k] = struct{}{}
-						compacted = append(compacted, k)
-					}
-				}
-			}
-			s.cacheOrder = compacted
-		}
-		for len(s.cache) >= maxCachedProtocols && len(s.cacheOrder) > 0 {
-			evict := s.cacheOrder[0]
-			s.cacheOrder = s.cacheOrder[1:]
-			delete(s.cache, evict)
-		}
-		s.cacheOrder = append(s.cacheOrder, id)
-	}
-	s.cache[id] = entry
+	s.cache.put(id, entry, entry.meta, cacheEntryBytes(plainLen), maxCachedProtocols)
 	s.mu.Unlock()
 }
 
 // invalidateCacheLocked drops the in-memory entry for id. Callers MUST hold s.store.withLocked(id, ...).
 func (s *ProtocolStore) invalidateCacheLocked(id string) {
 	s.mu.Lock()
-	delete(s.cache, id)
+	s.cache.delete(id)
 	s.mu.Unlock()
 }
 
-func (s *ProtocolStore) createInTx(tx checkpointTx, p *Protocol) (*cachedProtocol, error) {
+func (s *ProtocolStore) createInTx(tx checkpointTx, p *Protocol) (*cachedProtocol, int, error) {
 	v := p.View()
 	exists, err := tx.exists(v.ID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if exists {
-		return nil, ErrExists
+		return nil, 0, ErrExists
 	}
 	s.invalidateCacheLocked(v.ID)
-	meta, plainDigest, err := s.store.writeWithMeta(tx, v.ID, storedProtocol{protocolStoreVersion, p.Bundle(), v.Head})
+	meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, v.ID, storedProtocol{protocolStoreVersion, p.Bundle(), v.Head})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	entry := cachedProtocol{
 		meta:        meta,
@@ -152,7 +139,7 @@ func (s *ProtocolStore) createInTx(tx checkpointTx, p *Protocol) (*cachedProtoco
 		events:      cloneProtocol(p.events),
 		view:        cloneProtocol(p.view),
 	}
-	return &entry, nil
+	return &entry, plainLen, nil
 }
 
 func (s *ProtocolStore) createWithParent(parentTx checkpointTx, spec ProtocolSpec) (string, error) {
@@ -165,7 +152,7 @@ func (s *ProtocolStore) createWithParent(parentTx checkpointTx, spec ProtocolSpe
 		if err := validateStoreID(v.ID); err != nil {
 			return "", err
 		}
-		_, err = s.createInTx(childTx, p)
+		_, _, err = s.createInTx(childTx, p)
 		return v.ID, err
 	}
 	return s.Create(spec)
@@ -192,14 +179,14 @@ func (s *ProtocolStore) Create(spec ProtocolSpec) (string, error) {
 	}
 	v := p.View()
 	err = s.store.withLocked(v.ID, func(tx checkpointTx) error {
-		warm, cerr := s.createInTx(tx, p)
+		warm, plainLen, cerr := s.createInTx(tx, p)
 		if cerr != nil {
 			return cerr
 		}
 		if warm != nil {
 			entry := *warm
 			tx.onCommit(func() {
-				s.putCacheLocked(v.ID, entry)
+				s.putCacheLocked(v.ID, entry, plainLen)
 			})
 		}
 		return nil
@@ -271,7 +258,7 @@ func (s *ProtocolStore) apply(id string, c ProtocolCommand, signature []byte, he
 			return nil
 		}
 		s.invalidateCacheLocked(id)
-		meta, plainDigest, err := s.store.writeWithMeta(tx, id, storedProtocol{protocolStoreVersion, p.Bundle(), v.Head})
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedProtocol{protocolStoreVersion, p.Bundle(), v.Head})
 		if err != nil {
 			return err
 		}
@@ -283,7 +270,7 @@ func (s *ProtocolStore) apply(id string, c ProtocolCommand, signature []byte, he
 			view:        cloneProtocol(p.view),
 		}
 		tx.onCommit(func() {
-			s.putCacheLocked(id, entry)
+			s.putCacheLocked(id, entry, plainLen)
 		})
 		return nil
 	})
@@ -337,7 +324,7 @@ func (s *ProtocolStore) Transact(id string, height uint64, steps ...ProtocolStep
 			return nil
 		}
 		s.invalidateCacheLocked(id)
-		meta, plainDigest, err := s.store.writeWithMeta(tx, id, storedProtocol{protocolStoreVersion, p.Bundle(), v.Head})
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedProtocol{protocolStoreVersion, p.Bundle(), v.Head})
 		if err != nil {
 			return err
 		}
@@ -349,7 +336,7 @@ func (s *ProtocolStore) Transact(id string, height uint64, steps ...ProtocolStep
 			view:        cloneProtocol(p.view),
 		}
 		tx.onCommit(func() {
-			s.putCacheLocked(id, entry)
+			s.putCacheLocked(id, entry, plainLen)
 		})
 		out = v
 		return nil

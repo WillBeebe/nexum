@@ -1148,7 +1148,7 @@ func TestAccordStoreDurabilityRetryCacheAndConcurrency(t *testing.T) {
 	}
 	store.store.commitHook = nil
 	store.mu.Lock()
-	_, stillCached := store.cache[id]
+	_, stillCached := store.cache.get(id)
 	store.mu.Unlock()
 	if stillCached {
 		t.Fatal("cache was not invalidated before uncertain write")
@@ -1261,7 +1261,7 @@ func TestAccordStoreDurabilityRetryCacheAndConcurrency(t *testing.T) {
 		ids = append(ids, aid)
 	}
 	boundedStore.mu.Lock()
-	cLen, oLen := len(boundedStore.cache), len(boundedStore.cacheOrder)
+	cLen, oLen := len(boundedStore.cache.entries), len(boundedStore.cache.order)
 	boundedStore.mu.Unlock()
 	if cLen > maxCachedAccords || oLen > maxCachedAccords*2 {
 		t.Fatalf("cache bounds exceeded: cache=%d order=%d", cLen, oLen)

@@ -1564,7 +1564,7 @@ func TestSQLCacheBoundedEvictionAndWriteCommitFaults(t *testing.T) {
 			}
 		}
 		pStore.mu.Lock()
-		pCacheLen, pOrderLen := len(pStore.cache), len(pStore.cacheOrder)
+		pCacheLen, pOrderLen := len(pStore.cache.entries), len(pStore.cache.order)
 		pStore.mu.Unlock()
 		if pCacheLen > maxCachedProtocols || pOrderLen > maxCachedProtocols*2 {
 			t.Fatalf("ProtocolStore SQL cache bounds exceeded: cache=%d order=%d", pCacheLen, pOrderLen)
@@ -1614,7 +1614,7 @@ func TestSQLCacheBoundedEvictionAndWriteCommitFaults(t *testing.T) {
 			t.Fatalf("commit failure got %v want ErrCommitUncertain", err)
 		}
 		aStore.mu.Lock()
-		_, stillCached := aStore.cache[aid]
+		_, stillCached := aStore.cache.get(aid)
 		aStore.mu.Unlock()
 		if stillCached {
 			t.Fatal("cache entry was not invalidated before uncertain SQL commit")

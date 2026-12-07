@@ -58,7 +58,7 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 
 		// Cache must stay strictly bounded at maxCachedGoals.
 		store.mu.Lock()
-		cacheLen := len(store.cache)
+		cacheLen := len(store.cache.entries)
 		store.mu.Unlock()
 		if cacheLen > maxCachedGoals {
 			t.Fatalf("GoalStore cache grew to %d > maxCachedGoals (%d)", cacheLen, maxCachedGoals)
@@ -419,62 +419,59 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 		v6 := checkpointMeta{exists: true, version: 6}
 
 		// AccordStore
-		as := &AccordStore{cache: make(map[string]cachedAccord)}
-		as.putCacheLocked(id, cachedAccord{meta: v5, plainDigest: [32]byte{5}})
-		as.putCacheLocked(id, cachedAccord{meta: v4, plainDigest: [32]byte{4}})
-		if got := as.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+		as := &AccordStore{}
+		as.putCacheLocked(id, cachedAccord{meta: v5, plainDigest: [32]byte{5}}, 0)
+		as.putCacheLocked(id, cachedAccord{meta: v4, plainDigest: [32]byte{4}}, 0)
+		if got, _ := as.cache.get(id); got.meta.version != 5 || got.plainDigest[0] != 5 {
 			t.Fatalf("AccordStore cache regressed from v5 to %+v", got.meta)
 		}
-		as.putCacheLocked(id, cachedAccord{meta: v6, plainDigest: [32]byte{6}})
-		if got := as.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+		as.putCacheLocked(id, cachedAccord{meta: v6, plainDigest: [32]byte{6}}, 0)
+		if got, _ := as.cache.get(id); got.meta.version != 6 || got.plainDigest[0] != 6 {
 			t.Fatalf("AccordStore cache did not advance to v6: %+v", got.meta)
 		}
 
 		// ProtocolStore
-		ps := &ProtocolStore{cache: make(map[string]cachedProtocol)}
-		ps.putCacheLocked(id, cachedProtocol{meta: v5, plainDigest: [32]byte{5}})
-		ps.putCacheLocked(id, cachedProtocol{meta: v4, plainDigest: [32]byte{4}})
-		if got := ps.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+		ps := &ProtocolStore{}
+		ps.putCacheLocked(id, cachedProtocol{meta: v5, plainDigest: [32]byte{5}}, 0)
+		ps.putCacheLocked(id, cachedProtocol{meta: v4, plainDigest: [32]byte{4}}, 0)
+		if got, _ := ps.cache.get(id); got.meta.version != 5 || got.plainDigest[0] != 5 {
 			t.Fatalf("ProtocolStore cache regressed from v5 to %+v", got.meta)
 		}
-		ps.putCacheLocked(id, cachedProtocol{meta: v6, plainDigest: [32]byte{6}})
-		if got := ps.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+		ps.putCacheLocked(id, cachedProtocol{meta: v6, plainDigest: [32]byte{6}}, 0)
+		if got, _ := ps.cache.get(id); got.meta.version != 6 || got.plainDigest[0] != 6 {
 			t.Fatalf("ProtocolStore cache did not advance to v6: %+v", got.meta)
 		}
 
 		// GoalStore
-		gs := &GoalStore{cache: make(map[string]cachedGoal)}
-		gs.putCacheLocked(id, cachedGoal{meta: v5, plainDigest: [32]byte{5}})
-		gs.putCacheLocked(id, cachedGoal{meta: v4, plainDigest: [32]byte{4}})
-		if got := gs.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+		gs := &GoalStore{}
+		gs.putCacheLocked(id, cachedGoal{meta: v5, plainDigest: [32]byte{5}}, 0)
+		gs.putCacheLocked(id, cachedGoal{meta: v4, plainDigest: [32]byte{4}}, 0)
+		if got, _ := gs.cache.get(id); got.meta.version != 5 || got.plainDigest[0] != 5 {
 			t.Fatalf("GoalStore cache regressed from v5 to %+v", got.meta)
 		}
-		gs.putCacheLocked(id, cachedGoal{meta: v6, plainDigest: [32]byte{6}})
-		if got := gs.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+		gs.putCacheLocked(id, cachedGoal{meta: v6, plainDigest: [32]byte{6}}, 0)
+		if got, _ := gs.cache.get(id); got.meta.version != 6 || got.plainDigest[0] != 6 {
 			t.Fatalf("GoalStore cache did not advance to v6: %+v", got.meta)
 		}
 
 		// CoordinationStore (task & gate caches)
-		cs := &CoordinationStore{
-			cache:     make(map[string]cachedTaskCheckpoint),
-			gateCache: make(map[string]cachedGateCheckpoint),
-		}
-		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v5, plainDigest: [32]byte{5}})
-		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v4, plainDigest: [32]byte{4}})
-		if got := cs.cache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+		cs := &CoordinationStore{}
+		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v5, plainDigest: [32]byte{5}}, 0)
+		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v4, plainDigest: [32]byte{4}}, 0)
+		if got, _ := cs.cache.get(id); got.meta.version != 5 || got.plainDigest[0] != 5 {
 			t.Fatalf("CoordinationStore task cache regressed from v5 to %+v", got.meta)
 		}
-		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v6, plainDigest: [32]byte{6}})
-		if got := cs.cache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v6, plainDigest: [32]byte{6}}, 0)
+		if got, _ := cs.cache.get(id); got.meta.version != 6 || got.plainDigest[0] != 6 {
 			t.Fatalf("CoordinationStore task cache did not advance to v6: %+v", got.meta)
 		}
-		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v5, plainDigest: [32]byte{5}})
-		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v4, plainDigest: [32]byte{4}})
-		if got := cs.gateCache[id]; got.meta.version != 5 || got.plainDigest[0] != 5 {
+		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v5, plainDigest: [32]byte{5}}, 0)
+		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v4, plainDigest: [32]byte{4}}, 0)
+		if got, _ := cs.gateCache.get(id); got.meta.version != 5 || got.plainDigest[0] != 5 {
 			t.Fatalf("CoordinationStore gate cache regressed from v5 to %+v", got.meta)
 		}
-		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v6, plainDigest: [32]byte{6}})
-		if got := cs.gateCache[id]; got.meta.version != 6 || got.plainDigest[0] != 6 {
+		cs.putGateCacheLocked(id, cachedGateCheckpoint{meta: v6, plainDigest: [32]byte{6}}, 0)
+		if got, _ := cs.gateCache.get(id); got.meta.version != 6 || got.plainDigest[0] != 6 {
 			t.Fatalf("CoordinationStore gate cache did not advance to v6: %+v", got.meta)
 		}
 	})
@@ -515,7 +512,7 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 					t.Fatalf("ProtocolStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
 				}
 				ps.mu.Lock()
-				_, protoCached := ps.cache[pid]
+				_, protoCached := ps.cache.get(pid)
 				ps.mu.Unlock()
 				if protoCached {
 					t.Fatal("ProtocolStore warmed cache despite failed SQL commit")
@@ -556,7 +553,7 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 					t.Fatalf("GoalStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
 				}
 				gs.mu.Lock()
-				_, goalCached := gs.cache[gid]
+				_, goalCached := gs.cache.get(gid)
 				gs.mu.Unlock()
 				if goalCached {
 					t.Fatal("GoalStore warmed cache despite failed SQL commit")
@@ -599,7 +596,7 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 					t.Fatalf("AccordStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
 				}
 				as.mu.Lock()
-				_, accordCached := as.cache[aid]
+				_, accordCached := as.cache.get(aid)
 				as.mu.Unlock()
 				if accordCached {
 					t.Fatal("AccordStore warmed cache despite failed SQL commit")

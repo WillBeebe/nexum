@@ -315,7 +315,7 @@ func (s *CoordinationStore) loadGateAuthenticatedCached(tx checkpointTx, goalID,
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
-	entry, hit := s.gateCache[key]
+	entry, hit := s.gateCache.get(key)
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		if validateGateResolution(entry.resolution, goalID, gateID, expectedAccordID, allowedOptions) != nil {
@@ -334,48 +334,19 @@ func (s *CoordinationStore) loadGateAuthenticatedCached(tx checkpointTx, goalID,
 		meta:        meta,
 		plainDigest: plainDigest,
 		resolution:  cp.Resolution,
-	})
+	}, len(plainJSON))
 	return cp.Resolution, false, nil
 }
 
-func (s *CoordinationStore) putGateCacheLocked(key string, entry cachedGateCheckpoint) {
+func (s *CoordinationStore) putGateCacheLocked(key string, entry cachedGateCheckpoint, plainLen int) {
 	s.mu.Lock()
-	if s.gateCache == nil {
-		s.gateCache = make(map[string]cachedGateCheckpoint)
-	}
-	if prev, existed := s.gateCache[key]; existed {
-		if prev.meta.isNewerSQLThan(entry.meta) {
-			s.mu.Unlock()
-			return
-		}
-	} else {
-		if len(s.gateCacheOrder) >= maxCachedGates*2 {
-			compacted := s.gateCacheOrder[:0]
-			seen := make(map[string]struct{}, len(s.gateCache))
-			for _, k := range s.gateCacheOrder {
-				if _, live := s.gateCache[k]; live {
-					if _, dup := seen[k]; !dup {
-						seen[k] = struct{}{}
-						compacted = append(compacted, k)
-					}
-				}
-			}
-			s.gateCacheOrder = compacted
-		}
-		for len(s.gateCache) >= maxCachedGates && len(s.gateCacheOrder) > 0 {
-			evict := s.gateCacheOrder[0]
-			s.gateCacheOrder = s.gateCacheOrder[1:]
-			delete(s.gateCache, evict)
-		}
-		s.gateCacheOrder = append(s.gateCacheOrder, key)
-	}
-	s.gateCache[key] = entry
+	s.gateCache.put(key, entry, entry.meta, cacheEntryBytes(plainLen), maxCachedGates)
 	s.mu.Unlock()
 }
 
 func (s *CoordinationStore) invalidateGateCacheLocked(key string) {
 	s.mu.Lock()
-	delete(s.gateCache, key)
+	s.gateCache.delete(key)
 	s.mu.Unlock()
 }
 

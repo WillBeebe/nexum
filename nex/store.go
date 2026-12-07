@@ -85,6 +85,9 @@ type StoreStats struct {
 	ReplayValidationOps int64
 	CacheHits           int64
 	CacheMisses         int64
+	CacheEntries        int64
+	CacheBytes          int64
+	CacheEvictions      int64
 	CheckpointWrites    int64
 	DirSyncOps          int64
 	DirSyncNanos        int64
@@ -494,32 +497,32 @@ func (s *Store) hook(stage string) error {
 }
 
 func (s *Store) writeWith(tx checkpointTx, id string, record any) error {
-	_, _, err := s.writeWithMeta(tx, id, record)
+	_, _, _, err := s.writeWithMeta(tx, id, record)
 	return err
 }
 
-func (s *Store) writeWithMeta(tx checkpointTx, id string, record any) (checkpointMeta, [32]byte, error) {
+func (s *Store) writeWithMeta(tx checkpointTx, id string, record any) (checkpointMeta, [32]byte, int, error) {
 	plain, err := json.Marshal(record)
 	if err != nil {
-		return checkpointMeta{}, [32]byte{}, err
+		return checkpointMeta{}, [32]byte{}, 0, err
 	}
 	nonce := make([]byte, s.aead.NonceSize())
 	if _, err = rand.Read(nonce); err != nil {
-		return checkpointMeta{}, [32]byte{}, err
+		return checkpointMeta{}, [32]byte{}, 0, err
 	}
 	data := append([]byte(storeHeader), nonce...)
 	data = s.aead.Seal(data, nonce, plain, s.backend.aad(id))
 	if len(data) > maxCheckpoint {
-		return checkpointMeta{}, [32]byte{}, errors.New("nex: checkpoint size limit exceeded")
+		return checkpointMeta{}, [32]byte{}, 0, errors.New("nex: checkpoint size limit exceeded")
 	}
 	if err := tx.writeRaw(id, data); err != nil {
-		return checkpointMeta{}, [32]byte{}, err
+		return checkpointMeta{}, [32]byte{}, 0, err
 	}
 	meta, err := tx.stat(id)
 	if err != nil {
-		return checkpointMeta{}, [32]byte{}, err
+		return checkpointMeta{}, [32]byte{}, 0, err
 	}
-	return meta, sha256.Sum256(plain), nil
+	return meta, sha256.Sum256(plain), len(plain), nil
 }
 
 func (s *Store) write(id string, record any) error {

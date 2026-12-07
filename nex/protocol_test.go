@@ -532,8 +532,8 @@ func TestProtocolStoreCacheBoundedAndExportConfirmsDurability(t *testing.T) {
 		lastID = id
 	}
 	store.mu.Lock()
-	cacheLen := len(store.cache)
-	orderLen := len(store.cacheOrder)
+	cacheLen := len(store.cache.entries)
+	orderLen := len(store.cache.order)
 	store.mu.Unlock()
 	if cacheLen > maxCachedProtocols {
 		t.Fatalf("ProtocolStore cache exceeded cap: got %d > %d", cacheLen, maxCachedProtocols)

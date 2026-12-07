@@ -107,7 +107,7 @@ func OpenSQLProtocolStore(ctx context.Context, db *sql.DB, dialect SQLDialect, n
 	if err != nil {
 		return nil, err
 	}
-	return &ProtocolStore{store: s, cache: make(map[string]cachedProtocol)}, nil
+	return &ProtocolStore{store: s}, nil
 }
 
 // OpenSQLGoalStore opens an encrypted SQL-backed GoalStore. Use a namespace
@@ -117,7 +117,7 @@ func OpenSQLGoalStore(ctx context.Context, db *sql.DB, dialect SQLDialect, names
 	if err != nil {
 		return nil, err
 	}
-	return &GoalStore{store: s, cache: make(map[string]cachedGoal)}, nil
+	return &GoalStore{store: s}, nil
 }
 
 // OpenSQLCoordinationStore opens an encrypted SQL-backed CoordinationStore.
@@ -131,11 +131,9 @@ func OpenSQLCoordinationStore(ctx context.Context, db *sql.DB, dialect SQLDialec
 		return nil, err
 	}
 	return &CoordinationStore{
-		store:     s,
-		goals:     goals,
-		attempts:  attempts,
-		cache:     make(map[string]cachedTaskCheckpoint),
-		gateCache: make(map[string]cachedGateCheckpoint),
+		store:    s,
+		goals:    goals,
+		attempts: attempts,
 	}, nil
 }
 
@@ -146,7 +144,7 @@ func OpenSQLAccordStore(ctx context.Context, db *sql.DB, dialect SQLDialect, nam
 	if err != nil {
 		return nil, err
 	}
-	return &AccordStore{store: s, cache: make(map[string]cachedAccord)}, nil
+	return &AccordStore{store: s}, nil
 }
 
 func initSQLSchema(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string) error {

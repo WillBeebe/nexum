@@ -549,14 +549,14 @@ func VerifyGoalPlan(plan GoalPlan, expectedGoalID, expectedHead string) error {
 
 // GoalStore holds encrypted, atomically replaced plan checkpoints. The local
 // goal owner authenticates revisions before adding them. Lookups reuse a
-// bounded 256-entry authenticated cache validated against the current
-// checkpoint metadata and plaintext digest on every read.
+// bounded authenticated cache (512 entries by default, configurable via
+// SetCacheLimits) validated against the current checkpoint metadata and
+// plaintext digest on every read.
 // Open a new handle when restoring a backup.
 type GoalStore struct {
-	store      *Store
-	mu         sync.Mutex
-	cache      map[string]cachedGoal
-	cacheOrder []string
+	store *Store
+	mu    sync.Mutex
+	cache boundedCache[cachedGoal]
 }
 
 type cachedGoal struct {
@@ -570,54 +570,42 @@ func OpenGoalStore(dir string, key []byte) (*GoalStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &GoalStore{store: store, cache: make(map[string]cachedGoal)}, nil
+	return &GoalStore{store: store}, nil
+}
+
+// SetCacheLimits configures the goal cache's entry and approximate-byte bounds.
+func (s *GoalStore) SetCacheLimits(maxEntries int, maxBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cache.setLimits(maxEntries, maxBytes, maxCachedGoals)
+	s.mu.Unlock()
 }
 
 func (s *GoalStore) Stats() StoreStats {
 	if s == nil || s.store == nil {
 		return StoreStats{}
 	}
-	return s.store.Stats()
+	st := s.store.Stats()
+	s.mu.Lock()
+	cs := s.cache.stats()
+	s.mu.Unlock()
+	st.CacheEntries = cs.entries
+	st.CacheBytes = cs.bytes
+	st.CacheEvictions = cs.evictions
+	return st
 }
 
-func (s *GoalStore) putCacheLocked(id string, entry cachedGoal) {
+func (s *GoalStore) putCacheLocked(id string, entry cachedGoal, plainLen int) {
 	s.mu.Lock()
-	if s.cache == nil {
-		s.cache = make(map[string]cachedGoal)
-	}
-	if prev, existed := s.cache[id]; existed {
-		if prev.meta.isNewerSQLThan(entry.meta) {
-			s.mu.Unlock()
-			return
-		}
-	} else {
-		if len(s.cacheOrder) >= maxCachedGoals*2 {
-			compacted := s.cacheOrder[:0]
-			seen := make(map[string]struct{}, len(s.cache))
-			for _, k := range s.cacheOrder {
-				if _, live := s.cache[k]; live {
-					if _, dup := seen[k]; !dup {
-						seen[k] = struct{}{}
-						compacted = append(compacted, k)
-					}
-				}
-			}
-			s.cacheOrder = compacted
-		}
-		for len(s.cache) >= maxCachedGoals && len(s.cacheOrder) > 0 {
-			evict := s.cacheOrder[0]
-			s.cacheOrder = s.cacheOrder[1:]
-			delete(s.cache, evict)
-		}
-		s.cacheOrder = append(s.cacheOrder, id)
-	}
-	s.cache[id] = entry
+	s.cache.put(id, entry, entry.meta, cacheEntryBytes(plainLen), maxCachedGoals)
 	s.mu.Unlock()
 }
 
 func (s *GoalStore) invalidateCacheLocked(id string) {
 	s.mu.Lock()
-	delete(s.cache, id)
+	s.cache.delete(id)
 	s.mu.Unlock()
 }
 
@@ -706,7 +694,7 @@ func (s *GoalStore) loadAuthenticatedCached(tx checkpointTx, id string) (goalRec
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
-	entry, hit := s.cache[id]
+	entry, hit := s.cache.get(id)
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
@@ -722,7 +710,7 @@ func (s *GoalStore) loadAuthenticatedCached(tx checkpointTx, id string) (goalRec
 		meta:        meta,
 		plainDigest: plainDigest,
 		record:      record,
-	})
+	}, len(plainJSON))
 	return record, false, nil
 }
 
@@ -751,7 +739,7 @@ func (s *GoalStore) Create(spec GoalSpec) (string, error) {
 			return s.confirmPlan()
 		}
 		s.invalidateCacheLocked(id)
-		meta, plainDigest, err := s.store.writeWithMeta(tx, id, record)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, record)
 		if err != nil {
 			return err
 		}
@@ -761,7 +749,7 @@ func (s *GoalStore) Create(spec GoalSpec) (string, error) {
 			record:      cloneGoalRecord(record),
 		}
 		tx.onCommit(func() {
-			s.putCacheLocked(id, entry)
+			s.putCacheLocked(id, entry, plainLen)
 		})
 		return nil
 	})
@@ -830,7 +818,7 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 			return s.confirmPlan()
 		}
 		s.invalidateCacheLocked(rev.GoalID)
-		meta, plainDigest, err := s.store.writeWithMeta(tx, rev.GoalID, record)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, rev.GoalID, record)
 		if err != nil {
 			return err
 		}
@@ -840,7 +828,7 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 			record:      record,
 		}
 		tx.onCommit(func() {
-			s.putCacheLocked(rev.GoalID, entry)
+			s.putCacheLocked(rev.GoalID, entry, plainLen)
 		})
 		return nil
 	})

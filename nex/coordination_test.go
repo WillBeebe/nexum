@@ -336,7 +336,7 @@ func TestCoordinationStoreCacheInvalidatedBeforeUncertainWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.store.mu.Lock()
-	_, warm := f.store.cache[f.request.TaskID]
+	_, warm := f.store.cache.get(f.request.TaskID)
 	f.store.mu.Unlock()
 	if !warm {
 		t.Fatal("expected DiscoverGoal to warm task cache")
@@ -355,7 +355,7 @@ func TestCoordinationStoreCacheInvalidatedBeforeUncertainWrite(t *testing.T) {
 		t.Fatalf("expected ErrCommitUncertain, got %v", err)
 	}
 	f.store.mu.Lock()
-	_, stillCached := f.store.cache[f.request.TaskID]
+	_, stillCached := f.store.cache.get(f.request.TaskID)
 	f.store.mu.Unlock()
 	if stillCached {
 		t.Fatal("stale pre-rename entry remained in CoordinationStore cache after uncertain Finalize write")

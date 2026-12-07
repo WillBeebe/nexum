@@ -101,14 +101,12 @@ type TaskDiscovery struct {
 const maxCachedTasks = 1024
 
 type CoordinationStore struct {
-	store          *Store
-	goals          *GoalStore
-	attempts       *ProtocolStore
-	mu             sync.Mutex
-	cache          map[string]cachedTaskCheckpoint
-	cacheOrder     []string
-	gateCache      map[string]cachedGateCheckpoint
-	gateCacheOrder []string
+	store     *Store
+	goals     *GoalStore
+	attempts  *ProtocolStore
+	mu        sync.Mutex
+	cache     boundedCache[cachedTaskCheckpoint]
+	gateCache boundedCache[cachedGateCheckpoint]
 }
 
 func OpenCoordinationStore(dir string, key []byte, goals *GoalStore, attempts *ProtocolStore) (*CoordinationStore, error) {
@@ -120,19 +118,45 @@ func OpenCoordinationStore(dir string, key []byte, goals *GoalStore, attempts *P
 		return nil, err
 	}
 	return &CoordinationStore{
-		store:     store,
-		goals:     goals,
-		attempts:  attempts,
-		cache:     make(map[string]cachedTaskCheckpoint),
-		gateCache: make(map[string]cachedGateCheckpoint),
+		store:    store,
+		goals:    goals,
+		attempts: attempts,
 	}, nil
+}
+
+// SetCacheLimits configures the task checkpoint cache's entry and approximate-byte bounds.
+func (s *CoordinationStore) SetCacheLimits(maxEntries int, maxBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cache.setLimits(maxEntries, maxBytes, maxCachedTasks)
+	s.mu.Unlock()
+}
+
+// SetGateCacheLimits configures the gate resolution cache's entry and approximate-byte bounds.
+func (s *CoordinationStore) SetGateCacheLimits(maxEntries int, maxBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.gateCache.setLimits(maxEntries, maxBytes, maxCachedGates)
+	s.mu.Unlock()
 }
 
 func (s *CoordinationStore) Stats() StoreStats {
 	if s == nil || s.store == nil {
 		return StoreStats{}
 	}
-	return s.store.Stats()
+	st := s.store.Stats()
+	s.mu.Lock()
+	ts := s.cache.stats()
+	gs := s.gateCache.stats()
+	s.mu.Unlock()
+	st.CacheEntries = ts.entries + gs.entries
+	st.CacheBytes = ts.bytes + gs.bytes
+	st.CacheEvictions = ts.evictions + gs.evictions
+	return st
 }
 
 func deriveTaskStatus(state taskCheckpoint, height uint64) string {
@@ -171,7 +195,7 @@ func (s *CoordinationStore) loadAuthenticatedCached(tx checkpointTx, goalID, tas
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
-	entry, hit := s.cache[taskID]
+	entry, hit := s.cache.get(taskID)
 	s.mu.Unlock()
 	if hit && entry.state.Lease.GoalID == goalID && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
@@ -186,42 +210,19 @@ func (s *CoordinationStore) loadAuthenticatedCached(tx checkpointTx, goalID, tas
 		meta:        meta,
 		plainDigest: plainDigest,
 		state:       cloneTaskCheckpoint(state),
-	})
+	}, len(plainJSON))
 	return state, false, nil
 }
 
-func (s *CoordinationStore) putTaskCacheLocked(taskID string, entry cachedTaskCheckpoint) {
+func (s *CoordinationStore) putTaskCacheLocked(taskID string, entry cachedTaskCheckpoint, plainLen int) {
 	s.mu.Lock()
-	if s.cache == nil {
-		s.cache = make(map[string]cachedTaskCheckpoint)
-	}
-	if prev, existed := s.cache[taskID]; existed {
-		if prev.meta.isNewerSQLThan(entry.meta) {
-			s.mu.Unlock()
-			return
-		}
-	} else {
-		if len(s.cacheOrder) >= maxCachedTasks*2 {
-			compacted := s.cacheOrder[:0]
-			seen := make(map[string]struct{}, len(s.cache))
-			for _, k := range s.cacheOrder {
-				if _, live := s.cache[k]; live {
-					if _, dup := seen[k]; !dup {
-						seen[k] = struct{}{}
-						compacted = append(compacted, k)
-					}
-				}
-			}
-			s.cacheOrder = compacted
-		}
-		for len(s.cache) >= maxCachedTasks && len(s.cacheOrder) > 0 {
-			evict := s.cacheOrder[0]
-			s.cacheOrder = s.cacheOrder[1:]
-			delete(s.cache, evict)
-		}
-		s.cacheOrder = append(s.cacheOrder, taskID)
-	}
-	s.cache[taskID] = entry
+	s.cache.put(taskID, entry, entry.meta, cacheEntryBytes(plainLen), maxCachedTasks)
+	s.mu.Unlock()
+}
+
+func (s *CoordinationStore) invalidateTaskCacheLocked(taskID string) {
+	s.mu.Lock()
+	s.cache.delete(taskID)
 	s.mu.Unlock()
 }
 
@@ -712,9 +713,7 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 			}
 			state.ResolvedDeps[lease.ProtocolID] = slices.Clone(request.ResolvedDependencies)
 		}
-		s.mu.Lock()
-		delete(s.cache, request.TaskID)
-		s.mu.Unlock()
+		s.invalidateTaskCacheLocked(request.TaskID)
 		if err := s.store.writeWith(tx, request.TaskID, state); err != nil {
 			return err
 		}
@@ -772,9 +771,7 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 			}
 		}
 		state.Results[lease.ProtocolID] = result
-		s.mu.Lock()
-		delete(s.cache, lease.TaskID)
-		s.mu.Unlock()
+		s.invalidateTaskCacheLocked(lease.TaskID)
 		if err := s.store.writeWith(tx, lease.TaskID, state); err != nil {
 			return err
 		}

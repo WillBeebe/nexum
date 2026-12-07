@@ -1562,7 +1562,7 @@ func TestAccordAdversarialStoreDurabilityCacheAndConcurrency(t *testing.T) {
 		}
 	}
 	evictStore.mu.Lock()
-	cLen, oLen := len(evictStore.cache), len(evictStore.cacheOrder)
+	cLen, oLen := len(evictStore.cache.entries), len(evictStore.cache.order)
 	evictStore.mu.Unlock()
 	if cLen > maxCachedAccords || oLen > maxCachedAccords*2 {
 		t.Fatalf("cache bounds exceeded after churn: cache=%d order=%d", cLen, oLen)
