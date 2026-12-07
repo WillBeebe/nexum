@@ -59,7 +59,7 @@ type ProtocolSpec struct {
 	Resources                                            []ResourceLimit
 	WorkByHeight, ReturnByHeight                         uint64
 	RequiredWitnesses                                    []string
-	DissentPolicy                                        string // record | block
+	DissentPolicy                                        string // record | block | block_fast
 	Return                                               ReturnRequirements
 	MaxEvents                                            uint32
 	// TaskID and Generation optionally bind a v2 protocol to a task lease.
@@ -79,6 +79,44 @@ const (
 	WorkUnreported   WorkOutcome = "unreported_at_deadline"
 )
 
+// ExecutionAttestation optionally binds non-authoritative runtime provenance
+// (provider family, model ID, cost tier, escalation rung, or metadata hash)
+// into a signed WorkReport or WitnessReview so offline TaskHandoff verification
+// can audit cross-family diversity and model escalation history.
+type ExecutionAttestation struct {
+	ProviderFamily string `json:"provider_family,omitempty"`
+	ModelID        string `json:"model_id,omitempty"`
+	CostTier       string `json:"cost_tier,omitempty"`
+	EscalationRung uint32 `json:"escalation_rung,omitempty"`
+	MetadataHash   string `json:"metadata_hash,omitempty"`
+}
+
+func validAttestationField(s string) bool {
+	if len(s) > 128 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validateExecutionAttestation(att *ExecutionAttestation) error {
+	if att == nil {
+		return nil
+	}
+	if !validAttestationField(att.ProviderFamily) || !validAttestationField(att.ModelID) ||
+		!validAttestationField(att.CostTier) || !validAttestationField(att.MetadataHash) {
+		return ErrProtocolEvidence
+	}
+	if att.MetadataHash != "" && !protocolHash(att.MetadataHash) {
+		return ErrProtocolEvidence
+	}
+	return nil
+}
+
 type BreachClaim struct{ Actor, EvidenceHash string }
 type WorkReport struct {
 	Outcome           WorkOutcome
@@ -86,12 +124,14 @@ type WorkReport struct {
 	Evidence          []string
 	Resources         []ResourceUse
 	BreachClaims      []BreachClaim
-	Manifest          *EvidenceManifest `json:",omitempty"`
+	Manifest          *EvidenceManifest     `json:",omitempty"`
+	Attestation       *ExecutionAttestation `json:"attestation,omitempty"`
 }
 type WitnessReview struct {
 	ReportHash     string
 	AssessmentHash string
 	Dissent        bool
+	Attestation    *ExecutionAttestation `json:"attestation,omitempty"`
 }
 type Resolution struct {
 	ReportHash string
@@ -256,10 +296,20 @@ func validProtocolCommandUTF8(c ProtocolCommand) bool {
 				}
 			}
 		}
+		if c.Report.Attestation != nil {
+			if validateExecutionAttestation(c.Report.Attestation) != nil {
+				return false
+			}
+		}
 	}
 	if c.Review != nil {
 		if !utf8.ValidString(c.Review.ReportHash) || !utf8.ValidString(c.Review.AssessmentHash) {
 			return false
+		}
+		if c.Review.Attestation != nil {
+			if validateExecutionAttestation(c.Review.Attestation) != nil {
+				return false
+			}
 		}
 	}
 	if c.Resolution != nil {
@@ -375,7 +425,7 @@ func (s ProtocolSpec) validate() error {
 	if v2 && s.WorkByHeight < 2 {
 		return ErrProtocolSpec
 	}
-	if s.DissentPolicy != "record" && s.DissentPolicy != "block" {
+	if s.DissentPolicy != "record" && s.DissentPolicy != "block" && s.DissentPolicy != "block_fast" {
 		return ErrProtocolSpec
 	}
 	parties := map[string]bool{}
@@ -583,6 +633,9 @@ func validateReport(r WorkReport, s ProtocolSpec) error {
 			return ErrProtocolEvidence
 		}
 	}
+	if err := validateExecutionAttestation(r.Attestation); err != nil {
+		return err
+	}
 	return nil
 }
 func validateReturn(m ReturnManifest, v ProtocolView, s ProtocolSpec) error {
@@ -754,7 +807,7 @@ func (p *Protocol) Apply(c ProtocolCommand, signature []byte, height uint64) (st
 		if v.Phase != "review" {
 			return "", ErrProtocolPhase
 		}
-		if c.Review.ReportHash != Hash(v.Report) || !protocolHash(c.Review.AssessmentHash) {
+		if c.Review.ReportHash != Hash(v.Report) || !protocolHash(c.Review.AssessmentHash) || validateExecutionAttestation(c.Review.Attestation) != nil {
 			return "", ErrProtocolEvidence
 		}
 		for _, r := range v.Reviews {
@@ -778,15 +831,23 @@ func (p *Protocol) Apply(c ProtocolCommand, signature []byte, height uint64) (st
 			return "", ErrProtocolEvidence
 		}
 		seen := map[string]bool{}
+		hasRequiredDissent := false
 		for _, r := range v.Reviews {
 			seen[r.Actor] = true
-			if r.Review.Dissent && p.spec.DissentPolicy == "block" && outcome == "accept" {
-				return "", ErrProtocolEvidence
+			if r.Review.Dissent {
+				if (p.spec.DissentPolicy == "block" || p.spec.DissentPolicy == "block_fast") && outcome == "accept" {
+					return "", ErrProtocolEvidence
+				}
+				if slices.Contains(p.spec.RequiredWitnesses, r.Actor) {
+					hasRequiredDissent = true
+				}
 			}
 		}
-		for _, a := range p.spec.RequiredWitnesses {
-			if !seen[a] {
-				return "", ErrProtocolEvidence
+		if !(p.spec.DissentPolicy == "block_fast" && (outcome == "reject" || outcome == "breach") && hasRequiredDissent) {
+			for _, a := range p.spec.RequiredWitnesses {
+				if !seen[a] {
+					return "", ErrProtocolEvidence
+				}
 			}
 		}
 		v.Resolution = c.Resolution

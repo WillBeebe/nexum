@@ -155,12 +155,72 @@ var (
 
 // Paillier is a concrete additive-PHE scheme.
 type Paillier struct {
-	n  *big.Int // public modulus
-	n2 *big.Int // n^2
-	g  *big.Int // generator (n+1)
+	n     *big.Int // public modulus
+	n2    *big.Int // n^2
+	g     *big.Int // generator (n+1)
+	gInv  *big.Int // g^-1 mod n^2 == n^2 - n + 1
+	nLen  int      // byte length of n
+	n2Len int      // byte length of n^2
 	// private
 	lambda *big.Int // Carmichael lambda(n)
 	mu     *big.Int // L(g^lambda mod n^2)^-1 mod n
+}
+
+func newPaillierPublic(n *big.Int) *Paillier {
+	one := big.NewInt(1)
+	n2 := new(big.Int).Mul(n, n)
+	g := new(big.Int).Add(n, one)
+	// Because g = n + 1, (n + 1)(n^2 - n + 1) = n^3 + 1 == 1 (mod n^2).
+	gInv := new(big.Int).Sub(n2, n)
+	gInv.Add(gInv, one)
+	return &Paillier{
+		n:     n,
+		n2:    n2,
+		g:     g,
+		gInv:  gInv,
+		nLen:  len(n.Bytes()),
+		n2Len: len(n2.Bytes()),
+	}
+}
+
+// powG computes g^m mod n^2 in O(1) multiplication using (n + 1)^m == 1 + m*n (mod n^2).
+func (p *Paillier) powG(m *big.Int) *big.Int {
+	if m.Sign() == 0 {
+		return big.NewInt(1)
+	}
+	out := new(big.Int).Mul(m, p.n)
+	out.Add(out, big.NewInt(1))
+	out.Mod(out, p.n2)
+	return out
+}
+
+// powGInv computes g^(-m) mod n^2 in O(1) multiplication using (1 + m*n)^(-1) == 1 - m*n (mod n^2).
+func (p *Paillier) powGInv(m *big.Int) *big.Int {
+	if m.Sign() == 0 {
+		return big.NewInt(1)
+	}
+	mn := new(big.Int).Mul(m, p.n)
+	out := new(big.Int).Sub(p.n2, mn)
+	out.Add(out, big.NewInt(1))
+	out.Mod(out, p.n2)
+	return out
+}
+
+func (p *Paillier) gInverse() *big.Int {
+	if p.gInv != nil {
+		return p.gInv
+	}
+	one := big.NewInt(1)
+	gInv := new(big.Int).Sub(p.n2, p.n)
+	gInv.Add(gInv, one)
+	return gInv
+}
+
+func (p *Paillier) modulusByteLens() (int, int) {
+	if p.nLen > 0 && p.n2Len > 0 {
+		return p.nLen, p.n2Len
+	}
+	return len(p.n.Bytes()), len(p.n2.Bytes())
 }
 
 // NewPaillier generates a fresh keypair with a modulus of bits
@@ -193,16 +253,17 @@ func NewPaillier(bits int) (*Paillier, error) {
 		if new(big.Int).GCD(nil, nil, n, lambda).Cmp(one) != 0 {
 			continue
 		}
-		n2 := new(big.Int).Mul(n, n)
-		g := new(big.Int).Add(n, one) // n+1
+		pub := newPaillierPublic(n)
 		// mu = (L(g^lambda mod n^2))^-1 mod n
-		x := new(big.Int).Exp(g, lambda, n2)
+		x := pub.powG(lambda)
 		L := new(big.Int).Div(new(big.Int).Sub(x, one), n)
 		mu := new(big.Int).ModInverse(L, n)
 		if mu == nil {
 			continue // rare; retry with fresh primes
 		}
-		return &Paillier{n: n, n2: n2, g: g, lambda: lambda, mu: mu}, nil
+		pub.lambda = lambda
+		pub.mu = mu
+		return pub, nil
 	}
 }
 
@@ -245,8 +306,8 @@ func (p *Paillier) Encrypt(m *big.Int) ([]byte, error) {
 	if err != nil {
 		return nil, ErrEnc
 	}
-	// c = g^m * r^n mod n^2
-	gm := new(big.Int).Exp(p.g, m, p.n2)
+	// c = g^m * r^n mod n^2 = (1 + m*n) * r^n mod n^2
+	gm := p.powG(m)
 	rn := new(big.Int).Exp(r, p.n, p.n2)
 	c := new(big.Int).Mul(gm, rn)
 	c.Mod(c, p.n2)
@@ -299,7 +360,7 @@ func FromPublic(modulus []byte) (*Paillier, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Paillier{n: n, n2: new(big.Int).Mul(n, n), g: new(big.Int).Add(n, big.NewInt(1))}, nil
+	return newPaillierPublic(n), nil
 }
 
 // Scheme implements Eval.
@@ -346,7 +407,7 @@ func (p *Paillier) EncryptWithR(m, r *big.Int) ([]byte, error) {
 	if !unit(r, p.n) {
 		return nil, ErrEnc
 	}
-	gm := new(big.Int).Exp(p.g, m, p.n2)
+	gm := p.powG(m)
 	rn := new(big.Int).Exp(r, p.n, p.n2)
 	c := new(big.Int).Mul(gm, rn)
 	c.Mod(c, p.n2)
@@ -486,11 +547,7 @@ func (p *Paillier) VerifyEqual(ct []byte, m *big.Int, proof []byte) (bool, error
 	// z^n mod n^2
 	lhs := new(big.Int).Exp(z, p.n, p.n2)
 	// (ct * g^-m)^e mod n^2  — ct/g^m is r^n iff ct encrypts m
-	gm := new(big.Int).Exp(p.g, m, p.n2)
-	gminv := new(big.Int).ModInverse(gm, p.n2)
-	if gminv == nil {
-		return false, nil
-	}
+	gminv := p.powGInv(m)
 	rn := new(big.Int).Mul(c, gminv)
 	rn.Mod(rn, p.n2)
 	rhs := new(big.Int).Exp(rn, e, p.n2)

@@ -11,7 +11,7 @@ import (
 // authenticated storage and lock implementation (local OS-lock files or SQL).
 // Use a directory or SQL namespace separate from other stores. No resource
 // budget or currency is required to enter, execute, or complete a Protocol.
-const maxCachedProtocols = 256
+const maxCachedProtocols = 1024
 
 type ProtocolStore struct {
 	store      *Store
@@ -56,14 +56,14 @@ func (s *ProtocolStore) Stats() StoreStats {
 }
 
 // loadLocked authenticates and loads protocol id; callers MUST hold s.store.withLocked(id, ...) across the entire call.
-func (s *ProtocolStore) loadLocked(tx checkpointTx, id string) (*Protocol, error) {
+func (s *ProtocolStore) loadLocked(tx checkpointTx, id string) (*Protocol, bool, error) {
 	return s.loadLockedOpts(tx, id, true)
 }
 
-func (s *ProtocolStore) loadLockedOpts(tx checkpointTx, id string, updateCache bool) (*Protocol, error) {
+func (s *ProtocolStore) loadLockedOpts(tx checkpointTx, id string, updateCache bool) (*Protocol, bool, error) {
 	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
@@ -71,22 +71,22 @@ func (s *ProtocolStore) loadLockedOpts(tx checkpointTx, id string, updateCache b
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
-		return &Protocol{spec: cloneProtocol(entry.spec), events: cloneProtocol(entry.events), view: cloneProtocol(entry.view)}, nil
+		return &Protocol{spec: cloneProtocol(entry.spec), events: cloneProtocol(entry.events), view: cloneProtocol(entry.view)}, true, nil
 	}
 	s.store.cacheMisses.Add(1)
 	s.store.replayValidationOps.Add(1)
 	var r storedProtocol
 	if json.Unmarshal(plainJSON, &r) != nil || r.Version != protocolStoreVersion {
-		return nil, ErrCorruptStore
+		return nil, false, ErrCorruptStore
 	}
 	p, err := replayProtocolBundle(r.Bundle, id, r.Head)
 	if err != nil {
-		return nil, ErrCorruptStore
+		return nil, false, ErrCorruptStore
 	}
 	if updateCache {
 		s.putCacheLocked(id, cachedProtocol{meta: meta, plainDigest: plainDigest, spec: cloneProtocol(p.spec), events: cloneProtocol(p.events), view: cloneProtocol(p.view)})
 	}
-	return p, nil
+	return p, false, nil
 }
 
 func (s *ProtocolStore) putCacheLocked(id string, entry cachedProtocol) {
@@ -176,7 +176,7 @@ func (s *ProtocolStore) viewWithParent(parentTx checkpointTx, id string) (Protoc
 		if err := validateStoreID(id); err != nil {
 			return ProtocolView{}, err
 		}
-		p, err := s.loadLockedOpts(childTx, id, false)
+		p, _, err := s.loadLockedOpts(childTx, id, false)
 		if err != nil {
 			return ProtocolView{}, err
 		}
@@ -209,11 +209,11 @@ func (s *ProtocolStore) Create(spec ProtocolSpec) (string, error) {
 func (s *ProtocolStore) View(id string) (ProtocolView, error) {
 	var v ProtocolView
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		p, err := s.loadLocked(tx, id)
+		p, fromCache, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}
-		if err = s.store.syncDir(); err != nil {
+		if err = s.store.syncDirForRead(fromCache); err != nil {
 			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
 		}
 		v = p.View()
@@ -241,7 +241,7 @@ func (s *ProtocolStore) ApplyV1(id string, c ProtocolCommand, signature []byte, 
 func (s *ProtocolStore) apply(id string, c ProtocolCommand, signature []byte, height uint64, v1Only bool) (string, error) {
 	var head string
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		p, err := s.loadLocked(tx, id)
+		p, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}
@@ -292,7 +292,7 @@ func (s *ProtocolStore) apply(id string, c ProtocolCommand, signature []byte, he
 func (s *ProtocolStore) Export(id string) (ProtocolBundle, error) {
 	var b ProtocolBundle
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		p, err := s.loadLocked(tx, id)
+		p, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}
@@ -308,7 +308,7 @@ func (s *ProtocolStore) Export(id string) (ProtocolBundle, error) {
 func (s *ProtocolStore) Transact(id string, height uint64, steps ...ProtocolStep) (ProtocolView, error) {
 	var out ProtocolView
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		p, err := s.loadLocked(tx, id)
+		p, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -40,24 +41,87 @@ type Public struct {
 
 func (p Public) ID() string { return digest("identity", p) }
 
+var x25519LowOrderProbe = func() *ecdh.PrivateKey {
+	var probe [32]byte
+	probe[0] = 1
+	k, err := ecdh.X25519().NewPrivateKey(probe[:])
+	if err != nil {
+		panic(err)
+	}
+	return k
+}()
+
+const (
+	x25519CacheShards      = 16
+	x25519CachePerShardMax = 256
+)
+
+type x25519KeyShard struct {
+	mu    sync.RWMutex
+	keys  map[[32]byte]struct{}
+	order [][32]byte
+}
+
+var validX25519Keys [x25519CacheShards]x25519KeyShard
+
+func validX25519CacheHas(key [32]byte) bool {
+	s := &validX25519Keys[key[0]&(x25519CacheShards-1)]
+	s.mu.RLock()
+	_, ok := s.keys[key]
+	s.mu.RUnlock()
+	return ok
+}
+
+func validX25519CachePut(key [32]byte) {
+	s := &validX25519Keys[key[0]&(x25519CacheShards-1)]
+	s.mu.Lock()
+	if s.keys == nil {
+		s.keys = make(map[[32]byte]struct{}, 32)
+	}
+	if _, exists := s.keys[key]; !exists {
+		if len(s.keys) >= x25519CachePerShardMax && len(s.order) > 0 {
+			evict := s.order[0]
+			s.order = s.order[1:]
+			delete(s.keys, evict)
+		}
+		s.keys[key] = struct{}{}
+		s.order = append(s.order, key)
+	}
+	s.mu.Unlock()
+}
+
+func allZero32(b []byte) bool {
+	var acc byte
+	for i := 0; i < 32; i++ {
+		acc |= b[i]
+	}
+	return acc == 0
+}
+
 func (p Public) Validate() error {
 	if len(p.Signing) != ed25519.PublicKeySize || len(p.Encryption) != 32 {
 		return ErrInvalid
+	}
+	if allZero32(p.Encryption) {
+		return ErrInvalid
+	}
+	var key [32]byte
+	copy(key[:], p.Encryption)
+	if validX25519CacheHas(key) {
+		return nil
 	}
 	peer, err := ecdh.X25519().NewPublicKey(p.Encryption)
 	if err != nil {
 		return err
 	}
 	// NewPublicKey checks length only. ECDH also rejects low-order keys that
-	// would make the shared secret all zero. This fixed scalar is not a secret.
-	probe := make([]byte, 32)
-	probe[0] = 1
-	private, err := ecdh.X25519().NewPrivateKey(probe)
-	if err != nil {
+	// would make the shared secret all zero. Validated keys are memoized in a
+	// bounded sharded cache so repeated signature/bundle verifications run in O(1).
+	if _, err = x25519LowOrderProbe.ECDH(peer); err != nil {
 		return err
 	}
-	_, err = private.ECDH(peer)
-	return err
+	validX25519CachePut(key)
+	return nil
 }
 
 // Identity is private agent state, never sent to the relay.

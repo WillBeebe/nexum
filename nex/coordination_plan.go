@@ -16,9 +16,9 @@ const PlanSignatureDomain = "coordination-plan/v1"
 const (
 	goalRecordVersion = 1
 	maxPlanPlanners   = 256
-	maxPlanTasks      = 64
-	maxPlanRevision   = 1 << 20
-	maxCachedGoals    = 256
+	maxPlanTasks      = 256
+	maxPlanRevision   = 4 << 20
+	maxCachedGoals    = 512
 )
 
 var (
@@ -74,6 +74,17 @@ type TaskDependency struct {
 	Outcome                                       TaskOutcome
 }
 
+// PlannedDependency declares an upfront DAG dependency on an upstream task in
+// the same GoalPlan before that upstream task has executed. Exact ProtocolID,
+// Head, and Digest pins are bound by ClaimRequest.ResolvedDependencies at
+// Claim time and verified during Finalize and offline VerifyTaskHandoff.
+type PlannedDependency struct {
+	Input   string      `json:"input"`
+	TaskID  string      `json:"task_id"`
+	Slot    string      `json:"slot"`
+	Outcome TaskOutcome `json:"outcome"`
+}
+
 // TaskSpec is an immutable contribution to a goal. Its policy hashes commit to
 // application-defined terms. Outputs and FailureOutputs name the artifact
 // slots that downstream tasks can reference for the corresponding outcome.
@@ -83,6 +94,7 @@ type TaskSpec struct {
 	Authority                                            Public
 	Outputs, FailureOutputs                              []string
 	Dependencies                                         []TaskDependency
+	PlannedDependencies                                  []PlannedDependency  `json:"planned_dependencies,omitempty"`
 	GateDependencies                                     []TaskGateDependency `json:"gate_dependencies,omitempty"`
 }
 
@@ -99,14 +111,22 @@ func (s TaskSpec) validate(goalID string) error {
 		!protocolHash(s.AcceptanceHash) || !protocolHash(s.FailurePolicyHash) ||
 		s.Authority.Validate() != nil || !uniqueStrings(s.Outputs, 32, coordinationName) ||
 		!uniqueStrings(s.FailureOutputs, 32, coordinationName) ||
-		len(s.Dependencies) > 64 {
+		len(s.Dependencies)+len(s.PlannedDependencies) > 64 {
 		return ErrTaskSpec
 	}
-	inputs := make(map[string]bool, len(s.Dependencies))
+	inputs := make(map[string]bool, len(s.Dependencies)+len(s.PlannedDependencies))
 	for _, dep := range s.Dependencies {
 		if !coordinationName(dep.Input) || inputs[dep.Input] || !coordinationName(dep.Slot) ||
 			!protocolHash(dep.TaskID) || !protocolHash(dep.ProtocolID) ||
 			!protocolHash(dep.Head) || !protocolHash(dep.Digest) ||
+			(dep.Outcome != TaskAccepted && dep.Outcome != TaskRejected && dep.Outcome != TaskIncomplete) {
+			return ErrTaskSpec
+		}
+		inputs[dep.Input] = true
+	}
+	for _, dep := range s.PlannedDependencies {
+		if !coordinationName(dep.Input) || inputs[dep.Input] || !coordinationName(dep.Slot) ||
+			!protocolHash(dep.TaskID) ||
 			(dep.Outcome != TaskAccepted && dep.Outcome != TaskRejected && dep.Outcome != TaskIncomplete) {
 			return ErrTaskSpec
 		}
@@ -169,6 +189,14 @@ func (p GoalPlan) ReadyTasks(completed map[string]TaskOutcome) []TaskSpec {
 					break
 				}
 			}
+			if satisfied {
+				for _, dep := range task.PlannedDependencies {
+					if out, ok := completed[dep.TaskID]; !ok || out != dep.Outcome {
+						satisfied = false
+						break
+					}
+				}
+			}
 			if !satisfied {
 				continue
 			}
@@ -214,6 +242,14 @@ func (p GoalPlan) ReadyTasksWithGates(completed map[string]TaskOutcome, gates ma
 				if out, ok := completed[dep.TaskID]; !ok || out != dep.Outcome {
 					satisfied = false
 					break
+				}
+			}
+			if satisfied {
+				for _, dep := range task.PlannedDependencies {
+					if out, ok := completed[dep.TaskID]; !ok || out != dep.Outcome {
+						satisfied = false
+						break
+					}
 				}
 			}
 			if !satisfied {
@@ -422,6 +458,15 @@ func (r *goalRecord) apply(goalID string, signed SignedPlanRevision) (head strin
 			return "", false, ErrTaskSpec
 		}
 		for _, dep := range task.Dependencies {
+			upstream, ok := r.task(dep.TaskID)
+			if index, exists := added[dep.TaskID]; exists {
+				upstream, ok = rev.Tasks[index], true
+			}
+			if !ok || !upstream.hasOutput(dep.Slot, dep.Outcome) {
+				return "", false, ErrTaskSpec
+			}
+		}
+		for _, dep := range task.PlannedDependencies {
 			upstream, ok := r.task(dep.TaskID)
 			if index, exists := added[dep.TaskID]; exists {
 				upstream, ok = rev.Tasks[index], true
@@ -654,10 +699,10 @@ func (s *GoalStore) loadWith(tx checkpointTx, id string) (goalRecord, error) {
 	return parseGoalRecord(raw, id)
 }
 
-func (s *GoalStore) loadAuthenticatedCached(tx checkpointTx, id string) (goalRecord, error) {
+func (s *GoalStore) loadAuthenticatedCached(tx checkpointTx, id string) (goalRecord, bool, error) {
 	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, id)
 	if err != nil {
-		return goalRecord{}, err
+		return goalRecord{}, false, err
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
@@ -665,20 +710,20 @@ func (s *GoalStore) loadAuthenticatedCached(tx checkpointTx, id string) (goalRec
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
-		return entry.record, nil
+		return entry.record, true, nil
 	}
 	s.store.cacheMisses.Add(1)
 	s.store.replayValidationOps.Add(1)
 	record, err := parseGoalRecord(plainJSON, id)
 	if err != nil {
-		return goalRecord{}, err
+		return goalRecord{}, false, err
 	}
 	s.putCacheLocked(id, cachedGoal{
 		meta:        meta,
 		plainDigest: plainDigest,
 		record:      record,
 	})
-	return record, nil
+	return record, false, nil
 }
 
 func (s *GoalStore) Create(spec GoalSpec) (string, error) {
@@ -730,6 +775,13 @@ func (s *GoalStore) confirmPlan() error {
 	return nil
 }
 
+func (s *GoalStore) confirmPlanRead(fromCache bool) error {
+	if err := s.store.syncDirForRead(fromCache); err != nil {
+		return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
+	}
+	return nil
+}
+
 func clonePlanRevision(rev PlanRevision) PlanRevision {
 	out := rev
 	if rev.Tasks != nil {
@@ -741,6 +793,7 @@ func clonePlanRevision(rev PlanRevision) PlanRevision {
 			t.Outputs = slices.Clone(task.Outputs)
 			t.FailureOutputs = slices.Clone(task.FailureOutputs)
 			t.Dependencies = slices.Clone(task.Dependencies)
+			t.PlannedDependencies = slices.Clone(task.PlannedDependencies)
 			t.GateDependencies = slices.Clone(task.GateDependencies)
 			out.Tasks[i] = t
 		}
@@ -763,7 +816,7 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 	sig := slices.Clone(signature)
 	var head string
 	err := s.store.withLocked(rev.GoalID, func(tx checkpointTx) error {
-		loaded, err := s.loadAuthenticatedCached(tx, rev.GoalID)
+		loaded, _, err := s.loadAuthenticatedCached(tx, rev.GoalID)
 		if err != nil {
 			return err
 		}
@@ -797,7 +850,7 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 func (s *GoalStore) Task(goalID, taskID string) (TaskSpec, error) {
 	var task TaskSpec
 	err := s.store.withLocked(goalID, func(tx checkpointTx) error {
-		record, err := s.loadAuthenticatedCached(tx, goalID)
+		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
 		if err != nil {
 			return err
 		}
@@ -806,7 +859,7 @@ func (s *GoalStore) Task(goalID, taskID string) (TaskSpec, error) {
 		if !ok {
 			return ErrNotFound
 		}
-		return s.confirmPlan()
+		return s.confirmPlanRead(fromCache)
 	})
 	if err != nil {
 		return TaskSpec{}, err
@@ -823,6 +876,7 @@ func detachedTask(task TaskSpec, goalID, taskID string) (TaskSpec, error) {
 	task.Outputs = slices.Clone(task.Outputs)
 	task.FailureOutputs = slices.Clone(task.FailureOutputs)
 	task.Dependencies = slices.Clone(task.Dependencies)
+	task.PlannedDependencies = slices.Clone(task.PlannedDependencies)
 	task.GateDependencies = slices.Clone(task.GateDependencies)
 	return task, nil
 }
@@ -830,12 +884,12 @@ func detachedTask(task TaskSpec, goalID, taskID string) (TaskSpec, error) {
 func (s *GoalStore) View(goalID string) (GoalPlan, error) {
 	var plan GoalPlan
 	err := s.store.withLocked(goalID, func(tx checkpointTx) error {
-		record, err := s.loadAuthenticatedCached(tx, goalID)
+		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
 		if err != nil {
 			return err
 		}
 		plan = cloneGoalPlan(record.Plan)
-		return s.confirmPlan()
+		return s.confirmPlanRead(fromCache)
 	})
 	return plan, err
 }

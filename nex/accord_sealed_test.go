@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"math/big"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/WillBeebe/nexum/v2/internal/he"
 )
@@ -989,4 +992,712 @@ func TestSealedTallyKey_ExportRestoreAndTally(t *testing.T) {
 	if view.Outcome == nil || view.Outcome.WinningOptionID != "canary-rollout" {
 		t.Fatalf("unexpected outcome: %+v", view.Outcome)
 	}
+}
+
+func TestRunParallelOrderedDeterministicAndBounds(t *testing.T) {
+	if got := resolveSealedWorkers(0, 0); got != 1 {
+		t.Fatalf("resolveSealedWorkers(0, 0) = %d, want 1", got)
+	}
+	if got := resolveSealedWorkers(1, 0); got != 1 {
+		t.Fatalf("resolveSealedWorkers(1, 0) = %d, want 1", got)
+	}
+	if got := resolveSealedWorkers(10, 1); got != 1 {
+		t.Fatalf("resolveSealedWorkers(10, 1) = %d, want 1", got)
+	}
+	if got := resolveSealedWorkers(4, 16); got != 4 {
+		t.Fatalf("resolveSealedWorkers(4, 16) = %d, want 4", got)
+	}
+	if got := resolveSealedWorkers(200, 128); got != maxSealedVerifyWorkers {
+		t.Fatalf("resolveSealedWorkers(200, 128) = %d, want %d", got, maxSealedVerifyWorkers)
+	}
+
+	if err := runParallelOrdered(0, 4, func(i int) error { return errors.New("unexpected") }); err != nil {
+		t.Fatalf("n=0 returned %v", err)
+	}
+
+	// Sequential mode stops at first failing index without executing later ones.
+	var seqVisited atomic.Int64
+	errSeq := errors.New("seq-idx-2")
+	gotSeq := runParallelOrdered(6, 1, func(i int) error {
+		seqVisited.Add(1)
+		if i == 2 {
+			return errSeq
+		}
+		return nil
+	})
+	if !errors.Is(gotSeq, errSeq) || seqVisited.Load() != 3 {
+		t.Fatalf("sequential runParallelOrdered: err=%v visited=%d", gotSeq, seqVisited.Load())
+	}
+
+	// Parallel mode returns the lowest-index error even when a higher index fails much sooner.
+	errIdx2 := errors.New("err-idx-2")
+	errIdx4 := errors.New("err-idx-4")
+	errIdx9 := errors.New("err-idx-9")
+	for iter := 0; iter < 5; iter++ {
+		err := runParallelOrdered(16, 8, func(i int) error {
+			switch i {
+			case 2:
+				time.Sleep(20 * time.Millisecond)
+				return errIdx2
+			case 4:
+				time.Sleep(8 * time.Millisecond)
+				return errIdx4
+			case 9:
+				return errIdx9
+			default:
+				return nil
+			}
+		})
+		if !errors.Is(err, errIdx2) {
+			t.Fatalf("iter %d: got %v, want %v (lowest failing index)", iter, err, errIdx2)
+		}
+	}
+}
+
+type multiVoterSealedHarness struct {
+	spec     AccordSpec
+	tallyKey *SealedTallyKey
+	tally    accordActor
+	voters   []accordActor
+}
+
+func newAccordActorTB(tb testing.TB) accordActor {
+	tb.Helper()
+	id, err := NewIdentity()
+	if err != nil {
+		tb.Fatalf("NewIdentity: %v", err)
+	}
+	pub, err := id.Public()
+	if err != nil {
+		tb.Fatalf("Public: %v", err)
+	}
+	return accordActor{id: id, pub: pub}
+}
+
+func newMultiVoterSealedHarness(tb testing.TB, bits, numVoters int, singleChoice bool) multiVoterSealedHarness {
+	tb.Helper()
+	key, err := NewSealedTallyKey(bits)
+	if err != nil {
+		tb.Fatalf("NewSealedTallyKey(%d): %v", bits, err)
+	}
+	tally := newAccordActorTB(tb)
+	voters := make([]accordActor, numVoters)
+	participants := make([]Public, 0, numVoters+1)
+	roles := make([]AccordRoleGrant, 0, numVoters+1)
+
+	const scope = "release/sealed-parallel"
+	for i := 0; i < numVoters; i++ {
+		v := newAccordActorTB(tb)
+		voters[i] = v
+		participants = append(participants, v.pub)
+		var domainRoles []string
+		perms := []AccordPermission{AccordPermitVote}
+		if i%3 == 0 {
+			domainRoles = []string{"sre"}
+		}
+		if i == 0 {
+			domainRoles = append(domainRoles, "safety")
+			perms = append(perms, AccordPermitVeto)
+		}
+		roles = append(roles, AccordRoleGrant{
+			ID:              fmt.Sprintf("voter-%02d", i),
+			Actor:           v.pub.ID(),
+			Scope:           scope,
+			DomainRoles:     domainRoles,
+			Permissions:     perms,
+			Weight:          uint64(1 + (i % 3)),
+			ExpiresAtHeight: uint64(numVoters + 20),
+			LimitsHash:      Hash(fmt.Sprintf("limits-%02d", i)),
+		})
+	}
+	participants = append(participants, tally.pub)
+	roles = append(roles, AccordRoleGrant{
+		ID:              "tally-resolve",
+		Actor:           tally.pub.ID(),
+		Scope:           scope,
+		Permissions:     []AccordPermission{AccordPermitResolve},
+		ExpiresAtHeight: uint64(numVoters + 30),
+		LimitsHash:      Hash("tally-limits"),
+	})
+
+	mode := BallotApproval
+	if singleChoice {
+		mode = BallotSingleChoice
+	}
+	spec := AccordSpec{
+		Version:      AccordVersion,
+		Nonce:        fmt.Sprintf("sealed-parallel-%d-%d", bits, numVoters),
+		Purpose:      "Multi-voter sealed Paillier parallel verification test",
+		Scope:        scope,
+		PolicyHash:   Hash("policy-sealed-parallel"),
+		Participants: participants,
+		Roles:        roles,
+		Options: []AccordOption{
+			{
+				ID: "opt-alpha", Title: "Alpha rollout", Priority: 1,
+				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("act-alpha")},
+			},
+			{
+				ID: "opt-beta", Title: "Beta canary", Priority: 2,
+				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "hold", ActionHash: Hash("act-beta")},
+			},
+			{
+				ID: "opt-gamma", Title: "Gamma remediate", Priority: 3,
+				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "remediate", ActionHash: Hash("act-gamma")},
+			},
+		},
+		VoteByHeight:    uint64(numVoters + 10),
+		ResolveByHeight: uint64(numVoters + 30),
+		Rules: DecisionRules{
+			BallotMode:                 mode,
+			BallotPrivacy:              BallotPrivacySealedPaillier,
+			MinParticipationCount:      1,
+			MinParticipationWeight:     1,
+			MinApprovalCount:           1,
+			MinApprovalWeight:          1,
+			MandatoryRoles:             []RoleRequirement{{Role: "sre", MinApprovals: 1, MinWeight: 1}},
+			Veto:                       VetoPolicy{Mode: VetoOverridable, MaxVetoesPerActor: 1, OverrideWeight: 2, AllowedDomainRoles: []string{"safety"}},
+			TieBreak:                   TieBreakLowestPriority,
+			RequireIndependentResolver: true,
+		},
+		SealedTally: &SealedTallyConfig{
+			PublicKey:      key.PublicKey(),
+			TallyAuthority: tally.pub.ID(),
+		},
+		MaxEvents: uint32(numVoters + 16),
+	}
+	return multiVoterSealedHarness{spec: spec, tallyKey: key, tally: tally, voters: voters}
+}
+
+func (h multiVoterSealedHarness) buildSealedBundle(tb testing.TB, includeResolve bool) (AccordBundle, AccordBundle, string) {
+	tb.Helper()
+	aid := h.spec.ID()
+	ballots := make([]*SealedBallotPayload, len(h.voters))
+	// Encrypt all voter ballots in parallel so 50-voter 2048-bit setup stays fast.
+	if err := runParallelOrdered(len(h.voters), 0, func(i int) error {
+		var choices map[string]BallotPosition
+		switch i % 3 {
+		case 0:
+			choices = map[string]BallotPosition{"opt-alpha": BallotApprove, "opt-gamma": BallotDissent}
+		case 1:
+			choices = map[string]BallotPosition{"opt-alpha": BallotApprove}
+		default:
+			choices = map[string]BallotPosition{"opt-beta": BallotApprove, "opt-alpha": BallotDissent}
+		}
+		sb, err := EncryptSealedBallot(h.spec, aid, h.voters[i].pub.ID(), choices, Hash(fmt.Sprintf("rat-%02d", i)))
+		if err != nil {
+			return err
+		}
+		ballots[i] = sb
+		return nil
+	}); err != nil {
+		tb.Fatalf("EncryptSealedBallot setup: %v", err)
+	}
+
+	// Chain signed vote events directly (exact same receipt hashes as Accord.Apply).
+	events := make([]AccordEvent, 0, len(h.voters)+1)
+	head := aid
+	for i, v := range h.voters {
+		height := uint64(i + 2)
+		cmd := AccordCommand{
+			RequestID: fmt.Sprintf("vote-%02d", i),
+			AccordID:  aid,
+			Head:      head,
+			Actor:     v.pub.ID(),
+			GrantID:   fmt.Sprintf("voter-%02d", i),
+			Scope:     h.spec.Scope,
+			Action:    "vote",
+			Height:    height,
+			Vote:      &VotePayload{Sealed: ballots[i]},
+		}
+		sig, err := SignAccordCommand(v.id, cmd)
+		if err != nil {
+			tb.Fatalf("SignAccordCommand(vote-%02d): %v", i, err)
+		}
+		rcpt := accordReceiptHash(aid, cmd, sig)
+		events = append(events, AccordEvent{Command: cmd, Signature: sig, ReceiptHash: rcpt})
+		head = rcpt
+	}
+
+	voteOnly := AccordBundle{Spec: cloneAccordSpec(h.spec), Events: cloneAccordEvents(events)}
+	if !includeResolve {
+		return voteOnly, AccordBundle{}, head
+	}
+
+	proof, err := h.tallyKey.TallyAccord(voteOnly)
+	if err != nil {
+		tb.Fatalf("TallyAccord: %v", err)
+	}
+	resHeight := h.spec.VoteByHeight
+	resCmd := AccordCommand{
+		RequestID: "resolve-final",
+		AccordID:  aid,
+		Head:      head,
+		Actor:     h.tally.pub.ID(),
+		GrantID:   "tally-resolve",
+		Scope:     h.spec.Scope,
+		Action:    "resolve",
+		Height:    resHeight,
+		Resolve:   &ResolvePayload{ReasonHash: Hash("sealed-parallel-resolve"), SealedTally: proof},
+	}
+	resSig, err := SignAccordCommand(h.tally.id, resCmd)
+	if err != nil {
+		tb.Fatalf("SignAccordCommand(resolve): %v", err)
+	}
+	resRcpt := accordReceiptHash(aid, resCmd, resSig)
+	events = append(events, AccordEvent{Command: resCmd, Signature: resSig, ReceiptHash: resRcpt})
+	full := AccordBundle{Spec: cloneAccordSpec(h.spec), Events: events}
+	return voteOnly, full, resRcpt
+}
+
+// resignSealedEvents rebuilds valid signatures, head links, and receipt hashes
+// after mutating one or more event payloads so tests isolate proof/order errors
+// from signature/head errors.
+func resignSealedEvents(t *testing.T, spec AccordSpec, signers map[string]accordActor, events []AccordEvent) (AccordBundle, string) {
+	t.Helper()
+	aid := spec.ID()
+	head := aid
+	out := cloneAccordEvents(events)
+	for i := range out {
+		out[i].Command.Head = head
+		actor, ok := signers[out[i].Command.Actor]
+		if !ok {
+			t.Fatalf("missing signer for %s", out[i].Command.Actor)
+		}
+		sig, err := SignAccordCommand(actor.id, out[i].Command)
+		if err != nil {
+			t.Fatalf("SignAccordCommand(%d): %v", i, err)
+		}
+		out[i].Signature = sig
+		out[i].ReceiptHash = accordReceiptHash(aid, out[i].Command, sig)
+		head = out[i].ReceiptHash
+	}
+	return AccordBundle{Spec: cloneAccordSpec(spec), Events: out}, head
+}
+
+func assertSameError(t *testing.T, label string, seqErr, parErr, wantErr error) {
+	t.Helper()
+	if seqErr == nil || parErr == nil {
+		t.Fatalf("%s: expected non-nil errors, got seq=%v par=%v", label, seqErr, parErr)
+	}
+	if wantErr != nil && (!errors.Is(seqErr, wantErr) || !errors.Is(parErr, wantErr)) {
+		t.Fatalf("%s: got seq=%v par=%v, want %v", label, seqErr, parErr, wantErr)
+	}
+	if seqErr.Error() != parErr.Error() {
+		t.Fatalf("%s: error mismatch between sequential and parallel: seq=%q par=%q", label, seqErr.Error(), parErr.Error())
+	}
+}
+
+func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
+	h := newMultiVoterSealedHarness(t, 1024, 6, true)
+	voteOnly, full, finalHead := h.buildSealedBundle(t, true)
+	aid := h.spec.ID()
+
+	signers := make(map[string]accordActor, len(h.voters)+1)
+	for _, v := range h.voters {
+		signers[v.pub.ID()] = v
+	}
+	signers[h.tally.pub.ID()] = h.tally
+
+	// Clean parity between sequential (workers=1) and parallel (default) verification & tallying.
+	seqAcc, err := replayAccordBundleWithWorkers(full, aid, finalHead, 1)
+	if err != nil {
+		t.Fatalf("sequential replayAccordBundle: %v", err)
+	}
+	parView, err := VerifyAccordBundle(full, aid, finalHead)
+	if err != nil {
+		t.Fatalf("parallel VerifyAccordBundle: %v", err)
+	}
+	if seqAcc.View().Outcome.Hash() != parView.Outcome.Hash() {
+		t.Fatalf("outcome hash mismatch: seq=%s par=%s", seqAcc.View().Outcome.Hash(), parView.Outcome.Hash())
+	}
+	seqTally, err := h.tallyKey.tallyAccordWithWorkers(voteOnly, 1)
+	if err != nil {
+		t.Fatalf("sequential TallyAccord: %v", err)
+	}
+	parTally, err := h.tallyKey.TallyAccord(voteOnly)
+	if err != nil {
+		t.Fatalf("parallel TallyAccord: %v", err)
+	}
+	for i := range seqTally.Options {
+		so, po := seqTally.Options[i], parTally.Options[i]
+		if so.OptionID != po.OptionID || so.ApproveCount != po.ApproveCount || so.ApproveWeight != po.ApproveWeight ||
+			so.DissentCount != po.DissentCount || so.DissentWeight != po.DissentWeight {
+			t.Fatalf("tally mismatch on option %d: seq=%+v par=%+v", i, so, po)
+		}
+	}
+
+	t.Run("earlier_evidence_error_beats_later_spec_error", func(t *testing.T) {
+		evs := cloneAccordEvents(voteOnly.Events)
+		// Ballot 1: corrupt ApproveProof -> ErrAccordEvidence.
+		evs[1].Command.Vote.Sealed.Options[0].ApproveProof[len(evs[1].Command.Vote.Sealed.Options[0].ApproveProof)-2] ^= 0xff
+		// Ballot 5: unexpected DissentRandomness (no prior veto) -> ErrAccordSpec.
+		evs[5].Command.Vote.Sealed.Options[0].DissentRandomness = []byte{1, 2, 3}
+		b, head := resignSealedEvents(t, h.spec, signers, evs)
+
+		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
+		_, parErr := VerifyAccordBundle(b, aid, head)
+		assertSameError(t, "evidence_before_spec", seqErr, parErr, ErrAccordEvidence)
+	})
+
+	t.Run("earlier_spec_error_beats_later_evidence_error", func(t *testing.T) {
+		evs := cloneAccordEvents(voteOnly.Events)
+		// Ballot 1: unexpected DissentRandomness -> ErrAccordSpec.
+		evs[1].Command.Vote.Sealed.Options[1].DissentRandomness = []byte{7, 8, 9}
+		// Ballot 5: corrupt ApproveProof -> ErrAccordEvidence.
+		evs[5].Command.Vote.Sealed.Options[0].ApproveProof[len(evs[5].Command.Vote.Sealed.Options[0].ApproveProof)-2] ^= 0xff
+		b, head := resignSealedEvents(t, h.spec, signers, evs)
+
+		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
+		_, parErr := VerifyAccordBundle(b, aid, head)
+		assertSameError(t, "spec_before_evidence", seqErr, parErr, ErrAccordSpec)
+	})
+
+	t.Run("earlier_proof_error_beats_later_bad_signature", func(t *testing.T) {
+		evs := cloneAccordEvents(voteOnly.Events)
+		// Ballot 1: corrupt DissentProof -> ErrAccordEvidence.
+		evs[1].Command.Vote.Sealed.Options[2].DissentProof[len(evs[1].Command.Vote.Sealed.Options[2].DissentProof)-2] ^= 0xff
+		b, head := resignSealedEvents(t, h.spec, signers, evs)
+		// Corrupt signature on Ballot 5 AFTER re-signing!
+		b.Events[5].Signature[0] ^= 0x80
+
+		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
+		_, parErr := VerifyAccordBundle(b, aid, head)
+		assertSameError(t, "proof_before_sig", seqErr, parErr, ErrAccordEvidence)
+	})
+
+	t.Run("ballot_proof_error_beats_own_corrupt_receipt_hash", func(t *testing.T) {
+		evs := cloneAccordEvents(voteOnly.Events)
+		evs[3].Command.Vote.Sealed.Options[0].ExclusiveProof[len(evs[3].Command.Vote.Sealed.Options[0].ExclusiveProof)-2] ^= 0xff
+		b, head := resignSealedEvents(t, h.spec, signers, evs)
+		b.Events[3].ReceiptHash = Hash("tampered-receipt")
+
+		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
+		_, parErr := VerifyAccordBundle(b, aid, head)
+		assertSameError(t, "proof_before_receipt", seqErr, parErr, ErrAccordEvidence)
+	})
+
+	t.Run("single_ballot_per_option_error_ordering", func(t *testing.T) {
+		a1, err := NewAccord(h.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Option 0 bad ApproveProof (ErrAccordEvidence) + Option 1 unexpected DissentRandomness (ErrAccordSpec) -> ErrAccordEvidence.
+		b1 := cloneSealedBallotPayload(voteOnly.Events[0].Command.Vote.Sealed)
+		b1.Options[0].ApproveProof[len(b1.Options[0].ApproveProof)-2] ^= 0xff
+		b1.Options[1].DissentRandomness = []byte{4, 5, 6}
+		cmd1 := a1.Prepare(h.voters[0].pub.ID(), "voter-00", h.spec.Scope, "vote", "ord-1", 2)
+		cmd1.Vote = &VotePayload{Sealed: b1}
+		sig1, err := SignAccordCommand(h.voters[0].id, cmd1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, seqErr := a1.applyWithOptions(cmd1, sig1, 2, 1, nil)
+		_, parErr := a1.Apply(cmd1, sig1, 2)
+		assertSameError(t, "opt0_evidence_opt1_spec", seqErr, parErr, ErrAccordEvidence)
+
+		// Option 0 unexpected DissentRandomness (ErrAccordSpec) + Option 1 bad ApproveProof (ErrAccordEvidence) -> ErrAccordSpec.
+		b2 := cloneSealedBallotPayload(voteOnly.Events[0].Command.Vote.Sealed)
+		b2.Options[0].DissentRandomness = []byte{4, 5, 6}
+		b2.Options[1].ApproveProof[len(b2.Options[1].ApproveProof)-2] ^= 0xff
+		cmd2 := a1.Prepare(h.voters[0].pub.ID(), "voter-00", h.spec.Scope, "vote", "ord-2", 2)
+		cmd2.Vote = &VotePayload{Sealed: b2}
+		sig2, err := SignAccordCommand(h.voters[0].id, cmd2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, seqErr2 := a1.applyWithOptions(cmd2, sig2, 2, 1, nil)
+		_, parErr2 := a1.Apply(cmd2, sig2, 2)
+		assertSameError(t, "opt0_spec_opt1_evidence", seqErr2, parErr2, ErrAccordSpec)
+	})
+
+	t.Run("tampered_gmr_tally_proof_and_tally_accord_rejection", func(t *testing.T) {
+		evs := cloneAccordEvents(full.Events)
+		resEv := &evs[len(evs)-1]
+		resEv.Command.Resolve.SealedTally.Options[2].RoleTallies[0].ApproveCountProof[2] ^= 0xff
+		b, head := resignSealedEvents(t, h.spec, signers, evs)
+
+		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
+		_, parErr := VerifyAccordBundle(b, aid, head)
+		assertSameError(t, "tampered_gmr_role_tally", seqErr, parErr, ErrAccordEvidence)
+
+		// TallyAccord on tampered ballot bundle rejects identically in seq and parallel.
+		badVoteEvs := cloneAccordEvents(voteOnly.Events)
+		badVoteEvs[4].Command.Vote.Sealed.SingleChoiceProof[2] ^= 0xff
+		badVoteBundle, _ := resignSealedEvents(t, h.spec, signers, badVoteEvs)
+		_, seqTErr := h.tallyKey.tallyAccordWithWorkers(badVoteBundle, 1)
+		_, parTErr := h.tallyKey.TallyAccord(badVoteBundle)
+		assertSameError(t, "tally_accord_tampered_single_choice", seqTErr, parTErr, ErrAccordEvidence)
+	})
+
+	t.Run("veto_after_vote_bad_opening_beats_later_bad_ballot", func(t *testing.T) {
+		// Build a 3-event sequence: voter 0 votes (dissent on opt-gamma), voter 0 vetoes opt-gamma with wrong opening, voter 1 votes with bad proof.
+		evs := cloneAccordEvents(voteOnly.Events[:2])
+		vetoCmd := AccordCommand{
+			RequestID: "veto-bad-open",
+			AccordID:  aid,
+			Actor:     h.voters[0].pub.ID(),
+			GrantID:   "voter-00",
+			Scope:     h.spec.Scope,
+			Action:    "veto",
+			Height:    3,
+			Veto: &VetoPayload{
+				OptionID:          "opt-gamma",
+				ReasonHash:        Hash("veto-reason"),
+				DissentRandomness: []byte{1, 2, 3, 4},
+			},
+		}
+		evs[1].Command.Height = 4
+		evs[1].Command.Vote.Sealed.Options[0].ApproveProof[2] ^= 0xff
+		combined := []AccordEvent{evs[0], {Command: vetoCmd}, evs[1]}
+		b, head := resignSealedEvents(t, h.spec, signers, combined)
+
+		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
+		_, parErr := VerifyAccordBundle(b, aid, head)
+		assertSameError(t, "veto_opening_before_later_ballot", seqErr, parErr, ErrAccordEquivocation)
+	})
+}
+
+func TestSealedAccordParallel20VotersParityAndRace(t *testing.T) {
+	h := newMultiVoterSealedHarness(t, 1024, 20, false)
+	h.spec.Options = h.spec.Options[:1]
+	aid := h.spec.ID()
+	ballots := make([]*SealedBallotPayload, len(h.voters))
+	if err := runParallelOrdered(len(h.voters), 0, func(i int) error {
+		pos := BallotApprove
+		if i%5 == 0 {
+			pos = BallotDissent
+		}
+		sb, err := EncryptSealedBallot(h.spec, aid, h.voters[i].pub.ID(), map[string]BallotPosition{"opt-alpha": pos}, Hash(fmt.Sprintf("p20-rat-%02d", i)))
+		if err != nil {
+			return err
+		}
+		ballots[i] = sb
+		return nil
+	}); err != nil {
+		t.Fatalf("EncryptSealedBallot setup: %v", err)
+	}
+	events := make([]AccordEvent, 0, len(h.voters)+1)
+	head := aid
+	for i, v := range h.voters {
+		cmd := AccordCommand{
+			RequestID: fmt.Sprintf("p20-vote-%02d", i),
+			AccordID:  aid,
+			Head:      head,
+			Actor:     v.pub.ID(),
+			GrantID:   fmt.Sprintf("voter-%02d", i),
+			Scope:     h.spec.Scope,
+			Action:    "vote",
+			Height:    uint64(i + 2),
+			Vote:      &VotePayload{Sealed: ballots[i]},
+		}
+		sig, err := SignAccordCommand(v.id, cmd)
+		if err != nil {
+			t.Fatalf("SignAccordCommand(%d): %v", i, err)
+		}
+		rcpt := accordReceiptHash(aid, cmd, sig)
+		events = append(events, AccordEvent{Command: cmd, Signature: sig, ReceiptHash: rcpt})
+		head = rcpt
+	}
+	voteOnly := AccordBundle{Spec: cloneAccordSpec(h.spec), Events: cloneAccordEvents(events)}
+	proof, err := h.tallyKey.TallyAccord(voteOnly)
+	if err != nil {
+		t.Fatalf("TallyAccord setup: %v", err)
+	}
+	resCmd := AccordCommand{
+		RequestID: "p20-resolve",
+		AccordID:  aid,
+		Head:      head,
+		Actor:     h.tally.pub.ID(),
+		GrantID:   "tally-resolve",
+		Scope:     h.spec.Scope,
+		Action:    "resolve",
+		Height:    h.spec.VoteByHeight,
+		Resolve:   &ResolvePayload{ReasonHash: Hash("p20-resolve"), SealedTally: proof},
+	}
+	resSig, err := SignAccordCommand(h.tally.id, resCmd)
+	if err != nil {
+		t.Fatalf("SignAccordCommand(resolve): %v", err)
+	}
+	finalHead := accordReceiptHash(aid, resCmd, resSig)
+	events = append(events, AccordEvent{Command: resCmd, Signature: resSig, ReceiptHash: finalHead})
+	full := AccordBundle{Spec: cloneAccordSpec(h.spec), Events: events}
+
+	// Verify chunked parallel homomorphic aggregation matches sequential byte-for-byte.
+	aSeq, err := replayAccordBundleWithWorkers(voteOnly, aid, voteOnly.Events[len(voteOnly.Events)-1].ReceiptHash, 1)
+	if err != nil {
+		t.Fatalf("replay voteOnly: %v", err)
+	}
+	pub, err := aSeq.sealedPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqAggs, err := computeSealedAggregatesWithPub(aSeq.spec, aSeq.view, pub, 1)
+	if err != nil {
+		t.Fatalf("computeSealedAggregates seq: %v", err)
+	}
+	parAggs, err := computeSealedAggregatesWithPub(aSeq.spec, aSeq.view, pub, 8)
+	if err != nil {
+		t.Fatalf("computeSealedAggregates par: %v", err)
+	}
+	for i := range seqAggs {
+		if !bytes.Equal(seqAggs[i].approveCountCT, parAggs[i].approveCountCT) ||
+			!bytes.Equal(seqAggs[i].approveWeightCT, parAggs[i].approveWeightCT) ||
+			!bytes.Equal(seqAggs[i].dissentCountCT, parAggs[i].dissentCountCT) ||
+			!bytes.Equal(seqAggs[i].dissentWeightCT, parAggs[i].dissentWeightCT) {
+			t.Fatalf("aggregate ciphertext mismatch on option %d", i)
+		}
+		for _, req := range seqAggs[i].requiredRoles {
+			if !bytes.Equal(seqAggs[i].roleCountCT[req.Role], parAggs[i].roleCountCT[req.Role]) ||
+				!bytes.Equal(seqAggs[i].roleWeightCT[req.Role], parAggs[i].roleWeightCT[req.Role]) {
+				t.Fatalf("role aggregate mismatch on option %d role %s", i, req.Role)
+			}
+		}
+	}
+
+	// Concurrent VerifyAccordBundle and TallyAccord under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		v, err := VerifyAccordBundle(full, aid, finalHead)
+		if err != nil {
+			t.Errorf("concurrent VerifyAccordBundle: %v", err)
+			return
+		}
+		if v.Phase != AccordPhaseDecided || v.Outcome == nil || v.Outcome.ParticipatingCount != 20 {
+			t.Errorf("concurrent VerifyAccordBundle unexpected outcome: %+v", v.Outcome)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := h.tallyKey.TallyAccord(voteOnly); err != nil {
+			t.Errorf("concurrent TallyAccord: %v", err)
+		}
+	}()
+	wg.Wait()
+}
+
+func BenchmarkVerifySealedAccord50Voters(b *testing.B) {
+	h := newMultiVoterSealedHarness(b, 2048, 50, false)
+	// Use 1 option + 1 mandatory role (50 ballots = 150 2048-bit CDS94 proofs +
+	// 6 GMR tally proofs) so all 4 sub-benchmarks complete well within default go test timeout.
+	h.spec.Options = h.spec.Options[:1]
+	aid := h.spec.ID()
+	ballots := make([]*SealedBallotPayload, len(h.voters))
+	if err := runParallelOrdered(len(h.voters), 0, func(i int) error {
+		pos := BallotApprove
+		if i%5 == 0 {
+			pos = BallotDissent
+		}
+		sb, err := EncryptSealedBallot(h.spec, aid, h.voters[i].pub.ID(), map[string]BallotPosition{"opt-alpha": pos}, Hash(fmt.Sprintf("bench-rat-%02d", i)))
+		if err != nil {
+			return err
+		}
+		ballots[i] = sb
+		return nil
+	}); err != nil {
+		b.Fatalf("EncryptSealedBallot setup: %v", err)
+	}
+	events := make([]AccordEvent, 0, len(h.voters)+1)
+	head := aid
+	for i, v := range h.voters {
+		cmd := AccordCommand{
+			RequestID: fmt.Sprintf("bench-vote-%02d", i),
+			AccordID:  aid,
+			Head:      head,
+			Actor:     v.pub.ID(),
+			GrantID:   fmt.Sprintf("voter-%02d", i),
+			Scope:     h.spec.Scope,
+			Action:    "vote",
+			Height:    uint64(i + 2),
+			Vote:      &VotePayload{Sealed: ballots[i]},
+		}
+		sig, err := SignAccordCommand(v.id, cmd)
+		if err != nil {
+			b.Fatalf("SignAccordCommand(%d): %v", i, err)
+		}
+		rcpt := accordReceiptHash(aid, cmd, sig)
+		events = append(events, AccordEvent{Command: cmd, Signature: sig, ReceiptHash: rcpt})
+		head = rcpt
+	}
+	voteOnly := AccordBundle{Spec: cloneAccordSpec(h.spec), Events: cloneAccordEvents(events)}
+	proof, err := h.tallyKey.TallyAccord(voteOnly)
+	if err != nil {
+		b.Fatalf("TallyAccord setup: %v", err)
+	}
+	resCmd := AccordCommand{
+		RequestID: "bench-resolve",
+		AccordID:  aid,
+		Head:      head,
+		Actor:     h.tally.pub.ID(),
+		GrantID:   "tally-resolve",
+		Scope:     h.spec.Scope,
+		Action:    "resolve",
+		Height:    h.spec.VoteByHeight,
+		Resolve:   &ResolvePayload{ReasonHash: Hash("bench-resolve"), SealedTally: proof},
+	}
+	resSig, err := SignAccordCommand(h.tally.id, resCmd)
+	if err != nil {
+		b.Fatalf("SignAccordCommand(resolve): %v", err)
+	}
+	finalHead := accordReceiptHash(aid, resCmd, resSig)
+	events = append(events, AccordEvent{Command: resCmd, Signature: resSig, ReceiptHash: finalHead})
+	full := AccordBundle{Spec: cloneAccordSpec(h.spec), Events: events}
+
+	b.Run("VerifyAccordBundle_Parallel", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			v, err := VerifyAccordBundle(full, aid, finalHead)
+			if err != nil {
+				b.Fatalf("VerifyAccordBundle: %v", err)
+			}
+			if v.Outcome == nil || v.Outcome.ParticipatingCount != 50 {
+				b.Fatalf("unexpected outcome: %+v", v.Outcome)
+			}
+		}
+	})
+
+	b.Run("VerifyAccordBundle_SingleCore", func(b *testing.B) {
+		prev := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prev)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			a, err := replayAccordBundleWithWorkers(full, aid, finalHead, 1)
+			if err != nil {
+				b.Fatalf("replayAccordBundleWithWorkers(1): %v", err)
+			}
+			if v := a.View(); v.Outcome == nil || v.Outcome.ParticipatingCount != 50 {
+				b.Fatalf("unexpected outcome: %+v", v.Outcome)
+			}
+		}
+	})
+
+	b.Run("TallyAccord_Parallel", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			p, err := h.tallyKey.TallyAccord(voteOnly)
+			if err != nil {
+				b.Fatalf("TallyAccord: %v", err)
+			}
+			if len(p.Options) != 1 {
+				b.Fatalf("unexpected tally options: %d", len(p.Options))
+			}
+		}
+	})
+
+	b.Run("TallyAccord_SingleCore", func(b *testing.B) {
+		prev := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prev)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			p, err := h.tallyKey.tallyAccordWithWorkers(voteOnly, 1)
+			if err != nil {
+				b.Fatalf("tallyAccordWithWorkers(1): %v", err)
+			}
+			if len(p.Options) != 1 {
+				b.Fatalf("unexpected tally options: %d", len(p.Options))
+			}
+		}
+	})
 }

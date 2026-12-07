@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v2/internal/he"
 )
 
 // AccordStep builds one command inside AccordStore.Transact from the latest
@@ -27,6 +29,7 @@ type cachedAccord struct {
 	evidenceByID    map[string]EvidenceSlot
 	roleVoterCount  map[string]uint64
 	roleVoterWeight map[string]uint64
+	sealedPub       *he.Paillier
 }
 
 // AccordStore persists Accord histories through AES-256-GCM authenticated
@@ -58,13 +61,13 @@ func (s *AccordStore) Stats() StoreStats {
 }
 
 // loadLocked authenticates and loads accord id; callers MUST hold s.store.withLocked(id, ...).
-func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, error) {
+func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, error) {
 	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !utf8.Valid(plainJSON) {
-		return nil, ErrCorruptStore
+		return nil, false, ErrCorruptStore
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 
@@ -73,7 +76,7 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, error) {
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
-		return restoreCachedAccord(entry), nil
+		return restoreCachedAccord(entry), true, nil
 	}
 
 	s.store.cacheMisses.Add(1)
@@ -81,15 +84,15 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, error) {
 
 	var rec storedAccord
 	if json.Unmarshal(plainJSON, &rec) != nil || rec.Version != accordStoreVersion {
-		return nil, ErrCorruptStore
+		return nil, false, ErrCorruptStore
 	}
 	a, err := replayAccordBundle(rec.Bundle, id, rec.Head)
 	if err != nil {
-		return nil, ErrCorruptStore
+		return nil, false, ErrCorruptStore
 	}
 
 	s.putCacheLocked(id, snapshotCachedAccord(meta, plainDigest, a))
-	return a, nil
+	return a, false, nil
 }
 
 func (s *AccordStore) putCacheLocked(id string, entry cachedAccord) {
@@ -149,6 +152,7 @@ func snapshotCachedAccord(meta checkpointMeta, plainDigest [32]byte, a *Accord) 
 		evidenceByID:    evMap,
 		roleVoterCount:  rcMap,
 		roleVoterWeight: rwMap,
+		sealedPub:       a.sealedPub,
 	}
 }
 
@@ -172,6 +176,7 @@ func restoreCachedAccord(entry cachedAccord) *Accord {
 		evidenceByID:    evMap,
 		roleVoterCount:  rcMap,
 		roleVoterWeight: rwMap,
+		sealedPub:       entry.sealedPub,
 	}
 }
 
@@ -219,11 +224,11 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 func (s *AccordStore) View(id string) (AccordView, error) {
 	var v AccordView
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		a, err := s.loadLocked(tx, id)
+		a, fromCache, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}
-		if err = s.store.syncDir(); err != nil {
+		if err = s.store.syncDirForRead(fromCache); err != nil {
 			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
 		}
 		v = a.View()
@@ -256,7 +261,7 @@ func (s *AccordStore) Prepare(id, actor, grant, scope, action, requestID string,
 func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, height uint64) (string, error) {
 	var head string
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		a, err := s.loadLocked(tx, id)
+		a, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}
@@ -294,7 +299,7 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 func (s *AccordStore) Export(id string) (AccordBundle, error) {
 	var b AccordBundle
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		a, err := s.loadLocked(tx, id)
+		a, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}
@@ -312,7 +317,7 @@ func (s *AccordStore) Export(id string) (AccordBundle, error) {
 func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (AccordView, error) {
 	var out AccordView
 	err := s.store.withLocked(id, func(tx checkpointTx) error {
-		a, err := s.loadLocked(tx, id)
+		a, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
 		}

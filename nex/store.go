@@ -209,7 +209,9 @@ func OpenStore(dir string, key []byte) (*Store, error) {
 		return nil, err
 	}
 	st := &Store{dir: absolute, aead: aead}
-	st.backend = &localCheckpointBackend{store: st}
+	lb := &localCheckpointBackend{store: st}
+	lb.dirDirty.Store(true)
+	st.backend = lb
 	st.dirSyncOps.Add(1)
 	st.dirSyncNanos.Add(initSyncNanos)
 	return st, nil
@@ -528,8 +530,22 @@ func (s *Store) syncDir() error {
 	return s.backend.syncDir()
 }
 
+// syncDirForRead confirms directory durability when the directory may hold an
+// un-synced replacement (initial cold open, prior ErrCommitUncertain, or a
+// cache-miss read potentially written by another OS process), while skipping
+// redundant directory fsyncs on clean warm-cache in-process reads.
+func (s *Store) syncDirForRead(fromCache bool) error {
+	if lb, ok := s.backend.(*localCheckpointBackend); ok {
+		if fromCache && !lb.dirDirty.Load() {
+			return nil
+		}
+	}
+	return s.backend.syncDir()
+}
+
 type localCheckpointBackend struct {
-	store *Store
+	store    *Store
+	dirDirty atomic.Bool
 }
 
 func (b *localCheckpointBackend) aad(id string) []byte {
@@ -569,6 +585,9 @@ func (b *localCheckpointBackend) syncDir() error {
 	err := syncDirectory(s.dir)
 	s.dirSyncNanos.Add(time.Since(start).Nanoseconds())
 	s.dirSyncOps.Add(1)
+	if err == nil {
+		b.dirDirty.Store(false)
+	}
 	return err
 }
 
@@ -656,6 +675,9 @@ func (tx *localCheckpointTx) writeRaw(id string, data []byte) error {
 	}
 	if err = s.hook("before-rename"); err != nil {
 		return err
+	}
+	if lb, ok := s.backend.(*localCheckpointBackend); ok {
+		lb.dirDirty.Store(true)
 	}
 	if err = os.Rename(name, s.path(id)); err != nil {
 		return err

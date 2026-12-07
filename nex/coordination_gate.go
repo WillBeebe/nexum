@@ -194,6 +194,9 @@ func normalizePlanRevisionForCompare(rev PlanRevision) PlanRevision {
 		tasks := make([]TaskSpec, len(out.Tasks))
 		for i, t := range out.Tasks {
 			ct := t
+			if len(ct.PlannedDependencies) == 0 {
+				ct.PlannedDependencies = nil
+			}
 			if len(ct.GateDependencies) == 0 {
 				ct.GateDependencies = nil
 			}
@@ -227,7 +230,7 @@ func (s *GoalStore) Gate(goalID, gateID string) (AccordGate, error) {
 	}
 	var gate AccordGate
 	err := s.store.withLocked(goalID, func(tx checkpointTx) error {
-		record, err := s.loadAuthenticatedCached(tx, goalID)
+		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
 		if err != nil {
 			return err
 		}
@@ -236,7 +239,7 @@ func (s *GoalStore) Gate(goalID, gateID string) (AccordGate, error) {
 		if !ok {
 			return ErrNotFound
 		}
-		return s.confirmPlan()
+		return s.confirmPlanRead(fromCache)
 	})
 	if err != nil {
 		return AccordGate{}, err

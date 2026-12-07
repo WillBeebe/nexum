@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/big"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/WillBeebe/nexum/v2/internal/he"
 )
@@ -17,7 +20,113 @@ const (
 	sealedSlotExclusive             = "exclusive"
 	sealedSlotSingleChoice          = "single_choice"
 	sealedTallyKeyCheckpointVersion = 1
+	maxSealedVerifyWorkers          = 64
 )
+
+func sealedParallelWorkers(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	w := runtime.GOMAXPROCS(0)
+	if w <= 1 {
+		return 1
+	}
+	if w > maxSealedVerifyWorkers {
+		w = maxSealedVerifyWorkers
+	}
+	if w > n {
+		w = n
+	}
+	return w
+}
+
+func resolveSealedWorkers(n, workers int) int {
+	if n <= 1 || workers == 1 {
+		return 1
+	}
+	if workers <= 0 {
+		return sealedParallelWorkers(n)
+	}
+	if workers > maxSealedVerifyWorkers {
+		workers = maxSealedVerifyWorkers
+	}
+	if workers > n {
+		workers = n
+	}
+	return workers
+}
+
+// runParallelOrdered executes fn(i) for i in [0, n) using a bounded worker pool
+// and returns the lowest-index non-nil error, preserving exact sequential error
+// determinism. When workers <= 1 or n <= 1, it executes sequentially in-place
+// with zero goroutine overhead.
+func runParallelOrdered(n, workers int, fn func(i int) error) error {
+	if n <= 0 {
+		return nil
+	}
+	w := resolveSealedWorkers(n, workers)
+	if w <= 1 {
+		for i := 0; i < n; i++ {
+			if err := fn(i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	errs := make([]error, n)
+	var next atomic.Int64
+	var minFail atomic.Int64
+	minFail.Store(int64(n))
+
+	var wg sync.WaitGroup
+	wg.Add(w)
+	for g := 0; g < w; g++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= n || int64(idx) >= minFail.Load() {
+					return
+				}
+				if err := fn(idx); err != nil {
+					errs[idx] = err
+					for {
+						cur := minFail.Load()
+						if int64(idx) >= cur {
+							break
+						}
+						if minFail.CompareAndSwap(cur, int64(idx)) {
+							break
+						}
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			return errs[i]
+		}
+	}
+	return nil
+}
+
+func (a *Accord) sealedPublicKey() (*he.Paillier, error) {
+	if a.sealedPub != nil {
+		return a.sealedPub, nil
+	}
+	if a.spec.SealedTally == nil {
+		return nil, ErrAccordSpec
+	}
+	pub, err := he.FromPublic(a.spec.SealedTally.PublicKey)
+	if err != nil {
+		return nil, ErrAccordSpec
+	}
+	a.sealedPub = pub
+	return pub, nil
+}
 
 // SealedTallyConfig configures Paillier threshold/authority tallying for a
 // BallotPrivacySealedPaillier Accord.
@@ -238,12 +347,15 @@ func EncryptSealedBallotWithOpenings(spec AccordSpec, accordID, actor string, ch
 		vetoed[optID] = true
 	}
 
-	outOpts := make([]SealedOptionBallot, len(opts))
-	dissentOpenings := make(map[string][]byte)
-	prodApproveCT := []byte{1}
-	prodApproveR := big.NewInt(1)
-
-	for i, opt := range opts {
+	type encryptedOptionResult struct {
+		ballot    SealedOptionBallot
+		appR      *big.Int
+		disRBytes []byte
+		disBit    int
+	}
+	encResults := make([]encryptedOptionResult, len(opts))
+	if err := runParallelOrdered(len(opts), 0, func(i int) error {
+		opt := opts[i]
 		pos := BallotAbstain
 		if chosen, ok := choices[opt.ID]; ok {
 			pos = chosen
@@ -258,63 +370,84 @@ func EncryptSealedBallotWithOpenings(spec AccordSpec, accordID, actor string, ch
 
 		appCT, appR, err := pub.EncryptBitWithR(appBit)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		appProof, err := pub.ProveBit(new(big.Int).SetBytes(appCT), appR, appBit, sealedProofDomain(accordID, actor, opt.ID, sealedSlotApprove))
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 
 		disCT, disR, err := pub.EncryptBitWithR(disBit)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		disProof, err := pub.ProveBit(new(big.Int).SetBytes(disCT), disR, disBit, sealedProofDomain(accordID, actor, opt.ID, sealedSlotDissent))
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 
 		exclCT, err := pub.Add(appCT, disCT)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		exclR := pub.MulUnits(appR, disR)
 		if exclR == nil {
-			return nil, nil, ErrAccordSpec
+			return ErrAccordSpec
 		}
 		exclProof, err := pub.ProveBit(new(big.Int).SetBytes(exclCT), exclR, appBit+disBit, sealedProofDomain(accordID, actor, opt.ID, sealedSlotExclusive))
 		if err != nil {
-			return nil, nil, err
-		}
-
-		if spec.Rules.BallotMode == BallotSingleChoice {
-			prodApproveCT, err = pub.Add(prodApproveCT, appCT)
-			if err != nil {
-				return nil, nil, err
-			}
-			prodApproveR = pub.MulUnits(prodApproveR, appR)
-			if prodApproveR == nil {
-				return nil, nil, ErrAccordSpec
-			}
+			return err
 		}
 
 		var disRandBytes []byte
+		var disOpenBytes []byte
 		if disBit == 1 {
-			dissentOpenings[opt.ID] = disR.Bytes()
+			disOpenBytes = disR.Bytes()
 		}
 		if vetoed[opt.ID] {
 			disRandBytes = disR.Bytes()
 		}
 
-		outOpts[i] = SealedOptionBallot{
-			OptionID:          opt.ID,
-			ApproveCT:         appCT,
-			ApproveProof:      appProof,
-			DissentCT:         disCT,
-			DissentProof:      disProof,
-			ExclusiveProof:    exclProof,
-			DissentRandomness: disRandBytes,
+		encResults[i] = encryptedOptionResult{
+			ballot: SealedOptionBallot{
+				OptionID:          opt.ID,
+				ApproveCT:         appCT,
+				ApproveProof:      appProof,
+				DissentCT:         disCT,
+				DissentProof:      disProof,
+				ExclusiveProof:    exclProof,
+				DissentRandomness: disRandBytes,
+			},
+			appR:      appR,
+			disRBytes: disOpenBytes,
+			disBit:    disBit,
 		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+
+	outOpts := make([]SealedOptionBallot, len(opts))
+	dissentOpenings := make(map[string][]byte)
+	prodApproveCT := []byte{1}
+	prodApproveR := big.NewInt(1)
+
+	for i, opt := range opts {
+		res := encResults[i]
+		if spec.Rules.BallotMode == BallotSingleChoice {
+			prodApproveCT, err = pub.Add(prodApproveCT, res.ballot.ApproveCT)
+			if err != nil {
+				return nil, nil, err
+			}
+			prodApproveR = pub.MulUnits(prodApproveR, res.appR)
+			if prodApproveR == nil {
+				return nil, nil, ErrAccordSpec
+			}
+		}
+		if res.disBit == 1 {
+			dissentOpenings[opt.ID] = res.disRBytes
+		}
+		outOpts[i] = res.ballot
 	}
 
 	var singleChoiceProof []byte
@@ -341,6 +474,10 @@ func EncryptSealedBallotWithOpenings(spec AccordSpec, accordID, actor string, ch
 // ballots per option and mandatory role, and decrypts ONLY the aggregated
 // totals along with GMR-backed Paillier equality proofs.
 func (k *SealedTallyKey) TallyAccord(bundle AccordBundle) (*SealedTallyProof, error) {
+	return k.tallyAccordWithWorkers(bundle, 0)
+}
+
+func (k *SealedTallyKey) tallyAccordWithWorkers(bundle AccordBundle, workers int) (*SealedTallyProof, error) {
 	if k == nil || k.p == nil {
 		return nil, ErrAccordAuthority
 	}
@@ -352,7 +489,7 @@ func (k *SealedTallyKey) TallyAccord(bundle AccordBundle) (*SealedTallyProof, er
 	if len(bundle.Events) > 0 {
 		expectedHead = bundle.Events[len(bundle.Events)-1].ReceiptHash
 	}
-	a, err := replayAccordBundle(bundle, expectedID, expectedHead)
+	a, err := replayAccordBundleWithWorkers(bundle, expectedID, expectedHead, workers)
 	if err != nil {
 		return nil, err
 	}
@@ -363,57 +500,73 @@ func (k *SealedTallyKey) TallyAccord(bundle AccordBundle) (*SealedTallyProof, er
 		return nil, ErrAccordAuthority
 	}
 
-	aggs, err := computeSealedAggregates(a.spec, a.view)
+	pub, err := a.sealedPublicKey()
+	if err != nil {
+		return nil, ErrAccordSpec
+	}
+	aggs, err := computeSealedAggregatesWithPub(a.spec, a.view, pub, workers)
 	if err != nil {
 		return nil, err
 	}
 
-	decryptUint64 := func(ct []byte) (uint64, []byte, error) {
-		m, proof, err := k.p.DecryptAndProve(ct)
-		if err != nil || !m.IsUint64() {
-			return 0, nil, ErrAccordEvidence
+	type sealedDecryptJob struct {
+		ct    []byte
+		val   uint64
+		proof []byte
+	}
+	totalJobs := 0
+	for _, agg := range aggs {
+		totalJobs += 4 + 2*len(agg.requiredRoles)
+	}
+	jobs := make([]sealedDecryptJob, 0, totalJobs)
+	for _, agg := range aggs {
+		jobs = append(jobs,
+			sealedDecryptJob{ct: agg.approveCountCT},
+			sealedDecryptJob{ct: agg.approveWeightCT},
+			sealedDecryptJob{ct: agg.dissentCountCT},
+			sealedDecryptJob{ct: agg.dissentWeightCT},
+		)
+		for _, req := range agg.requiredRoles {
+			jobs = append(jobs,
+				sealedDecryptJob{ct: agg.roleCountCT[req.Role]},
+				sealedDecryptJob{ct: agg.roleWeightCT[req.Role]},
+			)
 		}
-		return m.Uint64(), proof, nil
+	}
+
+	if err := runParallelOrdered(len(jobs), workers, func(idx int) error {
+		m, proof, err := k.p.DecryptAndProve(jobs[idx].ct)
+		if err != nil || !m.IsUint64() {
+			return ErrAccordEvidence
+		}
+		jobs[idx].val = m.Uint64()
+		jobs[idx].proof = proof
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	optProofs := make([]SealedOptionTallyProof, len(aggs))
+	pos := 0
 	for i, agg := range aggs {
-		appCnt, appCntProof, err := decryptUint64(agg.approveCountCT)
-		if err != nil {
-			return nil, err
-		}
-		appWt, appWtProof, err := decryptUint64(agg.approveWeightCT)
-		if err != nil {
-			return nil, err
-		}
-		disCnt, disCntProof, err := decryptUint64(agg.dissentCountCT)
-		if err != nil {
-			return nil, err
-		}
-		disWt, disWtProof, err := decryptUint64(agg.dissentWeightCT)
-		if err != nil {
-			return nil, err
-		}
+		appCnt, appCntProof := jobs[pos].val, jobs[pos].proof
+		appWt, appWtProof := jobs[pos+1].val, jobs[pos+1].proof
+		disCnt, disCntProof := jobs[pos+2].val, jobs[pos+2].proof
+		disWt, disWtProof := jobs[pos+3].val, jobs[pos+3].proof
+		pos += 4
 
 		var roleProofs []SealedRoleTallyProof
 		if len(agg.requiredRoles) > 0 {
 			roleProofs = make([]SealedRoleTallyProof, len(agg.requiredRoles))
 			for j, req := range agg.requiredRoles {
-				rCnt, rCntProof, err := decryptUint64(agg.roleCountCT[req.Role])
-				if err != nil {
-					return nil, err
-				}
-				rWt, rWtProof, err := decryptUint64(agg.roleWeightCT[req.Role])
-				if err != nil {
-					return nil, err
-				}
 				roleProofs[j] = SealedRoleTallyProof{
 					Role:               req.Role,
-					ApproveCount:       rCnt,
-					ApproveCountProof:  rCntProof,
-					ApproveWeight:      rWt,
-					ApproveWeightProof: rWtProof,
+					ApproveCount:       jobs[pos].val,
+					ApproveCountProof:  jobs[pos].proof,
+					ApproveWeight:      jobs[pos+1].val,
+					ApproveWeightProof: jobs[pos+1].proof,
 				}
+				pos += 2
 			}
 		}
 
@@ -486,7 +639,158 @@ func verifySealedDissentOpening(pub *he.Paillier, dissentCT, dissentRand []byte)
 	return pub.Equal(expectedCT, dissentCT)
 }
 
-func (a *Accord) verifySealedVetoConsistency(v AccordView, actor, optionID string, dissentRand []byte) error {
+type sealedCheckKind uint8
+
+const (
+	sealedCheckVetoOpening sealedCheckKind = iota
+	sealedCheckBitProof
+	sealedCheckExclusiveProof
+	sealedCheckSingleChoiceProof
+	sealedCheckStandaloneVetoOpening
+)
+
+type sealedCheckTask struct {
+	kind              sealedCheckKind
+	pub               *he.Paillier
+	accordID          string
+	actor             string
+	optionID          string
+	slotKind          string
+	vetoed            bool
+	ct                []byte
+	ct2               []byte
+	proof             []byte
+	dissentRandomness []byte
+	allApproveCTs     [][]byte
+}
+
+func (t sealedCheckTask) run(seq bool) error {
+	verifyBit := func(ct, proof, domain []byte) error {
+		if seq {
+			return t.pub.VerifyBitSeq(ct, proof, domain)
+		}
+		return t.pub.VerifyBit(ct, proof, domain)
+	}
+	switch t.kind {
+	case sealedCheckVetoOpening:
+		if t.vetoed {
+			if !verifySealedDissentOpening(t.pub, t.ct, t.dissentRandomness) {
+				return ErrAccordEquivocation
+			}
+		} else if len(t.dissentRandomness) != 0 {
+			return ErrAccordSpec
+		}
+		return nil
+	case sealedCheckBitProof:
+		if err := verifyBit(t.ct, t.proof, sealedProofDomain(t.accordID, t.actor, t.optionID, t.slotKind)); err != nil {
+			return ErrAccordEvidence
+		}
+		return nil
+	case sealedCheckExclusiveProof:
+		exclCT, err := t.pub.Add(t.ct, t.ct2)
+		if err != nil {
+			return ErrAccordEvidence
+		}
+		if err := verifyBit(exclCT, t.proof, sealedProofDomain(t.accordID, t.actor, t.optionID, sealedSlotExclusive)); err != nil {
+			return ErrAccordEvidence
+		}
+		return nil
+	case sealedCheckSingleChoiceProof:
+		prodApproveCT := []byte{1}
+		for _, appCT := range t.allApproveCTs {
+			var err error
+			prodApproveCT, err = t.pub.Add(prodApproveCT, appCT)
+			if err != nil {
+				return ErrAccordEvidence
+			}
+		}
+		if err := verifyBit(prodApproveCT, t.proof, sealedProofDomain(t.accordID, t.actor, "", sealedSlotSingleChoice)); err != nil {
+			return ErrAccordEvidence
+		}
+		return nil
+	case sealedCheckStandaloneVetoOpening:
+		if !verifySealedDissentOpening(t.pub, t.ct, t.dissentRandomness) {
+			return ErrAccordEquivocation
+		}
+		return nil
+	default:
+		return ErrAccordEvidence
+	}
+}
+
+// replaySealedAccordBundle replays a BallotPrivacySealedPaillier AccordBundle
+// while parallelizing all sealed vote/veto CDS94 proofs across events and all
+// resolve homomorphic aggregates + GMR VerifyEqual proofs across cores,
+// preserving exact sequential error determinism.
+func replaySealedAccordBundle(a *Accord, bundle AccordBundle, expectedHead string, workers int) (*Accord, error) {
+	if resolveSealedWorkers(len(bundle.Events), workers) <= 1 {
+		for _, e := range bundle.Events {
+			before := len(a.events)
+			head, err := a.applyWithOptions(e.Command, e.Signature, e.Command.Height, 1, nil)
+			if err != nil {
+				return nil, err
+			}
+			if head != e.ReceiptHash || len(a.events) != before+1 {
+				return nil, ErrAccordStale
+			}
+		}
+		if a.view.Head != expectedHead {
+			return nil, ErrAccordStale
+		}
+		return a, nil
+	}
+
+	var deferred []sealedCheckTask
+	var fastErr error
+	resolveStart := len(bundle.Events)
+
+	for evIdx, e := range bundle.Events {
+		if e.Command.Action == "resolve" {
+			resolveStart = evIdx
+			break
+		}
+		before := len(a.events)
+		head, err := a.applyWithOptions(e.Command, e.Signature, e.Command.Height, workers, &deferred)
+		if err != nil {
+			fastErr = err
+			break
+		}
+		if head != e.ReceiptHash || len(a.events) != before+1 {
+			fastErr = ErrAccordStale
+			break
+		}
+	}
+
+	if len(deferred) > 0 {
+		seqInner := resolveSealedWorkers(len(deferred), workers) >= 4
+		if err := runParallelOrdered(len(deferred), workers, func(i int) error {
+			return deferred[i].run(seqInner)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if fastErr != nil {
+		return nil, fastErr
+	}
+
+	for evIdx := resolveStart; evIdx < len(bundle.Events); evIdx++ {
+		e := bundle.Events[evIdx]
+		before := len(a.events)
+		head, err := a.applyWithOptions(e.Command, e.Signature, e.Command.Height, workers, nil)
+		if err != nil {
+			return nil, err
+		}
+		if head != e.ReceiptHash || len(a.events) != before+1 {
+			return nil, ErrAccordStale
+		}
+	}
+	if a.view.Head != expectedHead {
+		return nil, ErrAccordStale
+	}
+	return a, nil
+}
+
+func (a *Accord) verifySealedVetoConsistency(v AccordView, actor, optionID string, dissentRand []byte, deferred *[]sealedCheckTask) error {
 	var priorBallot *RecordedSealedBallot
 	for i := range v.SealedBallots {
 		if v.SealedBallots[i].Actor == actor {
@@ -503,12 +807,21 @@ func (a *Accord) verifySealedVetoConsistency(v AccordView, actor, optionID strin
 	if len(dissentRand) == 0 {
 		return ErrAccordEquivocation
 	}
-	pub, err := he.FromPublic(a.spec.SealedTally.PublicKey)
+	pub, err := a.sealedPublicKey()
 	if err != nil {
 		return ErrAccordSpec
 	}
 	for _, ob := range priorBallot.Options {
 		if ob.OptionID == optionID {
+			if deferred != nil {
+				*deferred = append(*deferred, sealedCheckTask{
+					kind:              sealedCheckStandaloneVetoOpening,
+					pub:               pub,
+					ct:                slices.Clone(ob.DissentCT),
+					dissentRandomness: slices.Clone(dissentRand),
+				})
+				return nil
+			}
 			if !verifySealedDissentOpening(pub, ob.DissentCT, dissentRand) {
 				return ErrAccordEquivocation
 			}
@@ -518,7 +831,7 @@ func (a *Accord) verifySealedVetoConsistency(v AccordView, actor, optionID strin
 	return ErrAccordEquivocation
 }
 
-func (a *Accord) applySealedVote(v *AccordView, cmd AccordCommand, grant AccordRoleGrant, height uint64, receipt string) error {
+func (a *Accord) applySealedVoteWithOptions(v *AccordView, cmd AccordCommand, grant AccordRoleGrant, height uint64, receipt string, workers int, deferred *[]sealedCheckTask) error {
 	vp := cmd.Vote
 	if vp.Sealed == nil || vp.OptionID != "" || vp.Position != "" {
 		return ErrAccordSpec
@@ -546,7 +859,7 @@ func (a *Accord) applySealedVote(v *AccordView, cmd AccordCommand, grant AccordR
 		return ErrAccordSpec
 	}
 
-	pub, err := he.FromPublic(a.spec.SealedTally.PublicKey)
+	pub, err := a.sealedPublicKey()
 	if err != nil {
 		return ErrAccordSpec
 	}
@@ -558,34 +871,58 @@ func (a *Accord) applySealedVote(v *AccordView, cmd AccordCommand, grant AccordR
 		}
 	}
 
-	prodApproveCT := []byte{1}
 	recordedOpts := make([]RecordedSealedOption, len(vp.Sealed.Options))
+	tasks := make([]sealedCheckTask, 0, len(vp.Sealed.Options)*4+1)
+	var allApproveCTs [][]byte
+	if a.spec.Rules.BallotMode == BallotSingleChoice {
+		allApproveCTs = make([][]byte, len(vp.Sealed.Options))
+	}
+
 	for i, ob := range vp.Sealed.Options {
-		if vetoedByActor[ob.OptionID] {
-			if !verifySealedDissentOpening(pub, ob.DissentCT, ob.DissentRandomness) {
-				return ErrAccordEquivocation
-			}
-		} else if len(ob.DissentRandomness) != 0 {
-			return ErrAccordSpec
+		vetoed := vetoedByActor[ob.OptionID]
+		if vetoed || len(ob.DissentRandomness) != 0 {
+			tasks = append(tasks, sealedCheckTask{
+				kind:              sealedCheckVetoOpening,
+				pub:               pub,
+				vetoed:            vetoed,
+				ct:                ob.DissentCT,
+				dissentRandomness: ob.DissentRandomness,
+			})
 		}
-		if err := pub.VerifyBit(ob.ApproveCT, ob.ApproveProof, sealedProofDomain(v.ID, cmd.Actor, ob.OptionID, sealedSlotApprove)); err != nil {
-			return ErrAccordEvidence
-		}
-		if err := pub.VerifyBit(ob.DissentCT, ob.DissentProof, sealedProofDomain(v.ID, cmd.Actor, ob.OptionID, sealedSlotDissent)); err != nil {
-			return ErrAccordEvidence
-		}
-		exclCT, err := pub.Add(ob.ApproveCT, ob.DissentCT)
-		if err != nil {
-			return ErrAccordEvidence
-		}
-		if err := pub.VerifyBit(exclCT, ob.ExclusiveProof, sealedProofDomain(v.ID, cmd.Actor, ob.OptionID, sealedSlotExclusive)); err != nil {
-			return ErrAccordEvidence
-		}
+		tasks = append(tasks,
+			sealedCheckTask{
+				kind:     sealedCheckBitProof,
+				pub:      pub,
+				accordID: v.ID,
+				actor:    cmd.Actor,
+				optionID: ob.OptionID,
+				slotKind: sealedSlotApprove,
+				ct:       ob.ApproveCT,
+				proof:    ob.ApproveProof,
+			},
+			sealedCheckTask{
+				kind:     sealedCheckBitProof,
+				pub:      pub,
+				accordID: v.ID,
+				actor:    cmd.Actor,
+				optionID: ob.OptionID,
+				slotKind: sealedSlotDissent,
+				ct:       ob.DissentCT,
+				proof:    ob.DissentProof,
+			},
+			sealedCheckTask{
+				kind:     sealedCheckExclusiveProof,
+				pub:      pub,
+				accordID: v.ID,
+				actor:    cmd.Actor,
+				optionID: ob.OptionID,
+				ct:       ob.ApproveCT,
+				ct2:      ob.DissentCT,
+				proof:    ob.ExclusiveProof,
+			},
+		)
 		if a.spec.Rules.BallotMode == BallotSingleChoice {
-			prodApproveCT, err = pub.Add(prodApproveCT, ob.ApproveCT)
-			if err != nil {
-				return ErrAccordEvidence
-			}
+			allApproveCTs[i] = ob.ApproveCT
 		}
 		recordedOpts[i] = RecordedSealedOption{
 			OptionID:  ob.OptionID,
@@ -595,8 +932,24 @@ func (a *Accord) applySealedVote(v *AccordView, cmd AccordCommand, grant AccordR
 	}
 
 	if a.spec.Rules.BallotMode == BallotSingleChoice {
-		if err := pub.VerifyBit(prodApproveCT, vp.Sealed.SingleChoiceProof, sealedProofDomain(v.ID, cmd.Actor, "", sealedSlotSingleChoice)); err != nil {
-			return ErrAccordEvidence
+		tasks = append(tasks, sealedCheckTask{
+			kind:          sealedCheckSingleChoiceProof,
+			pub:           pub,
+			accordID:      v.ID,
+			actor:         cmd.Actor,
+			proof:         vp.Sealed.SingleChoiceProof,
+			allApproveCTs: allApproveCTs,
+		})
+	}
+
+	if deferred != nil {
+		*deferred = append(*deferred, tasks...)
+	} else {
+		seqInner := resolveSealedWorkers(len(tasks), workers) >= 4
+		if err := runParallelOrdered(len(tasks), workers, func(i int) error {
+			return tasks[i].run(seqInner)
+		}); err != nil {
+			return err
 		}
 	}
 
@@ -635,8 +988,12 @@ func computeSealedAggregates(spec AccordSpec, view AccordView) ([]sealedOptionAg
 	if err != nil {
 		return nil, ErrAccordSpec
 	}
+	return computeSealedAggregatesWithPub(spec, view, pub, 0)
+}
 
-	aggs := make([]sealedOptionAggregates, len(view.Options))
+func computeSealedAggregatesWithPub(spec AccordSpec, view AccordView, pub *he.Paillier, workers int) ([]sealedOptionAggregates, error) {
+	numOpts := len(view.Options)
+	aggs := make([]sealedOptionAggregates, numOpts)
 	for i, ro := range view.Options {
 		reqs := mergeMandatoryRoles(spec.Rules.MandatoryRoles, ro.Option.ExtraMandatoryRoles)
 		rc := make(map[string][]byte, len(reqs))
@@ -657,51 +1014,149 @@ func computeSealedAggregates(spec AccordSpec, view AccordView) ([]sealedOptionAg
 		}
 	}
 
+	numBallots := len(view.SealedBallots)
+	if numBallots == 0 || numOpts == 0 {
+		return aggs, nil
+	}
 	for _, ballot := range view.SealedBallots {
-		if len(ballot.Options) != len(view.Options) {
+		if len(ballot.Options) != numOpts {
 			return nil, ErrAccordEvidence
 		}
 		for i, ob := range ballot.Options {
 			if ob.OptionID != aggs[i].optionID {
 				return nil, ErrAccordEvidence
 			}
-			agg := &aggs[i]
-			agg.approveCountCT, err = pub.Add(agg.approveCountCT, ob.ApproveCT)
+		}
+	}
+
+	aggregateRange := func(optIdx int, ballots []RecordedSealedBallot, reqs []RoleRequirement) (sealedOptionAggregates, error) {
+		rc := make(map[string][]byte, len(reqs))
+		rw := make(map[string][]byte, len(reqs))
+		for _, r := range reqs {
+			rc[r.Role] = []byte{1}
+			rw[r.Role] = []byte{1}
+		}
+		out := sealedOptionAggregates{
+			optionID:        aggs[optIdx].optionID,
+			approveCountCT:  []byte{1},
+			approveWeightCT: []byte{1},
+			dissentCountCT:  []byte{1},
+			dissentWeightCT: []byte{1},
+			requiredRoles:   reqs,
+			roleCountCT:     rc,
+			roleWeightCT:    rw,
+		}
+		var err error
+		for _, ballot := range ballots {
+			ob := ballot.Options[optIdx]
+			out.approveCountCT, err = pub.Add(out.approveCountCT, ob.ApproveCT)
 			if err != nil {
-				return nil, ErrAccordEvidence
+				return sealedOptionAggregates{}, ErrAccordEvidence
 			}
 			wApproveCT, err := pub.Scale(ob.ApproveCT, ballot.Weight)
 			if err != nil {
-				return nil, ErrAccordEvidence
+				return sealedOptionAggregates{}, ErrAccordEvidence
 			}
-			agg.approveWeightCT, err = pub.Add(agg.approveWeightCT, wApproveCT)
+			out.approveWeightCT, err = pub.Add(out.approveWeightCT, wApproveCT)
 			if err != nil {
-				return nil, ErrAccordEvidence
+				return sealedOptionAggregates{}, ErrAccordEvidence
 			}
 
-			agg.dissentCountCT, err = pub.Add(agg.dissentCountCT, ob.DissentCT)
+			out.dissentCountCT, err = pub.Add(out.dissentCountCT, ob.DissentCT)
 			if err != nil {
-				return nil, ErrAccordEvidence
+				return sealedOptionAggregates{}, ErrAccordEvidence
 			}
 			wDissentCT, err := pub.Scale(ob.DissentCT, ballot.Weight)
 			if err != nil {
-				return nil, ErrAccordEvidence
+				return sealedOptionAggregates{}, ErrAccordEvidence
 			}
-			agg.dissentWeightCT, err = pub.Add(agg.dissentWeightCT, wDissentCT)
+			out.dissentWeightCT, err = pub.Add(out.dissentWeightCT, wDissentCT)
 			if err != nil {
-				return nil, ErrAccordEvidence
+				return sealedOptionAggregates{}, ErrAccordEvidence
 			}
 
-			for _, req := range agg.requiredRoles {
+			for _, req := range reqs {
 				if slices.Contains(ballot.DomainRoles, req.Role) {
-					agg.roleCountCT[req.Role], err = pub.Add(agg.roleCountCT[req.Role], ob.ApproveCT)
+					out.roleCountCT[req.Role], err = pub.Add(out.roleCountCT[req.Role], ob.ApproveCT)
 					if err != nil {
-						return nil, ErrAccordEvidence
+						return sealedOptionAggregates{}, ErrAccordEvidence
 					}
-					agg.roleWeightCT[req.Role], err = pub.Add(agg.roleWeightCT[req.Role], wApproveCT)
+					out.roleWeightCT[req.Role], err = pub.Add(out.roleWeightCT[req.Role], wApproveCT)
 					if err != nil {
-						return nil, ErrAccordEvidence
+						return sealedOptionAggregates{}, ErrAccordEvidence
 					}
+				}
+			}
+		}
+		return out, nil
+	}
+
+	targetWorkers := resolveSealedWorkers(numOpts*numBallots, workers)
+	chunksPerOpt := 1
+	if targetWorkers > 1 && numBallots >= 8 && numOpts < targetWorkers {
+		chunksPerOpt = (targetWorkers + numOpts - 1) / numOpts
+		if maxChunks := numBallots / 4; chunksPerOpt > maxChunks {
+			chunksPerOpt = maxChunks
+		}
+		if chunksPerOpt < 1 {
+			chunksPerOpt = 1
+		}
+	}
+
+	if chunksPerOpt == 1 {
+		if err := runParallelOrdered(numOpts, workers, func(optIdx int) error {
+			res, err := aggregateRange(optIdx, view.SealedBallots, aggs[optIdx].requiredRoles)
+			if err != nil {
+				return err
+			}
+			aggs[optIdx] = res
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return aggs, nil
+	}
+
+	totalTasks := numOpts * chunksPerOpt
+	partials := make([]sealedOptionAggregates, totalTasks)
+	if err := runParallelOrdered(totalTasks, workers, func(taskIdx int) error {
+		optIdx := taskIdx / chunksPerOpt
+		chunkIdx := taskIdx % chunksPerOpt
+		start := (chunkIdx * numBallots) / chunksPerOpt
+		end := ((chunkIdx + 1) * numBallots) / chunksPerOpt
+		res, err := aggregateRange(optIdx, view.SealedBallots[start:end], aggs[optIdx].requiredRoles)
+		if err != nil {
+			return err
+		}
+		partials[taskIdx] = res
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	for optIdx := 0; optIdx < numOpts; optIdx++ {
+		agg := &aggs[optIdx]
+		for chunkIdx := 0; chunkIdx < chunksPerOpt; chunkIdx++ {
+			part := partials[optIdx*chunksPerOpt+chunkIdx]
+			var err error
+			if agg.approveCountCT, err = pub.Add(agg.approveCountCT, part.approveCountCT); err != nil {
+				return nil, ErrAccordEvidence
+			}
+			if agg.approveWeightCT, err = pub.Add(agg.approveWeightCT, part.approveWeightCT); err != nil {
+				return nil, ErrAccordEvidence
+			}
+			if agg.dissentCountCT, err = pub.Add(agg.dissentCountCT, part.dissentCountCT); err != nil {
+				return nil, ErrAccordEvidence
+			}
+			if agg.dissentWeightCT, err = pub.Add(agg.dissentWeightCT, part.dissentWeightCT); err != nil {
+				return nil, ErrAccordEvidence
+			}
+			for _, req := range agg.requiredRoles {
+				if agg.roleCountCT[req.Role], err = pub.Add(agg.roleCountCT[req.Role], part.roleCountCT[req.Role]); err != nil {
+					return nil, ErrAccordEvidence
+				}
+				if agg.roleWeightCT[req.Role], err = pub.Add(agg.roleWeightCT[req.Role], part.roleWeightCT[req.Role]); err != nil {
+					return nil, ErrAccordEvidence
 				}
 			}
 		}
@@ -722,7 +1177,7 @@ func computeSealedParticipation(ballots []RecordedSealedBallot) (count uint64, w
 	return count, weight
 }
 
-func (a *Accord) applySealedResolve(view AccordView, cmd AccordCommand, height uint64) (AccordOutcome, error) {
+func (a *Accord) applySealedResolveWithWorkers(view AccordView, cmd AccordCommand, height uint64, workers int) (AccordOutcome, error) {
 	if a.spec.SealedTally == nil || cmd.Actor != a.spec.SealedTally.TallyAuthority {
 		return AccordOutcome{}, ErrAccordAuthority
 	}
@@ -731,11 +1186,11 @@ func (a *Accord) applySealedResolve(view AccordView, cmd AccordCommand, height u
 		return AccordOutcome{}, ErrAccordEvidence
 	}
 
-	pub, err := he.FromPublic(a.spec.SealedTally.PublicKey)
+	pub, err := a.sealedPublicKey()
 	if err != nil {
 		return AccordOutcome{}, ErrAccordEvidence
 	}
-	aggs, err := computeSealedAggregates(a.spec, view)
+	aggs, err := computeSealedAggregatesWithPub(a.spec, view, pub, workers)
 	if err != nil {
 		return AccordOutcome{}, err
 	}
@@ -747,13 +1202,16 @@ func (a *Accord) applySealedResolve(view AccordView, cmd AccordCommand, height u
 		vetoesByOption[vt.OptionID] = append(vetoesByOption[vt.OptionID], vt)
 	}
 
-	verifyTally := func(ct []byte, val uint64, proof []byte) bool {
-		ok, err := pub.VerifyEqual(ct, new(big.Int).SetUint64(val), proof)
-		return err == nil && ok
+	type sealedTallyVerifyTask struct {
+		ct    []byte
+		val   uint64
+		proof []byte
 	}
-
-	tallies := make([]OptionTally, len(view.Options))
-	passedWithoutVeto := make(map[string]bool, len(view.Options))
+	totalVerify := 0
+	for i := range view.Options {
+		totalVerify += 4 + 2*len(aggs[i].requiredRoles)
+	}
+	verifyTasks := make([]sealedTallyVerifyTask, 0, totalVerify)
 
 	for i, ro := range view.Options {
 		opt := ro.Option
@@ -768,26 +1226,49 @@ func (a *Accord) applySealedResolve(view AccordView, cmd AccordCommand, height u
 			optProof.ApproveWeight > partWeight-optProof.DissentWeight {
 			return AccordOutcome{}, ErrAccordEvidence
 		}
-		if !verifyTally(agg.approveCountCT, optProof.ApproveCount, optProof.ApproveCountProof) ||
-			!verifyTally(agg.approveWeightCT, optProof.ApproveWeight, optProof.ApproveWeightProof) ||
-			!verifyTally(agg.dissentCountCT, optProof.DissentCount, optProof.DissentCountProof) ||
-			!verifyTally(agg.dissentWeightCT, optProof.DissentWeight, optProof.DissentWeightProof) {
-			return AccordOutcome{}, ErrAccordEvidence
-		}
-
 		if len(optProof.RoleTallies) != len(agg.requiredRoles) {
 			return AccordOutcome{}, ErrAccordEvidence
 		}
-		var missingRoles []string
+		verifyTasks = append(verifyTasks,
+			sealedTallyVerifyTask{ct: agg.approveCountCT, val: optProof.ApproveCount, proof: optProof.ApproveCountProof},
+			sealedTallyVerifyTask{ct: agg.approveWeightCT, val: optProof.ApproveWeight, proof: optProof.ApproveWeightProof},
+			sealedTallyVerifyTask{ct: agg.dissentCountCT, val: optProof.DissentCount, proof: optProof.DissentCountProof},
+			sealedTallyVerifyTask{ct: agg.dissentWeightCT, val: optProof.DissentWeight, proof: optProof.DissentWeightProof},
+		)
 		for j, req := range agg.requiredRoles {
 			rt := optProof.RoleTallies[j]
 			if rt.Role != req.Role || rt.ApproveCount > optProof.ApproveCount || rt.ApproveWeight > optProof.ApproveWeight {
 				return AccordOutcome{}, ErrAccordEvidence
 			}
-			if !verifyTally(agg.roleCountCT[req.Role], rt.ApproveCount, rt.ApproveCountProof) ||
-				!verifyTally(agg.roleWeightCT[req.Role], rt.ApproveWeight, rt.ApproveWeightProof) {
-				return AccordOutcome{}, ErrAccordEvidence
-			}
+			verifyTasks = append(verifyTasks,
+				sealedTallyVerifyTask{ct: agg.roleCountCT[req.Role], val: rt.ApproveCount, proof: rt.ApproveCountProof},
+				sealedTallyVerifyTask{ct: agg.roleWeightCT[req.Role], val: rt.ApproveWeight, proof: rt.ApproveWeightProof},
+			)
+		}
+	}
+
+	if err := runParallelOrdered(len(verifyTasks), workers, func(idx int) error {
+		task := verifyTasks[idx]
+		ok, err := pub.VerifyEqual(task.ct, new(big.Int).SetUint64(task.val), task.proof)
+		if err != nil || !ok {
+			return ErrAccordEvidence
+		}
+		return nil
+	}); err != nil {
+		return AccordOutcome{}, err
+	}
+
+	tallies := make([]OptionTally, len(view.Options))
+	passedWithoutVeto := make(map[string]bool, len(view.Options))
+
+	for i, ro := range view.Options {
+		opt := ro.Option
+		optProof := st.Options[i]
+		agg := aggs[i]
+
+		var missingRoles []string
+		for j, req := range agg.requiredRoles {
+			rt := optProof.RoleTallies[j]
 			if rt.ApproveCount < req.MinApprovals || rt.ApproveWeight < req.MinWeight {
 				missingRoles = append(missingRoles, req.Role)
 			}

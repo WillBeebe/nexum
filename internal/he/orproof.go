@@ -144,10 +144,7 @@ func (p *Paillier) ProveBit(ct, r *big.Int, bit int, domain []byte) ([]byte, err
 	if !p.validPublic() || (bit != 0 && bit != 1) || !unit(ct, p.n2) || !unit(r, p.n) {
 		return nil, ErrEnc
 	}
-	gInv := new(big.Int).ModInverse(p.g, p.n2)
-	if gInv == nil {
-		return nil, ErrEnc
-	}
+	gInv := p.gInverse()
 	u0 := new(big.Int).Set(ct)
 	u1 := new(big.Int).Mod(new(big.Int).Mul(ct, gInv), p.n2)
 	u := [2]*big.Int{u0, u1}
@@ -256,13 +253,24 @@ func (p *Paillier) ProveBit(ct, r *big.Int, bit int, domain []byte) ([]byte, err
 
 // VerifyBit verifies a bitORRounds-parallel CDS94 disjunctive {0,1} Paillier
 // OR-proof against canonical ciphertext ct and domain separation bytes using
-// only the public key.
+// only the public key, parallelizing its 8 rounds across goroutines.
 func (p *Paillier) VerifyBit(ct []byte, proof []byte, domain []byte) error {
+	return p.verifyBit(ct, proof, domain, true)
+}
+
+// VerifyBitSeq verifies the exact same 8-round CDS94 disjunctive {0,1} Paillier
+// OR-proof sequentially without spawning nested goroutines. Callers running
+// inside an outer parallel worker pool should use VerifyBitSeq to avoid
+// goroutine oversubscription.
+func (p *Paillier) VerifyBitSeq(ct []byte, proof []byte, domain []byte) error {
+	return p.verifyBit(ct, proof, domain, false)
+}
+
+func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bool) error {
 	if !p.validPublic() {
 		return ErrBitProof
 	}
-	nLen := len(p.n.Bytes())
-	n2Len := len(p.n2.Bytes())
+	nLen, n2Len := p.modulusByteLens()
 	if !isCanonicalPositive(ct) || len(ct) > n2Len {
 		return ErrBitProof
 	}
@@ -319,12 +327,22 @@ func (p *Paillier) VerifyBit(ct []byte, proof []byte, domain []byte) error {
 		}
 	}
 
-	gInv := new(big.Int).ModInverse(p.g, p.n2)
-	if gInv == nil {
-		return ErrBitProof
-	}
+	gInv := p.gInverse()
 	u0 := c
 	u1 := new(big.Int).Mod(new(big.Int).Mul(c, gInv), p.n2)
+
+	if !parallel {
+		for i := 0; i < bitORRounds; i++ {
+			rd := pf.Rounds[i]
+			if !verifyORBranch(p.n, p.n2, u0, a0s[i], new(big.Int).SetBytes(rd.E0), z0s[i]) {
+				return ErrBitProof
+			}
+			if !verifyORBranch(p.n, p.n2, u1, a1s[i], new(big.Int).SetBytes(rd.E1), z1s[i]) {
+				return ErrBitProof
+			}
+		}
+		return nil
+	}
 
 	var roundOK [bitORRounds]bool
 	var wg sync.WaitGroup
@@ -372,11 +390,7 @@ func (p *Paillier) DecryptAndProve(ct []byte) (*big.Int, []byte, error) {
 		return nil, nil, err
 	}
 	c := new(big.Int).SetBytes(ct)
-	gm := new(big.Int).Exp(p.g, m, p.n2)
-	gminv := new(big.Int).ModInverse(gm, p.n2)
-	if gminv == nil {
-		return nil, nil, ErrDec
-	}
+	gminv := p.powGInv(m)
 	u := new(big.Int).Mul(c, gminv)
 	u.Mod(u, p.n2)
 	rBase := new(big.Int).Mod(u, p.n)

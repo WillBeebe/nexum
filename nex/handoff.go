@@ -53,6 +53,9 @@ func VerifyTaskHandoff(h TaskHandoff, expectedTaskID, expectedResultHash string)
 	if err := checkAttempt(h.Task, h.Claim, h.Protocol.Spec); err != nil {
 		return TaskResult{}, fmt.Errorf("%w: attempt binding: %w", ErrTaskHandoff, err)
 	}
+	if err := matchPlannedDependencies(h.Task.PlannedDependencies, h.Claim.ResolvedDependencies); err != nil {
+		return TaskResult{}, fmt.Errorf("%w: planned dependencies: %w", ErrTaskHandoff, err)
+	}
 	lease := TaskLease{
 		GoalID: h.Claim.GoalID, TaskID: h.Claim.TaskID, ProtocolID: h.Claim.ProtocolID,
 		WorkerID: h.Claim.WorkerID, RequestID: h.Claim.RequestID,
@@ -76,7 +79,7 @@ func VerifyTaskHandoff(h TaskHandoff, expectedTaskID, expectedResultHash string)
 	if view.Height >= lease.LeaseUntilHeight {
 		return TaskResult{}, ErrTaskHandoff
 	}
-	result, err := taskResult(h.Task, lease, view)
+	result, err := taskResult(h.Task, lease, view, h.Claim.ResolvedDependencies)
 	if err != nil {
 		return TaskResult{}, fmt.Errorf("%w: result: %w", ErrTaskHandoff, err)
 	}
@@ -86,12 +89,10 @@ func VerifyTaskHandoff(h TaskHandoff, expectedTaskID, expectedResultHash string)
 	return result, nil
 }
 
-// ExportHandoff packages an already finalized attempt. The caller supplies the
-// original signed claim because coordination checkpoints retain its hash rather
-// than its signature. Supplying it does not create a claim or finalize work.
-// The returned proof can be verified using independently authenticated task and
-// result pins; it does not authenticate those pins to a remote consumer.
-func (s *CoordinationStore) ExportHandoff(request ClaimRequest, signature []byte) (TaskHandoff, error) {
+// ExportHandoffRaw packages an already finalized attempt without duplicating
+// full offline protocol replay. Callers needing self-verified export should use
+// ExportHandoff; callers exporting batches can call VerifyTaskHandoffs afterward.
+func (s *CoordinationStore) ExportHandoffRaw(request ClaimRequest, signature []byte) (TaskHandoff, error) {
 	task, err := s.goals.Task(request.GoalID, request.TaskID)
 	if err != nil {
 		return TaskHandoff{}, err
@@ -107,12 +108,53 @@ func (s *CoordinationStore) ExportHandoff(request ClaimRequest, signature []byte
 	if err != nil {
 		return TaskHandoff{}, err
 	}
-	h := TaskHandoff{
-		Task: task, Claim: request, ClaimSignature: append([]byte(nil), signature...),
-		Protocol: protocol, Result: result,
+	claimCopy := request
+	if len(request.ResolvedDependencies) > 0 {
+		claimCopy.ResolvedDependencies = append([]TaskDependency(nil), request.ResolvedDependencies...)
 	}
-	if _, err := VerifyTaskHandoff(h, request.TaskID, Hash(result)); err != nil {
+	return TaskHandoff{
+		Task: task, Claim: claimCopy, ClaimSignature: append([]byte(nil), signature...),
+		Protocol: protocol, Result: result,
+	}, nil
+}
+
+// ExportHandoff packages an already finalized attempt. The caller supplies the
+// original signed claim because coordination checkpoints retain its hash rather
+// than its signature. Supplying it does not create a claim or finalize work.
+// The returned proof can be verified using independently authenticated task and
+// result pins; it does not authenticate those pins to a remote consumer.
+func (s *CoordinationStore) ExportHandoff(request ClaimRequest, signature []byte) (TaskHandoff, error) {
+	h, err := s.ExportHandoffRaw(request, signature)
+	if err != nil {
+		return TaskHandoff{}, err
+	}
+	if _, err := VerifyTaskHandoff(h, request.TaskID, Hash(h.Result)); err != nil {
 		return TaskHandoff{}, err
 	}
 	return h, nil
+}
+
+// VerifyTaskHandoffs verifies a batch of TaskHandoffs in parallel across up to
+// workers goroutines (<= 0 picks GOMAXPROCS capped at 64), preserving exact
+// lowest-index error determinism.
+func VerifyTaskHandoffs(handoffs []TaskHandoff, expectedTaskIDs, expectedResultHashes []string, workers int) ([]TaskResult, error) {
+	if len(handoffs) != len(expectedTaskIDs) || len(handoffs) != len(expectedResultHashes) {
+		return nil, ErrTaskHandoff
+	}
+	if len(handoffs) == 0 {
+		return nil, nil
+	}
+	results := make([]TaskResult, len(handoffs))
+	err := runParallelOrdered(len(handoffs), workers, func(i int) error {
+		res, err := VerifyTaskHandoff(handoffs[i], expectedTaskIDs[i], expectedResultHashes[i])
+		if err != nil {
+			return err
+		}
+		results[i] = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
 }

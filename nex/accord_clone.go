@@ -49,10 +49,18 @@ func cloneProtocolBundle(b ProtocolBundle) ProtocolBundle {
 					m.Claims = slices.Clone(m.Claims)
 					r.Manifest = &m
 				}
+				if r.Attestation != nil {
+					att := *r.Attestation
+					r.Attestation = &att
+				}
 				ce.Command.Report = &r
 			}
 			if e.Command.Review != nil {
 				rv := *e.Command.Review
+				if rv.Attestation != nil {
+					att := *rv.Attestation
+					rv.Attestation = &att
+				}
 				ce.Command.Review = &rv
 			}
 			if e.Command.Resolution != nil {
@@ -86,6 +94,7 @@ func cloneTaskSpec(t TaskSpec) TaskSpec {
 	out.Outputs = slices.Clone(t.Outputs)
 	out.FailureOutputs = slices.Clone(t.FailureOutputs)
 	out.Dependencies = slices.Clone(t.Dependencies)
+	out.PlannedDependencies = slices.Clone(t.PlannedDependencies)
 	out.GateDependencies = slices.Clone(t.GateDependencies)
 	return out
 }
@@ -93,6 +102,7 @@ func cloneTaskSpec(t TaskSpec) TaskSpec {
 func cloneTaskHandoff(h TaskHandoff) TaskHandoff {
 	out := h
 	out.Task = cloneTaskSpec(h.Task)
+	out.Claim.ResolvedDependencies = slices.Clone(h.Claim.ResolvedDependencies)
 	out.ClaimSignature = slices.Clone(h.ClaimSignature)
 	out.Protocol = cloneProtocolBundle(h.Protocol)
 	out.Result.Artifacts = slices.Clone(h.Result.Artifacts)

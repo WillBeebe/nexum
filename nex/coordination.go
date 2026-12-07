@@ -23,9 +23,12 @@ var (
 
 // ClaimRequest authorizes a single worker and exact protocol specification.
 // The task authority signs this request. The receiving host supplies the height.
+// When the TaskSpec declares PlannedDependencies, ResolvedDependencies binds
+// the exact finalized upstream ProtocolID, Head, and Digest pins for this claim.
 type ClaimRequest struct {
 	GoalID, TaskID, WorkerID, RequestID, ProtocolID string
 	ExpectedGeneration, LeaseUntilHeight            uint64
+	ResolvedDependencies                            []TaskDependency `json:"resolved_dependencies,omitempty"`
 }
 
 // TaskLease identifies one generation. A destination that accepts work during
@@ -47,10 +50,11 @@ type TaskResult struct {
 }
 
 type taskCheckpoint struct {
-	Version   int
-	Lease     TaskLease
-	ClaimHash string
-	Results   map[string]TaskResult // keyed by attempt protocol ID, including past generations
+	Version      int
+	Lease        TaskLease
+	ClaimHash    string
+	Results      map[string]TaskResult       // keyed by attempt protocol ID, including past generations
+	ResolvedDeps map[string][]TaskDependency `json:"resolved_deps,omitempty"` // keyed by attempt protocol ID
 }
 
 type cachedTaskCheckpoint struct {
@@ -66,6 +70,12 @@ func cloneTaskCheckpoint(in taskCheckpoint) taskCheckpoint {
 		for k, v := range in.Results {
 			v.Artifacts = slices.Clone(v.Artifacts)
 			out.Results[k] = v
+		}
+	}
+	if in.ResolvedDeps != nil {
+		out.ResolvedDeps = make(map[string][]TaskDependency, len(in.ResolvedDeps))
+		for k, v := range in.ResolvedDeps {
+			out.ResolvedDeps[k] = slices.Clone(v)
 		}
 	}
 	return out
@@ -88,7 +98,7 @@ type TaskDiscovery struct {
 // per-task locks and checkpoints, independently of the goal's plan and other
 // attempts. Use separate private directories for these stores and a trusted
 // monotone height source. Checkpoints are not distributed consensus.
-const maxCachedTasks = 256
+const maxCachedTasks = 1024
 
 type CoordinationStore struct {
 	store          *Store
@@ -250,6 +260,13 @@ func (s *CoordinationStore) confirm() error {
 	return nil
 }
 
+func (s *CoordinationStore) confirmRead(fromCache bool) error {
+	if err := s.store.syncDirForRead(fromCache); err != nil {
+		return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
+	}
+	return nil
+}
+
 // Current returns the latest lease record, which may have expired or finished.
 // Claim uses its generation for comparison. A missing record starts at zero.
 func (s *CoordinationStore) Current(goalID, taskID string) (TaskLease, error) {
@@ -260,7 +277,7 @@ func (s *CoordinationStore) Current(goalID, taskID string) (TaskLease, error) {
 			return err
 		}
 		lease = state.Lease
-		return s.confirm()
+		return s.confirmRead(false)
 	})
 	if err != nil {
 		return TaskLease{}, err
@@ -281,7 +298,7 @@ func (s *CoordinationStore) StatusAt(goalID, taskID string, height uint64) (stri
 			return err
 		}
 		status = deriveTaskStatus(state, height)
-		return s.confirm()
+		return s.confirmRead(false)
 	})
 	return status, err
 }
@@ -388,7 +405,7 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 		}
 	}
 	if sawCheckpoint {
-		if err := s.confirm(); err != nil {
+		if err := s.confirmRead(cacheMissValidations == 0); err != nil {
 			return nil, cacheMissValidations, err
 		}
 	}
@@ -417,6 +434,39 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 				!slices.Contains(res.Artifacts, TaskArtifact{Slot: dep.Slot, Digest: dep.Digest}) {
 				taskDepsReady = false
 				taskDepsMismatch = true
+			}
+		}
+		for _, dep := range t.PlannedDependencies {
+			depState, ok := states[dep.TaskID]
+			if !ok {
+				if !seen[dep.TaskID] {
+					return nil, cacheMissValidations, ErrCorruptStore
+				}
+				taskDepsReady = false
+				continue
+			}
+			matched := false
+			acceptedObserved := false
+			acceptedMissingSlot := false
+			for _, res := range depState.Results {
+				if res.Outcome == TaskAccepted {
+					acceptedObserved = true
+				}
+				if res.Outcome == dep.Outcome {
+					if slices.ContainsFunc(res.Artifacts, func(a TaskArtifact) bool { return a.Slot == dep.Slot }) {
+						matched = true
+						break
+					}
+					if res.Outcome == TaskAccepted {
+						acceptedMissingSlot = true
+					}
+				}
+			}
+			if !matched {
+				taskDepsReady = false
+				if acceptedMissingSlot || (acceptedObserved && dep.Outcome != TaskAccepted) {
+					taskDepsMismatch = true
+				}
 			}
 		}
 		gatesReady := true
@@ -469,7 +519,7 @@ func (s *CoordinationStore) ReadyTasks(goalID string, height uint64) ([]TaskSpec
 func (s *CoordinationStore) Result(goalID, taskID, protocolID string) (TaskResult, error) {
 	var result TaskResult
 	err := s.store.withLocked(taskID, func(tx checkpointTx) error {
-		state, err := s.loadWith(tx, goalID, taskID)
+		state, fromCache, err := s.loadAuthenticatedCached(tx, goalID, taskID)
 		if err != nil {
 			return err
 		}
@@ -478,7 +528,7 @@ func (s *CoordinationStore) Result(goalID, taskID, protocolID string) (TaskResul
 		if !found {
 			return ErrNotFound
 		}
-		return s.confirm()
+		return s.confirmRead(fromCache)
 	})
 	if err != nil {
 		return TaskResult{}, err
@@ -486,8 +536,54 @@ func (s *CoordinationStore) Result(goalID, taskID, protocolID string) (TaskResul
 	return result, nil
 }
 
-func (s *CoordinationStore) checkDependencies(task TaskSpec) error {
+func matchPlannedDependencies(planned []PlannedDependency, resolved []TaskDependency) error {
+	if len(planned) == 0 {
+		if len(resolved) != 0 {
+			return ErrTaskDependency
+		}
+		return nil
+	}
+	if len(resolved) != len(planned) {
+		return ErrTaskDependency
+	}
+	want := make(map[string]PlannedDependency, len(planned))
+	for _, p := range planned {
+		want[p.Input] = p
+	}
+	seen := make(map[string]bool, len(resolved))
+	for _, rd := range resolved {
+		if !coordinationName(rd.Input) || seen[rd.Input] || !coordinationName(rd.Slot) ||
+			!protocolHash(rd.TaskID) || !protocolHash(rd.ProtocolID) ||
+			!protocolHash(rd.Head) || !protocolHash(rd.Digest) {
+			return ErrTaskDependency
+		}
+		p, ok := want[rd.Input]
+		if !ok || rd.TaskID != p.TaskID || rd.Slot != p.Slot || rd.Outcome != p.Outcome {
+			return fmt.Errorf("%w: %s", ErrTaskDependency, rd.Input)
+		}
+		seen[rd.Input] = true
+	}
+	return nil
+}
+
+func (s *CoordinationStore) checkDependencies(task TaskSpec, resolved []TaskDependency) error {
+	if err := matchPlannedDependencies(task.PlannedDependencies, resolved); err != nil {
+		return err
+	}
 	for _, dep := range task.Dependencies {
+		result, err := s.Result(task.GoalID, dep.TaskID, dep.ProtocolID)
+		if errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("%w: %s", ErrTaskDependency, dep.Input)
+		}
+		if err != nil {
+			return err
+		}
+		if result.Head != dep.Head || result.Outcome != dep.Outcome ||
+			!slices.Contains(result.Artifacts, TaskArtifact{Slot: dep.Slot, Digest: dep.Digest}) {
+			return fmt.Errorf("%w: %s", ErrTaskDependency, dep.Input)
+		}
+	}
+	for _, dep := range resolved {
 		result, err := s.Result(task.GoalID, dep.TaskID, dep.ProtocolID)
 		if errors.Is(err, ErrNotFound) {
 			return fmt.Errorf("%w: %s", ErrTaskDependency, dep.Input)
@@ -559,7 +655,7 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 	if p.view.ID != request.ProtocolID {
 		return lease, ErrTaskResult
 	}
-	if err := s.checkDependencies(task); err != nil {
+	if err := s.checkDependencies(task, request.ResolvedDependencies); err != nil {
 		return lease, err
 	}
 	claimHash := Hash(request)
@@ -610,6 +706,12 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 		}
 		state.Lease = lease
 		state.ClaimHash = claimHash
+		if len(request.ResolvedDependencies) > 0 {
+			if state.ResolvedDeps == nil {
+				state.ResolvedDeps = make(map[string][]TaskDependency)
+			}
+			state.ResolvedDeps[lease.ProtocolID] = slices.Clone(request.ResolvedDependencies)
+		}
 		s.mu.Lock()
 		delete(s.cache, request.TaskID)
 		s.mu.Unlock()
@@ -658,7 +760,7 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 		if view.Head != expectedHead || view.Height > height {
 			return ErrTaskStale
 		}
-		result, err = taskResult(task, lease, view)
+		result, err = taskResult(task, lease, view, state.ResolvedDeps[lease.ProtocolID])
 		if err != nil {
 			return err
 		}
@@ -684,7 +786,7 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 	return result, nil
 }
 
-func taskResult(task TaskSpec, lease TaskLease, view ProtocolView) (TaskResult, error) {
+func taskResult(task TaskSpec, lease TaskLease, view ProtocolView, resolvedDeps []TaskDependency) (TaskResult, error) {
 	result := TaskResult{Lease: lease, Head: view.Head}
 	switch {
 	case view.Phase == "incomplete" && view.Incomplete != nil:
@@ -701,7 +803,17 @@ func taskResult(task TaskSpec, lease TaskLease, view ProtocolView) (TaskResult, 
 			if view.Report == nil || view.Report.Manifest == nil {
 				return TaskResult{}, ErrTaskResult
 			}
+			if err := matchPlannedDependencies(task.PlannedDependencies, resolvedDeps); err != nil {
+				return TaskResult{}, err
+			}
 			for _, dep := range task.Dependencies {
+				if !slices.ContainsFunc(view.Report.Manifest.Inputs, func(input NamedArtifact) bool {
+					return input.Name == dep.Input && input.Ref.Digest == dep.Digest
+				}) {
+					return TaskResult{}, fmt.Errorf("%w: report input %s", ErrTaskDependency, dep.Input)
+				}
+			}
+			for _, dep := range resolvedDeps {
 				if !slices.ContainsFunc(view.Report.Manifest.Inputs, func(input NamedArtifact) bool {
 					return input.Name == dep.Input && input.Ref.Digest == dep.Digest
 				}) {

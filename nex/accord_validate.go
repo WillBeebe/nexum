@@ -596,6 +596,11 @@ func validTaskSpecStrings(t TaskSpec) bool {
 			return false
 		}
 	}
+	for _, d := range t.PlannedDependencies {
+		if !validUTF8NoNUL(d.Input) || !validUTF8NoNUL(d.TaskID) || !validUTF8NoNUL(d.Slot) || !validUTF8NoNUL(string(d.Outcome)) {
+			return false
+		}
+	}
 	if !validTaskGateDependenciesStrings(t.GateDependencies) {
 		return false
 	}

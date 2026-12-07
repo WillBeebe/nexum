@@ -54,7 +54,16 @@ func RestorePrivate(s PrivateState) (*Paillier, error) {
 			return nil, bad
 		}
 	}
-	p := &Paillier{n: n, n2: pub.n2, g: pub.g, lambda: lambda, mu: mu}
+	p := &Paillier{
+		n:      n,
+		n2:     pub.n2,
+		g:      pub.g,
+		gInv:   pub.gInv,
+		nLen:   pub.nLen,
+		n2Len:  pub.n2Len,
+		lambda: lambda,
+		mu:     mu,
+	}
 	probe := big.NewInt(12345)
 	ct, err := p.Encrypt(probe)
 	if err != nil {

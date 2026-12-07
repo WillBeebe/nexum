@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/WillBeebe/nexum/v2/internal/he"
 )
 
 const (
@@ -33,7 +35,7 @@ const (
 	maxAttestCommandBytes = 512 << 10 // 512 KiB (attest)
 	maxSealedCommandBytes = 4 << 20   // 4 MiB (8-round sealed vote / 32-option tally)
 	maxAccordTotalWeight  = uint64(1) << 50
-	maxCachedAccords      = 256
+	maxCachedAccords      = 512
 	accordStoreVersion    = 1
 )
 
@@ -316,6 +318,7 @@ type Accord struct {
 	evidenceByID    map[string]EvidenceSlot
 	roleVoterCount  map[string]uint64
 	roleVoterWeight map[string]uint64
+	sealedPub       *he.Paillier
 }
 
 // NewAccord validates and initializes a new Accord from spec.
@@ -437,6 +440,10 @@ func (a *Accord) Prepare(actor, grant, scope, action, requestID string, height u
 // payload invariants before atomically committing the command. Exact signed
 // (Actor, RequestID) retries return the original receipt even after completion.
 func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (string, error) {
+	return a.applyWithOptions(cmd, signature, height, 0, nil)
+}
+
+func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height uint64, workers int, deferred *[]sealedCheckTask) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -551,7 +558,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 			return "", ErrAccordPhase
 		}
 		if a.spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier {
-			if err := a.applySealedVote(&v, cmd, grant, height, receipt); err != nil {
+			if err := a.applySealedVoteWithOptions(&v, cmd, grant, height, receipt, workers, deferred); err != nil {
 				return "", err
 			}
 			break
@@ -634,7 +641,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 				}
 			}
 		} else {
-			if err := a.verifySealedVetoConsistency(v, cmd.Actor, vp.OptionID, vp.DissentRandomness); err != nil {
+			if err := a.verifySealedVetoConsistency(v, cmd.Actor, vp.OptionID, vp.DissentRandomness, deferred); err != nil {
 				return "", err
 			}
 		}
@@ -686,7 +693,7 @@ func (a *Accord) Apply(cmd AccordCommand, signature []byte, height uint64) (stri
 			return "", ErrAccordSpec
 		}
 		if a.spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier {
-			outcome, err := a.applySealedResolve(v, cmd, height)
+			outcome, err := a.applySealedResolveWithWorkers(v, cmd, height, workers)
 			if err != nil {
 				return "", err
 			}

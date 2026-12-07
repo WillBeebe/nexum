@@ -12,6 +12,10 @@ func VerifyAccordBundle(bundle AccordBundle, expectedAccordID, expectedHead stri
 }
 
 func replayAccordBundle(bundle AccordBundle, expectedAccordID, expectedHead string) (*Accord, error) {
+	return replayAccordBundleWithWorkers(bundle, expectedAccordID, expectedHead, 0)
+}
+
+func replayAccordBundleWithWorkers(bundle AccordBundle, expectedAccordID, expectedHead string, workers int) (*Accord, error) {
 	if !protocolHash(expectedAccordID) || !protocolHash(expectedHead) {
 		return nil, ErrAccordStale
 	}
@@ -25,9 +29,12 @@ func replayAccordBundle(bundle AccordBundle, expectedAccordID, expectedHead stri
 	if a.view.ID != expectedAccordID || len(bundle.Events) > int(bundle.Spec.MaxEvents) {
 		return nil, ErrAccordStale
 	}
+	if a.spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier && len(bundle.Events) > 1 && workers != 1 {
+		return replaySealedAccordBundle(a, bundle, expectedHead, workers)
+	}
 	for _, e := range bundle.Events {
 		before := len(a.events)
-		head, err := a.Apply(e.Command, e.Signature, e.Command.Height)
+		head, err := a.applyWithOptions(e.Command, e.Signature, e.Command.Height, workers, nil)
 		if err != nil {
 			return nil, err
 		}
