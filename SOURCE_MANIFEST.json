@@ -1,7 +1,7 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "75d42d8f13ac5259cf8b620b9b13a784a9dfbe7edff950f95afcfc9de226112b"
+    "sha256": "155050407325c02d9795e47e147fdfac917926725cadf0823958112823f83ff9"
   },
   {
     "path": "CHANGELOG.md",
@@ -13,7 +13,7 @@
   },
   {
     "path": "DEPENDENCIES.json",
-    "sha256": "4f2a87be8a15d5691af051eab15d3cb0da0713364ca96aef623bbd4a550c7bbc"
+    "sha256": "9af6d25915ebb2abab24663f3e2f39c0284409c1daca008cadee7fbc3e5c0687"
   },
   {
     "path": "LICENSE",
@@ -257,11 +257,11 @@
   },
   {
     "path": "go.mod",
-    "sha256": "3af13f3bddb485916fb6c7681f95195a761e54314af41d8f223afcdc1a5cddcc"
+    "sha256": "49519349c0477769cc89ee901bd6f7e98798b3f41e0590984536d9235c1159f4"
   },
   {
     "path": "go.sum",
-    "sha256": "11179659d4f6f047f0e550c283f9da4b5ecd91764e2afa57805c0482c9b2f279"
+    "sha256": "59ff7906e3b7738fa8361e647f98c13c78417293ddb48f7c4f7ca8ead4531c63"
   },
   {
     "path": "internal/he/checkpoint.go",
@@ -329,7 +329,7 @@
   },
   {
     "path": "internal/message/crypto.go",
-    "sha256": "e99b71c6ce27b241e7630a166bf488457c07a2e2fb37195046d3917504abcff7"
+    "sha256": "ad963f07cb1a04bb1861cbeffcc53f4e31e056701a6e17e7edd8934522205d5d"
   },
   {
     "path": "internal/message/message_v202_regression_test.go",
@@ -726,22 +726,6 @@
   {
     "path": "site/vercel.json",
     "sha256": "6e5ffd787de5e64d5ace26cc628b2c58906731515d5cca14e8c1047d87b8be9f"
-  },
-  {
-    "path": "third_party/github.com/cloudflare/circl@v1.6.5/LICENSE",
-    "sha256": "b0da1764fe4d13d610b695536fc3f2ebc362482d053a1cd258e36975bc6b97a7"
-  },
-  {
-    "path": "third_party/github.com/cloudflare/circl@v1.6.5/ecc/p384/LICENSE",
-    "sha256": "18951c084f68bce792efa2037685466628ebc1c67f4bff8b7147f3d5050e50a4"
-  },
-  {
-    "path": "third_party/golang.org/x/crypto@v0.54.0/LICENSE",
-    "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
-  },
-  {
-    "path": "third_party/golang.org/x/crypto@v0.54.0/PATENTS",
-    "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
   },
   {
     "path": "third_party/golang.org/x/sys@v0.47.0/LICENSE",

@@ -15,17 +15,17 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify (Go 1.25)
+    name: Verify (Go 1.26)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go 1.25
+      - name: Set up Go 1.26
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version: '1.26'
           cache: true
 
       - name: Check gofmt formatting

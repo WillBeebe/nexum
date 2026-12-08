@@ -5,13 +5,12 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hkdf"
+	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"time"
 	"unicode/utf8"
-
-	"github.com/cloudflare/circl/hpke"
 )
 
 // Seal encrypts on the sender. Its fresh key must be durably stored locally
@@ -89,20 +88,20 @@ func WrapKey(i Identity, o Offer, d Decision, contentKey []byte) (Release, error
 		return Release{}, ErrInvalid
 	}
 	if o.Terms.KeySuite == HPKESuite {
-		public, err := hpke.KEM_X25519_HKDF_SHA256.Scheme().UnmarshalBinaryPublicKey(o.Terms.Recipient.Encryption)
+		ecdhPub, err := ecdh.X25519().NewPublicKey(o.Terms.Recipient.Encryption)
 		if err != nil {
 			return Release{}, err
 		}
-		sender, err := messageHPKE().NewSender(public, hpkeInfo(o, d))
+		public, err := hpke.NewDHKEMPublicKey(ecdhPub)
 		if err != nil {
 			return Release{}, err
 		}
-		enc, sealer, err := sender.Setup(rand.Reader)
+		enc, sender, err := hpke.NewSender(public, hpke.HKDFSHA256(), hpke.AES256GCM(), hpkeInfo(o, d))
 		if err != nil {
 			return Release{}, err
 		}
 		r := Release{EnvelopeHash: o.Hash(), AcceptanceHash: d.Hash(), Ephemeral: enc}
-		r.WrappedKey, err = sealer.Seal(contentKey, r.context())
+		r.WrappedKey, err = sender.Seal(r.context(), contentKey)
 		if err != nil {
 			return Release{}, err
 		}
@@ -147,19 +146,19 @@ func Open(i Identity, r Record) ([]byte, error) {
 		return nil, ErrNotReady
 	}
 	if r.Offer.Terms.KeySuite == HPKESuite {
-		private, err := hpke.KEM_X25519_HKDF_SHA256.Scheme().UnmarshalBinaryPrivateKey(i.Encryption)
+		ecdhPriv, err := ecdh.X25519().NewPrivateKey(i.Encryption)
 		if err != nil {
 			return nil, err
 		}
-		receiver, err := messageHPKE().NewReceiver(private, hpkeInfo(r.Offer, *r.Decision))
+		private, err := hpke.NewDHKEMPrivateKey(ecdhPriv)
 		if err != nil {
 			return nil, err
 		}
-		opener, err := receiver.Setup(r.Release.Ephemeral)
+		recipient, err := hpke.NewRecipient(r.Release.Ephemeral, private, hpke.HKDFSHA256(), hpke.AES256GCM(), hpkeInfo(r.Offer, *r.Decision))
 		if err != nil {
 			return nil, err
 		}
-		key, err := opener.Open(r.Release.WrappedKey, r.Release.context())
+		key, err := recipient.Open(r.Release.context(), r.Release.WrappedKey)
 		if err != nil {
 			return nil, err
 		}
@@ -232,9 +231,6 @@ func decrypt(key, ciphertext, aad []byte) ([]byte, error) {
 	return gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], aad)
 }
 
-func messageHPKE() hpke.Suite {
-	return hpke.NewSuite(hpke.KEM_X25519_HKDF_SHA256, hpke.KDF_HKDF_SHA256, hpke.AEAD_AES256GCM)
-}
 func hpkeInfo(o Offer, d Decision) []byte {
 	return wire("hpke", []string{HPKESuite, o.Hash(), d.Hash()})
 }
