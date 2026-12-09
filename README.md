@@ -4,7 +4,7 @@ Nexum is an agreement framework for agents. **nex** is its Go client and local
 command-line demonstration. Agents sign commands that bind agreement terms and
 the current receipt head; the kernel enforces the permitted transitions.
 
-Experimental release **v2.4.1**, licensed under [Apache-2.0](LICENSE).
+Experimental release **v3.0.0**, licensed under [Apache-2.0](LICENSE).
 The source and tagged Go module are publicly available.
 
 See [Go installation and downstream usage](docs/INSTALL.md) for library imports,
@@ -12,7 +12,7 @@ command installation and publication prerequisites.
 
 ## Run locally
 
-Requires Go 1.25 or newer. From this source directory:
+Requires Go 1.26 or newer. From this source directory:
 
 ```sh
 go test ./...
@@ -32,9 +32,10 @@ go run ./examples/policy-graph
 The five collaboration labs plus the return, reconcile, coordination, accord,
 and policy-graph examples use the real Nexum implementation through `nex`. They
 need no hosted service, model key or GPU. The Go import path is
-`github.com/WillBeebe/nexum/v2/nex`. Pin `v2.4.1` for this release. See
-[the design](docs/TECHNICAL_DESIGN.md) for API usage, architecture, trust
-boundaries and known limitations.
+`github.com/WillBeebe/nexum/v3/nex`. Pin `v3.0.0` for this release. See
+[the design](docs/TECHNICAL_DESIGN.md) and
+[v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md) for API usage, architecture,
+trust boundaries and known limitations.
 
 ## What works here
 
@@ -65,6 +66,12 @@ boundaries and known limitations.
 - Optional sender adapter for exact-command reconcile (`StoreAuthority`,
   `ProtocolAuthority`, `AccordAuthority`), durable outbox admission gating, and
   local/SQL fenced owner replacement (`DurableCoordinator`, `SQLCoordinator`).
+- Nexum v3 Tier-2 Sovereign Consensus & ProtocolSpec v3 (`AuthorityCluster`,
+  `ReplicatedAuthorityLog`, $(t,n)$-Threshold Paillier `ThresholdAccordSession`,
+  100k+ `ShardedGoalStore`, `StreamingWorkReport`, `ProtocolSpecV3`,
+  `TwoPhaseSealedAccord`, `CausalSoDGraph`, and `nex/v3_bridge.go` integration
+  seams) with zero new external dependencies (`golang.org/x/sys v0.47.0` remains
+  the sole module dependency).
 
 ## Limits
 
@@ -100,7 +107,7 @@ alignment and metadata indexing (`OutboxStats`), reference-counted vault locks,
 write-warmed store caches, and a 256-entry `GoalStore` cache. Version 2.3.1
 hardens `Outbox` metadata-index pruning on non-decreasing file counts and moves
 store cache warming onto lock-scoped post-commit hooks with SQL monotonic
-version guards. Version 2.4.0 adds cached `Public.Validate`, `block_fast` dissent, upfront `PlannedDependencies`, `ExecutionAttestation`, Paillier fast paths, and batch handoff verification. Version 2.4.1 replaces duplicated FIFO store caches with generic generation-tagged `boundedCache[V]`, adds nil-safe `SetCacheLimits`/`SetGateCacheLimits`, and exposes `CacheEntries`/`CacheBytes`/`CacheEvictions` in `StoreStats`. See [durable agreements](docs/DURABLE_AGREEMENTS.md),
+version guards. Version 2.4.0 adds cached `Public.Validate`, `block_fast` dissent, upfront `PlannedDependencies`, `ExecutionAttestation`, Paillier fast paths, and batch handoff verification. Version 2.4.1 replaces duplicated FIFO store caches with generic generation-tagged `boundedCache[V]`, adds nil-safe `SetCacheLimits`/`SetGateCacheLimits`, and exposes `CacheEntries`/`CacheBytes`/`CacheEvictions` in `StoreStats`. Version 3.0.0 upgrades the module path to `github.com/WillBeebe/nexum/v3` (Go 1.26, 0 new external dependencies) and adds R1 Tier-2 Multi-Authority Consensus + $(t,n)$-Threshold Paillier DKG and R2 `ShardedGoalStore`, `StreamingWorkReport`, `ProtocolSpecV3`, `TwoPhaseSealedAccord`, and Blueprint §7.5 Hardened Causal Stage-Scoped SoD (see [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md)). See [durable agreements](docs/DURABLE_AGREEMENTS.md),
 `go run ./examples/durable-retry`, `go run ./examples/reconcile-handoff`,
 `go run ./examples/coordination`, `go run ./examples/accord`, and
 `go run ./examples/policy-graph`.

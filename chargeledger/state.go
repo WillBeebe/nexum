@@ -16,7 +16,7 @@ import (
 )
 
 // Re-exported charge protocol types, constants, errors, and helpers so external
-// modules importing github.com/WillBeebe/nexum/v2/chargeledger do not need to
+// modules importing github.com/WillBeebe/nexum/v3/chargeledger do not need to
 // import internal/nexum.
 type (
 	Hash          = nexum.ChargeHash

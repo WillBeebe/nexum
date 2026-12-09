@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
 func v3IntegNewKey(t *testing.T) []byte {
@@ -420,9 +423,9 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 			t.Fatalf("AdmitAction(stage_hedge, %s): %v", act.Role, err)
 		}
 	}
-	hedgeSet, err := NewSpeculativeAttemptSet(protoSpec.ProtocolID, "stage_hedge", 2, protoParticipants)
+	hedgeSet, err := NewSpeculativeAttemptSetForSpec(protoSpec, "stage_hedge")
 	if err != nil {
-		t.Fatalf("NewSpeculativeAttemptSet: %v", err)
+		t.Fatalf("NewSpeculativeAttemptSetForSpec: %v", err)
 	}
 	if _, err := hedgeSet.RegisterAttempt(workerAID, "att-a", "gemini"); err != nil {
 		t.Fatalf("RegisterAttempt(att-a): %v", err)
@@ -649,12 +652,26 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 	if err != nil {
 		t.Fatalf("SignStageReport(open): %v", err)
 	}
+	openHedgeSet, err := NewSpeculativeAttemptSetForSpec(openWitSpec, "stage_hedge")
+	if err != nil {
+		t.Fatalf("NewSpeculativeAttemptSetForSpec(open): %v", err)
+	}
+	if _, err := openHedgeSet.RegisterAttempt(workerAID, "att-a", "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openHedgeSet.SubmitAttemptReport(workerAID, "att-a", sealedRoot, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openHedgeSet.CommitSpeculativeWinner(coordID, "att-a", "ok", 100); err != nil {
+		t.Fatal(err)
+	}
+	openHedgeSnap := openHedgeSet.Snapshot()
 	forkedWitReview := v3IntegSignedGradedReview(t, openWitSpec, workerAForkID, "stage_review", openRevReport.Digest, "anthropic", SeverityAdvisory, true, 0.99, "rubber-stamp from worker fork")
 	cleanWitReview := v3IntegSignedGradedReview(t, openWitSpec, wit2ID, "stage_review", openRevReport.Digest, "openai", SeverityAdvisory, true, 0.95, "ok")
 	badForkTranscript := ProtocolV3Transcript{
 		ProtocolID: openWitSpec.ProtocolID,
 		Stages: []StageExecution{
-			{StageID: "stage_hedge", Speculative: &hedgeSnap},
+			{StageID: "stage_hedge", Speculative: &openHedgeSnap},
 			{StageID: "stage_review", Report: &openRevReport, Reviews: []GradedReview{forkedWitReview, cleanWitReview}, Status: QuorumAccepted},
 		},
 	}
@@ -772,15 +789,17 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 	// 4b. Bridged TwoPhaseSealedAccord (Phase 1 dynamic proposals -> FreezeOptionsCommitment ->
 	//     Phase 2 binary NXOR01 CDS94 ballots -> (3,4)-Threshold Paillier tally -> EpochCommit QC).
 	tpSpec := TwoPhaseSealedAccordSpec{
-		AccordID:            "accord-v3-twophase-threshold",
-		Nonce:               "release-gate-v3",
-		Purpose:             "Ratify Nexum v3 release cutover via dynamic proposals + threshold sealed vote",
-		Scope:               "release",
-		Participants:        []Public{coordPub, wit1Pub, wit2Pub, freshWit1Pub, freshWit2Pub},
-		AuthorizedProposers: []string{wit1Pub.ID(), wit2Pub.ID()},
-		FreezeAuthority:     coordPub.ID(),
-		TallyAuthority:      coordPub.ID(),
-		PaillierPublicKey:   dist.PublicKey.NBytes(), // Public threshold modulus only (zero secret key!)
+		AccordID:             "accord-v3-twophase-threshold",
+		Nonce:                "release-gate-v3",
+		Purpose:              "Ratify Nexum v3 release cutover via dynamic proposals + threshold sealed vote",
+		Scope:                "release",
+		Participants:         []Public{coordPub, wit1Pub, wit2Pub, freshWit1Pub, freshWit2Pub},
+		AuthorizedProposers:  []string{wit1Pub.ID(), wit2Pub.ID()},
+		FreezeAuthority:      coordPub.ID(),
+		TallyAuthority:       coordPub.ID(),
+		PaillierPublicKey:    dist.PublicKey.NBytes(), // Public threshold modulus only (zero secret key!)
+		ThresholdPublicKey:   dist.PublicKey,
+		ThresholdAuthorities: dist.Authorities,
 		Voters: []TwoPhaseVoter{
 			{Actor: wit1Pub.ID(), Weight: 2, DomainRoles: []string{"security"}},
 			{Actor: wit2Pub.ID(), Weight: 1, DomainRoles: []string{"ops"}},
@@ -867,26 +886,26 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 	if err != nil {
 		t.Fatalf("PrepareTwoPhaseThresholdSnapshot: %v", err)
 	}
-	tpP0, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[0], s0)
+	tpP0, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[0], s0, 205)
 	if err != nil {
 		t.Fatalf("ComputeTwoPhaseThresholdPartial(0): %v", err)
 	}
-	tpP2, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[2], s2)
+	tpP2, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[2], s2, 208)
 	if err != nil {
 		t.Fatalf("ComputeTwoPhaseThresholdPartial(2): %v", err)
 	}
-	tpP3, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[3], s3)
+	tpP3, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[3], s3, 210)
 	if err != nil {
 		t.Fatalf("ComputeTwoPhaseThresholdPartial(3): %v", err)
 	}
 
 	// Adversarial threshold checks before finalization:
 	// 1. Fewer than t=3 shares -> ErrThresholdQuorum!
-	if _, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP2}, 210); !errors.Is(err, ErrThresholdQuorum) {
+	if _, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP2}, 208); !errors.Is(err, ErrThresholdQuorum) {
 		t.Fatalf("<t partials err = %v, want ErrThresholdQuorum", err)
 	}
 	// 2. Duplicate authority share -> ErrThresholdDuplicateShare!
-	if _, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP0, tpP2}, 210); !errors.Is(err, ErrThresholdDuplicateShare) {
+	if _, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP0, tpP2}, 208); !errors.Is(err, ErrThresholdDuplicateShare) {
 		t.Fatalf("duplicate partial err = %v, want ErrThresholdDuplicateShare", err)
 	}
 	// 3. Corrupted Chaum-Pedersen ZK proof -> ErrThresholdPartialProof!
@@ -895,10 +914,12 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 	// Re-sign badPartial with authIDs[3] so signature passes and Chaum-Pedersen catches it!
 	badSig, err := twoPhaseSign(authIDs[3], TwoPhaseThresholdPartialSignDomain, twoPhaseThresholdPartialSignPayload{
 		AccordID:               badPartial.AccordID,
+		SpecDigest:             badPartial.SpecDigest,
 		FreezeCommitmentDigest: badPartial.FreezeCommitmentDigest,
 		AggregateDigest:        badPartial.AggregateDigest,
 		AuthorityIndex:         badPartial.AuthorityIndex,
 		AuthorityActor:         badPartial.AuthorityActor,
+		CreatedAt:              badPartial.CreatedAt,
 		Options:                badPartial.Options,
 	})
 	if err != nil {
@@ -908,11 +929,18 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 	if _, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP2, badPartial}, 210); !errors.Is(err, ErrThresholdPartialProof) {
 		t.Fatalf("corrupted Chaum-Pedersen partial err = %v, want ErrThresholdPartialProof", err)
 	}
+	// 4. Forged TalliedAt != max(p.CreatedAt) rejected fail-closed!
+	if _, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP2, tpP3}, 299); !errors.Is(err, ErrTwoPhaseTally) {
+		t.Fatalf("forged talliedAt err = %v, want ErrTwoPhaseTally", err)
+	}
 
-	// Finalize with valid 3-of-4 subset {1, 3, 4}!
-	tpBundle, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP2, tpP3}, 210)
+	// Finalize with valid 3-of-4 subset {1, 3, 4} (talliedAt=0 deterministically derives max(CreatedAt)=210)!
+	tpBundle, err := FinalizeTwoPhaseThresholdTally(tpAccord, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{tpP0, tpP2, tpP3}, 0)
 	if err != nil {
 		t.Fatalf("FinalizeTwoPhaseThresholdTally: %v", err)
+	}
+	if tpBundle.ThresholdTally.TalliedAt != 210 {
+		t.Fatalf("derived TalliedAt = %d, want 210", tpBundle.ThresholdTally.TalliedAt)
 	}
 	if tpAccord.Phase() != TwoPhaseTallied {
 		t.Fatalf("tpAccord.Phase() = %s, want %s", tpAccord.Phase(), TwoPhaseTallied)
@@ -1288,5 +1316,633 @@ func TestV3Integration_ExternalAPIAntiDissentToSeizeAndOfflineReplay(t *testing.
 	}
 	if err := freshValidator.VerifyTranscriptAndProof(spec, seizeTranscript); !errors.Is(err, ErrProtocolV3SoD) || !errors.Is(err, ErrDissentSeizeViolation) {
 		t.Fatalf("offline replay unilateral seizure err = %v, want ErrProtocolV3SoD + ErrDissentSeizeViolation", err)
+	}
+}
+
+// TestV3Integration_Finding1_ApproveFalseNonBlockingSeverityAntiDissentToSeize
+// is the adversarial regression test for Finding 1 [CRITICAL]: a witness casting
+// {Approve: false, Severity: SeverityMajor} triggers QuorumRejected and
+// TransitionOnRejected -> stage_remed and MUST be recorded as a blocking
+// dissenter, preventing unilateral seizure under BOTH live AdmitStageReport and
+// offline VerifyProtocolV3Transcript + VerifyTranscriptAndProof while allowing
+// properly authorized RemediationAuth + fresh cross-family witness review.
+func TestV3Integration_Finding1_ApproveFalseNonBlockingSeverityAntiDissentToSeize(t *testing.T) {
+	wID, wPub := v3IntegNewIdentity(t)
+	dissentWitID, dissentWitPub := v3IntegNewIdentity(t)
+	freshWitID, freshWitPub := v3IntegNewIdentity(t)
+	coordID, coordPub := v3IntegNewIdentity(t)
+
+	actors := []ActorIdentity{
+		{ID: wPub.ID(), PubKey: wPub.Signing, ModelFamily: "gemini", ConvID: "f1-w", ForkRootConvID: "f1-w"},
+		{ID: dissentWitPub.ID(), PubKey: dissentWitPub.Signing, ModelFamily: "anthropic", ConvID: "f1-dw", ForkRootConvID: "f1-dw"},
+		{ID: freshWitPub.ID(), PubKey: freshWitPub.Signing, ModelFamily: "meta", ConvID: "f1-fw", ForkRootConvID: "f1-fw"},
+		{ID: coordPub.ID(), PubKey: coordPub.Signing, ModelFamily: "openai", ConvID: "f1-coord", ForkRootConvID: "f1-coord", IsCoordinator: true},
+	}
+	pol := CausalSoDPolicy{
+		RequireCrossFamilyRemediation: true,
+		TrustedAuthorizers: map[string]ed25519.PublicKey{
+			coordPub.ID(): ed25519.PublicKey(append([]byte(nil), coordPub.Signing...)),
+		},
+	}
+
+	makeSpec := func(val *CausalSoDValidator) ProtocolSpecV3 {
+		return ProtocolSpecV3{
+			Version:      ProtocolVersionV3,
+			ProtocolID:   "proto-f1-approve-false-major",
+			Nonce:        "run-f1",
+			Participants: []Public{wPub, dissentWitPub, freshWitPub, coordPub},
+			Stages: []StageSpec{
+				{
+					ID:               "stage_review",
+					Kind:             StageKindReview,
+					Entry:            true,
+					AllowedWorkers:   []string{wPub.ID()},
+					AllowedWitnesses: []string{dissentWitPub.ID()},
+					AllowedDeciders:  []string{coordPub.ID()},
+					Quorum:           &WitnessQuorum{RequiredM: 1, TotalN: 1},
+				},
+				{
+					ID:               "stage_remed",
+					Kind:             StageKindWork,
+					Terminal:         true,
+					AllowedWorkers:   []string{dissentWitPub.ID()},
+					AllowedWitnesses: []string{freshWitPub.ID()},
+					AllowedDeciders:  []string{coordPub.ID()},
+					Quorum:           &WitnessQuorum{RequiredM: 1, TotalN: 1},
+				},
+			},
+			Transitions: []TransitionRule{
+				{From: "stage_review", To: "stage_remed", Condition: TransitionOnRejected},
+			},
+			ReviewPolicy: GradedReviewPolicy{
+				MaxAllowedMajor: 1,
+				BlockOnCritical: true,
+				MinAverageScore: 0.80,
+			},
+			SoDValidator: val,
+		}
+	}
+
+	// 1. Live runtime path: AdmitGradedReview with {Approve: false, Severity: SeverityMajor}
+	//    MUST record dissentWit as a blocking dissenter and block unilateral AdmitStageReport!
+	gLive := NewEmptyCausalSoDGraph(pol)
+	for _, a := range actors {
+		if err := gLive.RegisterActor(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gLive.AddStage(StageArtifactEvent{StageID: "stage_review", Generation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gLive.AddStage(StageArtifactEvent{StageID: "stage_remed", Generation: 2, ParentStageIDs: []string{"stage_review"}}); err != nil {
+		t.Fatal(err)
+	}
+	liveVal := NewCausalSoDValidator(gLive)
+	spec := makeSpec(liveVal)
+	specDigest, err := spec.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep1, err := SignStageReport(wID, StageReport{
+		ProtocolID: spec.ProtocolID, SpecDigest: specDigest, StageID: "stage_review",
+		ModelFamily: "gemini", Digest: Hash("f1-work"), SubmittedAt: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := liveVal.AdmitStageReport(spec, rep1); err != nil {
+		t.Fatalf("AdmitStageReport(stage_review): %v", err)
+	}
+
+	// Non-blocking severity (SeverityMajor under MaxAllowedMajor=1) with Approve: false!
+	majorReject := v3IntegSignedGradedReview(t, spec, dissentWitID, "stage_review", rep1.Digest, "anthropic", SeverityMajor, false, 0.1, "rejecting with non-blocking Major severity")
+	if err := liveVal.AdmitGradedReview(spec, majorReject); err != nil {
+		t.Fatalf("AdmitGradedReview(majorReject): %v", err)
+	}
+	trRej, err := SignStageTransition(coordID, StageTransitionRecord{
+		ProtocolID: spec.ProtocolID, SpecDigest: specDigest,
+		FromStage: "stage_review", ToStage: "stage_remed", Condition: TransitionOnRejected, Timestamp: 15,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := liveVal.AdmitStageTransition(spec, trRej); err != nil {
+		t.Fatalf("AdmitStageTransition: %v", err)
+	}
+
+	// Unilateral seizure on stage_remed (NO RemediationAuth) MUST fail live AdmitStageReport!
+	repRemed, err := SignStageReport(dissentWitID, StageReport{
+		ProtocolID: spec.ProtocolID, SpecDigest: specDigest, StageID: "stage_remed",
+		ModelFamily: "anthropic", Digest: Hash("f1-remed"), SubmittedAt: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := liveVal.AdmitStageReport(spec, repRemed); !errors.Is(err, ErrDissentSeizeViolation) {
+		t.Fatalf("live AdmitStageReport unilateral seizure after Approve:false/SeverityMajor err = %v, want ErrDissentSeizeViolation", err)
+	}
+
+	freshApprove := v3IntegSignedGradedReview(t, spec, freshWitID, "stage_remed", repRemed.Digest, "meta", SeverityAdvisory, true, 0.96, "verified")
+	transcript := ProtocolV3Transcript{
+		ProtocolID: spec.ProtocolID,
+		Stages: []StageExecution{
+			{StageID: "stage_review", Report: &rep1, Reviews: []GradedReview{majorReject}, Status: QuorumRejected},
+			{StageID: "stage_remed", Report: &repRemed, Reviews: []GradedReview{freshApprove}, Status: QuorumAccepted},
+		},
+		Transitions: []StageTransitionRecord{trRej},
+	}
+
+	// Offline VerifyProtocolV3Transcript against live graph MUST reject unilateral seizure!
+	if err := VerifyProtocolV3Transcript(spec, transcript); !errors.Is(err, ErrProtocolV3SoD) || !errors.Is(err, ErrDissentSeizeViolation) {
+		t.Fatalf("VerifyProtocolV3Transcript unilateral seizure err = %v, want ErrProtocolV3SoD + ErrDissentSeizeViolation", err)
+	}
+	// Offline VerifyTranscriptAndProof against BOTH live graph AND brand-new fresh graph MUST reject!
+	if err := liveVal.VerifyTranscriptAndProof(spec, transcript); !errors.Is(err, ErrProtocolV3SoD) || !errors.Is(err, ErrDissentSeizeViolation) {
+		t.Fatalf("live VerifyTranscriptAndProof unilateral seizure err = %v, want ErrProtocolV3SoD + ErrDissentSeizeViolation", err)
+	}
+	gFresh := NewEmptyCausalSoDGraph(pol)
+	for _, a := range actors {
+		if err := gFresh.RegisterActor(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	freshVal := NewCausalSoDValidator(gFresh)
+	freshSpec := makeSpec(freshVal)
+	if err := freshVal.VerifyTranscriptAndProof(freshSpec, transcript); !errors.Is(err, ErrProtocolV3SoD) || !errors.Is(err, ErrDissentSeizeViolation) {
+		t.Fatalf("fresh offline VerifyTranscriptAndProof unilateral seizure err = %v, want ErrProtocolV3SoD + ErrDissentSeizeViolation", err)
+	}
+
+	// 2. Authorized RemediationAuth path PASSES both live and offline!
+	remedAuth := RemediationAuthorization{
+		TargetStageID:      "stage_remed",
+		FromStageID:        "stage_review",
+		AuthorizedWorkerID: dissentWitPub.ID(),
+		Kind:               "coordinator",
+		AuthorizerID:       coordPub.ID(),
+		AuthorizerPub:      ed25519.PublicKey(append([]byte(nil), coordPub.Signing...)),
+	}
+	if err := SignRemediationAuthorization(coordID.Signing, &remedAuth); err != nil {
+		t.Fatal(err)
+	}
+	remedStage := StageArtifactEvent{StageID: "stage_remed", Generation: 2, ParentStageIDs: []string{"stage_review"}}
+	if err := gLive.AuthorizeRemediationTransition("stage_review", &remedStage, remedAuth); err != nil {
+		t.Fatalf("AuthorizeRemediationTransition: %v", err)
+	}
+	if err := liveVal.AdmitStageReport(spec, repRemed); err != nil {
+		t.Fatalf("authorized live AdmitStageReport(stage_remed): %v", err)
+	}
+	if err := liveVal.AdmitGradedReview(spec, freshApprove); err != nil {
+		t.Fatalf("authorized live AdmitGradedReview(freshApprove): %v", err)
+	}
+	if err := VerifyProtocolV3Transcript(spec, transcript); err != nil {
+		t.Fatalf("authorized VerifyProtocolV3Transcript: %v", err)
+	}
+	if err := liveVal.VerifyTranscriptAndProof(spec, transcript); err != nil {
+		t.Fatalf("authorized VerifyTranscriptAndProof: %v", err)
+	}
+}
+
+// TestV3Integration_Finding2_ThresholdTwoPhaseSpecMutationAuthoritiesSpoofAndTalliedAtTamper
+// is the adversarial regression test for Finding 2 [MAJOR]: verifying pinned
+// ThresholdPublicKey & ThresholdAuthorities in TwoPhaseSealedAccordSpec,
+// SpecDigest enforcement across all fields & cross-Nonce replay, Chaum-Pedersen
+// ZK binding to AuthorityActor & AuthorityPubKey (stopping key-replacement +
+// proof transplantation), and unforgeable TalliedAt == max(partial.CreatedAt).
+func TestV3Integration_Finding2_ThresholdTwoPhaseSpecMutationAuthoritiesSpoofAndTalliedAtTamper(t *testing.T) {
+	authIDs := make([]Identity, 4)
+	authPubs := make([]Public, 4)
+	for i := range authIDs {
+		authIDs[i], authPubs[i] = v3IntegNewIdentity(t)
+	}
+	dist, err := NewThresholdKeyDistribution(1024, 3, authPubs)
+	if err != nil {
+		t.Fatalf("NewThresholdKeyDistribution: %v", err)
+	}
+	shares := make([]*he.ThresholdKeyShare, 4)
+	for i := range shares {
+		sh, ok := dist.TakeShare(authPubs[i].ID())
+		if !ok {
+			t.Fatalf("missing share %d", i)
+		}
+		defer sh.Wipe()
+		shares[i] = sh
+	}
+	dist.WipeShares()
+
+	coordID, coordPub := v3IntegNewIdentity(t)
+	v1ID, v1Pub := v3IntegNewIdentity(t)
+	v2ID, v2Pub := v3IntegNewIdentity(t)
+	v3ID, v3Pub := v3IntegNewIdentity(t)
+	_ = v3ID
+
+	// 1. Unpinned threshold spec (missing ThresholdPublicKey/ThresholdAuthorities) fails closed!
+	unpinnedSpec := TwoPhaseSealedAccordSpec{
+		AccordID:            "accord-f2-unpinned",
+		Nonce:               "n1",
+		Purpose:             "Unpinned check",
+		Scope:               "sec",
+		Participants:        []Public{coordPub, v1Pub, v2Pub, v3Pub},
+		AuthorizedProposers: []string{v1Pub.ID()},
+		FreezeAuthority:     coordPub.ID(),
+		TallyAuthority:      coordPub.ID(),
+		PaillierPublicKey:   dist.PublicKey.NBytes(),
+		Voters: []TwoPhaseVoter{
+			{Actor: v1Pub.ID(), Weight: 2},
+			{Actor: v2Pub.ID(), Weight: 2},
+			{Actor: v3Pub.ID(), Weight: 1},
+		},
+		MinProposals:    1,
+		MaxOptions:      3,
+		ProposalCloseAt: 150,
+		BallotMode:      BallotSingleChoice,
+	}
+	unpinnedAcc, err := NewTwoPhaseSealedAccord(unpinnedSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unpinnedAcc.ProposeOption(v1ID, AccordOption{
+		ID: "opt-1", Title: "One", Priority: 1,
+		Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("opt-1")},
+	}, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unpinnedAcc.FreezeProposals(coordID, 160); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareTwoPhaseThresholdSnapshot(unpinnedAcc, dist.PublicKey); !errors.Is(err, ErrTwoPhaseSpec) {
+		t.Fatalf("PrepareTwoPhaseThresholdSnapshot on unpinned spec err = %v, want ErrTwoPhaseSpec", err)
+	}
+
+	// 2. Full valid threshold-pinned TwoPhaseSealedAccord!
+	spec := cloneTwoPhaseSpec(unpinnedSpec)
+	spec.AccordID = "accord-f2-pinned"
+	spec.ThresholdPublicKey = dist.PublicKey.Clone()
+	spec.ThresholdAuthorities = dist.Authorities
+
+	acc, err := NewTwoPhaseSealedAccord(spec)
+	if err != nil {
+		t.Fatalf("NewTwoPhaseSealedAccord(pinned): %v", err)
+	}
+	if _, err := acc.ProposeOption(v1ID, AccordOption{
+		ID: "opt-a", Title: "Option A", Priority: 1,
+		Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("opt-a")},
+	}, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.ProposeOption(v1ID, AccordOption{
+		ID: "opt-b", Title: "Option B", Priority: 2,
+		Binding: OptionBinding{Kind: BindingDisposition, Disposition: "retry", ActionHash: Hash("opt-b")},
+	}, 105); err != nil {
+		t.Fatal(err)
+	}
+	freeze, err := acc.FreezeProposals(coordID, 160)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only v1 and v2 vote; v3 is a non-voting voter in Spec.Voters.
+	b1, err := EncryptTwoPhaseSealedBallot(spec, freeze, v1ID, map[string]BallotPosition{"opt-a": BallotApprove}, Hash("f2-r1"), 170)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := EncryptTwoPhaseSealedBallot(spec, freeze, v2ID, map[string]BallotPosition{"opt-a": BallotApprove}, Hash("f2-r2"), 175)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.CastSealedBallot(b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.CastSealedBallot(b2); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := PrepareTwoPhaseThresholdSnapshot(acc, dist.PublicKey)
+	if err != nil {
+		t.Fatalf("PrepareTwoPhaseThresholdSnapshot: %v", err)
+	}
+	p0, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap, authIDs[0], shares[0], 190)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap, authIDs[1], shares[1], 195)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap, authIDs[2], shares[2], 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := FinalizeTwoPhaseThresholdTally(acc, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{p0, p1, p2}, 0)
+	if err != nil {
+		t.Fatalf("FinalizeTwoPhaseThresholdTally: %v", err)
+	}
+	if err := VerifyTwoPhaseThresholdAccord(bundle); err != nil {
+		t.Fatalf("baseline VerifyTwoPhaseThresholdAccord: %v", err)
+	}
+
+	cloneBundle := func() TwoPhaseThresholdAccordBundle {
+		cp := bundle
+		cp.Accord.Spec = cloneTwoPhaseSpec(bundle.Accord.Spec)
+		tr := *bundle.ThresholdTally
+		tr.ThresholdPublicKey = bundle.ThresholdTally.ThresholdPublicKey.Clone()
+		tr.Authorities = make([]ThresholdAuthority, len(bundle.ThresholdTally.Authorities))
+		for i, a := range bundle.ThresholdTally.Authorities {
+			tr.Authorities[i] = ThresholdAuthority{Index: a.Index, Actor: a.Actor, Public: clonePublic(a.Public)}
+		}
+		tr.PartialDecryptions = make([]TwoPhaseThresholdPartialDecryption, len(bundle.ThresholdTally.PartialDecryptions))
+		for i, p := range bundle.ThresholdTally.PartialDecryptions {
+			tr.PartialDecryptions[i] = cloneTwoPhaseThresholdPartial(p)
+		}
+		cp.ThresholdTally = &tr
+		return cp
+	}
+
+	// 3. Mutating Purpose/Scope/Nonce/ProposalCloseAt/MinProposals/MaxOptions/non-voting Voters fails VerifyTwoPhaseThresholdAccord!
+	specMutations := []struct {
+		name   string
+		mutate func(s *TwoPhaseSealedAccordSpec)
+	}{
+		{"purpose", func(s *TwoPhaseSealedAccordSpec) { s.Purpose = "Evil Purpose" }},
+		{"scope", func(s *TwoPhaseSealedAccordSpec) { s.Scope = "evil" }},
+		{"nonce", func(s *TwoPhaseSealedAccordSpec) { s.Nonce = "n2" }},
+		{"proposal_close_at", func(s *TwoPhaseSealedAccordSpec) { s.ProposalCloseAt = 155 }},
+		{"min_proposals", func(s *TwoPhaseSealedAccordSpec) { s.MinProposals = 2 }},
+		{"max_options", func(s *TwoPhaseSealedAccordSpec) { s.MaxOptions = 5 }},
+		{"non_voting_voter_weight", func(s *TwoPhaseSealedAccordSpec) { s.Voters[2].Weight = 77 }},
+	}
+	for _, tc := range specMutations {
+		t.Run("threshold_mutate_"+tc.name, func(t *testing.T) {
+			b := cloneBundle()
+			tc.mutate(&b.Accord.Spec)
+			if err := VerifyTwoPhaseThresholdAccord(b); err == nil {
+				t.Fatalf("VerifyTwoPhaseThresholdAccord accepted mutated Spec.%s", tc.name)
+			}
+		})
+	}
+
+	// 4. Authorities spoofing exploit: attacker mints n=4 fresh Ed25519 keys, copies genuine
+	//    Chaum-Pedersen proofs verbatim, re-signs TwoPhaseThresholdPartialDecryption, recomputes TallyDigest!
+	forgedIDs := make([]Identity, 4)
+	forgedAuths := make([]ThresholdAuthority, 4)
+	for i := range forgedIDs {
+		fid, fpub := v3IntegNewIdentity(t)
+		forgedIDs[i] = fid
+		forgedAuths[i] = ThresholdAuthority{Index: i + 1, Actor: fpub.ID(), Public: fpub}
+	}
+	spoofed := cloneBundle()
+	spoofed.ThresholdTally.Authorities = forgedAuths
+	for i := range spoofed.ThresholdTally.PartialDecryptions {
+		p := &spoofed.ThresholdTally.PartialDecryptions[i]
+		idx := p.AuthorityIndex - 1
+		p.AuthorityActor = forgedAuths[idx].Actor
+		sig, err := twoPhaseSign(forgedIDs[idx], TwoPhaseThresholdPartialSignDomain, twoPhaseThresholdPartialSignPayload{
+			AccordID:               p.AccordID,
+			SpecDigest:             p.SpecDigest,
+			FreezeCommitmentDigest: p.FreezeCommitmentDigest,
+			AggregateDigest:        p.AggregateDigest,
+			AuthorityIndex:         p.AuthorityIndex,
+			AuthorityActor:         p.AuthorityActor,
+			CreatedAt:              p.CreatedAt,
+			Options:                p.Options,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Signature = sig
+	}
+	newDigest, err := computeTwoPhaseThresholdTallyDigest(*spoofed.ThresholdTally)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofed.ThresholdTally.TallyDigest = newDigest
+
+	// 4a. Fails VerifyTwoPhaseThresholdAccord because Authorities diverges from pinned Spec.ThresholdAuthorities!
+	if err := VerifyTwoPhaseThresholdAccord(spoofed); !errors.Is(err, ErrTwoPhaseSpec) {
+		t.Fatalf("spoofed Authorities bundle err = %v, want ErrTwoPhaseSpec", err)
+	}
+	// 4b. Even direct VerifyTwoPhaseThresholdPartial against forgedAuths rejects because Chaum-Pedersen ZK ctx
+	//     cryptographically binds AuthorityActor & AuthorityPubKey!
+	if err := VerifyTwoPhaseThresholdPartial(dist.PublicKey, forgedAuths, spoofed.ThresholdTally.Snapshot, spoofed.ThresholdTally.PartialDecryptions[0]); !errors.Is(err, ErrThresholdPartialProof) {
+		t.Fatalf("transplanted Chaum-Pedersen proof under forged authority key err = %v, want ErrThresholdPartialProof", err)
+	}
+	// 4c. Even if attacker ALSO mutates Spec.ThresholdAuthorities to forgedAuths, SpecDigest rejects!
+	spoofedSpec := cloneBundle()
+	spoofedSpec.Accord.Spec.ThresholdAuthorities = forgedAuths
+	spoofedSpec.ThresholdTally.Authorities = forgedAuths
+	if err := VerifyTwoPhaseThresholdAccord(spoofedSpec); err == nil {
+		t.Fatalf("mutated Spec.ThresholdAuthorities + ThresholdTally.Authorities unexpectedly accepted")
+	}
+
+	// 5. TalliedAt tampering (even with recomputed TallyDigest) MUST fail VerifyTwoPhaseThresholdAccord!
+	tamperedTime := cloneBundle()
+	tamperedTime.ThresholdTally.TalliedAt = 99999
+	tamperedTime.ThresholdTally.TallyDigest, err = computeTwoPhaseThresholdTallyDigest(*tamperedTime.ThresholdTally)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyTwoPhaseThresholdAccord(tamperedTime); !errors.Is(err, ErrTwoPhaseTally) {
+		t.Fatalf("tampered TalliedAt err = %v, want ErrTwoPhaseTally", err)
+	}
+	// Mutating p.CreatedAt to match forged TalliedAt without authority private key fails Ed25519 verification!
+	tamperedPartialTime := cloneBundle()
+	tamperedPartialTime.ThresholdTally.TalliedAt = 99999
+	tamperedPartialTime.ThresholdTally.PartialDecryptions[2].CreatedAt = 99999
+	tamperedPartialTime.ThresholdTally.TallyDigest, err = computeTwoPhaseThresholdTallyDigest(*tamperedPartialTime.ThresholdTally)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyTwoPhaseThresholdAccord(tamperedPartialTime); !errors.Is(err, ErrTwoPhaseSignature) {
+		t.Fatalf("tampered partial CreatedAt err = %v, want ErrTwoPhaseSignature", err)
+	}
+
+	// 6. Cross-Nonce threshold replay: snapshot + partials from Nonce "n1" fail on Nonce "n2"!
+	spec2 := cloneTwoPhaseSpec(spec)
+	spec2.Nonce = "n2"
+	acc2, err := NewTwoPhaseSealedAccord(spec2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc2.ProposeOption(v1ID, AccordOption{
+		ID: "opt-a", Title: "Option A", Priority: 1,
+		Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("opt-a")},
+	}, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc2.ProposeOption(v1ID, AccordOption{
+		ID: "opt-b", Title: "Option B", Priority: 2,
+		Binding: OptionBinding{Kind: BindingDisposition, Disposition: "retry", ActionHash: Hash("opt-b")},
+	}, 105); err != nil {
+		t.Fatal(err)
+	}
+	freeze2, err := acc2.FreezeProposals(coordID, 160)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1n2, err := EncryptTwoPhaseSealedBallot(spec2, freeze2, v1ID, map[string]BallotPosition{"opt-a": BallotApprove}, Hash("f2-r1"), 170)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc2.CastSealedBallot(b1n2); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := PrepareTwoPhaseThresholdSnapshot(acc2, dist.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap2, p0); !errors.Is(err, ErrTwoPhaseFreezeMismatch) {
+		t.Fatalf("cross-Nonce partial decryption replay err = %v, want ErrTwoPhaseFreezeMismatch", err)
+	}
+	if _, err := FinalizeTwoPhaseThresholdTally(acc2, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{p0, p1, p2}, 0); !errors.Is(err, ErrTwoPhaseFreezeMismatch) {
+		t.Fatalf("cross-Nonce FinalizeTwoPhaseThresholdTally replay err = %v, want ErrTwoPhaseFreezeMismatch", err)
+	}
+}
+
+// TestV3Integration_Finding3_SpeculativePruneForkTaintedAndRivalWorker verifies
+// end-to-end that rival workers, non-deciders, and fork-tainted cousins CANNOT
+// prune a speculative loser live (PruneSpeculativeLoser) or offline
+// (VerifyProtocolV3Transcript + VerifyTranscriptAndProof), and cross-Nonce
+// speculative snapshots fail closed.
+func TestV3Integration_Finding3_SpeculativePruneForkTaintedAndRivalWorker(t *testing.T) {
+	w1ID, w1Pub := v3IntegNewIdentity(t)
+	w2ID, w2Pub := v3IntegNewIdentity(t)
+	w1ForkID, w1ForkPub := v3IntegNewIdentity(t)
+	nonDecID, nonDecPub := v3IntegNewIdentity(t)
+	deciderID, deciderPub := v3IntegNewIdentity(t)
+
+	actors := []ActorIdentity{
+		{ID: w1Pub.ID(), PubKey: w1Pub.Signing, ModelFamily: "gemini", ConvID: "f3-w1", ForkRootConvID: "f3-w1"},
+		{ID: w2Pub.ID(), PubKey: w2Pub.Signing, ModelFamily: "openai", ConvID: "f3-w2", ForkRootConvID: "f3-w2"},
+		// w1Fork shares ForkRootConvID with w1!
+		{ID: w1ForkPub.ID(), PubKey: w1ForkPub.Signing, ModelFamily: "anthropic", ConvID: "f3-w1-fork", ForkSourceConvID: "f3-w1", ForkRootConvID: "f3-w1"},
+		{ID: nonDecPub.ID(), PubKey: nonDecPub.Signing, ModelFamily: "meta", ConvID: "f3-nondec", ForkRootConvID: "f3-nondec"},
+		{ID: deciderPub.ID(), PubKey: deciderPub.Signing, ModelFamily: "deepseek", ConvID: "f3-dec", ForkRootConvID: "f3-dec", IsCoordinator: true},
+	}
+
+	g := NewEmptyCausalSoDGraph()
+	for _, a := range actors {
+		if err := g.RegisterActor(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	val := NewCausalSoDValidator(g)
+
+	// Open AllowedDeciders + open AllowedWorkers so CausalSoDGraph replay is tested directly!
+	specOpen := ProtocolSpecV3{
+		Version:      ProtocolVersionV3,
+		ProtocolID:   "proto-f3-fork-prune",
+		Nonce:        "run-1",
+		Participants: []Public{w1Pub, w2Pub, w1ForkPub, nonDecPub, deciderPub},
+		Stages: []StageSpec{
+			{
+				ID:                     "stage_hedge",
+				Entry:                  true,
+				Terminal:               true,
+				Kind:                   StageKindSpeculative,
+				MaxSpeculativeAttempts: 2,
+			},
+		},
+		SoDValidator: val,
+	}
+	openDigest, err := specOpen.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build speculative set where w1 and w2 hedge; w1Fork tries to prune w2!
+	// First test with AllowedWorkers populated so live PruneSpeculativeLoser catches w1Fork via CausalSoDValidator!
+	specWithWorkers := specOpen
+	specWithWorkers.Stages = slices.Clone(specOpen.Stages)
+	specWithWorkers.Stages[0].AllowedWorkers = []string{w1Pub.ID(), w2Pub.ID()}
+	liveSet, err := NewSpeculativeAttemptSetForSpec(specWithWorkers, "stage_hedge")
+	if err != nil {
+		t.Fatalf("NewSpeculativeAttemptSetForSpec: %v", err)
+	}
+	if _, err := liveSet.RegisterAttempt(w1ID, "att-w1", "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := liveSet.RegisterAttempt(w2ID, "att-w2", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	// Rival worker w1 cannot prune w2 live!
+	if _, err := liveSet.PruneSpeculativeLoser(w1ID, "att-w2", "rival", 10); !errors.Is(err, ErrProtocolV3SoD) {
+		t.Fatalf("live rival worker prune err = %v, want ErrProtocolV3SoD", err)
+	}
+	// Fork-tainted cousin w1Fork cannot prune w2 live (CausalSoDValidator)!
+	if _, err := liveSet.PruneSpeculativeLoser(w1ForkID, "att-w2", "cousin prune", 10); !errors.Is(err, ErrProtocolV3SoD) || !errors.Is(err, ErrForkTaintViolation) {
+		t.Fatalf("live fork-tainted cousin prune err = %v, want ErrProtocolV3SoD + ErrForkTaintViolation", err)
+	}
+
+	// Now forge an offline snapshot bound to specOpen (empty AllowedWorkers + empty AllowedDeciders + fresh empty graph)
+	// where w1Fork signed the SpeculativePruneReceipt for att-w2 -> VerifyTranscriptAndProof replays EVERY Pruned DeciderID
+	// into CausalSoDGraph and rejects with ErrProtocolV3SoD + ErrForkTaintViolation!
+	forgeSet, err := NewSpeculativeAttemptSet(specOpen.ProtocolID, "stage_hedge", 2, specOpen.Participants)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeSet.specDigest = openDigest
+	if _, err := forgeSet.RegisterAttempt(w1ID, "att-w1", "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forgeSet.RegisterAttempt(w2ID, "att-w2", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forgeSet.SubmitAttemptReport(w1ID, "att-w1", Hash("w1-res"), "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forgeSet.CommitSpeculativeWinner(deciderID, "att-w1", "win", 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forgeSet.PruneSpeculativeLoser(w1ForkID, "att-w2", "cousin prune", 21); err != nil {
+		t.Fatal(err)
+	}
+	cousinPruneSnap := forgeSet.Snapshot()
+
+	if err := val.VerifyTranscriptAndProof(specOpen, ProtocolV3Transcript{
+		ProtocolID: specOpen.ProtocolID,
+		Stages:     []StageExecution{{StageID: "stage_hedge", Speculative: &cousinPruneSnap}},
+	}); !errors.Is(err, ErrProtocolV3SoD) || !errors.Is(err, ErrForkTaintViolation) {
+		t.Fatalf("offline VerifyTranscriptAndProof fork-tainted prune decider err = %v, want ErrProtocolV3SoD + ErrForkTaintViolation", err)
+	}
+
+	// Non-decider rejected under AllowedDeciders, while clean decider PASSES both live and offline!
+	specStrict := specWithWorkers
+	specStrict.Stages = slices.Clone(specWithWorkers.Stages)
+	specStrict.Stages[0].AllowedDeciders = []string{deciderPub.ID()}
+	cleanSet, err := NewSpeculativeAttemptSetForSpec(specStrict, "stage_hedge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanSet.RegisterAttempt(w1ID, "att-w1", "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanSet.RegisterAttempt(w2ID, "att-w2", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanSet.SubmitAttemptReport(w1ID, "att-w1", Hash("w1-res"), "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanSet.PruneSpeculativeLoser(nonDecID, "att-w2", "unauth", 20); !errors.Is(err, ErrSpeculativeAttempt) {
+		t.Fatalf("non-decider prune err = %v, want ErrSpeculativeAttempt", err)
+	}
+	if _, err := cleanSet.CommitSpeculativeWinner(deciderID, "att-w1", "win", 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanSet.PruneSpeculativeLoser(deciderID, "att-w2", "superseded", 21); err != nil {
+		t.Fatal(err)
+	}
+	cleanSnap := cleanSet.Snapshot()
+	if err := val.VerifyTranscriptAndProof(specStrict, ProtocolV3Transcript{
+		ProtocolID: specStrict.ProtocolID,
+		Stages:     []StageExecution{{StageID: "stage_hedge", Speculative: &cleanSnap}},
+	}); err != nil {
+		t.Fatalf("clean speculative transcript VerifyTranscriptAndProof failed: %v", err)
+	}
+	// Cross-Nonce replay fails closed!
+	specRun2 := specStrict
+	specRun2.Nonce = "run-2"
+	if err := val.VerifyTranscriptAndProof(specRun2, ProtocolV3Transcript{
+		ProtocolID: specRun2.ProtocolID,
+		Stages:     []StageExecution{{StageID: "stage_hedge", Speculative: &cleanSnap}},
+	}); !errors.Is(err, ErrSpeculativeAttempt) {
+		t.Fatalf("cross-Nonce speculative replay err = %v, want ErrSpeculativeAttempt", err)
 	}
 }

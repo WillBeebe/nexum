@@ -176,6 +176,7 @@ type CausalSoDPolicy struct {
 	RequireCrossFamilyRemediation   bool                         `json:"require_cross_family_remediation,omitempty"`
 	RequireCrossFamilyAllStages     bool                         `json:"require_cross_family_all_stages,omitempty"`
 	TrustedAuthorizers              map[string]ed25519.PublicKey `json:"trusted_authorizers,omitempty"`
+	TrustedAccordVoters             map[string]ed25519.PublicKey `json:"trusted_accord_voters,omitempty"`
 	RequireAccordProofForAccordKind bool                         `json:"require_accord_proof_for_accord_kind,omitempty"`
 }
 
@@ -262,6 +263,12 @@ func cloneCausalSoDPolicy(in CausalSoDPolicy) CausalSoDPolicy {
 		out.TrustedAuthorizers = make(map[string]ed25519.PublicKey, len(in.TrustedAuthorizers))
 		for k, v := range in.TrustedAuthorizers {
 			out.TrustedAuthorizers[k] = append(ed25519.PublicKey(nil), v...)
+		}
+	}
+	if len(in.TrustedAccordVoters) > 0 {
+		out.TrustedAccordVoters = make(map[string]ed25519.PublicKey, len(in.TrustedAccordVoters))
+		for k, v := range in.TrustedAccordVoters {
+			out.TrustedAccordVoters[k] = append(ed25519.PublicKey(nil), v...)
 		}
 	}
 	return out
@@ -390,14 +397,35 @@ func isDesignatedCoordinatorActor(a ActorIdentity) bool {
 //     MUST be a designated coordinator ID ("@coordinator"/"coordinator") unless
 //     verified via compileCausalSoD with ActorIdentity.IsCoordinator=true.
 //   - Self-supplied unpinned auth.AuthorizerPub is NEVER trusted.
+type remediationTaintContext struct {
+	taintedActorIDs   map[string]bool
+	taintedPubs       map[string]bool
+	taintedMissingKey bool
+	registeredByPub   map[string]string
+}
+
 func VerifyRemediationAuthorization(auth RemediationAuthorization, policy CausalSoDPolicy, actorPubs map[string]ed25519.PublicKey) error {
 	coordPubs := make(map[string]ed25519.PublicKey)
+	regByPub := make(map[string]string, len(actorPubs))
 	for id, pub := range actorPubs {
-		if isDesignatedCoordinatorID(id) && len(pub) == ed25519.PublicKeySize {
-			coordPubs[id] = pub
+		if len(pub) == ed25519.PublicKeySize {
+			regByPub[string(pub)] = id
+			if isDesignatedCoordinatorID(id) {
+				coordPubs[id] = pub
+			}
 		}
 	}
-	return verifyRemediationAuthorizationInternal(auth, policy, coordPubs, actorPubs, nil)
+	taint := remediationTaintContext{
+		taintedActorIDs: map[string]bool{auth.AuthorizedWorkerID: true},
+		taintedPubs:     make(map[string]bool),
+		registeredByPub: regByPub,
+	}
+	if pub, ok := actorPubs[auth.AuthorizedWorkerID]; ok && len(pub) == ed25519.PublicKeySize {
+		taint.taintedPubs[string(pub)] = true
+	} else {
+		taint.taintedMissingKey = true
+	}
+	return verifyRemediationAuthorizationInternal(auth, policy, coordPubs, actorPubs, taint)
 }
 
 func verifyRemediationAuthorizationInternal(
@@ -405,7 +433,7 @@ func verifyRemediationAuthorizationInternal(
 	policy CausalSoDPolicy,
 	coordPubs map[string]ed25519.PublicKey,
 	actorPubs map[string]ed25519.PublicKey,
-	taintedPubs map[string]bool,
+	taint remediationTaintContext,
 ) error {
 	if auth.AuthorizerID == auth.AuthorizedWorkerID {
 		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "authorizer cannot self-authorize remediation", ErrCausalSoDViolation, ErrDissentSeizeViolation)
@@ -417,8 +445,8 @@ func verifyRemediationAuthorizationInternal(
 	if len(auth.Signature) != ed25519.SignatureSize {
 		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "invalid remediation signature length", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
-	if taintedPubs != nil && taintedPubs[string(auth.AuthorizerPub)] {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizerID, "", "remediation authorizer public key belongs to a tainted writer, reviewer, or dissenter", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+	if taint.taintedActorIDs[auth.AuthorizerID] || taint.taintedPubs[string(auth.AuthorizerPub)] {
+		return newCausalErr(auth.TargetStageID, auth.AuthorizerID, "", "remediation authorizer identity or public key belongs to a tainted writer, reviewer, or dissenter", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
 
 	// Mandatory fail-closed key pinning (never accept an unpinned attacker-supplied pubkey).
@@ -465,42 +493,129 @@ func verifyRemediationAuthorizationInternal(
 		if auth.AccordProof == nil {
 			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord remediation authorization requires non-nil AccordProof verified by AuthorizeTaskFromAccord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
-		if _, err := AuthorizeTaskFromAccord(auth.AccordProof.Bundle, auth.AccordProof.ExpectedAccordID, auth.AccordProof.ExpectedHead, auth.AccordProof.Task); err != nil {
+		view, err := AuthorizeTaskFromAccord(auth.AccordProof.Bundle, auth.AccordProof.ExpectedAccordID, auth.AccordProof.ExpectedHead, auth.AccordProof.Task)
+		if err != nil {
 			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("accord remediation proof failed: %v", err), ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 		taskID := auth.AccordProof.Task.ID()
 		if auth.AccordCommitHash != auth.AccordProof.ExpectedHead && auth.AccordCommitHash != taskID {
 			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord_commit_hash does not match verified Accord commitment", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
-		// Reject puppet Accords controlled by tainted writers/dissenters.
-		if err := verifyAccordVoterIndependence(auth, taintedPubs); err != nil {
+		// Reject puppet Accords controlled by tainted writers/dissenters or unpinned/rotated keys.
+		if err := verifyAccordVoterIndependence(auth, view, policy, actorPubs, taint); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyAccordVoterIndependence(auth RemediationAuthorization, taintedPubs map[string]bool) error {
-	if auth.AccordProof == nil || len(taintedPubs) == 0 {
-		return nil
+func verifyAccordVoterIndependence(
+	auth RemediationAuthorization,
+	view AccordView,
+	policy CausalSoDPolicy,
+	actorPubs map[string]ed25519.PublicKey,
+	taint remediationTaintContext,
+) error {
+	if auth.AccordProof == nil {
+		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord remediation authorization requires non-nil AccordProof", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
-	partKey := make(map[string][]byte, len(auth.AccordProof.Bundle.Spec.Participants))
-	for _, p := range auth.AccordProof.Bundle.Spec.Participants {
-		partKey[p.ID()] = p.Signing
+	if taint.taintedMissingKey {
+		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "cannot verify remediation Accord voter independence: tainted actor lacks a registered Ed25519 public key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
-	independentVoters := 0
-	for _, ev := range auth.AccordProof.Bundle.Events {
+	bundle := auth.AccordProof.Bundle
+	partKey := make(map[string]ed25519.PublicKey, len(bundle.Spec.Participants))
+	for _, p := range bundle.Spec.Participants {
+		if len(p.Signing) != ed25519.PublicKeySize {
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord participant has invalid Ed25519 signing key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		}
+		partKey[p.ID()] = ed25519.PublicKey(p.Signing)
+	}
+
+	var trustedByPub map[string]string
+	if len(policy.TrustedAccordVoters) > 0 {
+		trustedByPub = make(map[string]string, len(policy.TrustedAccordVoters))
+		for id, pub := range policy.TrustedAccordVoters {
+			if len(pub) != ed25519.PublicKeySize {
+				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("policy trusted Accord voter %q has invalid Ed25519 public key", id), ErrCausalSoDViolation, ErrDissentSeizeViolation)
+			}
+			trustedByPub[string(pub)] = id
+		}
+	}
+
+	isSealed := bundle.Spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier
+	winningOptionID := ""
+	var winningApproveCount uint64
+	if view.Outcome != nil {
+		winningOptionID = view.Outcome.WinningOptionID
+		for _, ot := range view.Outcome.Tallies {
+			if ot.OptionID == winningOptionID {
+				winningApproveCount = ot.ApproveCount
+				break
+			}
+		}
+	}
+
+	seenVoters := make(map[string]bool)
+	approvingVoters := make(map[string]bool)
+	for _, ev := range bundle.Events {
 		if ev.Command.Action != "vote" {
 			continue
 		}
-		pub := partKey[ev.Command.Actor]
-		if len(pub) > 0 && taintedPubs[string(pub)] {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "tainted writer or dissenter cannot vote in remediation Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		voterID := ev.Command.Actor
+		pub, ok := partKey[voterID]
+		if !ok || len(pub) != ed25519.PublicKeySize {
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter missing valid participant signing key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
-		independentVoters++
+		pubKeyStr := string(pub)
+
+		// 1. Fail closed on tainted actor ID or tainted public key.
+		if taint.taintedActorIDs[voterID] || taint.taintedPubs[pubKeyStr] {
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "tainted writer, reviewer, or dissenter cannot vote in remediation Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		}
+		if regPub, exists := actorPubs[voterID]; exists {
+			if len(regPub) != ed25519.PublicKeySize || !bytes.Equal(regPub, pub) {
+				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter signing key conflicts with registered actor PubKey", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+			}
+		}
+		regID, inRegistry := taint.registeredByPub[pubKeyStr]
+		if inRegistry && taint.taintedActorIDs[regID] {
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "tainted writer, reviewer, or dissenter cannot vote in remediation Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		}
+
+		// 2. Pin Accord voters against policy.TrustedAccordVoters (if configured)
+		//    or registered non-tainted actors in CausalSoDGraph, blocking key
+		//    rotation and ephemeral puppet voters in Bundle.Spec.Participants.
+		if len(policy.TrustedAccordVoters) > 0 {
+			if pinnedByID, okID := policy.TrustedAccordVoters[voterID]; okID {
+				if !bytes.Equal(pinnedByID, pub) {
+					return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter signing key mismatches policy.TrustedAccordVoters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+				}
+			} else if trustedID, okPub := trustedByPub[pubKeyStr]; !okPub || taint.taintedActorIDs[trustedID] {
+				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter is not pinned in policy.TrustedAccordVoters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+			}
+		} else if !inRegistry {
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter is not pinned to any registered non-tainted actor", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		}
+
+		seenVoters[voterID] = true
+		if isSealed {
+			if ev.Command.Vote != nil && ev.Command.Vote.Sealed != nil {
+				approvingVoters[voterID] = true
+			}
+		} else if ev.Command.Vote != nil &&
+			ev.Command.Vote.Position == BallotApprove &&
+			(winningOptionID == "" || ev.Command.Vote.OptionID == winningOptionID) {
+			approvingVoters[voterID] = true
+		}
 	}
-	if independentVoters == 0 {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord has no independent voters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+
+	if len(seenVoters) == 0 || len(approvingVoters) == 0 {
+		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord has no independent approving voters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+	}
+	if isSealed {
+		if winningOptionID == "" || winningApproveCount == 0 || uint64(len(approvingVoters)) < winningApproveCount {
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation sealed Accord lacks verified independent approving tally", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		}
 	}
 	return nil
 }
@@ -1206,15 +1321,28 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 		}
 	}
 
-	// Build fork-taint classes and tainted pubkey set for e1 writers/reviewers/dissenters
-	// and e2 writers (including w) in O(|P|).
+	// Build fork-taint classes, tainted actor IDs, and tainted pubkeys for e1
+	// writers/reviewers/dissenters and e2 writers (including w) in O(|P|).
 	wClass := c.actorClass[wIdx]
 	bannedClasses := make(map[int]bool, len(srcStage.Reviewers)+len(srcStage.BlockingDissenters)+2)
 	bannedClasses[wClass] = true
-	taintedPubs := make(map[string]bool)
+	taint := remediationTaintContext{
+		taintedActorIDs: make(map[string]bool),
+		taintedPubs:     make(map[string]bool),
+		registeredByPub: make(map[string]string, len(c.actorPubs)),
+	}
+	for id, pub := range c.actorPubs {
+		if len(pub) == ed25519.PublicKeySize {
+			taint.registeredByPub[string(pub)] = id
+		}
+	}
 	recordTainted := func(aIdx int) {
-		if pub := c.actors[aIdx].PubKey; len(pub) == ed25519.PublicKeySize {
-			taintedPubs[string(pub)] = true
+		a := c.actors[aIdx]
+		taint.taintedActorIDs[a.ID] = true
+		if len(a.PubKey) == ed25519.PublicKeySize {
+			taint.taintedPubs[string(a.PubKey)] = true
+		} else {
+			taint.taintedMissingKey = true
 		}
 	}
 	for aIdx := 0; aIdx < len(c.actors); aIdx++ {
@@ -1227,7 +1355,7 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 			recordTainted(aIdx)
 		}
 	}
-	// Also include pubkeys of any actor sharing a banned fork class.
+	// Also include identities and pubkeys of any actor sharing a banned fork class.
 	for aIdx := 0; aIdx < len(c.actors); aIdx++ {
 		if bannedClasses[c.actorClass[aIdx]] {
 			recordTainted(aIdx)
@@ -1239,7 +1367,7 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 			return newCausalErr(st.StageID, auth.AuthorizerID, "", "remediation authorizer cannot be a causal writer, reviewer, dissenter, or fork-tainted relative", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 	}
-	if err := verifyRemediationAuthorizationInternal(auth, c.policy, c.coordPubs, c.actorPubs, taintedPubs); err != nil {
+	if err := verifyRemediationAuthorizationInternal(auth, c.policy, c.coordPubs, c.actorPubs, taint); err != nil {
 		return err
 	}
 

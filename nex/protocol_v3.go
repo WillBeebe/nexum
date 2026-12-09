@@ -932,6 +932,7 @@ const (
 // SpeculativeAttempt records one parallel hedging attempt on (ProtocolID, StageID).
 type SpeculativeAttempt struct {
 	ProtocolID        string                   `json:"protocol_id"`
+	SpecDigest        string                   `json:"spec_digest,omitempty"`
 	StageID           string                   `json:"stage_id"`
 	AttemptID         string                   `json:"attempt_id"`
 	WorkerID          string                   `json:"worker_id"`
@@ -947,6 +948,7 @@ type SpeculativeAttempt struct {
 // single winning speculative attempt for (ProtocolID, StageID).
 type SpeculativeWinnerCommitment struct {
 	ProtocolID   string `json:"protocol_id"`
+	SpecDigest   string `json:"spec_digest,omitempty"`
 	StageID      string `json:"stage_id"`
 	AttemptID    string `json:"attempt_id"`
 	WorkerID     string `json:"worker_id"`
@@ -961,6 +963,7 @@ type SpeculativeWinnerCommitment struct {
 // losing or falsified speculative attempt so it can never later be committed.
 type SpeculativePruneReceipt struct {
 	ProtocolID     string `json:"protocol_id"`
+	SpecDigest     string `json:"spec_digest,omitempty"`
 	StageID        string `json:"stage_id"`
 	AttemptID      string `json:"attempt_id"`
 	WinningAttempt string `json:"winning_attempt,omitempty"`
@@ -974,6 +977,7 @@ type SpeculativePruneReceipt struct {
 // of a SpeculativeAttemptSet.
 type SpeculativeAttemptSnapshot struct {
 	ProtocolID  string                       `json:"protocol_id"`
+	SpecDigest  string                       `json:"spec_digest,omitempty"`
 	StageID     string                       `json:"stage_id"`
 	MaxAttempts int                          `json:"max_attempts"`
 	Attempts    []SpeculativeAttempt         `json:"attempts"`
@@ -983,6 +987,7 @@ type SpeculativeAttemptSnapshot struct {
 
 type speculativeRegisterSignPayload struct {
 	ProtocolID  string `json:"protocol_id"`
+	SpecDigest  string `json:"spec_digest,omitempty"`
 	StageID     string `json:"stage_id"`
 	AttemptID   string `json:"attempt_id"`
 	WorkerID    string `json:"worker_id"`
@@ -991,6 +996,7 @@ type speculativeRegisterSignPayload struct {
 
 type speculativeReportSignPayload struct {
 	ProtocolID    string `json:"protocol_id"`
+	SpecDigest    string `json:"spec_digest,omitempty"`
 	StageID       string `json:"stage_id"`
 	AttemptID     string `json:"attempt_id"`
 	WorkerID      string `json:"worker_id"`
@@ -1000,6 +1006,7 @@ type speculativeReportSignPayload struct {
 
 type speculativeCommitSignPayload struct {
 	ProtocolID   string `json:"protocol_id"`
+	SpecDigest   string `json:"spec_digest,omitempty"`
 	StageID      string `json:"stage_id"`
 	AttemptID    string `json:"attempt_id"`
 	WorkerID     string `json:"worker_id"`
@@ -1011,6 +1018,7 @@ type speculativeCommitSignPayload struct {
 
 type speculativePruneSignPayload struct {
 	ProtocolID     string `json:"protocol_id"`
+	SpecDigest     string `json:"spec_digest,omitempty"`
 	StageID        string `json:"stage_id"`
 	AttemptID      string `json:"attempt_id"`
 	WinningAttempt string `json:"winning_attempt,omitempty"`
@@ -1023,19 +1031,28 @@ type speculativePruneSignPayload struct {
 // single (ProtocolID, StageID) with cryptographic at-most-one winner commitment
 // and irreversible loser pruning.
 type SpeculativeAttemptSet struct {
-	mu           sync.Mutex
-	protocolID   string
-	stageID      string
-	maxAttempts  int
-	participants map[string]Public
-	attempts     map[string]*SpeculativeAttempt
-	winner       *SpeculativeWinnerCommitment
-	pruned       map[string]SpeculativePruneReceipt
+	mu              sync.Mutex
+	protocolID      string
+	specDigest      string
+	stageID         string
+	maxAttempts     int
+	participants    map[string]Public
+	spec            *ProtocolSpecV3
+	allowedWorkers  map[string]bool
+	allowedDeciders map[string]bool
+	workers         map[string]bool
+	deciders        map[string]bool
+	attempts        map[string]*SpeculativeAttempt
+	winner          *SpeculativeWinnerCommitment
+	pruned          map[string]SpeculativePruneReceipt
 }
 
-// NewSpeculativeAttemptSet initializes a speculative hedging set bounded by
-// maxAttempts for (protocolID, stageID). If participants is non-empty, only
-// registered identities may register attempts, submit reports, commit, or prune.
+// NewSpeculativeAttemptSet initializes a standalone speculative hedging set
+// bounded by maxAttempts for (protocolID, stageID). If participants is
+// non-empty, only registered identities may register attempts, submit reports,
+// commit, or prune. For ProtocolSpecV3 transcript verification (which requires
+// SpecDigest, AllowedDeciders, and SoDValidator enforcement), construct the set
+// via NewSpeculativeAttemptSetForSpec.
 func NewSpeculativeAttemptSet(protocolID, stageID string, maxAttempts int, participants []Public) (*SpeculativeAttemptSet, error) {
 	if !validAccordID(protocolID) || !validAccordID(stageID) ||
 		maxAttempts < 1 || maxAttempts > maxProtocolV3Attempts {
@@ -1056,9 +1073,59 @@ func NewSpeculativeAttemptSet(protocolID, stageID string, maxAttempts int, parti
 		stageID:      stageID,
 		maxAttempts:  maxAttempts,
 		participants: pubs,
+		workers:      make(map[string]bool),
+		deciders:     make(map[string]bool),
 		attempts:     make(map[string]*SpeculativeAttempt, maxAttempts),
 		pruned:       make(map[string]SpeculativePruneReceipt),
 	}, nil
+}
+
+// NewSpeculativeAttemptSetForSpec initializes a SpeculativeAttemptSet bound to
+// spec.Digest(), enforcing stSpec.AllowedWorkers, stSpec.AllowedDeciders,
+// non-worker decider separation, and spec.SoDValidator across RegisterAttempt,
+// CommitSpeculativeWinner, and PruneSpeculativeLoser.
+func NewSpeculativeAttemptSetForSpec(spec ProtocolSpecV3, stageID string) (*SpeculativeAttemptSet, error) {
+	if err := spec.Validate(); err != nil {
+		return nil, err
+	}
+	var stSpec *StageSpec
+	for i := range spec.Stages {
+		if spec.Stages[i].ID == stageID {
+			stSpec = &spec.Stages[i]
+			break
+		}
+	}
+	if stSpec == nil {
+		return nil, ErrProtocolV3Stage
+	}
+	maxAttempts := stSpec.MaxSpeculativeAttempts
+	if maxAttempts < 1 || maxAttempts > maxProtocolV3Attempts {
+		return nil, ErrSpeculativeAttempt
+	}
+	specDigest, err := spec.Digest()
+	if err != nil {
+		return nil, ErrProtocolV3Spec
+	}
+	set, err := NewSpeculativeAttemptSet(spec.ProtocolID, stageID, maxAttempts, spec.Participants)
+	if err != nil {
+		return nil, err
+	}
+	specCopy := spec
+	set.specDigest = specDigest
+	set.spec = &specCopy
+	if len(stSpec.AllowedWorkers) > 0 {
+		set.allowedWorkers = make(map[string]bool, len(stSpec.AllowedWorkers))
+		for _, id := range stSpec.AllowedWorkers {
+			set.allowedWorkers[id] = true
+		}
+	}
+	if len(stSpec.AllowedDeciders) > 0 {
+		set.allowedDeciders = make(map[string]bool, len(stSpec.AllowedDeciders))
+		for _, id := range stSpec.AllowedDeciders {
+			set.allowedDeciders[id] = true
+		}
+	}
+	return set, nil
 }
 
 func (s *SpeculativeAttemptSet) checkParticipant(pub Public) error {
@@ -1098,8 +1165,26 @@ func (s *SpeculativeAttemptSet) RegisterAttempt(worker Identity, attemptID, mode
 	if err := s.checkParticipant(pub); err != nil {
 		return SpeculativeAttempt{}, err
 	}
+	if len(s.allowedWorkers) > 0 && !s.allowedWorkers[pub.ID()] {
+		return SpeculativeAttempt{}, ErrSpeculativeAttempt
+	}
+	if s.deciders[pub.ID()] {
+		return SpeculativeAttempt{}, ErrProtocolV3SoD
+	}
+	if s.spec != nil && s.spec.SoDValidator != nil {
+		if err := s.spec.SoDValidator.ValidateSoD(*s.spec, SoDAction{
+			ProtocolID:  s.protocolID,
+			StageID:     s.stageID,
+			ActorID:     pub.ID(),
+			Role:        "worker",
+			ModelFamily: modelFamily,
+		}); err != nil {
+			return SpeculativeAttempt{}, fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
+		}
+	}
 	sig, err := protocolV3Sign(worker, ProtocolV3SpeculativeRegisterDomain, speculativeRegisterSignPayload{
 		ProtocolID:  s.protocolID,
+		SpecDigest:  s.specDigest,
 		StageID:     s.stageID,
 		AttemptID:   attemptID,
 		WorkerID:    pub.ID(),
@@ -1110,6 +1195,7 @@ func (s *SpeculativeAttemptSet) RegisterAttempt(worker Identity, attemptID, mode
 	}
 	att := &SpeculativeAttempt{
 		ProtocolID:        s.protocolID,
+		SpecDigest:        s.specDigest,
 		StageID:           s.stageID,
 		AttemptID:         attemptID,
 		WorkerID:          pub.ID(),
@@ -1118,6 +1204,7 @@ func (s *SpeculativeAttemptSet) RegisterAttempt(worker Identity, attemptID, mode
 		RegisterSignature: sig,
 	}
 	s.attempts[attemptID] = att
+	s.workers[pub.ID()] = true
 	return cloneSpeculativeAttempt(*att), nil
 }
 
@@ -1155,6 +1242,7 @@ func (s *SpeculativeAttemptSet) SubmitAttemptReport(worker Identity, attemptID, 
 	}
 	sig, err := protocolV3Sign(worker, ProtocolV3SpeculativeReportSignDomain, speculativeReportSignPayload{
 		ProtocolID:    s.protocolID,
+		SpecDigest:    s.specDigest,
 		StageID:       s.stageID,
 		AttemptID:     attemptID,
 		WorkerID:      att.WorkerID,
@@ -1201,11 +1289,25 @@ func (s *SpeculativeAttemptSet) CommitSpeculativeWinner(decider Identity, attemp
 	if err := s.checkParticipant(pub); err != nil {
 		return SpeculativeWinnerCommitment{}, err
 	}
-	if pub.ID() == att.WorkerID {
+	if len(s.allowedDeciders) > 0 && !s.allowedDeciders[pub.ID()] {
+		return SpeculativeWinnerCommitment{}, ErrSpeculativeAttempt
+	}
+	if pub.ID() == att.WorkerID || s.workers[pub.ID()] || (len(s.allowedWorkers) > 0 && s.allowedWorkers[pub.ID()]) {
 		return SpeculativeWinnerCommitment{}, ErrProtocolV3SoD
+	}
+	if s.spec != nil && s.spec.SoDValidator != nil {
+		if err := s.spec.SoDValidator.ValidateSoD(*s.spec, SoDAction{
+			ProtocolID: s.protocolID,
+			StageID:    s.stageID,
+			ActorID:    pub.ID(),
+			Role:       "decider",
+		}); err != nil {
+			return SpeculativeWinnerCommitment{}, fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
+		}
 	}
 	sig, err := protocolV3Sign(decider, ProtocolV3SpeculativeCommitSignDomain, speculativeCommitSignPayload{
 		ProtocolID:   s.protocolID,
+		SpecDigest:   s.specDigest,
 		StageID:      s.stageID,
 		AttemptID:    att.AttemptID,
 		WorkerID:     att.WorkerID,
@@ -1219,6 +1321,7 @@ func (s *SpeculativeAttemptSet) CommitSpeculativeWinner(decider Identity, attemp
 	}
 	commitment := SpeculativeWinnerCommitment{
 		ProtocolID:   s.protocolID,
+		SpecDigest:   s.specDigest,
 		StageID:      s.stageID,
 		AttemptID:    att.AttemptID,
 		WorkerID:     att.WorkerID,
@@ -1230,12 +1333,15 @@ func (s *SpeculativeAttemptSet) CommitSpeculativeWinner(decider Identity, attemp
 	}
 	att.Status = AttemptCommitted
 	s.winner = &commitment
+	s.deciders[pub.ID()] = true
 	return cloneSpeculativeWinner(commitment), nil
 }
 
 // PruneSpeculativeLoser emits an Ed25519-signed prune receipt preventing
 // attemptID from ever being committed. Fails closed if attemptID is already
-// committed or already pruned.
+// committed or already pruned, if decider is outside AllowedDeciders, if
+// decider is a stage worker (including rival hedgers), or if SoDValidator
+// rejects decider.
 func (s *SpeculativeAttemptSet) PruneSpeculativeLoser(decider Identity, attemptID, reason string, prunedAt int64) (SpeculativePruneReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1260,12 +1366,29 @@ func (s *SpeculativeAttemptSet) PruneSpeculativeLoser(decider Identity, attemptI
 	if err := s.checkParticipant(pub); err != nil {
 		return SpeculativePruneReceipt{}, err
 	}
+	if len(s.allowedDeciders) > 0 && !s.allowedDeciders[pub.ID()] {
+		return SpeculativePruneReceipt{}, ErrSpeculativeAttempt
+	}
+	if pub.ID() == att.WorkerID || s.workers[pub.ID()] || (len(s.allowedWorkers) > 0 && s.allowedWorkers[pub.ID()]) {
+		return SpeculativePruneReceipt{}, ErrProtocolV3SoD
+	}
+	if s.spec != nil && s.spec.SoDValidator != nil {
+		if err := s.spec.SoDValidator.ValidateSoD(*s.spec, SoDAction{
+			ProtocolID: s.protocolID,
+			StageID:    s.stageID,
+			ActorID:    pub.ID(),
+			Role:       "decider",
+		}); err != nil {
+			return SpeculativePruneReceipt{}, fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
+		}
+	}
 	winningAttempt := ""
 	if s.winner != nil {
 		winningAttempt = s.winner.AttemptID
 	}
 	sig, err := protocolV3Sign(decider, ProtocolV3SpeculativePruneSignDomain, speculativePruneSignPayload{
 		ProtocolID:     s.protocolID,
+		SpecDigest:     s.specDigest,
 		StageID:        s.stageID,
 		AttemptID:      att.AttemptID,
 		WinningAttempt: winningAttempt,
@@ -1278,6 +1401,7 @@ func (s *SpeculativeAttemptSet) PruneSpeculativeLoser(decider Identity, attemptI
 	}
 	receipt := SpeculativePruneReceipt{
 		ProtocolID:     s.protocolID,
+		SpecDigest:     s.specDigest,
 		StageID:        s.stageID,
 		AttemptID:      att.AttemptID,
 		WinningAttempt: winningAttempt,
@@ -1288,6 +1412,7 @@ func (s *SpeculativeAttemptSet) PruneSpeculativeLoser(decider Identity, attemptI
 	}
 	att.Status = AttemptPruned
 	s.pruned[attemptID] = receipt
+	s.deciders[pub.ID()] = true
 	return cloneSpeculativePrune(receipt), nil
 }
 
@@ -1320,6 +1445,7 @@ func (s *SpeculativeAttemptSet) Snapshot() SpeculativeAttemptSnapshot {
 	}
 	return SpeculativeAttemptSnapshot{
 		ProtocolID:  s.protocolID,
+		SpecDigest:  s.specDigest,
 		StageID:     s.stageID,
 		MaxAttempts: s.maxAttempts,
 		Attempts:    attempts,
@@ -1329,19 +1455,23 @@ func (s *SpeculativeAttemptSet) Snapshot() SpeculativeAttemptSnapshot {
 }
 
 // VerifySpeculativeAttemptSnapshot offline-verifies all registration, report,
-// winner-commitment, and loser-prune signatures and enforces at-most-one winner.
+// winner-commitment, and loser-prune signatures, enforces at-most-one winner,
+// checks SpecDigest consistency, and forbids any stage worker from acting as
+// a winner/prune decider.
 func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participants map[string]Public) error {
 	if !validAccordID(snap.ProtocolID) || !validAccordID(snap.StageID) ||
+		(snap.SpecDigest != "" && !protocolHash(snap.SpecDigest)) ||
 		snap.MaxAttempts < 1 || snap.MaxAttempts > maxProtocolV3Attempts ||
 		len(snap.Attempts) > snap.MaxAttempts {
 		return ErrSpeculativeAttempt
 	}
 
 	attemptByID := make(map[string]SpeculativeAttempt, len(snap.Attempts))
+	stageWorkers := make(map[string]bool, len(snap.Attempts))
 	committedCount := 0
 	var committedID string
 	for _, att := range snap.Attempts {
-		if att.ProtocolID != snap.ProtocolID || att.StageID != snap.StageID ||
+		if att.ProtocolID != snap.ProtocolID || att.SpecDigest != snap.SpecDigest || att.StageID != snap.StageID ||
 			!validAccordID(att.AttemptID) || !protocolHash(att.WorkerID) ||
 			!validUTF8NoControl(att.ModelFamily) || len(att.ModelFamily) > 128 {
 			return ErrSpeculativeAttempt
@@ -1355,6 +1485,7 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 		}
 		if err := protocolV3Verify(workerPub, ProtocolV3SpeculativeRegisterDomain, speculativeRegisterSignPayload{
 			ProtocolID:  att.ProtocolID,
+			SpecDigest:  att.SpecDigest,
 			StageID:     att.StageID,
 			AttemptID:   att.AttemptID,
 			WorkerID:    att.WorkerID,
@@ -1374,6 +1505,7 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 			}
 			if err := protocolV3Verify(workerPub, ProtocolV3SpeculativeReportSignDomain, speculativeReportSignPayload{
 				ProtocolID:    att.ProtocolID,
+				SpecDigest:    att.SpecDigest,
 				StageID:       att.StageID,
 				AttemptID:     att.AttemptID,
 				WorkerID:      att.WorkerID,
@@ -1393,6 +1525,7 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 				}
 				if err := protocolV3Verify(workerPub, ProtocolV3SpeculativeReportSignDomain, speculativeReportSignPayload{
 					ProtocolID:    att.ProtocolID,
+					SpecDigest:    att.SpecDigest,
 					StageID:       att.StageID,
 					AttemptID:     att.AttemptID,
 					WorkerID:      att.WorkerID,
@@ -1408,6 +1541,7 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 			return ErrSpeculativeAttempt
 		}
 		attemptByID[att.AttemptID] = att
+		stageWorkers[att.WorkerID] = true
 	}
 
 	if committedCount > 1 {
@@ -1416,13 +1550,16 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 
 	prunedIDs := make(map[string]bool, len(snap.Pruned))
 	for _, r := range snap.Pruned {
-		if r.ProtocolID != snap.ProtocolID || r.StageID != snap.StageID ||
+		if r.ProtocolID != snap.ProtocolID || r.SpecDigest != snap.SpecDigest || r.StageID != snap.StageID ||
 			!validAccordID(r.AttemptID) || !protocolHash(r.DeciderID) ||
 			r.PrunedAt <= 0 || len(r.Reason) == 0 || !validUTF8NoNUL(r.Reason) || len(r.Reason) > maxProtocolV3TextBytes {
 			return ErrSpeculativeAttempt
 		}
 		if prunedIDs[r.AttemptID] {
 			return ErrAttemptAlreadyPruned
+		}
+		if stageWorkers[r.DeciderID] {
+			return ErrProtocolV3SoD
 		}
 		att, ok := attemptByID[r.AttemptID]
 		if !ok || att.Status != AttemptPruned {
@@ -1437,6 +1574,7 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 		}
 		if err := protocolV3Verify(deciderPub, ProtocolV3SpeculativePruneSignDomain, speculativePruneSignPayload{
 			ProtocolID:     r.ProtocolID,
+			SpecDigest:     r.SpecDigest,
 			StageID:        r.StageID,
 			AttemptID:      r.AttemptID,
 			WinningAttempt: r.WinningAttempt,
@@ -1464,8 +1602,11 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 		if prunedIDs[w.AttemptID] {
 			return fmt.Errorf("%w: %w", ErrWinnerAlreadyCommitted, ErrAttemptAlreadyPruned)
 		}
+		if stageWorkers[w.DeciderID] {
+			return ErrProtocolV3SoD
+		}
 		att := attemptByID[w.AttemptID]
-		if w.ProtocolID != snap.ProtocolID || w.StageID != snap.StageID ||
+		if w.ProtocolID != snap.ProtocolID || w.SpecDigest != snap.SpecDigest || w.StageID != snap.StageID ||
 			w.WorkerID != att.WorkerID || w.ReportDigest != att.ReportDigest ||
 			w.DeciderID == w.WorkerID || w.CommittedAt <= 0 ||
 			!validUTF8NoNUL(w.Reason) || len(w.Reason) > maxProtocolV3TextBytes {
@@ -1477,6 +1618,7 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 		}
 		if err := protocolV3Verify(deciderPub, ProtocolV3SpeculativeCommitSignDomain, speculativeCommitSignPayload{
 			ProtocolID:   w.ProtocolID,
+			SpecDigest:   w.SpecDigest,
 			StageID:      w.StageID,
 			AttemptID:    w.AttemptID,
 			WorkerID:     w.WorkerID,
@@ -1766,7 +1908,7 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 
 		if se.Speculative != nil {
 			snap := *se.Speculative
-			if snap.ProtocolID != spec.ProtocolID || snap.StageID != se.StageID {
+			if snap.ProtocolID != spec.ProtocolID || snap.StageID != se.StageID || snap.SpecDigest != specDigest {
 				return ErrSpeculativeAttempt
 			}
 			if stSpec.MaxSpeculativeAttempts > 0 && snap.MaxAttempts > stSpec.MaxSpeculativeAttempts {
@@ -1792,7 +1934,28 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 					}
 				}
 			}
+			for _, r := range snap.Pruned {
+				if stageWorkers[r.DeciderID] {
+					return ErrProtocolV3SoD
+				}
+				if len(stSpec.AllowedDeciders) > 0 && !slices.Contains(stSpec.AllowedDeciders, r.DeciderID) {
+					return ErrSpeculativeAttempt
+				}
+				if spec.SoDValidator != nil {
+					if err := spec.SoDValidator.ValidateSoD(spec, SoDAction{
+						ProtocolID: spec.ProtocolID,
+						StageID:    se.StageID,
+						ActorID:    r.DeciderID,
+						Role:       "decider",
+					}); err != nil {
+						return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
+					}
+				}
+			}
 			if snap.Winner != nil {
+				if stageWorkers[snap.Winner.DeciderID] {
+					return ErrProtocolV3SoD
+				}
 				if len(stSpec.AllowedDeciders) > 0 && !slices.Contains(stSpec.AllowedDeciders, snap.Winner.DeciderID) {
 					return ErrSpeculativeAttempt
 				}

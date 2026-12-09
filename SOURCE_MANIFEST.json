@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "69d1a8f567301a1ff88360a70ac48bcdc61a571ec635ca3634cf23831fe40dc5"
+    "sha256": "f5944223d6f9bb6de6541b8acfa2eebd629f81937444334417db338b017ce8d5"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "4f2488f815c6ead74f91db147c6a56343d9c81c27ef212c96623c239237fd3bb"
+    "sha256": "ce4f19f62e2362afeab0791c28e72150534c1cc40e235a7dba77bc09293fe7ce"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -153,7 +153,7 @@
   },
   {
     "path": "chargeledger/state.go",
-    "sha256": "1bbb7d8e6bd8e1dda018c1bf3e748ae5e2b266d9dc3dfd70e71e3699cea21c7f"
+    "sha256": "47d0f0713994aab81adc683de8c7ccfdca29cdedce44bd7c8dcbdaf4216fa7ba"
   },
   {
     "path": "chargeledger/store.go",
@@ -185,7 +185,7 @@
   },
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
-    "sha256": "5011b1601159c5a723c2cac99349434678e2663a6805415f0e79d1ace6aab0e1"
+    "sha256": "23d802b60745725e582e12a4809242cf5f9ca03886e1ff29dd91a9002d4b3014"
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
@@ -625,11 +625,11 @@
   },
   {
     "path": "nex/accord_twophase_sealed.go",
-    "sha256": "1fd633243e3861206bd4a7e0dc4e2a6954324c7126f904f6dff7baa86ba349b3"
+    "sha256": "6d2d946e1b543bae37f4294d272a9ff1b824fb70ca634f2c486c0229517685cb"
   },
   {
     "path": "nex/accord_twophase_sealed_test.go",
-    "sha256": "a32bd0fe3e0675e6d1f292df022da1e1f1b59dce998ad25a0602f9cd895e8fb6"
+    "sha256": "0e0ae60b38ef3058fc4570b8a5c0039989144017f2300aaf310b6a5cd0649bb6"
   },
   {
     "path": "nex/accord_validate.go",
@@ -653,11 +653,11 @@
   },
   {
     "path": "nex/causal_sod.go",
-    "sha256": "a36df2a0419e2096492198eb1e60fc01a13baf81328442a510c792d72b650bb4"
+    "sha256": "f4f7014b8c2009b15d6e31e0a3a514b882d071b502bf3f0f46957942d6d228f5"
   },
   {
     "path": "nex/causal_sod_test.go",
-    "sha256": "1005f33f8cc1dd254b04a6c3540f07ffd99b3a9b64757562af8f65012b7da375"
+    "sha256": "c1a354d199208f390b5b7d3d4a5d0e7b9bdbea40670c6fba0760bbfdf4ea1171"
   },
   {
     "path": "nex/contract.go",
@@ -761,11 +761,11 @@
   },
   {
     "path": "nex/protocol_v3.go",
-    "sha256": "318f5e9c37dea7349633b212912bb6647db4408c3ec9cb93a986a16dbe11537d"
+    "sha256": "51f1f61ddc35e9d1079999bdbbde3278a8864c2e049b014a64456194849824cf"
   },
   {
     "path": "nex/protocol_v3_test.go",
-    "sha256": "41b96cc0963272ba95189aefb0c3ed92d261ad2358b3e7372c3b60a36ce59e74"
+    "sha256": "b6b97cd10907dd1ea8eda775dd1c0456d299899bb6f0a048025539ce9b548c2d"
   },
   {
     "path": "nex/scale_bench_test.go",
@@ -837,11 +837,11 @@
   },
   {
     "path": "nex/v3_bridge.go",
-    "sha256": "6c1a31fdad6aa1929e880636a4337f7ccf3253265c577aff9004ab342f9a777c"
+    "sha256": "0e30352c5f466fda3405e910b0e3ac0544c46c9a76eebad65f94b1af89981256"
   },
   {
     "path": "nex/v3_integration_test.go",
-    "sha256": "ea85b8c3b6de794503e7de840b39ddfd784ba7b14cb0e479085b6b854a44842d"
+    "sha256": "4634de03d1670234957d6317f8a2004d34e7a977d98041ab3713e5cd491375e1"
   },
   {
     "path": "quarry/keccak/LICENSE",

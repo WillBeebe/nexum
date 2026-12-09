@@ -227,9 +227,9 @@ func (v *CausalSoDValidator) AdmitAction(spec ProtocolSpecV3, action SoDAction) 
 
 // AdmitGradedReview verifies a signed ProtocolSpecV3 GradedReview against spec
 // (Ed25519 signature, ChallengeDigest, AllowedWitnesses, ModelFamily) and
-// atomically admits the reviewer into the live CausalSoDGraph. When the review
-// is blocking under the stage's effective GradedReviewPolicy (SeverityBlocking
-// or SeverityCritical with BlockOnCritical), it records the actor in
+// atomically admits the reviewer into the live CausalSoDGraph. Whenever the
+// review rejects the stage (!rev.Approve || rev.Severity.IsBlocking(policy),
+// matching WitnessQuorum.EvaluateQuorumWithContext), it records the actor in
 // BlockingDissenters via CausalSoDGraph.RecordBlockingDissent so downstream
 // Anti-Dissent-to-Seize-Remediation enforcement applies without any private
 // field access.
@@ -281,7 +281,7 @@ func (v *CausalSoDValidator) AdmitGradedReview(spec ProtocolSpecV3, rev GradedRe
 		policy = *stSpec.ReviewPolicy
 	}
 	role := StageRoleReviewer
-	if rev.Severity.IsBlocking(policy) {
+	if !rev.Approve || rev.Severity.IsBlocking(policy) {
 		role = StageRoleBlockingDissenter
 	}
 	return v.AdmitAction(spec, SoDAction{
@@ -489,6 +489,11 @@ func (v *CausalSoDValidator) VerifyTranscriptAndProof(spec ProtocolSpecV3, exec 
 					return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
 				}
 			}
+			for _, pr := range se.Speculative.Pruned {
+				if err := replay.AdmitStageAction(sid, pr.DeciderID, StageRoleDecider); err != nil {
+					return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
+				}
+			}
 			if se.Speculative.Winner != nil {
 				if err := replay.AdmitStageAction(sid, se.Speculative.Winner.DeciderID, StageRoleDecider); err != nil {
 					return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
@@ -500,7 +505,7 @@ func (v *CausalSoDValidator) VerifyTranscriptAndProof(spec ProtocolSpecV3, exec 
 			policy = *stSpec.ReviewPolicy
 		}
 		for _, rev := range se.Reviews {
-			if rev.Severity.IsBlocking(policy) {
+			if !rev.Approve || rev.Severity.IsBlocking(policy) {
 				if err := replay.RecordBlockingDissent(sid, rev.ReviewerID); err != nil {
 					return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
 				}
@@ -612,9 +617,10 @@ type TwoPhaseThresholdOptionAggregate struct {
 }
 
 // TwoPhaseThresholdSnapshot commits to the frozen Phase-2 homomorphic aggregates
-// bound to FreezeOptionsCommitment before threshold partial decryptions begin.
+// bound to SpecDigest and FreezeOptionsCommitment before threshold partial decryptions begin.
 type TwoPhaseThresholdSnapshot struct {
 	AccordID               string                             `json:"accord_id"`
+	SpecDigest             string                             `json:"spec_digest"`
 	FreezeCommitmentDigest string                             `json:"freeze_commitment_digest"`
 	AggregateDigest        string                             `json:"aggregate_digest"`
 	ParticipatingCount     uint64                             `json:"participating_count"`
@@ -645,10 +651,12 @@ type TwoPhaseThresholdOptionPartialShare struct {
 // authority's Chaum-Pedersen partial decryptions over a TwoPhaseThresholdSnapshot.
 type TwoPhaseThresholdPartialDecryption struct {
 	AccordID               string                                `json:"accord_id"`
+	SpecDigest             string                                `json:"spec_digest"`
 	FreezeCommitmentDigest string                                `json:"freeze_commitment_digest"`
 	AggregateDigest        string                                `json:"aggregate_digest"`
 	AuthorityIndex         int                                   `json:"authority_index"`
 	AuthorityActor         string                                `json:"authority_actor"`
+	CreatedAt              int64                                 `json:"created_at"`
 	Options                []TwoPhaseThresholdOptionPartialShare `json:"options"`
 	Signature              []byte                                `json:"signature"`
 }
@@ -675,6 +683,7 @@ type TwoPhaseThresholdOptionResult struct {
 // with >= t Ed25519-signed Chaum-Pedersen partial decryptions + Lagrange combination).
 type TwoPhaseThresholdTallyResult struct {
 	AccordID               string                               `json:"accord_id"`
+	SpecDigest             string                               `json:"spec_digest"`
 	FreezeCommitmentDigest string                               `json:"freeze_commitment_digest"`
 	ThresholdPublicKey     *he.ThresholdPublicKey               `json:"threshold_public_key"`
 	Authorities            []ThresholdAuthority                 `json:"authorities"`
@@ -741,6 +750,21 @@ func validateThresholdAuthorityRoster(pk *he.ThresholdPublicKey, authorities []T
 	return out, nil
 }
 
+func thresholdRostersEqual(a, b []ThresholdAuthority) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Index != b[i].Index ||
+			a[i].Actor != b[i].Actor ||
+			!bytes.Equal(a[i].Public.Signing, b[i].Public.Signing) ||
+			!bytes.Equal(a[i].Public.Encryption, b[i].Public.Encryption) {
+			return false
+		}
+	}
+	return true
+}
+
 func findTwoPhaseThresholdAuthority(authorities []ThresholdAuthority, index int) (ThresholdAuthority, bool) {
 	for _, a := range authorities {
 		if a.Index == index {
@@ -750,9 +774,17 @@ func findTwoPhaseThresholdAuthority(authorities []ThresholdAuthority, index int)
 	return ThresholdAuthority{}, false
 }
 
-func twoPhaseThresholdContextDigest(accordID, freezeDigest, aggDigest, optionID, slot string) []byte {
+func twoPhaseThresholdContextDigest(specDigestHex string, roster []ThresholdAuthority, accordID, freezeDigest, aggDigest, optionID, slot string) []byte {
 	h := sha256.New()
 	_, _ = h.Write([]byte(TwoPhaseThresholdPartialCtxDomain))
+	writeTwoPhaseLenField(h, []byte(specDigestHex))
+	writeTwoPhaseUint64(h, uint64(len(roster)))
+	for _, a := range roster {
+		writeTwoPhaseUint64(h, uint64(a.Index))
+		writeTwoPhaseLenField(h, []byte(a.Actor))
+		writeTwoPhaseLenField(h, a.Public.Signing)
+		writeTwoPhaseLenField(h, a.Public.Encryption)
+	}
 	writeTwoPhaseLenField(h, []byte(accordID))
 	writeTwoPhaseLenField(h, []byte(freezeDigest))
 	writeTwoPhaseLenField(h, []byte(aggDigest))
@@ -765,6 +797,7 @@ func computeTwoPhaseThresholdAggregateDigest(snap TwoPhaseThresholdSnapshot) str
 	h := sha256.New()
 	_, _ = h.Write([]byte(TwoPhaseThresholdAggHashDomain))
 	writeTwoPhaseLenField(h, []byte(snap.AccordID))
+	writeTwoPhaseLenField(h, []byte(snap.SpecDigest))
 	writeTwoPhaseLenField(h, []byte(snap.FreezeCommitmentDigest))
 	var meta [24]byte
 	binary.BigEndian.PutUint64(meta[0:8], snap.ParticipatingCount)
@@ -792,6 +825,13 @@ func computeTwoPhaseThresholdAggregateDigest(snap TwoPhaseThresholdSnapshot) str
 func computeTwoPhaseThresholdSnapshotFromBundle(bundle TwoPhaseSealedAccordBundle, pk *he.ThresholdPublicKey) (TwoPhaseThresholdSnapshot, error) {
 	if pk == nil || pk.Validate() != nil {
 		return TwoPhaseThresholdSnapshot{}, ErrTwoPhaseSpec
+	}
+	if bundle.Spec.ThresholdPublicKey == nil || len(bundle.Spec.ThresholdAuthorities) == 0 || !bundle.Spec.ThresholdPublicKey.Equal(pk) {
+		return TwoPhaseThresholdSnapshot{}, ErrTwoPhaseSpec
+	}
+	specDigestHex, err := bundle.Spec.specDigestHex()
+	if err != nil {
+		return TwoPhaseThresholdSnapshot{}, err
 	}
 	if !bytes.Equal(pk.NBytes(), bundle.Spec.PaillierPublicKey) {
 		return TwoPhaseThresholdSnapshot{}, ErrTwoPhaseSpec
@@ -837,6 +877,7 @@ func computeTwoPhaseThresholdSnapshotFromBundle(bundle TwoPhaseSealedAccordBundl
 	}
 	snap := TwoPhaseThresholdSnapshot{
 		AccordID:               bundle.Spec.AccordID,
+		SpecDigest:             specDigestHex,
 		FreezeCommitmentDigest: bundle.Freeze.CommitmentDigest,
 		ParticipatingCount:     partCount,
 		ParticipatingWeight:    partWeight,
@@ -860,25 +901,32 @@ func PrepareTwoPhaseThresholdSnapshot(accord *TwoPhaseSealedAccord, pk *he.Thres
 
 type twoPhaseThresholdPartialSignPayload struct {
 	AccordID               string                                `json:"accord_id"`
+	SpecDigest             string                                `json:"spec_digest"`
 	FreezeCommitmentDigest string                                `json:"freeze_commitment_digest"`
 	AggregateDigest        string                                `json:"aggregate_digest"`
 	AuthorityIndex         int                                   `json:"authority_index"`
 	AuthorityActor         string                                `json:"authority_actor"`
+	CreatedAt              int64                                 `json:"created_at"`
 	Options                []TwoPhaseThresholdOptionPartialShare `json:"options"`
 }
 
 // ComputeTwoPhaseThresholdPartial computes one authority's Ed25519-signed
-// Chaum-Pedersen verifiable partial decryptions over snap using only share.
+// Chaum-Pedersen verifiable partial decryptions over snap using only share,
+// binding SpecDigest, the pinned threshold authority roster, and createdAt.
 func ComputeTwoPhaseThresholdPartial(
 	pk *he.ThresholdPublicKey,
 	authorities []ThresholdAuthority,
 	snap TwoPhaseThresholdSnapshot,
 	authority Identity,
 	share *he.ThresholdKeyShare,
+	createdAt int64,
 ) (TwoPhaseThresholdPartialDecryption, error) {
 	roster, err := validateThresholdAuthorityRoster(pk, authorities)
 	if err != nil {
 		return TwoPhaseThresholdPartialDecryption{}, err
+	}
+	if createdAt <= 0 || !protocolHash(snap.SpecDigest) {
+		return TwoPhaseThresholdPartialDecryption{}, ErrTwoPhaseTally
 	}
 	if share == nil || share.Public == nil || !share.Public.Equal(pk) {
 		return TwoPhaseThresholdPartialDecryption{}, ErrTwoPhaseAuthority
@@ -907,15 +955,15 @@ func ComputeTwoPhaseThresholdPartial(
 	slots := make([]decryptSlot, 0, totalSlots)
 	for _, agg := range snap.Aggregates {
 		slots = append(slots,
-			decryptSlot{ct: agg.ApproveCountCT, ctx: twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveCount)},
-			decryptSlot{ct: agg.ApproveWeightCT, ctx: twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight)},
-			decryptSlot{ct: agg.DissentCountCT, ctx: twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentCount)},
-			decryptSlot{ct: agg.DissentWeightCT, ctx: twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight)},
+			decryptSlot{ct: agg.ApproveCountCT, ctx: twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveCount)},
+			decryptSlot{ct: agg.ApproveWeightCT, ctx: twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight)},
+			decryptSlot{ct: agg.DissentCountCT, ctx: twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentCount)},
+			decryptSlot{ct: agg.DissentWeightCT, ctx: twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight)},
 		)
 		for _, ra := range agg.RoleAggregates {
 			slots = append(slots,
-				decryptSlot{ct: ra.ApproveCountCT, ctx: twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count")},
-				decryptSlot{ct: ra.ApproveWeightCT, ctx: twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight")},
+				decryptSlot{ct: ra.ApproveCountCT, ctx: twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count")},
+				decryptSlot{ct: ra.ApproveWeightCT, ctx: twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight")},
 			)
 		}
 	}
@@ -958,10 +1006,12 @@ func ComputeTwoPhaseThresholdPartial(
 
 	sig, err := twoPhaseSign(authority, TwoPhaseThresholdPartialSignDomain, twoPhaseThresholdPartialSignPayload{
 		AccordID:               snap.AccordID,
+		SpecDigest:             snap.SpecDigest,
 		FreezeCommitmentDigest: snap.FreezeCommitmentDigest,
 		AggregateDigest:        snap.AggregateDigest,
 		AuthorityIndex:         share.Index,
 		AuthorityActor:         authEntry.Actor,
+		CreatedAt:              createdAt,
 		Options:                optShares,
 	})
 	if err != nil {
@@ -969,10 +1019,12 @@ func ComputeTwoPhaseThresholdPartial(
 	}
 	return TwoPhaseThresholdPartialDecryption{
 		AccordID:               snap.AccordID,
+		SpecDigest:             snap.SpecDigest,
 		FreezeCommitmentDigest: snap.FreezeCommitmentDigest,
 		AggregateDigest:        snap.AggregateDigest,
 		AuthorityIndex:         share.Index,
 		AuthorityActor:         authEntry.Actor,
+		CreatedAt:              createdAt,
 		Options:                optShares,
 		Signature:              sig,
 	}, nil
@@ -999,10 +1051,15 @@ func verifyTwoPhaseThresholdPartialValidated(
 	snap TwoPhaseThresholdSnapshot,
 	partial TwoPhaseThresholdPartialDecryption,
 ) error {
-	if partial.AccordID != snap.AccordID ||
+	if !protocolHash(snap.SpecDigest) ||
+		partial.AccordID != snap.AccordID ||
+		partial.SpecDigest != snap.SpecDigest ||
 		partial.FreezeCommitmentDigest != snap.FreezeCommitmentDigest ||
 		partial.AggregateDigest != snap.AggregateDigest {
 		return ErrTwoPhaseFreezeMismatch
+	}
+	if partial.CreatedAt <= 0 {
+		return ErrTwoPhaseTally
 	}
 	authEntry, ok := findTwoPhaseThresholdAuthority(roster, partial.AuthorityIndex)
 	if !ok || authEntry.Actor != partial.AuthorityActor {
@@ -1010,10 +1067,12 @@ func verifyTwoPhaseThresholdPartialValidated(
 	}
 	if err := twoPhaseVerify(authEntry.Public, TwoPhaseThresholdPartialSignDomain, twoPhaseThresholdPartialSignPayload{
 		AccordID:               partial.AccordID,
+		SpecDigest:             partial.SpecDigest,
 		FreezeCommitmentDigest: partial.FreezeCommitmentDigest,
 		AggregateDigest:        partial.AggregateDigest,
 		AuthorityIndex:         partial.AuthorityIndex,
 		AuthorityActor:         partial.AuthorityActor,
+		CreatedAt:              partial.CreatedAt,
 		Options:                partial.Options,
 	}, partial.Signature); err != nil {
 		return err
@@ -1050,7 +1109,7 @@ func verifyTwoPhaseThresholdPartialValidated(
 			checks = append(checks, shareCheck{
 				ct:    b.ct,
 				share: b.sh,
-				ctx:   twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, b.name),
+				ctx:   twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, b.name),
 			})
 		}
 		for j, ra := range agg.RoleAggregates {
@@ -1062,12 +1121,12 @@ func verifyTwoPhaseThresholdPartialValidated(
 				shareCheck{
 					ct:    ra.ApproveCountCT,
 					share: rs.ApproveCountShare,
-					ctx:   twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count"),
+					ctx:   twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count"),
 				},
 				shareCheck{
 					ct:    ra.ApproveWeightCT,
 					share: rs.ApproveWeightShare,
-					ctx:   twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight"),
+					ctx:   twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight"),
 				},
 			)
 		}
@@ -1084,6 +1143,7 @@ func verifyTwoPhaseThresholdPartialValidated(
 
 func combineTwoPhaseThresholdResults(
 	pk *he.ThresholdPublicKey,
+	roster []ThresholdAuthority,
 	snap TwoPhaseThresholdSnapshot,
 	partials []TwoPhaseThresholdPartialDecryption,
 ) ([]TwoPhaseThresholdOptionResult, SealedTallyProof, error) {
@@ -1106,19 +1166,19 @@ func combineTwoPhaseThresholdResults(
 			dwShares[j] = p.Options[i].DissentWeightShare
 		}
 
-		ac, err := he.CombinePartialDecryptions(pk, agg.ApproveCountCT, acShares, twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveCount))
+		ac, err := he.CombinePartialDecryptions(pk, agg.ApproveCountCT, acShares, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveCount))
 		if err != nil || !ac.IsUint64() {
 			return ErrTwoPhaseTally
 		}
-		aw, err := he.CombinePartialDecryptions(pk, agg.ApproveWeightCT, awShares, twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight))
+		aw, err := he.CombinePartialDecryptions(pk, agg.ApproveWeightCT, awShares, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight))
 		if err != nil || !aw.IsUint64() {
 			return ErrTwoPhaseTally
 		}
-		dc, err := he.CombinePartialDecryptions(pk, agg.DissentCountCT, dcShares, twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentCount))
+		dc, err := he.CombinePartialDecryptions(pk, agg.DissentCountCT, dcShares, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentCount))
 		if err != nil || !dc.IsUint64() {
 			return ErrTwoPhaseTally
 		}
-		dw, err := he.CombinePartialDecryptions(pk, agg.DissentWeightCT, dwShares, twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight))
+		dw, err := he.CombinePartialDecryptions(pk, agg.DissentWeightCT, dwShares, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight))
 		if err != nil || !dw.IsUint64() {
 			return ErrTwoPhaseTally
 		}
@@ -1144,11 +1204,11 @@ func combineTwoPhaseThresholdResults(
 					rcShares[j] = p.Options[i].RoleShares[rIdx].ApproveCountShare
 					rwShares[j] = p.Options[i].RoleShares[rIdx].ApproveWeightShare
 				}
-				rc, err := he.CombinePartialDecryptions(pk, ra.ApproveCountCT, rcShares, twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count"))
+				rc, err := he.CombinePartialDecryptions(pk, ra.ApproveCountCT, rcShares, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count"))
 				if err != nil || !rc.IsUint64() {
 					return ErrTwoPhaseTally
 				}
-				rw, err := he.CombinePartialDecryptions(pk, ra.ApproveWeightCT, rwShares, twoPhaseThresholdContextDigest(snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight"))
+				rw, err := he.CombinePartialDecryptions(pk, ra.ApproveWeightCT, rwShares, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight"))
 				if err != nil || !rw.IsUint64() {
 					return ErrTwoPhaseTally
 				}
@@ -1196,6 +1256,7 @@ func combineTwoPhaseThresholdResults(
 func computeTwoPhaseThresholdTallyDigest(tr TwoPhaseThresholdTallyResult) (string, error) {
 	payload := struct {
 		AccordID               string                               `json:"accord_id"`
+		SpecDigest             string                               `json:"spec_digest"`
 		FreezeCommitmentDigest string                               `json:"freeze_commitment_digest"`
 		ThresholdPublicKey     *he.ThresholdPublicKey               `json:"threshold_public_key"`
 		Authorities            []ThresholdAuthority                 `json:"authorities"`
@@ -1208,6 +1269,7 @@ func computeTwoPhaseThresholdTallyDigest(tr TwoPhaseThresholdTallyResult) (strin
 		TalliedAt              int64                                `json:"tallied_at"`
 	}{
 		AccordID:               tr.AccordID,
+		SpecDigest:             tr.SpecDigest,
 		FreezeCommitmentDigest: tr.FreezeCommitmentDigest,
 		ThresholdPublicKey:     tr.ThresholdPublicKey,
 		Authorities:            tr.Authorities,
@@ -1230,10 +1292,14 @@ func computeTwoPhaseThresholdTallyDigest(tr TwoPhaseThresholdTallyResult) (strin
 }
 
 // FinalizeTwoPhaseThresholdTally verifies >= t Ed25519-signed Chaum-Pedersen
-// partial decryptions over accord's frozen Phase-2 ballots, reconstructs the
-// plaintext totals via Lagrange interpolation with zero single-host private key
-// custody, evaluates OptionGuards/thresholds/tie-breaks, atomically transitions
-// accord to TwoPhaseTallied, and returns an offline-verifiable bundle.
+// partial decryptions over accord's frozen Phase-2 ballots against the
+// ThresholdPublicKey and ThresholdAuthorities pinned in accord's Spec,
+// reconstructs the plaintext totals via Lagrange interpolation with zero
+// single-host private key custody, derives TalliedAt deterministically as
+// max(p.CreatedAt) across the verified signed partials (rejecting any non-zero
+// caller-supplied timestamp that diverges), evaluates OptionGuards/thresholds/
+// tie-breaks, atomically transitions accord to TwoPhaseTallied, and returns an
+// offline-verifiable bundle.
 func FinalizeTwoPhaseThresholdTally(
 	accord *TwoPhaseSealedAccord,
 	pk *he.ThresholdPublicKey,
@@ -1257,14 +1323,26 @@ func FinalizeTwoPhaseThresholdTally(
 	accord.mu.Unlock()
 
 	accordBundle := accord.Bundle()
+	if accordBundle.Spec.ThresholdPublicKey == nil || len(accordBundle.Spec.ThresholdAuthorities) == 0 {
+		return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseSpec
+	}
+	specRoster, err := validateThresholdAuthorityRoster(accordBundle.Spec.ThresholdPublicKey, accordBundle.Spec.ThresholdAuthorities)
+	if err != nil {
+		return TwoPhaseThresholdAccordBundle{}, err
+	}
+	if !accordBundle.Spec.ThresholdPublicKey.Equal(pk) || !thresholdRostersEqual(roster, specRoster) {
+		return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseSpec
+	}
+
 	initialBallots := len(accordBundle.Ballots)
 	initialAttests := len(accordBundle.Attests)
-	if accordBundle.Freeze == nil || talliedAt <= 0 || talliedAt < accordBundle.Freeze.FreezeTimestamp {
+	if accordBundle.Freeze == nil {
 		return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseTally
 	}
+	var maxBallotCastAt int64
 	for _, b := range accordBundle.Ballots {
-		if b.CastAt > talliedAt {
-			return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseTally
+		if b.CastAt > maxBallotCastAt {
+			maxBallotCastAt = b.CastAt
 		}
 	}
 
@@ -1289,9 +1367,16 @@ func FinalizeTwoPhaseThresholdTally(
 
 	seenIdx := make(map[int]bool, len(sortedPartials))
 	seenActor := make(map[string]bool, len(sortedPartials))
+	var maxPartialAt int64
 	for _, p := range sortedPartials {
 		if seenIdx[p.AuthorityIndex] || seenActor[p.AuthorityActor] {
 			return TwoPhaseThresholdAccordBundle{}, ErrThresholdDuplicateShare
+		}
+		if p.CreatedAt <= 0 || p.CreatedAt < accordBundle.Freeze.FreezeTimestamp || p.CreatedAt < maxBallotCastAt {
+			return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseTally
+		}
+		if p.CreatedAt > maxPartialAt {
+			maxPartialAt = p.CreatedAt
 		}
 		seenIdx[p.AuthorityIndex] = true
 		seenActor[p.AuthorityActor] = true
@@ -1299,13 +1384,17 @@ func FinalizeTwoPhaseThresholdTally(
 	if len(sortedPartials) < pk.Threshold {
 		return TwoPhaseThresholdAccordBundle{}, ErrThresholdQuorum
 	}
+	effectiveTalliedAt := maxPartialAt
+	if talliedAt != 0 && talliedAt != maxPartialAt {
+		return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseTally
+	}
 	if err := runParallelOrdered(len(sortedPartials), 0, func(idx int) error {
 		return verifyTwoPhaseThresholdPartialValidated(pk, roster, snap, sortedPartials[idx])
 	}); err != nil {
 		return TwoPhaseThresholdAccordBundle{}, err
 	}
 
-	optResults, synthProof, err := combineTwoPhaseThresholdResults(pk, snap, sortedPartials)
+	optResults, synthProof, err := combineTwoPhaseThresholdResults(pk, roster, snap, sortedPartials)
 	if err != nil {
 		return TwoPhaseThresholdAccordBundle{}, err
 	}
@@ -1324,6 +1413,7 @@ func FinalizeTwoPhaseThresholdTally(
 
 	tr := TwoPhaseThresholdTallyResult{
 		AccordID:               accordBundle.Spec.AccordID,
+		SpecDigest:             snap.SpecDigest,
 		FreezeCommitmentDigest: accordBundle.Freeze.CommitmentDigest,
 		ThresholdPublicKey:     pk.Clone(),
 		Authorities:            roster,
@@ -1333,7 +1423,7 @@ func FinalizeTwoPhaseThresholdTally(
 		OptionTallies:          tallies,
 		WinningOptionID:        winnerID,
 		DeadlockReason:         deadlock,
-		TalliedAt:              talliedAt,
+		TalliedAt:              effectiveTalliedAt,
 	}
 	digest, err := computeTwoPhaseThresholdTallyDigest(tr)
 	if err != nil {
@@ -1361,29 +1451,39 @@ func FinalizeTwoPhaseThresholdTally(
 }
 
 // VerifyTwoPhaseThresholdAccord is a pure public-key offline verifier for a
-// TwoPhaseThresholdAccordBundle: it replays Phase-1 proposals, upstream evidence
-// attestations, FreezeOptionsCommitment (rejecting post-freeze tampering),
-// Phase-2 binary NXOR01 CDS94 sealed ballots, Feldman commitments on
-// ThresholdPublicKey, homomorphic aggregate recomputation, >= t Ed25519-signed
-// Chaum-Pedersen partial decryptions, Lagrange plaintext recovery, OptionGuards,
-// mandatory roles, deterministic winner/deadlock selection, and TallyDigest.
+// TwoPhaseThresholdAccordBundle: it validates Spec.SpecDigest() (requiring
+// pinned ThresholdPublicKey & ThresholdAuthorities), replays Phase-1 proposals,
+// upstream evidence attestations, FreezeOptionsCommitment (rejecting
+// post-freeze tampering), Phase-2 binary NXOR01 CDS94 sealed ballots, Feldman
+// commitments on ThresholdPublicKey, homomorphic aggregate recomputation, >= t
+// Ed25519-signed Chaum-Pedersen partial decryptions bound to SpecDigest and the
+// pinned authority roster, deterministic TalliedAt == max(partial.CreatedAt),
+// Lagrange plaintext recovery, OptionGuards, mandatory roles, deterministic
+// winner/deadlock selection, and TallyDigest.
 func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 	if bundle.ThresholdTally == nil || bundle.Accord.Tally != nil {
 		return ErrTwoPhaseTally
 	}
 	tr := *bundle.ThresholdTally
 	spec := bundle.Accord.Spec
-	if err := spec.Validate(); err != nil {
+	specDigest, err := spec.SpecDigest()
+	if err != nil {
+		return err
+	}
+	specDigestHex := hex.EncodeToString(specDigest[:])
+	if spec.ThresholdPublicKey == nil || len(spec.ThresholdAuthorities) == 0 {
+		return ErrTwoPhaseSpec
+	}
+	specRoster, err := validateThresholdAuthorityRoster(spec.ThresholdPublicKey, spec.ThresholdAuthorities)
+	if err != nil {
 		return err
 	}
 	roster, err := validateThresholdAuthorityRoster(tr.ThresholdPublicKey, tr.Authorities)
 	if err != nil {
 		return err
 	}
-	for i := range roster {
-		if tr.Authorities[i].Index != roster[i].Index {
-			return ErrTwoPhaseSpec
-		}
+	if !spec.ThresholdPublicKey.Equal(tr.ThresholdPublicKey) || !thresholdRostersEqual(tr.Authorities, specRoster) || !thresholdRostersEqual(roster, specRoster) {
+		return ErrTwoPhaseSpec
 	}
 	if !bytes.Equal(tr.ThresholdPublicKey.NBytes(), spec.PaillierPublicKey) {
 		return ErrTwoPhaseSpec
@@ -1436,7 +1536,7 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		seenOptIDs[opt.ID] = true
 	}
 	for i, prop := range bundle.Accord.Proposals {
-		if prop.AccordID != spec.AccordID || prop.ProposalSeq != uint64(i+1) || prop.ProposedAt <= 0 {
+		if prop.AccordID != spec.AccordID || prop.SpecDigest != specDigestHex || prop.ProposalSeq != uint64(i+1) || prop.ProposedAt <= 0 {
 			return ErrTwoPhaseProposalWindow
 		}
 		if spec.ProposalCloseAt > 0 && prop.ProposedAt >= spec.ProposalCloseAt {
@@ -1460,6 +1560,7 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		}
 		if err := twoPhaseVerify(pPub, TwoPhaseProposalSignDomain, twoPhaseProposalSignPayload{
 			AccordID:    prop.AccordID,
+			SpecDigest:  prop.SpecDigest,
 			ProposalSeq: prop.ProposalSeq,
 			ProposerID:  prop.ProposerID,
 			Option:      prop.Option,
@@ -1474,7 +1575,7 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 	// 2. Replay signed evidence attestations.
 	facts := make(map[string]VerifiedEvidenceFact, len(bundle.Accord.Attests))
 	for _, at := range bundle.Accord.Attests {
-		if at.AccordID != spec.AccordID || at.Height == 0 {
+		if at.AccordID != spec.AccordID || at.SpecDigest != specDigestHex || at.Height == 0 {
 			return ErrAccordEvidence
 		}
 		if !attesters[at.AttesterID] {
@@ -1486,6 +1587,7 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		}
 		if err := twoPhaseVerify(aPub, TwoPhaseAttestSignDomain, twoPhaseAttestSignPayload{
 			AccordID:   at.AccordID,
+			SpecDigest: at.SpecDigest,
 			AttesterID: at.AttesterID,
 			Height:     at.Height,
 			Payload:    at.Payload,
@@ -1514,7 +1616,7 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		return ErrTwoPhasePhase
 	}
 	freeze := *bundle.Accord.Freeze
-	if freeze.AccordID != spec.AccordID || freeze.FreezeAuthority != spec.FreezeAuthority ||
+	if freeze.AccordID != spec.AccordID || freeze.SpecDigest != specDigestHex || freeze.FreezeAuthority != spec.FreezeAuthority ||
 		freeze.FreezeTimestamp <= 0 || freeze.ProposalCount != len(bundle.Accord.Proposals) ||
 		len(bundle.Accord.Proposals) < spec.MinProposals {
 		return ErrTwoPhaseFreezeMismatch
@@ -1543,12 +1645,13 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 			return ErrTwoPhaseFreezeMismatch
 		}
 	}
-	expectedDigest, err := ComputeFreezeOptionsCommitment(spec.AccordID, expectedSorted, len(bundle.Accord.Proposals), freeze.FreezeTimestamp)
+	expectedDigest, err := ComputeFreezeOptionsCommitment(spec.AccordID, specDigest, expectedSorted, len(bundle.Accord.Proposals), freeze.FreezeTimestamp)
 	if err != nil || expectedDigest != freeze.CommitmentDigest {
 		return ErrTwoPhaseFreezeMismatch
 	}
 	if err := twoPhaseVerify(fPub, TwoPhaseFreezeSignDomain, twoPhaseFreezeSignPayload{
 		AccordID:         freeze.AccordID,
+		SpecDigest:       freeze.SpecDigest,
 		FreezeAuthority:  freeze.FreezeAuthority,
 		ProposalCount:    freeze.ProposalCount,
 		FreezeTimestamp:  freeze.FreezeTimestamp,
@@ -1557,8 +1660,9 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		return err
 	}
 
-	// 4. Verify Phase-2 binary NXOR01 CDS94 ballots pinned to FreezeOptionsCommitment.
+	// 4. Verify Phase-2 binary NXOR01 CDS94 ballots pinned to SpecDigest & FreezeOptionsCommitment.
 	seenVoter := make(map[string]bool, len(bundle.Accord.Ballots))
+	var maxBallotCastAt int64
 	for _, b := range bundle.Accord.Ballots {
 		if seenVoter[b.VoterID] {
 			return ErrTwoPhaseEquivocation
@@ -1567,13 +1671,16 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		if b.CastAt > tr.TalliedAt {
 			return ErrTwoPhaseTally
 		}
-		if err := verifyTwoPhaseBallotWithPub(spec, freeze, participants, voters, pub, b); err != nil {
+		if b.CastAt > maxBallotCastAt {
+			maxBallotCastAt = b.CastAt
+		}
+		if err := verifyTwoPhaseBallotWithPub(spec, specDigest, freeze, participants, voters, pub, b); err != nil {
 			return err
 		}
 	}
 
 	// 5. Recompute homomorphic aggregate snapshot and verify exact equality.
-	if tr.AccordID != spec.AccordID || tr.FreezeCommitmentDigest != freeze.CommitmentDigest ||
+	if tr.AccordID != spec.AccordID || tr.SpecDigest != specDigestHex || tr.FreezeCommitmentDigest != freeze.CommitmentDigest ||
 		tr.TalliedAt <= 0 || tr.TalliedAt < freeze.FreezeTimestamp {
 		return ErrTwoPhaseTally
 	}
@@ -1587,9 +1694,11 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		return ErrTwoPhaseTally
 	}
 
-	// 6. Verify >= t distinct canonically-ordered Ed25519-signed Chaum-Pedersen partial decryptions.
+	// 6. Verify >= t distinct canonically-ordered Ed25519-signed Chaum-Pedersen partial decryptions
+	//    and enforce deterministic unforgeable TalliedAt == max(partial.CreatedAt).
 	seenIdx := make(map[int]bool, len(tr.PartialDecryptions))
 	seenActor := make(map[string]bool, len(tr.PartialDecryptions))
+	var maxPartialAt int64
 	for i, p := range tr.PartialDecryptions {
 		if seenIdx[p.AuthorityIndex] || seenActor[p.AuthorityActor] {
 			return ErrThresholdDuplicateShare
@@ -1597,11 +1706,20 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		if i > 0 && tr.PartialDecryptions[i-1].AuthorityIndex >= p.AuthorityIndex {
 			return ErrTwoPhaseTally
 		}
+		if p.CreatedAt <= 0 || p.CreatedAt < freeze.FreezeTimestamp || p.CreatedAt < maxBallotCastAt {
+			return ErrTwoPhaseTally
+		}
+		if p.CreatedAt > maxPartialAt {
+			maxPartialAt = p.CreatedAt
+		}
 		seenIdx[p.AuthorityIndex] = true
 		seenActor[p.AuthorityActor] = true
 	}
 	if len(tr.PartialDecryptions) < tr.ThresholdPublicKey.Threshold {
 		return ErrThresholdQuorum
+	}
+	if tr.TalliedAt != maxPartialAt {
+		return ErrTwoPhaseTally
 	}
 	if err := runParallelOrdered(len(tr.PartialDecryptions), 0, func(idx int) error {
 		return verifyTwoPhaseThresholdPartialValidated(tr.ThresholdPublicKey, roster, wantSnap, tr.PartialDecryptions[idx])
@@ -1610,7 +1728,7 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 	}
 
 	// 7. Reconstruct plaintext totals via Lagrange interpolation and verify outcome + TallyDigest.
-	wantResults, synthProof, err := combineTwoPhaseThresholdResults(tr.ThresholdPublicKey, wantSnap, tr.PartialDecryptions)
+	wantResults, synthProof, err := combineTwoPhaseThresholdResults(tr.ThresholdPublicKey, roster, wantSnap, tr.PartialDecryptions)
 	if err != nil {
 		return err
 	}
@@ -1640,10 +1758,12 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 func cloneTwoPhaseThresholdPartial(p TwoPhaseThresholdPartialDecryption) TwoPhaseThresholdPartialDecryption {
 	out := TwoPhaseThresholdPartialDecryption{
 		AccordID:               p.AccordID,
+		SpecDigest:             p.SpecDigest,
 		FreezeCommitmentDigest: p.FreezeCommitmentDigest,
 		AggregateDigest:        p.AggregateDigest,
 		AuthorityIndex:         p.AuthorityIndex,
 		AuthorityActor:         p.AuthorityActor,
+		CreatedAt:              p.CreatedAt,
 		Signature:              slices.Clone(p.Signature),
 	}
 	if len(p.Options) > 0 {

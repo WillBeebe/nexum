@@ -269,7 +269,7 @@ func TestTwoPhaseSealedAccordPhase1GuardsAndWindowBounds(t *testing.T) {
 		t.Fatalf("duplicate option ID err = %v, want ErrTwoPhaseOptionDuplicate", err)
 	}
 	// Pre-signed proposal via RecordSignedProposal works and reaches MaxOptions=2.
-	preSigned, err := SignOptionProposal(fx.proposer2.id, fx.spec.AccordID, 2, tpMakeOption("opt-2", "Second", 2, OptionGuard{}), 110)
+	preSigned, err := SignOptionProposal(fx.proposer2.id, fx.spec, 2, tpMakeOption("opt-2", "Second", 2, OptionGuard{}), 110)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,14 +406,19 @@ func TestTwoPhaseSealedAccordPostFreezeOptionTamperingRejected(t *testing.T) {
 
 	// Tamper 5: Rogue FreezeAuthority re-computes digest and re-signs a tampered option list.
 	t5 := acc.Bundle()
+	specDigest, err := t5.Spec.SpecDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t5.Freeze.Options[0].Title = "Rogue Freezer Mutation"
-	rogueDigest, err := ComputeFreezeOptionsCommitment(t5.Spec.AccordID, t5.Freeze.Options, t5.Freeze.ProposalCount, t5.Freeze.FreezeTimestamp)
+	rogueDigest, err := ComputeFreezeOptionsCommitment(t5.Spec.AccordID, specDigest, t5.Freeze.Options, t5.Freeze.ProposalCount, t5.Freeze.FreezeTimestamp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t5.Freeze.CommitmentDigest = rogueDigest
 	t5.Freeze.Signature, err = twoPhaseSign(fx.freezer.id, TwoPhaseFreezeSignDomain, twoPhaseFreezeSignPayload{
 		AccordID:         t5.Freeze.AccordID,
+		SpecDigest:       t5.Freeze.SpecDigest,
 		FreezeAuthority:  t5.Freeze.FreezeAuthority,
 		ProposalCount:    t5.Freeze.ProposalCount,
 		FreezeTimestamp:  t5.Freeze.FreezeTimestamp,
@@ -430,7 +435,7 @@ func TestTwoPhaseSealedAccordPostFreezeOptionTamperingRejected(t *testing.T) {
 	// fails BOTH live CastSealedBallot AND offline VerifyTwoPhaseSealedAccord!
 	altFreeze := cloneFreezeCommitment(freeze)
 	altFreeze.FreezeTimestamp = 205
-	altDigest, err := ComputeFreezeOptionsCommitment(altFreeze.AccordID, altFreeze.Options, altFreeze.ProposalCount, altFreeze.FreezeTimestamp)
+	altDigest, err := ComputeFreezeOptionsCommitment(altFreeze.AccordID, specDigest, altFreeze.Options, altFreeze.ProposalCount, altFreeze.FreezeTimestamp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,9 +468,10 @@ func TestTwoPhaseSealedAccordPostFreezeOptionTamperingRejected(t *testing.T) {
 	// and re-sign Ed25519 WITHOUT regenerating binary NXOR01 CDS94 proofs -> CDS94 Fiat-Shamir rejects!
 	relabeled := cloneTwoPhaseBallot(altBallot)
 	relabeled.FreezeCommitmentDigest = liveFreeze.CommitmentDigest
-	relabeled.ContextDigest = TwoPhaseBallotContextDigest(fx.spec.AccordID, liveFreeze.CommitmentDigest)
+	relabeled.ContextDigest = TwoPhaseBallotContextDigest(fx.spec.AccordID, specDigest, liveFreeze.CommitmentDigest)
 	relabeled.Signature, err = twoPhaseSign(fx.voter3.id, TwoPhaseBallotSignDomain, twoPhaseBallotSignPayload{
 		AccordID:               relabeled.AccordID,
+		SpecDigest:             relabeled.SpecDigest,
 		FreezeCommitmentDigest: relabeled.FreezeCommitmentDigest,
 		ContextDigest:          relabeled.ContextDigest,
 		VoterID:                relabeled.VoterID,
@@ -488,7 +494,7 @@ func TestTwoPhaseSealedAccordPostFreezeOptionTamperingRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := TwoPhaseBallotContextDigest(fx.spec.AccordID, liveFreeze.CommitmentDigest)
+	ctx := TwoPhaseBallotContextDigest(fx.spec.AccordID, specDigest, liveFreeze.CommitmentDigest)
 	jsonProof, err := pub.ProveBitJSON(new(big.Int).SetBytes(ct), r, 1, twoPhaseCDS94Domain(fx.spec.AccordID, ctx, fx.voter3.pub.ID(), "opt-a", sealedSlotApprove))
 	if err != nil {
 		t.Fatal(err)
@@ -501,6 +507,7 @@ func TestTwoPhaseSealedAccordPostFreezeOptionTamperingRejected(t *testing.T) {
 	validLiveBallot.Ballot.Options[0].ApproveProof = jsonProof
 	validLiveBallot.Signature, err = twoPhaseSign(fx.voter3.id, TwoPhaseBallotSignDomain, twoPhaseBallotSignPayload{
 		AccordID:               validLiveBallot.AccordID,
+		SpecDigest:             validLiveBallot.SpecDigest,
 		FreezeCommitmentDigest: validLiveBallot.FreezeCommitmentDigest,
 		ContextDigest:          validLiveBallot.ContextDigest,
 		VoterID:                validLiveBallot.VoterID,
@@ -588,6 +595,7 @@ func TestTwoPhaseSealedAccordBallotEquivocationAndTallyTampering(t *testing.T) {
 	forgedWinner.Tally.WinningOptionID = "opt-b"
 	forgedWinner.Tally.Signature, err = twoPhaseSign(fx.tallyAuth.id, TwoPhaseTallySignDomain, twoPhaseTallySignPayload{
 		AccordID:               forgedWinner.Tally.AccordID,
+		SpecDigest:             forgedWinner.Tally.SpecDigest,
 		FreezeCommitmentDigest: forgedWinner.Tally.FreezeCommitmentDigest,
 		TallyAuthority:         forgedWinner.Tally.TallyAuthority,
 		ParticipatingCount:     forgedWinner.Tally.ParticipatingCount,
@@ -610,6 +618,7 @@ func TestTwoPhaseSealedAccordBallotEquivocationAndTallyTampering(t *testing.T) {
 	forgedCount.Tally.Proof.Options[0].ApproveCount = 2
 	forgedCount.Tally.Signature, err = twoPhaseSign(fx.tallyAuth.id, TwoPhaseTallySignDomain, twoPhaseTallySignPayload{
 		AccordID:               forgedCount.Tally.AccordID,
+		SpecDigest:             forgedCount.Tally.SpecDigest,
 		FreezeCommitmentDigest: forgedCount.Tally.FreezeCommitmentDigest,
 		TallyAuthority:         forgedCount.Tally.TallyAuthority,
 		ParticipatingCount:     forgedCount.Tally.ParticipatingCount,
@@ -704,5 +713,116 @@ func TestTwoPhaseSealedAccordConcurrentBallotsRace(t *testing.T) {
 	}
 	if err := VerifyTwoPhaseSealedAccord(acc.Bundle()); err != nil {
 		t.Fatalf("VerifyTwoPhaseSealedAccord after concurrent voting: %v", err)
+	}
+}
+
+func TestTwoPhaseSealedAccordFinding2SpecDigestMutationAndCrossNonceReplay(t *testing.T) {
+	fx := tpNewFixture(t, BallotSingleChoice)
+	fx.spec.ProposalCloseAt = 150
+	fx.spec.MinProposals = 2
+	fx.spec.MaxOptions = 4
+
+	// Canonical determinism: reordering Participants / Voters / AuthorizedProposers yields identical SpecDigest.
+	d1, err := fx.spec.SpecDigest()
+	if err != nil {
+		t.Fatalf("SpecDigest: %v", err)
+	}
+	reordered := cloneTwoPhaseSpec(fx.spec)
+	slices.Reverse(reordered.Participants)
+	slices.Reverse(reordered.Voters)
+	slices.Reverse(reordered.AuthorizedProposers)
+	d2, err := reordered.SpecDigest()
+	if err != nil {
+		t.Fatalf("reordered SpecDigest: %v", err)
+	}
+	if d1 != d2 {
+		t.Fatalf("canonical SpecDigest differed across slice reorderings")
+	}
+
+	acc, err := NewTwoPhaseSealedAccord(fx.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := acc.ProposeOption(fx.proposer1.id, tpMakeOption("opt-a", "Option A", 1, OptionGuard{}), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.ProposeOption(fx.proposer2.id, tpMakeOption("opt-b", "Option B", 2, OptionGuard{}), 101); err != nil {
+		t.Fatal(err)
+	}
+	freeze, err := acc.FreezeProposals(fx.freezer.id, 160)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only voter1 and voter2 cast ballots; voter3 is a non-voting voter in Spec.Voters.
+	b1, err := EncryptTwoPhaseSealedBallot(fx.spec, freeze, fx.voter1.id, map[string]BallotPosition{"opt-a": BallotApprove}, Hash("r1"), 170)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := EncryptTwoPhaseSealedBallot(fx.spec, freeze, fx.voter2.id, map[string]BallotPosition{"opt-a": BallotApprove}, Hash("r2"), 171)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.CastSealedBallot(b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.CastSealedBallot(b2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.Tally(fx.tallyAuth.id, fx.tallyKey, 200); err != nil {
+		t.Fatal(err)
+	}
+
+	baseline := acc.Bundle()
+	if err := VerifyTwoPhaseSealedAccord(baseline); err != nil {
+		t.Fatalf("baseline VerifyTwoPhaseSealedAccord: %v", err)
+	}
+
+	// Mutating ANY Spec field MUST fail VerifyTwoPhaseSealedAccord!
+	mutations := []struct {
+		name   string
+		mutate func(s *TwoPhaseSealedAccordSpec)
+	}{
+		{"purpose", func(s *TwoPhaseSealedAccordSpec) { s.Purpose = "Mutated purpose" }},
+		{"scope", func(s *TwoPhaseSealedAccordSpec) { s.Scope = "mutated/scope" }},
+		{"nonce", func(s *TwoPhaseSealedAccordSpec) { s.Nonce = "nonce-02" }},
+		{"proposal_close_at", func(s *TwoPhaseSealedAccordSpec) { s.ProposalCloseAt = 155 }},
+		{"min_proposals", func(s *TwoPhaseSealedAccordSpec) { s.MinProposals = 1 }},
+		{"max_options", func(s *TwoPhaseSealedAccordSpec) { s.MaxOptions = 5 }},
+		{"non_voting_voter_weight", func(s *TwoPhaseSealedAccordSpec) { s.Voters[2].Weight = 99 }},
+		{"non_voting_voter_removed", func(s *TwoPhaseSealedAccordSpec) { s.Voters = s.Voters[:2] }},
+		{"tie_break", func(s *TwoPhaseSealedAccordSpec) { s.TieBreak = TieBreakDeadlock }},
+	}
+	for _, tc := range mutations {
+		t.Run("mutate_"+tc.name, func(t *testing.T) {
+			b := acc.Bundle()
+			tc.mutate(&b.Spec)
+			if err := VerifyTwoPhaseSealedAccord(b); err == nil {
+				t.Fatalf("VerifyTwoPhaseSealedAccord accepted mutated Spec.%s", tc.name)
+			}
+		})
+	}
+
+	// Cross-Nonce replay: Phase-1 proposal and Phase-2 ballot from nonce-01 MUST be rejected on nonce-02!
+	spec2 := cloneTwoPhaseSpec(fx.spec)
+	spec2.Nonce = "nonce-02"
+	acc2, err := NewTwoPhaseSealedAccord(spec2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc2.RecordSignedProposal(p1); err == nil {
+		t.Fatalf("cross-Nonce proposal replay unexpectedly accepted")
+	}
+	if _, err := acc2.ProposeOption(fx.proposer1.id, tpMakeOption("opt-a", "Option A", 1, OptionGuard{}), 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc2.ProposeOption(fx.proposer2.id, tpMakeOption("opt-b", "Option B", 2, OptionGuard{}), 101); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc2.FreezeProposals(fx.freezer.id, 160); err != nil {
+		t.Fatal(err)
+	}
+	if err := acc2.CastSealedBallot(b1); !errors.Is(err, ErrTwoPhaseFreezeMismatch) {
+		t.Fatalf("cross-Nonce ballot replay err = %v, want ErrTwoPhaseFreezeMismatch", err)
 	}
 }

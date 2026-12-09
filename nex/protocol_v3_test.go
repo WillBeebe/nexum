@@ -716,10 +716,10 @@ func TestProtocolV3VerifyTranscriptEndToEndAndAdversarial(t *testing.T) {
 		t.Fatalf("spec.Digest: %v", err)
 	}
 
-	// Stage 1: speculative hedging set.
-	hSet, err := NewSpeculativeAttemptSet(spec.ProtocolID, "hedge", 2, parts)
+	// Stage 1: speculative hedging set bound to spec.Digest().
+	hSet, err := NewSpeculativeAttemptSetForSpec(spec, "hedge")
 	if err != nil {
-		t.Fatalf("NewSpeculativeAttemptSet: %v", err)
+		t.Fatalf("NewSpeculativeAttemptSetForSpec: %v", err)
 	}
 	if _, err := hSet.RegisterAttempt(wA.id, "a1", "google"); err != nil {
 		t.Fatal(err)
@@ -902,10 +902,37 @@ func TestProtocolV3VerifyTranscriptEndToEndAndAdversarial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replayedReviews := ProtocolV3Transcript{
+	replayedSpeculative := ProtocolV3Transcript{
 		ProtocolID: specRun2.ProtocolID,
 		Stages: []StageExecution{
 			{StageID: "hedge", Speculative: &hSnap},
+			{StageID: "review_gate", Report: &repRun2, Reviews: []GradedReview{rev1, rev2}, Status: QuorumAccepted},
+			{StageID: "done"},
+		},
+		Transitions: []StageTransitionRecord{tr1Run2, tr2Run2},
+	}
+	if err := VerifyProtocolV3Transcript(specRun2, replayedSpeculative); !errors.Is(err, ErrSpeculativeAttempt) {
+		t.Fatalf("cross-run replayed speculative snapshot err = %v, want ErrSpeculativeAttempt", err)
+	}
+	// Even with a fresh run-2 speculative snapshot, replayed run-1 reviews still fail ChallengeDigest!
+	hSetRun2, err := NewSpeculativeAttemptSetForSpec(specRun2, "hedge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hSetRun2.RegisterAttempt(wA.id, "a1", "google"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hSetRun2.SubmitAttemptReport(wA.id, "a1", Hash("patch-a1"), "clean patch"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hSetRun2.CommitSpeculativeWinner(decider.id, "a1", "best patch", 100); err != nil {
+		t.Fatal(err)
+	}
+	hSnapRun2 := hSetRun2.Snapshot()
+	replayedReviews := ProtocolV3Transcript{
+		ProtocolID: specRun2.ProtocolID,
+		Stages: []StageExecution{
+			{StageID: "hedge", Speculative: &hSnapRun2},
 			{StageID: "review_gate", Report: &repRun2, Reviews: []GradedReview{rev1, rev2}, Status: QuorumAccepted},
 			{StageID: "done"},
 		},
@@ -950,7 +977,7 @@ func TestProtocolV3VerifyTranscriptEndToEndAndAdversarial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sqSet, err := NewSpeculativeAttemptSet(specHedgeQuorum.ProtocolID, "hedge_q", 2, parts)
+	sqSet, err := NewSpeculativeAttemptSetForSpec(specHedgeQuorum, "hedge_q")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -991,10 +1018,30 @@ func TestProtocolV3VerifyTranscriptEndToEndAndAdversarial(t *testing.T) {
 	specHedgeQuorumNoAllow := specHedgeQuorum
 	specHedgeQuorumNoAllow.Stages = slices.Clone(specHedgeQuorum.Stages)
 	specHedgeQuorumNoAllow.Stages[0].AllowedWitnesses = nil
+	noAllowSet, err := NewSpeculativeAttemptSetForSpec(specHedgeQuorumNoAllow, "hedge_q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := noAllowSet.RegisterAttempt(wA.id, "s1", "google"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := noAllowSet.RegisterAttempt(wB.id, "s2", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := noAllowSet.SubmitAttemptReport(wA.id, "s1", Hash("win-digest"), "winner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := noAllowSet.SubmitAttemptReport(wB.id, "s2", Hash("lose-digest"), "loser"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := noAllowSet.CommitSpeculativeWinner(decider.id, "s1", "best", 200); err != nil {
+		t.Fatal(err)
+	}
+	noAllowSnap := noAllowSet.Snapshot()
 	rivalRev := v3SignedReviewForSpec(t, specHedgeQuorumNoAllow, wB, "hedge_q", Hash("win-digest"), "openai", SeverityAdvisory, true, 0.95, "rival")
 	if err := VerifyProtocolV3Transcript(specHedgeQuorumNoAllow, ProtocolV3Transcript{
 		ProtocolID: specHedgeQuorumNoAllow.ProtocolID,
-		Stages:     []StageExecution{{StageID: "hedge_q", Speculative: &committedSnap, Reviews: []GradedReview{v3SignedReviewForSpec(t, specHedgeQuorumNoAllow, wit1, "hedge_q", Hash("win-digest"), "anthropic", SeverityAdvisory, true, 0.95, "ok"), rivalRev}, Status: QuorumAccepted}},
+		Stages:     []StageExecution{{StageID: "hedge_q", Speculative: &noAllowSnap, Reviews: []GradedReview{v3SignedReviewForSpec(t, specHedgeQuorumNoAllow, wit1, "hedge_q", Hash("win-digest"), "anthropic", SeverityAdvisory, true, 0.95, "ok"), rivalRev}, Status: QuorumAccepted}},
 	}); !errors.Is(err, ErrProtocolV3SoD) {
 		t.Fatalf("competing hedger witness err = %v, want ErrProtocolV3SoD", err)
 	}
@@ -1076,5 +1123,222 @@ func TestProtocolV3VerifyTranscriptEndToEndAndAdversarial(t *testing.T) {
 	sod.blockedRole = "witness"
 	if err := VerifyProtocolV3Transcript(spec, transcript); !errors.Is(err, ErrProtocolV3SoD) {
 		t.Fatalf("tainted witness via SoDValidator err = %v, want ErrProtocolV3SoD", err)
+	}
+}
+
+func TestProtocolV3Finding3SpeculativePruneAuthSoDAndCrossNonceReplay(t *testing.T) {
+	w1, w2 := v3NewActor(t), v3NewActor(t)
+	nonDecider, decider, taintedDec := v3NewActor(t), v3NewActor(t), v3NewActor(t)
+	parts := []Public{w1.pub, w2.pub, nonDecider.pub, decider.pub, taintedDec.pub}
+	pubMap := map[string]Public{
+		w1.pub.ID():         w1.pub,
+		w2.pub.ID():         w2.pub,
+		nonDecider.pub.ID(): nonDecider.pub,
+		decider.pub.ID():    decider.pub,
+		taintedDec.pub.ID(): taintedDec.pub,
+	}
+
+	// 1. Live PruneSpeculativeLoser & CommitSpeculativeWinner enforce AllowedDeciders,
+	//    !stageWorkers (rival worker W1 cannot prune W2!), and SoDValidator (Role="decider").
+	sod := &v3MockSoDValidator{}
+	spec := ProtocolSpecV3{
+		Version:      ProtocolVersionV3,
+		ProtocolID:   "proto-f3-prune",
+		Nonce:        "run-1",
+		Participants: parts,
+		Stages: []StageSpec{
+			{
+				ID:                     "hedge",
+				Entry:                  true,
+				Terminal:               true,
+				Kind:                   StageKindSpeculative,
+				MaxSpeculativeAttempts: 2,
+				AllowedWorkers:         []string{w1.pub.ID(), w2.pub.ID()},
+				AllowedDeciders:        []string{decider.pub.ID()},
+			},
+		},
+		SoDValidator: sod,
+	}
+	specDigest, err := spec.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	set, err := NewSpeculativeAttemptSetForSpec(spec, "hedge")
+	if err != nil {
+		t.Fatalf("NewSpeculativeAttemptSetForSpec: %v", err)
+	}
+	if _, err := set.RegisterAttempt(w1.id, "att-w1", "google"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := set.RegisterAttempt(w2.id, "att-w2", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := set.SubmitAttemptReport(w1.id, "att-w1", Hash("w1-out"), "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := set.SubmitAttemptReport(w2.id, "att-w2", Hash("w2-out"), "w2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rival worker W1 trying to prune W2 rejected!
+	if _, err := set.PruneSpeculativeLoser(w1.id, "att-w2", "rival sabotage", 100); err == nil {
+		t.Fatalf("rival worker W1 pruning W2 must fail")
+	}
+	// Non-decider participant trying to prune W2 rejected (AllowedDeciders)!
+	if _, err := set.PruneSpeculativeLoser(nonDecider.id, "att-w2", "unauthorized prune", 100); !errors.Is(err, ErrSpeculativeAttempt) {
+		t.Fatalf("non-decider pruning W2 err = %v, want ErrSpeculativeAttempt", err)
+	}
+
+	// Open AllowedDeciders spec: rival worker W1 STILL rejected (!stageWorkers -> ErrProtocolV3SoD),
+	// and SoDValidator-blocked decider rejected (ErrProtocolV3SoD)!
+	openDecSpec := spec
+	openDecSpec.Stages = slices.Clone(spec.Stages)
+	openDecSpec.Stages[0].AllowedDeciders = nil
+	sod.blockedActor = taintedDec.pub.ID()
+	sod.blockedRole = "decider"
+	openSet, err := NewSpeculativeAttemptSetForSpec(openDecSpec, "hedge")
+	if err != nil {
+		t.Fatalf("NewSpeculativeAttemptSetForSpec(open): %v", err)
+	}
+	if _, err := openSet.RegisterAttempt(w1.id, "att-w1", "google"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSet.RegisterAttempt(w2.id, "att-w2", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSet.PruneSpeculativeLoser(w1.id, "att-w2", "rival prune under open deciders", 100); !errors.Is(err, ErrProtocolV3SoD) {
+		t.Fatalf("rival worker prune under open deciders err = %v, want ErrProtocolV3SoD", err)
+	}
+	if _, err := openSet.PruneSpeculativeLoser(taintedDec.id, "att-w2", "tainted decider prune", 100); !errors.Is(err, ErrProtocolV3SoD) {
+		t.Fatalf("SoDValidator-blocked decider prune err = %v, want ErrProtocolV3SoD", err)
+	}
+	sod.blockedActor = ""
+
+	// 2. Offline forged SpeculativePruneReceipt checks (bypassing live set guards):
+	if _, err := set.CommitSpeculativeWinner(decider.id, "att-w1", "valid win", 110); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := set.PruneSpeculativeLoser(decider.id, "att-w2", "valid prune", 111); err != nil {
+		t.Fatal(err)
+	}
+	validSnap := set.Snapshot()
+	if err := VerifyProtocolV3Transcript(spec, ProtocolV3Transcript{
+		ProtocolID: spec.ProtocolID,
+		Stages:     []StageExecution{{StageID: "hedge", Speculative: &validSnap}},
+	}); err != nil {
+		t.Fatalf("valid speculative transcript failed: %v", err)
+	}
+
+	forgePrune := func(signer v3TestActor, digest string) SpeculativePruneReceipt {
+		sig, err := protocolV3Sign(signer.id, ProtocolV3SpeculativePruneSignDomain, speculativePruneSignPayload{
+			ProtocolID:     spec.ProtocolID,
+			SpecDigest:     digest,
+			StageID:        "hedge",
+			AttemptID:      "att-w2",
+			WinningAttempt: "att-w1",
+			DeciderID:      signer.pub.ID(),
+			Reason:         "forged prune",
+			PrunedAt:       112,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return SpeculativePruneReceipt{
+			ProtocolID:     spec.ProtocolID,
+			SpecDigest:     digest,
+			StageID:        "hedge",
+			AttemptID:      "att-w2",
+			WinningAttempt: "att-w1",
+			DeciderID:      signer.pub.ID(),
+			Reason:         "forged prune",
+			PrunedAt:       112,
+			Signature:      sig,
+		}
+	}
+
+	// 2a. Offline rival worker W1 prunes W2 -> rejected by BOTH VerifySpeculativeAttemptSnapshot & VerifyProtocolV3Transcript!
+	rivalPruneSnap := validSnap
+	rivalPruneSnap.Pruned = []SpeculativePruneReceipt{forgePrune(w1, specDigest)}
+	if err := VerifySpeculativeAttemptSnapshot(rivalPruneSnap, pubMap); !errors.Is(err, ErrProtocolV3SoD) {
+		t.Fatalf("offline rival worker prune snapshot err = %v, want ErrProtocolV3SoD", err)
+	}
+	if err := VerifyProtocolV3Transcript(spec, ProtocolV3Transcript{
+		ProtocolID: spec.ProtocolID,
+		Stages:     []StageExecution{{StageID: "hedge", Speculative: &rivalPruneSnap}},
+	}); !errors.Is(err, ErrProtocolV3SoD) {
+		t.Fatalf("offline rival worker prune transcript err = %v, want ErrProtocolV3SoD", err)
+	}
+
+	// 2b. Offline non-decider prunes W2 -> rejected by VerifyProtocolV3Transcript (AllowedDeciders)!
+	unauthPruneSnap := validSnap
+	unauthPruneSnap.Pruned = []SpeculativePruneReceipt{forgePrune(nonDecider, specDigest)}
+	if err := VerifyProtocolV3Transcript(spec, ProtocolV3Transcript{
+		ProtocolID: spec.ProtocolID,
+		Stages:     []StageExecution{{StageID: "hedge", Speculative: &unauthPruneSnap}},
+	}); !errors.Is(err, ErrSpeculativeAttempt) {
+		t.Fatalf("offline non-decider prune transcript err = %v, want ErrSpeculativeAttempt", err)
+	}
+
+	// 2c. Offline SoDValidator-blocked decider prunes W2 under open AllowedDeciders -> rejected with ErrProtocolV3SoD!
+	openDigest, err := openDecSpec.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSet.SubmitAttemptReport(w1.id, "att-w1", Hash("w1-out"), "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSet.CommitSpeculativeWinner(decider.id, "att-w1", "ok", 110); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSet.PruneSpeculativeLoser(taintedDec.id, "att-w2", "clean when unblocked", 111); err != nil {
+		t.Fatal(err)
+	}
+	taintedSnap := openSet.Snapshot()
+	if taintedSnap.SpecDigest != openDigest {
+		t.Fatalf("expected SpecDigest=%s, got %s", openDigest, taintedSnap.SpecDigest)
+	}
+	sod.blockedActor = taintedDec.pub.ID()
+	sod.blockedRole = "decider"
+	if err := VerifyProtocolV3Transcript(openDecSpec, ProtocolV3Transcript{
+		ProtocolID: openDecSpec.ProtocolID,
+		Stages:     []StageExecution{{StageID: "hedge", Speculative: &taintedSnap}},
+	}); !errors.Is(err, ErrProtocolV3SoD) {
+		t.Fatalf("offline SoD-blocked prune decider err = %v, want ErrProtocolV3SoD", err)
+	}
+	sod.blockedActor = ""
+
+	// 3. Cross-Nonce speculative replay rejected!
+	specRun2 := spec
+	specRun2.Nonce = "run-2"
+	if err := VerifyProtocolV3Transcript(specRun2, ProtocolV3Transcript{
+		ProtocolID: specRun2.ProtocolID,
+		Stages:     []StageExecution{{StageID: "hedge", Speculative: &validSnap}},
+	}); !errors.Is(err, ErrSpeculativeAttempt) {
+		t.Fatalf("cross-Nonce speculative snapshot replay err = %v, want ErrSpeculativeAttempt", err)
+	}
+	// Relabeling SpecDigest on snapshot without re-signing fails signature check!
+	specRun2Digest, err := specRun2.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relabeledSnap := validSnap
+	relabeledSnap.SpecDigest = specRun2Digest
+	relabeledSnap.Attempts = slices.Clone(validSnap.Attempts)
+	for i := range relabeledSnap.Attempts {
+		relabeledSnap.Attempts[i].SpecDigest = specRun2Digest
+	}
+	wCopy := cloneSpeculativeWinner(*validSnap.Winner)
+	wCopy.SpecDigest = specRun2Digest
+	relabeledSnap.Winner = &wCopy
+	relabeledSnap.Pruned = slices.Clone(validSnap.Pruned)
+	for i := range relabeledSnap.Pruned {
+		relabeledSnap.Pruned[i].SpecDigest = specRun2Digest
+	}
+	if err := VerifyProtocolV3Transcript(specRun2, ProtocolV3Transcript{
+		ProtocolID: specRun2.ProtocolID,
+		Stages:     []StageExecution{{StageID: "hedge", Speculative: &relabeledSnap}},
+	}); !errors.Is(err, ErrProtocolV3Signature) {
+		t.Fatalf("relabeled cross-Nonce speculative snapshot err = %v, want ErrProtocolV3Signature", err)
 	}
 }
