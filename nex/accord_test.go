@@ -1533,3 +1533,203 @@ func TestAccordArtifactRefsStrictlyMatchReturnedArtifacts(t *testing.T) {
 		}
 	}
 }
+
+func TestAccordScaleCaps256Participants(t *testing.T) {
+	const numParticipants = 256
+	if maxAccordParticipants != numParticipants {
+		t.Fatalf("maxAccordParticipants = %d, want %d", maxAccordParticipants, numParticipants)
+	}
+	if maxAccordRoles != 512 || maxAccordEvents != 4096 || maxAccordSpecBytes != 1<<20 {
+		t.Fatalf("unexpected coupled caps: roles=%d events=%d specBytes=%d", maxAccordRoles, maxAccordEvents, maxAccordSpecBytes)
+	}
+
+	actors := make([]accordActor, numParticipants)
+	participants := make([]Public, numParticipants)
+	roles := make([]AccordRoleGrant, 0, maxAccordRoles)
+	scope := "wave2-scale-256"
+
+	for i := 0; i < numParticipants; i++ {
+		actors[i] = newAccordActor(t)
+		participants[i] = actors[i].pub
+		roles = append(roles, AccordRoleGrant{
+			ID:              fmt.Sprintf("vote-%03d", i),
+			Actor:           actors[i].pub.ID(),
+			Scope:           scope,
+			DomainRoles:     []string{"member"},
+			Permissions:     []AccordPermission{AccordPermitVote},
+			Weight:          1,
+			ExpiresAtHeight: 15,
+			LimitsHash:      Hash(fmt.Sprintf("vlim-%d", i)),
+		})
+		// Add a second grant per participant to exercise the full 512-role cap cleanly.
+		perm := AccordPermitVeto
+		exp := uint64(15)
+		if i == 0 {
+			perm = AccordPermitResolve
+			exp = 20
+		}
+		roles = append(roles, AccordRoleGrant{
+			ID:              fmt.Sprintf("aux-%03d", i),
+			Actor:           actors[i].pub.ID(),
+			Scope:           scope,
+			DomainRoles:     []string{"member"},
+			Permissions:     []AccordPermission{perm},
+			ExpiresAtHeight: exp,
+			LimitsHash:      Hash(fmt.Sprintf("alim-%d", i)),
+		})
+	}
+
+	spec := AccordSpec{
+		Version:         AccordVersion,
+		Nonce:           "scale-256-participants",
+		Purpose:         "Verify 256 participants, 512 roles, and 4096 max events under -race",
+		Scope:           scope,
+		PolicyHash:      Hash("policy-256"),
+		Participants:    participants,
+		Roles:           roles,
+		VoteByHeight:    10,
+		ResolveByHeight: 20,
+		MaxEvents:       maxAccordEvents,
+		Options: []AccordOption{
+			{
+				ID: "ship", Title: "Ship Wave 2", Priority: 1,
+				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("ship")},
+			},
+			{
+				ID: "hold", Title: "Hold Wave 2", Priority: 2,
+				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "hold", ActionHash: Hash("hold")},
+			},
+		},
+		Rules: DecisionRules{
+			BallotMode:             BallotSingleChoice,
+			MinParticipationCount:  numParticipants,
+			MinParticipationWeight: numParticipants,
+			MinApprovalCount:       200,
+			MinApprovalWeight:      200,
+			Veto:                   VetoPolicy{Mode: VetoOverridable, MaxVetoesPerActor: 1, OverrideWeight: 201},
+			TieBreak:               TieBreakLowestPriority,
+		},
+	}
+
+	rawSpec, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawSpec) > maxAccordSpecBytes {
+		t.Fatalf("256-participant 512-role AccordSpec serialized to %d bytes > maxAccordSpecBytes (%d)", len(rawSpec), maxAccordSpecBytes)
+	}
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("256-participant 512-role spec.Validate(): %v", err)
+	}
+
+	// Boundary rejections: 257 participants, 513 roles, 4097 max events.
+	overParts := cloneAccordSpec(spec)
+	overParts.Participants = append(overParts.Participants, newAccordActor(t).pub)
+	if err := overParts.Validate(); !errors.Is(err, ErrAccordSpec) {
+		t.Fatalf("257 participants got %v, want ErrAccordSpec", err)
+	}
+	overRoles := cloneAccordSpec(spec)
+	overRoles.Roles = append(overRoles.Roles, AccordRoleGrant{
+		ID: "extra-role", Actor: actors[1].pub.ID(), Scope: scope,
+		Permissions: []AccordPermission{AccordPermitResolve}, ExpiresAtHeight: 20, LimitsHash: Hash("extra"),
+	})
+	if err := overRoles.Validate(); !errors.Is(err, ErrAccordSpec) {
+		t.Fatalf("513 roles got %v, want ErrAccordSpec", err)
+	}
+	overEvents := cloneAccordSpec(spec)
+	overEvents.MaxEvents = maxAccordEvents + 1
+	if err := overEvents.Validate(); !errors.Is(err, ErrAccordSpec) {
+		t.Fatalf("4097 max_events got %v, want ErrAccordSpec", err)
+	}
+
+	// End-to-end persistence with all 256 participants voting in Transact batches + Resolve + snapshot reload.
+	dir := filepath.Join(t.TempDir(), "accord-256")
+	key := bytes.Repeat([]byte{0x55}, 32)
+	store, err := OpenAccordStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.Create(spec)
+	if err != nil {
+		t.Fatalf("AccordStore.Create(256): %v", err)
+	}
+
+	const batchSize = 64
+	for start := 0; start < numParticipants; start += batchSize {
+		end := min(start+batchSize, numParticipants)
+		steps := make([]AccordStep, 0, end-start)
+		for i := start; i < end; i++ {
+			idx := i
+			actor := actors[idx]
+			grantID := fmt.Sprintf("vote-%03d", idx)
+			reqID := fmt.Sprintf("v-%03d", idx)
+			optID := "ship"
+			if idx >= 220 {
+				optID = "hold"
+			}
+			steps = append(steps, func(v AccordView) (AccordCommand, []byte, bool, error) {
+				cmd := AccordCommand{
+					RequestID: reqID, AccordID: v.ID, Head: v.Head,
+					Actor: actor.pub.ID(), GrantID: grantID, Scope: scope, Action: "vote", Height: 5,
+					Vote: &VotePayload{OptionID: optID, Position: BallotApprove, RationaleHash: Hash(reqID)},
+				}
+				sig, err := SignAccordCommand(actor.id, cmd)
+				return cmd, sig, true, err
+			})
+		}
+		if _, err := store.Transact(id, 5, steps...); err != nil {
+			t.Fatalf("Transact votes [%d..%d): %v", start, end, err)
+		}
+	}
+
+	resCmd, err := store.Prepare(id, actors[0].pub.ID(), "aux-000", scope, "resolve", "res-256", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resCmd.Resolve = &ResolvePayload{ReasonHash: Hash("resolve-256")}
+	resSig, err := SignAccordCommand(actors[0].id, resCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalHead, err := store.Apply(id, resCmd, resSig, 10)
+	if err != nil {
+		t.Fatalf("Resolve(256): %v", err)
+	}
+
+	// Concurrent cold-cache snapshot reads under -race + offline VerifyAccordBundle.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reader, err := OpenAccordStore(dir, key)
+			if err != nil {
+				t.Errorf("OpenAccordStore: %v", err)
+				return
+			}
+			v, err := reader.View(id)
+			if err != nil {
+				t.Errorf("View: %v", err)
+				return
+			}
+			if v.Phase != AccordPhaseDecided || v.Outcome == nil ||
+				v.Outcome.ParticipatingCount != numParticipants ||
+				v.Outcome.WinningOptionID != "ship" {
+				t.Errorf("unexpected 256-participant outcome: %+v", v.Outcome)
+			}
+		}()
+	}
+	wg.Wait()
+
+	bundle, err := store.Export(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := VerifyAccordBundle(bundle, id, finalHead)
+	if err != nil {
+		t.Fatalf("VerifyAccordBundle(256): %v", err)
+	}
+	if verified.Outcome == nil || verified.Outcome.ParticipatingCount != numParticipants || verified.Outcome.WinningOptionID != "ship" {
+		t.Fatalf("unexpected verified outcome: %+v", verified.Outcome)
+	}
+}

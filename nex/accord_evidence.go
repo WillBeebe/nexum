@@ -64,6 +64,7 @@ type VerifiedEvidenceFact struct {
 	Participants        []string          `json:"participants,omitempty"`
 	Artifacts           []TaskArtifact    `json:"artifacts,omitempty"`
 	ArtifactRefs        []NamedArtifact   `json:"artifact_refs,omitempty"`
+	SuccessorSpecs      []string          `json:"successor_specs,omitempty"`
 	AttestedBy          string            `json:"attested_by"`
 	AttestedAtHeight    uint64            `json:"attested_at_height"`
 }
@@ -409,6 +410,10 @@ func verifyAttestEvidence(slot EvidenceSlot, payload AttestPayload, attester str
 	}
 	if view.Return != nil {
 		fact.Disposition = view.Return.Disposition
+		if len(view.Return.SuccessorSpecs) > 0 {
+			fact.SuccessorSpecs = slices.Clone(view.Return.SuccessorSpecs)
+			slices.Sort(fact.SuccessorSpecs)
+		}
 	}
 	for _, r := range view.Reviews {
 		fact.ReviewingWitnesses = append(fact.ReviewingWitnesses, r.Actor)

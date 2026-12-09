@@ -87,6 +87,9 @@ func CreateProtocolFromAccord(store *ProtocolStore, bundle AccordBundle, expecte
 		return "", AccordView{}, ErrAccordBinding
 	}
 	spec := cloneProtocolSpec(*view.Outcome.WinningBinding.ProtocolSpec)
+	if !validProtocolSpecStrings(spec) || spec.Version != ProtocolVersionV2 || spec.validate() != nil {
+		return "", AccordView{}, ErrAccordBinding
+	}
 	if Hash(spec) != view.Outcome.WinningCommitment {
 		return "", AccordView{}, ErrAccordBinding
 	}

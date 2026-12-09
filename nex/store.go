@@ -129,6 +129,7 @@ type checkpointTx interface {
 type checkpointBackend interface {
 	aad(id string) []byte
 	withLock(id string, fn func(checkpointTx) error) error
+	withReadOnly(id string, fn func(checkpointTx) error) error
 	directTx() checkpointTx
 	syncDir() error
 }
@@ -246,14 +247,14 @@ func (s *Store) Create(c *Contract) error {
 
 func (s *Store) View(id string) (ContractState, error) {
 	var view ContractState
-	err := s.withLocked(id, func(tx checkpointTx) error {
+	err := s.withReadOnly(id, func(tx checkpointTx) error {
 		record, c, err := s.readWith(tx, id)
 		if err != nil {
 			return err
 		}
 		// Confirm durability when recovering a replacement whose writer exited
 		// before its final directory sync, including uncertain creation.
-		if err = s.syncDir(); err != nil {
+		if err = s.syncDirForRead(false); err != nil {
 			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
 		}
 		view = ContractState{ID: id, Terms: record.Terms, Head: c.Head(), Status: c.Status(), Agreed: c.agreed, Receipts: c.agreement.Receipts}
@@ -345,6 +346,13 @@ func (s *Store) withLocked(id string, fn func(checkpointTx) error) error {
 		return err
 	}
 	return s.backend.withLock(id, fn)
+}
+
+func (s *Store) withReadOnly(id string, fn func(checkpointTx) error) error {
+	if err := validateStoreID(id); err != nil {
+		return err
+	}
+	return s.backend.withReadOnly(id, fn)
 }
 
 func (s *Store) withLock(id string, fn func() error) error {
@@ -538,6 +546,9 @@ func (s *Store) syncDir() error {
 // cache-miss read potentially written by another OS process), while skipping
 // redundant directory fsyncs on clean warm-cache in-process reads.
 func (s *Store) syncDirForRead(fromCache bool) error {
+	if _, ok := s.backend.(*sqlCheckpointBackend); ok {
+		return nil
+	}
 	if lb, ok := s.backend.(*localCheckpointBackend); ok {
 		if fromCache && !lb.dirDirty.Load() {
 			return nil
@@ -576,6 +587,10 @@ func (b *localCheckpointBackend) withLock(id string, fn func(checkpointTx) error
 		cb()
 	}
 	return nil
+}
+
+func (b *localCheckpointBackend) withReadOnly(id string, fn func(checkpointTx) error) error {
+	return b.withLock(id, fn)
 }
 
 func (b *localCheckpointBackend) directTx() checkpointTx {

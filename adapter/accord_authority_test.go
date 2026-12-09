@@ -1317,8 +1317,8 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(raw) <= maxAccordAttestSignedObjectBytes {
-			t.Fatalf("expected 32-option sealed vote (%d bytes) to exceed 516 KiB attest cap (%d bytes)", len(raw), maxAccordAttestSignedObjectBytes)
+		if len(raw) <= maxDefaultSignedObjectBytes+4096 || len(raw) > maxAccordSealedSignedObjectBytes {
+			t.Fatalf("expected 32-option binary CDS94 sealed vote (%d bytes) in (%d, %d]", len(raw), maxDefaultSignedObjectBytes+4096, maxAccordSealedSignedObjectBytes)
 		}
 		item := OutboundItem{
 			Version:      Version,
@@ -1456,7 +1456,44 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 		t.Fatalf("expected ErrItem for oversized plaintext Accord vote (%d bytes), got %v", len(oversizedPlainRaw), err)
 	}
 
-	// 2) Sealed Accord payload > (4 MiB + 4 KiB) must be rejected before/at Outbox.Enqueue.
+	// 2) Positive >516 KiB sealed boundary: sealed Accord payload > maxAccordAttestSignedObjectBytes
+	//    and <= maxAccordSealedSignedObjectBytes must pass Outbox.Enqueue and disk reload.
+	largeSealedCmd := oversizedPlainCmd
+	largeSealedCmd.RequestID = "large-sealed-vote-600k"
+	largeSealedCmd.Vote = &nex.VotePayload{
+		Sealed: &nex.SealedBallotPayload{
+			RationaleHash:     nex.Hash("large-sealed"),
+			SingleChoiceProof: make([]byte, maxAccordAttestSignedObjectBytes),
+		},
+	}
+	largeSealedRaw, err := EncodeAccord(largeSealedCmd, nex.Sign(voter1.id, nex.AccordCommandDomain, largeSealedCmd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(largeSealedRaw) <= maxAccordAttestSignedObjectBytes || len(largeSealedRaw) > maxAccordSealedSignedObjectBytes {
+		t.Fatalf("large sealed envelope size %d outside (%d, %d]", len(largeSealedRaw), maxAccordAttestSignedObjectBytes, maxAccordSealedSignedObjectBytes)
+	}
+	if err := reopenedOutbox.Enqueue(OutboundItem{
+		Version:      Version,
+		Tenant:       tenant,
+		AgreementID:  accordID,
+		OperationID:  "large-sealed-vote-600k",
+		Kind:         KindAccord,
+		SignedObject: largeSealedRaw,
+		Destination:  "accord-authority-sealed",
+		CreatedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("Outbox.Enqueue(>516 KiB sealed vote, %d bytes): %v", len(largeSealedRaw), err)
+	}
+	reloadedOutbox, err := OpenOutbox(outboxDir, outboxKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloadedOutbox.Get(tenant, "large-sealed-vote-600k"); err != nil {
+		t.Fatalf("reloaded Outbox.Get(>516 KiB sealed vote): %v", err)
+	}
+
+	// 3) Sealed Accord payload > (4 MiB + 4 KiB) must be rejected before/at Outbox.Enqueue.
 	oversizedSealedCmd := oversizedPlainCmd
 	oversizedSealedCmd.RequestID = "oversized-sealed-vote"
 	oversizedSealedCmd.Vote = &nex.VotePayload{

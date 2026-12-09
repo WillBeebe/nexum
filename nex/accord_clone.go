@@ -103,8 +103,11 @@ func cloneTaskHandoff(h TaskHandoff) TaskHandoff {
 	out := h
 	out.Task = cloneTaskSpec(h.Task)
 	out.Claim.ResolvedDependencies = slices.Clone(h.Claim.ResolvedDependencies)
+	out.Claim.ParentLease = cloneParentLeaseRef(h.Claim.ParentLease)
+	out.Claim.Envelope = cloneAttenuatedEnvelope(h.Claim.Envelope)
 	out.ClaimSignature = slices.Clone(h.ClaimSignature)
 	out.Protocol = cloneProtocolBundle(h.Protocol)
+	out.Result.Lease = cloneTaskLease(h.Result.Lease)
 	out.Result.Artifacts = slices.Clone(h.Result.Artifacts)
 	return out
 }
@@ -292,6 +295,7 @@ func cloneVerifiedEvidenceFact(f VerifiedEvidenceFact) VerifiedEvidenceFact {
 	} else {
 		out.ArtifactRefs = nil
 	}
+	out.SuccessorSpecs = cloneNonEmptyStrings(f.SuccessorSpecs)
 	return out
 }
 

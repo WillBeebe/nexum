@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	maxPlanGates            = 32
-	maxTaskGateDependencies = 64
+	maxPlanGates            = 128
+	maxTaskGateDependencies = 256
 	gateCheckpointVersion   = 1
 	maxCachedGates          = 256
 )

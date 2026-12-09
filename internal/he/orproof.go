@@ -9,14 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"math/big"
 	"sync"
 )
 
 const (
-	bitORDomain      = "github.com/WillBeebe/nexum/v2/he/bit-or-v2\x00"
-	bitORRounds      = 8
-	maxBitProofBytes = 128 << 10 // 128 KiB
+	bitORDomain        = "github.com/WillBeebe/nexum/v2/he/bit-or-v2\x00"
+	bitORRounds        = 8
+	maxBitProofBytes   = 128 << 10 // 128 KiB
+	bitORBinaryMagicV1 = "NXOR\x01"
 )
 
 // ErrBitProof indicates a malformed, non-canonical, or mathematically invalid
@@ -45,24 +47,119 @@ func (p *Paillier) validPublic() bool {
 	return p != nil && p.n != nil && p.n2 != nil && p.g != nil && p.n.Sign() > 0
 }
 
-func decodeBitORProof(proof []byte) (bitORProof, error) {
-	if len(proof) < 2 || len(proof) > maxBitProofBytes || proof[0] != '{' || proof[len(proof)-1] != '}' {
+func encodeBitORProofBinaryV1(rounds []bitORRound) ([]byte, error) {
+	if len(rounds) != bitORRounds {
+		return nil, ErrEnc
+	}
+	total := len(bitORBinaryMagicV1)
+	for _, rd := range rounds {
+		if len(rd.E0) != sha256.Size || len(rd.E1) != sha256.Size ||
+			!isCanonicalPositive(rd.Z0) || len(rd.Z0) > math.MaxUint16 ||
+			!isCanonicalPositive(rd.Z1) || len(rd.Z1) > math.MaxUint16 {
+			return nil, ErrEnc
+		}
+		total += 2*sha256.Size + 4 + len(rd.Z0) + len(rd.Z1)
+	}
+	if total > maxBitProofBytes {
+		return nil, ErrEnc
+	}
+	buf := make([]byte, total)
+	off := copy(buf, bitORBinaryMagicV1)
+	for _, rd := range rounds {
+		off += copy(buf[off:], rd.E0)
+		off += copy(buf[off:], rd.E1)
+		binary.BigEndian.PutUint16(buf[off:off+2], uint16(len(rd.Z0)))
+		off += 2
+		off += copy(buf[off:], rd.Z0)
+		binary.BigEndian.PutUint16(buf[off:off+2], uint16(len(rd.Z1)))
+		off += 2
+		off += copy(buf[off:], rd.Z1)
+	}
+	return buf, nil
+}
+
+func decodeBitORProofBinaryV1(proof []byte) (bitORProof, error) {
+	if len(proof) <= len(bitORBinaryMagicV1) || len(proof) > maxBitProofBytes ||
+		string(proof[:len(bitORBinaryMagicV1)]) != bitORBinaryMagicV1 {
 		return bitORProof{}, ErrBitProof
 	}
-	var pf bitORProof
-	dec := json.NewDecoder(bytes.NewReader(proof))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&pf); err != nil {
+	off := len(bitORBinaryMagicV1)
+	rounds := make([]bitORRound, bitORRounds)
+	for i := 0; i < bitORRounds; i++ {
+		if off+2*sha256.Size+4 > len(proof) {
+			return bitORProof{}, ErrBitProof
+		}
+		e0 := bytes.Clone(proof[off : off+sha256.Size])
+		off += sha256.Size
+		e1 := bytes.Clone(proof[off : off+sha256.Size])
+		off += sha256.Size
+
+		z0Len := int(binary.BigEndian.Uint16(proof[off : off+2]))
+		off += 2
+		if z0Len == 0 || off+z0Len+2 > len(proof) {
+			return bitORProof{}, ErrBitProof
+		}
+		z0 := bytes.Clone(proof[off : off+z0Len])
+		off += z0Len
+		if !isCanonicalPositive(z0) {
+			return bitORProof{}, ErrBitProof
+		}
+
+		z1Len := int(binary.BigEndian.Uint16(proof[off : off+2]))
+		off += 2
+		if z1Len == 0 || off+z1Len > len(proof) {
+			return bitORProof{}, ErrBitProof
+		}
+		z1 := bytes.Clone(proof[off : off+z1Len])
+		off += z1Len
+		if !isCanonicalPositive(z1) {
+			return bitORProof{}, ErrBitProof
+		}
+
+		rounds[i] = bitORRound{
+			E0: e0,
+			E1: e1,
+			Z0: z0,
+			Z1: z1,
+		}
+	}
+	if off != len(proof) {
 		return bitORProof{}, ErrBitProof
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return bitORProof{}, ErrBitProof
+	return bitORProof{Rounds: rounds}, nil
+}
+
+func decodeBitORProof(proof []byte) (bitORProof, bool, error) {
+	if len(proof) < 2 || len(proof) > maxBitProofBytes {
+		return bitORProof{}, false, ErrBitProof
 	}
-	if len(pf.Rounds) != bitORRounds {
-		return bitORProof{}, ErrBitProof
+	if proof[0] == '{' {
+		if proof[len(proof)-1] != '}' {
+			return bitORProof{}, false, ErrBitProof
+		}
+		var pf bitORProof
+		dec := json.NewDecoder(bytes.NewReader(proof))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&pf); err != nil {
+			return bitORProof{}, false, ErrBitProof
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			return bitORProof{}, false, ErrBitProof
+		}
+		if len(pf.Rounds) != bitORRounds {
+			return bitORProof{}, false, ErrBitProof
+		}
+		return pf, false, nil
 	}
-	return pf, nil
+	if len(proof) >= len(bitORBinaryMagicV1) && string(proof[:len(bitORBinaryMagicV1)]) == bitORBinaryMagicV1 {
+		pf, err := decodeBitORProofBinaryV1(proof)
+		if err != nil {
+			return bitORProof{}, false, err
+		}
+		return pf, true, nil
+	}
+	return bitORProof{}, false, ErrBitProof
 }
 
 func bitORChallenges(mod *big.Int, domain, ct []byte, a0s, a1s [][]byte) [bitORRounds][sha256.Size]byte {
@@ -136,11 +233,33 @@ func (p *Paillier) Scale(ct []byte, scalar uint64) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// ProveBit builds a bitORRounds-parallel CDS94 non-interactive zero-knowledge
-// OR-proof bound under one joint Fiat-Shamir challenge that ct encrypts bit in
-// {0, 1} with randomness r under domain separation bytes. Works on
-// public-key-only *Paillier instances from FromPublic.
+// ProveBit builds a compact binary-encoded bitORRounds-parallel CDS94
+// non-interactive zero-knowledge OR-proof bound under one joint Fiat-Shamir
+// challenge that ct encrypts bit in {0, 1} with randomness r under domain
+// separation bytes. Works on public-key-only *Paillier instances from FromPublic.
 func (p *Paillier) ProveBit(ct, r *big.Int, bit int, domain []byte) ([]byte, error) {
+	rounds, err := p.proveBitRounds(ct, r, bit, domain)
+	if err != nil {
+		return nil, err
+	}
+	return encodeBitORProofBinaryV1(rounds)
+}
+
+// ProveBitJSON builds the exact same bitORRounds-parallel CDS94 proof encoded
+// in the legacy JSON wire format for backward-compatibility testing and interop.
+func (p *Paillier) ProveBitJSON(ct, r *big.Int, bit int, domain []byte) ([]byte, error) {
+	rounds, err := p.proveBitRounds(ct, r, bit, domain)
+	if err != nil {
+		return nil, err
+	}
+	out, err := json.Marshal(bitORProof{Rounds: rounds})
+	if err != nil {
+		return nil, ErrEnc
+	}
+	return out, nil
+}
+
+func (p *Paillier) proveBitRounds(ct, r *big.Int, bit int, domain []byte) ([]bitORRound, error) {
 	if !p.validPublic() || (bit != 0 && bit != 1) || !unit(ct, p.n2) || !unit(r, p.n) {
 		return nil, ErrEnc
 	}
@@ -244,11 +363,7 @@ func (p *Paillier) ProveBit(ct, r *big.Int, bit int, domain []byte) ([]byte, err
 		}
 	}
 
-	out, err := json.Marshal(bitORProof{Rounds: rounds})
-	if err != nil {
-		return nil, ErrEnc
-	}
-	return out, nil
+	return rounds, nil
 }
 
 // VerifyBit verifies a bitORRounds-parallel CDS94 disjunctive {0,1} Paillier
@@ -278,9 +393,12 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 	if !unit(c, p.n2) {
 		return ErrBitProof
 	}
-	pf, err := decodeBitORProof(proof)
+	pf, compressed, err := decodeBitORProof(proof)
 	if err != nil {
 		return err
+	}
+	if compressed {
+		return p.verifyCompressedBit(c, ct, pf, domain, nLen, n2Len, parallel)
 	}
 
 	a0Bytes := make([][]byte, bitORRounds)
@@ -368,6 +486,113 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 		}
 	}
 	return nil
+}
+
+func (p *Paillier) verifyCompressedBit(c *big.Int, ct []byte, pf bitORProof, domain []byte, nLen, n2Len int, parallel bool) error {
+	z0s := make([]*big.Int, bitORRounds)
+	z1s := make([]*big.Int, bitORRounds)
+	e0s := make([]*big.Int, bitORRounds)
+	e1s := make([]*big.Int, bitORRounds)
+
+	for i, rd := range pf.Rounds {
+		if !isCanonicalPositive(rd.Z0) || len(rd.Z0) > nLen ||
+			!isCanonicalPositive(rd.Z1) || len(rd.Z1) > nLen {
+			return ErrBitProof
+		}
+		if len(rd.E0) != sha256.Size || len(rd.E1) != sha256.Size {
+			return ErrBitProof
+		}
+		z0 := new(big.Int).SetBytes(rd.Z0)
+		z1 := new(big.Int).SetBytes(rd.Z1)
+		if !unit(z0, p.n) || !unit(z1, p.n) {
+			return ErrBitProof
+		}
+		z0s[i] = z0
+		z1s[i] = z1
+		e0s[i] = new(big.Int).SetBytes(rd.E0)
+		e1s[i] = new(big.Int).SetBytes(rd.E1)
+	}
+
+	gInv := p.gInverse()
+	u0 := c
+	u1 := new(big.Int).Mod(new(big.Int).Mul(c, gInv), p.n2)
+	u0Inv := new(big.Int).ModInverse(u0, p.n2)
+	u1Inv := new(big.Int).ModInverse(u1, p.n2)
+	if u0Inv == nil || u1Inv == nil {
+		return ErrBitProof
+	}
+
+	a0Bytes := make([][]byte, bitORRounds)
+	a1Bytes := make([][]byte, bitORRounds)
+
+	if !parallel {
+		for i := 0; i < bitORRounds; i++ {
+			a0b, ok0 := reconstructORCommitment(p.n, p.n2, n2Len, u0Inv, e0s[i], z0s[i])
+			if !ok0 {
+				return ErrBitProof
+			}
+			a1b, ok1 := reconstructORCommitment(p.n, p.n2, n2Len, u1Inv, e1s[i], z1s[i])
+			if !ok1 {
+				return ErrBitProof
+			}
+			a0Bytes[i] = a0b
+			a1Bytes[i] = a1b
+		}
+	} else {
+		var roundOK [bitORRounds]bool
+		var wg sync.WaitGroup
+		wg.Add(bitORRounds)
+		for i := 0; i < bitORRounds; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				a0b, ok0 := reconstructORCommitment(p.n, p.n2, n2Len, u0Inv, e0s[idx], z0s[idx])
+				if !ok0 {
+					return
+				}
+				a1b, ok1 := reconstructORCommitment(p.n, p.n2, n2Len, u1Inv, e1s[idx], z1s[idx])
+				if !ok1 {
+					return
+				}
+				a0Bytes[idx] = a0b
+				a1Bytes[idx] = a1b
+				roundOK[idx] = true
+			}(i)
+		}
+		wg.Wait()
+		for _, ok := range roundOK {
+			if !ok {
+				return ErrBitProof
+			}
+		}
+	}
+
+	expected := bitORChallenges(p.n, domain, ct, a0Bytes, a1Bytes)
+
+	var xor [sha256.Size]byte
+	for i, rd := range pf.Rounds {
+		for j := range xor {
+			xor[j] = rd.E0[j] ^ rd.E1[j]
+		}
+		if subtle.ConstantTimeCompare(xor[:], expected[i][:]) != 1 {
+			return ErrBitProof
+		}
+	}
+	return nil
+}
+
+func reconstructORCommitment(n, n2 *big.Int, n2Len int, uInv, e, z *big.Int) ([]byte, bool) {
+	zn := new(big.Int).Exp(z, n, n2)
+	ue := new(big.Int).Exp(uInv, e, n2)
+	a := new(big.Int).Mul(zn, ue)
+	a.Mod(a, n2)
+	if !unit(a, n2) {
+		return nil, false
+	}
+	ab := a.Bytes()
+	if !isCanonicalPositive(ab) || len(ab) > n2Len {
+		return nil, false
+	}
+	return ab, true
 }
 
 func verifyORBranch(n, n2, u, a, e, z *big.Int) bool {

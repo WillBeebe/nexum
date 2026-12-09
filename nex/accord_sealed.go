@@ -723,8 +723,12 @@ func (t sealedCheckTask) run(seq bool) error {
 // resolve homomorphic aggregates + GMR VerifyEqual proofs across cores,
 // preserving exact sequential error determinism.
 func replaySealedAccordBundle(a *Accord, bundle AccordBundle, expectedHead string, workers int) (*Accord, error) {
-	if resolveSealedWorkers(len(bundle.Events), workers) <= 1 {
-		for _, e := range bundle.Events {
+	return replaySealedAccordEvents(a, bundle.Events, expectedHead, workers)
+}
+
+func replaySealedAccordEvents(a *Accord, events []AccordEvent, expectedHead string, workers int) (*Accord, error) {
+	if resolveSealedWorkers(len(events), workers) <= 1 {
+		for _, e := range events {
 			before := len(a.events)
 			head, err := a.applyWithOptions(e.Command, e.Signature, e.Command.Height, 1, nil)
 			if err != nil {
@@ -742,9 +746,9 @@ func replaySealedAccordBundle(a *Accord, bundle AccordBundle, expectedHead strin
 
 	var deferred []sealedCheckTask
 	var fastErr error
-	resolveStart := len(bundle.Events)
+	resolveStart := len(events)
 
-	for evIdx, e := range bundle.Events {
+	for evIdx, e := range events {
 		if e.Command.Action == "resolve" {
 			resolveStart = evIdx
 			break
@@ -773,8 +777,8 @@ func replaySealedAccordBundle(a *Accord, bundle AccordBundle, expectedHead strin
 		return nil, fastErr
 	}
 
-	for evIdx := resolveStart; evIdx < len(bundle.Events); evIdx++ {
-		e := bundle.Events[evIdx]
+	for evIdx := resolveStart; evIdx < len(events); evIdx++ {
+		e := events[evIdx]
 		before := len(a.events)
 		head, err := a.applyWithOptions(e.Command, e.Signature, e.Command.Height, workers, nil)
 		if err != nil {

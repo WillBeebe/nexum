@@ -16,8 +16,8 @@ const PlanSignatureDomain = "coordination-plan/v1"
 const (
 	goalRecordVersion = 1
 	maxPlanPlanners   = 256
-	maxPlanTasks      = 256
-	maxPlanRevision   = 4 << 20
+	maxPlanTasks      = 2048
+	maxPlanRevision   = 8 << 20
 	maxCachedGoals    = 512
 )
 

@@ -49,6 +49,8 @@ type memSQLMetrics struct {
 	schemaInitLocks  int64
 	advisoryLocks    int64
 	sqliteWriteLocks int64
+	readOnlyTxs      int64
+	readOnlyQueries  int64
 	commits          int64
 	rollbacks        int64
 	nonTxQueries     int64
@@ -75,6 +77,8 @@ type memSQLDB struct {
 	schemaInitLocks  atomic.Int64
 	advisoryLocks    atomic.Int64
 	sqliteWriteLocks atomic.Int64
+	readOnlyTxs      atomic.Int64
+	readOnlyQueries  atomic.Int64
 	commits          atomic.Int64
 	rollbacks        atomic.Int64
 	nonTxQueries     atomic.Int64
@@ -160,6 +164,8 @@ func (m *memSQLDB) metrics() memSQLMetrics {
 		schemaInitLocks:  m.schemaInitLocks.Load(),
 		advisoryLocks:    m.advisoryLocks.Load(),
 		sqliteWriteLocks: m.sqliteWriteLocks.Load(),
+		readOnlyTxs:      m.readOnlyTxs.Load(),
+		readOnlyQueries:  m.readOnlyQueries.Load(),
 		commits:          m.commits.Load(),
 		rollbacks:        m.rollbacks.Load(),
 		nonTxQueries:     m.nonTxQueries.Load(),
@@ -281,7 +287,7 @@ func (c *memSQLConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
-func (c *memSQLConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, error) {
+func (c *memSQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -290,9 +296,23 @@ func (c *memSQLConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx
 	}
 	tx := &memSQLTx{
 		conn:        c,
+		readOnly:    opts.ReadOnly,
 		pgLocks:     make(map[int64]chan struct{}),
 		stagedRows:  make(map[memRowKey]memCheckpointRow),
 		stagedLocks: make(map[string]int64),
+	}
+	if opts.ReadOnly {
+		c.db.dataMu.Lock()
+		tx.snapshotSchema = c.db.schemaCreated
+		tx.snapshotRows = make(map[memRowKey]memCheckpointRow, len(c.db.rows))
+		for k, v := range c.db.rows {
+			tx.snapshotRows[k] = memCheckpointRow{
+				version: v.version,
+				payload: bytes.Clone(v.payload),
+			}
+		}
+		c.db.dataMu.Unlock()
+		c.db.readOnlyTxs.Add(1)
 	}
 	c.tx = tx
 	return tx, nil
@@ -300,6 +320,9 @@ func (c *memSQLConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx
 
 type memSQLTx struct {
 	conn                   *memSQLConn
+	readOnly               bool
+	snapshotSchema         bool
+	snapshotRows           map[memRowKey]memCheckpointRow
 	pgLocks                map[int64]chan struct{}
 	hasSQLiteWriteLock     bool
 	stagedSchemaCreated    bool
@@ -319,6 +342,10 @@ func (tx *memSQLTx) Commit() error {
 		db.releaseTxLocks(tx)
 		tx.conn.tx = nil
 	}()
+	if tx.readOnly {
+		db.commits.Add(1)
+		return nil
+	}
 
 	db.dataMu.Lock()
 	if db.failNextCommit != nil && len(tx.stagedRows) > 0 {
@@ -397,6 +424,9 @@ func (c *memSQLConn) assertLockedTxForRow(namespace, id string) error {
 func (c *memSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.tx != nil && c.tx.readOnly {
+		return nil, errors.New("nex_test_sql: ExecContext forbidden inside read-only tx")
 	}
 	norm := normalizeSQL(query)
 	if err := c.assertDialectPlaceholders(norm); err != nil {
@@ -584,21 +614,32 @@ func (c *memSQLConn) QueryContext(ctx context.Context, query string, args []driv
 	if !ok1 || !ok2 {
 		return nil, errors.New("nex_test_sql: query args must be strings")
 	}
-	if err := c.assertLockedTxForRow(ns, id); err != nil {
-		return nil, err
-	}
-
 	db := c.db
 	key := memRowKey{namespace: ns, id: id}
-	db.dataMu.Lock()
-	if !db.schemaCreated && !c.tx.stagedSchemaCreated {
+	var (
+		row    memCheckpointRow
+		exists bool
+	)
+	if c.tx != nil && c.tx.readOnly {
+		db.readOnlyQueries.Add(1)
+		if !c.tx.snapshotSchema {
+			return nil, errors.New("nex_test_sql: nex_checkpoints table does not exist")
+		}
+		row, exists = c.tx.snapshotRows[key]
+	} else {
+		if err := c.assertLockedTxForRow(ns, id); err != nil {
+			return nil, err
+		}
+		db.dataMu.Lock()
+		if !db.schemaCreated && !c.tx.stagedSchemaCreated {
+			db.dataMu.Unlock()
+			return nil, errors.New("nex_test_sql: nex_checkpoints table does not exist")
+		}
+		row, exists = db.rows[key]
 		db.dataMu.Unlock()
-		return nil, errors.New("nex_test_sql: nex_checkpoints table does not exist")
-	}
-	row, exists := db.rows[key]
-	db.dataMu.Unlock()
-	if staged, ok := c.tx.stagedRows[key]; ok {
-		row, exists = staged, true
+		if staged, ok := c.tx.stagedRows[key]; ok {
+			row, exists = staged, true
+		}
 	}
 
 	switch {

@@ -3,9 +3,11 @@ package nex
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -718,4 +720,112 @@ func TestGoalPlanReadyTasksWithGates(t *testing.T) {
 	if got := forwardPlan.ReadyTasksWithGates(nil, map[string]GateResolution{"late-gate": {Phase: AccordPhaseExpired}}); len(got) != 0 {
 		t.Fatalf("forward gate reference unlocked task: %v", nonces(got))
 	}
+}
+
+func TestGoalPlanScaleCaps2048Tasks(t *testing.T) {
+	const numTasks = 2048
+	if maxPlanTasks != numTasks {
+		t.Fatalf("maxPlanTasks = %d, want %d", maxPlanTasks, numTasks)
+	}
+	if maxPlanRevision > maxCheckpoint {
+		t.Fatalf("maxPlanRevision (%d) must remain <= maxCheckpoint (%d)", maxPlanRevision, maxCheckpoint)
+	}
+
+	planner, goal, base := planFixture(t)
+	dir := filepath.Join(t.TempDir(), "goals-2048")
+	key := bytes.Repeat([]byte{0x62}, 32)
+	store, err := OpenGoalStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goalID, err := store.Create(goal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tasks := make([]TaskSpec, numTasks)
+	// Task 0 is the root; tasks 1..2047 fan out with planned dependency on task 0.
+	root := base
+	root.GoalID = goalID
+	root.Nonce = "task-0000"
+	root.Purpose = "root-0"
+	root.Outputs = []string{"out"}
+	root.FailureOutputs = []string{"err"}
+	tasks[0] = root
+	rootID := root.ID()
+
+	for i := 1; i < numTasks; i++ {
+		ts := base
+		ts.GoalID = goalID
+		ts.Nonce = fmt.Sprintf("task-%04d", i)
+		ts.Purpose = fmt.Sprintf("work-%d", i)
+		ts.Outputs = []string{"out"}
+		ts.FailureOutputs = []string{"err"}
+		ts.PlannedDependencies = []PlannedDependency{{
+			Input: "root", TaskID: rootID, Slot: "out", Outcome: TaskAccepted,
+		}}
+		tasks[i] = ts
+	}
+
+	// 2049 tasks in a single revision must be rejected with ErrPlan.
+	extra := base
+	extra.GoalID = goalID
+	extra.Nonce = "task-2048"
+	extra.Purpose = "overflow"
+	extra.Outputs = []string{"out"}
+	overRev := PlanRevision{
+		GoalID: goalID, Head: goalID, Planner: goal.Planners[0].ID(), RequestID: "rev-2049",
+		Tasks: append(slices.Clone(tasks), extra),
+	}
+	if _, err := store.Apply(overRev, Sign(planner, PlanSignatureDomain, overRev)); !errors.Is(err, ErrPlan) {
+		t.Fatalf("2049 tasks got %v, want ErrPlan", err)
+	}
+
+	// 2048 tasks in a single revision must succeed, persist, verify offline, and schedule cleanly under -race.
+	rev := PlanRevision{
+		GoalID: goalID, Head: goalID, Planner: goal.Planners[0].ID(), RequestID: "rev-2048",
+		Tasks: tasks,
+	}
+	head, err := store.Apply(rev, Sign(planner, PlanSignatureDomain, rev))
+	if err != nil {
+		t.Fatalf("Apply(2048 tasks): %v", err)
+	}
+
+	reopened, err := OpenGoalStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := reopened.View(goalID)
+	if err != nil {
+		t.Fatalf("View(2048 tasks): %v", err)
+	}
+	if err := VerifyGoalPlan(plan, goalID, head); err != nil {
+		t.Fatalf("VerifyGoalPlan(2048 tasks): %v", err)
+	}
+
+	initialReady := plan.ReadyTasks(nil)
+	if len(initialReady) != 1 || initialReady[0].ID() != rootID {
+		t.Fatalf("initial ReadyTasks = %d, want 1 root", len(initialReady))
+	}
+	fanoutReady := plan.ReadyTasks(map[string]TaskOutcome{rootID: TaskAccepted})
+	if len(fanoutReady) != numTasks-1 {
+		t.Fatalf("fanout ReadyTasks = %d, want %d", len(fanoutReady), numTasks-1)
+	}
+
+	// Concurrent Task lookups across the 2048-task plan under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := worker; j < numTasks; j += 64 {
+				got, err := reopened.Task(goalID, tasks[j].ID())
+				if err != nil || got.Nonce != tasks[j].Nonce {
+					t.Errorf("Task(%d): got=%q err=%v", j, got.Nonce, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

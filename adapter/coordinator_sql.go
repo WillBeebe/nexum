@@ -10,6 +10,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type SQLDialect string
@@ -28,6 +29,7 @@ const sqlSchemaAdvisoryLock int64 = 784392612
 // StopAndFence returns and preventing stale hosts from committing afterward.
 type SQLCoordinator struct {
 	db       *sql.DB
+	readDB   atomic.Pointer[sql.DB]
 	dialect  SQLDialect
 	scope    string
 	aead     cipher.AEAD
@@ -56,8 +58,20 @@ type sqlLeaseRow struct {
 // OpenSQLCoordinator initializes or opens the nex_fence_leases row for scope.
 // key must be 32 random bytes and AEAD-seals the active token at rest.
 func OpenSQLCoordinator(ctx context.Context, db *sql.DB, dialect SQLDialect, scope string, key []byte) (*SQLCoordinator, error) {
+	return OpenSQLCoordinatorWithReadDB(ctx, db, nil, dialect, scope, key)
+}
+
+// OpenSQLCoordinatorWithReadDB initializes or opens the nex_fence_leases row
+// for scope on db and configures an optional lock-free read-only SQL pool
+// readDB (such as a SQLite WAL reader pool or PostgreSQL read-only / replica
+// pool) for Current, Historical, Admission, and ReadyForHandoff queries.
+// Passing nil for readDB preserves exact single-handle behavior.
+func OpenSQLCoordinatorWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, scope string, key []byte) (*SQLCoordinator, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if db == nil {
 		return nil, ErrItem
@@ -87,10 +101,67 @@ func OpenSQLCoordinator(ctx context.Context, db *sql.DB, dialect SQLDialect, sco
 		scope:   scope,
 		aead:    aead,
 	}
+	c.readDB.Store(readDB)
 	if err := c.initSchemaAndRow(ctx); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// SetReadDB configures an optional lock-free read-only SQL pool used by
+// Current, Historical, Admission, and ReadyForHandoff. Passing nil disables
+// the read pool and routes read-only queries back through the primary handle.
+func (c *SQLCoordinator) SetReadDB(readDB *sql.DB) {
+	if c == nil {
+		return
+	}
+	c.readDB.Store(readDB)
+}
+
+func (c *SQLCoordinator) currentReadDB() *sql.DB {
+	if c == nil {
+		return nil
+	}
+	return c.readDB.Load()
+}
+
+func (c *SQLCoordinator) selectRowReadOnlyTx(ctx context.Context, rdb *sql.DB) (sqlLeaseRow, error) {
+	tx, err := rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return sqlLeaseRow{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	row, err := c.selectRowTx(ctx, tx, "")
+	if err != nil {
+		return sqlLeaseRow{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return sqlLeaseRow{}, err
+	}
+	committed = true
+	return row, nil
+}
+
+func (c *SQLCoordinator) selectRowForRead(ctx context.Context) (sqlLeaseRow, error) {
+	if c.dialect != DialectPostgres && c.dialect != DialectSQLite {
+		return sqlLeaseRow{}, ErrItem
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if rdb := c.currentReadDB(); rdb != nil {
+		return c.selectRowReadOnlyTx(ctx, rdb)
+	}
+	if c.dialect == DialectSQLite {
+		c.sqliteMu.Lock()
+		defer c.sqliteMu.Unlock()
+	}
+	return c.selectRowDB(ctx)
 }
 
 func (c *SQLCoordinator) Scope() string {
@@ -124,11 +195,7 @@ func (c *SQLCoordinator) Current() (Fence, error) {
 	if c == nil || c.db == nil {
 		return Fence{}, ErrFenced
 	}
-	if c.dialect == DialectSQLite {
-		c.sqliteMu.Lock()
-		defer c.sqliteMu.Unlock()
-	}
-	row, err := c.selectRowDB(context.Background())
+	row, err := c.selectRowForRead(context.Background())
 	if errors.Is(err, sql.ErrNoRows) {
 		return Fence{}, ErrFenced
 	}
@@ -148,11 +215,7 @@ func (c *SQLCoordinator) Historical() (Fence, error) {
 	if c == nil || c.db == nil {
 		return Fence{}, ErrFenced
 	}
-	if c.dialect == DialectSQLite {
-		c.sqliteMu.Lock()
-		defer c.sqliteMu.Unlock()
-	}
-	row, err := c.selectRowDB(context.Background())
+	row, err := c.selectRowForRead(context.Background())
 	if errors.Is(err, sql.ErrNoRows) {
 		return Fence{}, ErrFenced
 	}
@@ -175,11 +238,7 @@ func (c *SQLCoordinator) Admission() string {
 	if c == nil || c.db == nil {
 		return coordAdmissionStopped
 	}
-	if c.dialect == DialectSQLite {
-		c.sqliteMu.Lock()
-		defer c.sqliteMu.Unlock()
-	}
-	row, err := c.selectRowDB(context.Background())
+	row, err := c.selectRowForRead(context.Background())
 	if err != nil {
 		return coordAdmissionStopped
 	}
@@ -410,6 +469,9 @@ func (c *SQLCoordinator) DisableFenceProof() error {
 		if row.state == coordStateFencedProven {
 			row.state = coordStateFencedUnproven
 		}
+		if row.tokenSHA256 == nil {
+			row.tokenSHA256 = []byte{}
+		}
 		return c.writeRowTx(context.Background(), tx, row)
 	})
 }
@@ -473,6 +535,9 @@ func (c *SQLCoordinator) AuthorizeTx(ctx context.Context, tx *sql.Tx, fence Fenc
 	if c == nil || tx == nil || fn == nil {
 		return ErrItem
 	}
+	if c.dialect != DialectPostgres && c.dialect != DialectSQLite {
+		return ErrItem
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -496,6 +561,9 @@ func (c *SQLCoordinator) AuthorizeTx(ctx context.Context, tx *sql.Tx, fence Fenc
 
 func (c *SQLCoordinator) Authorize(fence Fence, fn func() error) error {
 	if c == nil || c.db == nil || fn == nil {
+		return ErrItem
+	}
+	if c.dialect != DialectPostgres && c.dialect != DialectSQLite {
 		return ErrItem
 	}
 	ctx := context.Background()
@@ -523,11 +591,7 @@ func (c *SQLCoordinator) ReadyForHandoff() error {
 	if c == nil || c.db == nil {
 		return ErrActivation
 	}
-	if c.dialect == DialectSQLite {
-		c.sqliteMu.Lock()
-		defer c.sqliteMu.Unlock()
-	}
-	row, err := c.selectRowDB(context.Background())
+	row, err := c.selectRowForRead(context.Background())
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrActivation
 	}

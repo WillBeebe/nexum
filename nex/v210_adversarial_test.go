@@ -252,7 +252,17 @@ func TestV210Adversarial_ORProofBoundaryCanonicalAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := pub.VerifyBit(ct1, proof1, domain); err != nil {
-		t.Fatalf("honest 8-round VerifyBit(1) failed: %v", err)
+		t.Fatalf("honest 8-round binary VerifyBit(1) failed: %v", err)
+	}
+	if err := pub.VerifyBitSeq(ct1, proof1, domain); err != nil {
+		t.Fatalf("honest 8-round binary VerifyBitSeq(1) failed: %v", err)
+	}
+	proof1JSON, err := pub.ProveBitJSON(new(big.Int).SetBytes(ct1), r1, 1, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.VerifyBit(ct1, proof1JSON, domain); err != nil {
+		t.Fatalf("honest 8-round legacy JSON VerifyBit(1) failed: %v", err)
 	}
 
 	// Non-bit encryptions (2 and N-1 representing -1 mod N) must never be provable as {0,1}.
@@ -290,7 +300,7 @@ func TestV210Adversarial_ORProofBoundaryCanonicalAndReplay(t *testing.T) {
 	}
 
 	var pf rawBitORProof
-	if err := json.Unmarshal(proof1, &pf); err != nil {
+	if err := json.Unmarshal(proof1JSON, &pf); err != nil {
 		t.Fatal(err)
 	}
 	if len(pf.Rounds) != testBitORRounds {
@@ -360,6 +370,11 @@ func TestV210Adversarial_ORProofBoundaryCanonicalAndReplay(t *testing.T) {
 			return b
 		}()},
 		{"oversized_proof_gt_128kib", append(append([]byte(`{"rounds":[{"a0":"`), bytes.Repeat([]byte("A"), 129<<10)...), []byte(`"}]}`)...)},
+		{"binary_bad_version", func() []byte { b := bytes.Clone(proof1); b[4] = 0x02; return b }()},
+		{"binary_truncated", bytes.Clone(proof1[:len(proof1)-1])},
+		{"binary_trailing_byte", append(bytes.Clone(proof1), 0x01)},
+		{"binary_flipped_challenge_bit", func() []byte { b := bytes.Clone(proof1); b[5] ^= 0x01; return b }()},
+		{"binary_oversized_gt_128kib", append([]byte("NXOR\x01"), bytes.Repeat([]byte{0x01}, 129<<10)...)},
 	}
 	for _, tc := range mutatedProofs {
 		if err := pub.VerifyBit(ct1, tc.raw, domain); err == nil {

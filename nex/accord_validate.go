@@ -721,13 +721,15 @@ func validTaskHandoffStrings(h TaskHandoff) bool {
 		return false
 	}
 	if !validUTF8NoNUL(h.Claim.GoalID) || !validUTF8NoNUL(h.Claim.TaskID) || !validUTF8NoNUL(h.Claim.WorkerID) ||
-		!validUTF8NoNUL(h.Claim.RequestID) || !validUTF8NoNUL(h.Claim.ProtocolID) {
+		!validUTF8NoNUL(h.Claim.RequestID) || !validUTF8NoNUL(h.Claim.ProtocolID) ||
+		!validSubLeaseStrings(h.Claim.ParentLease, h.Claim.Envelope) {
 		return false
 	}
 	if !validUTF8NoNUL(h.Result.Lease.GoalID) || !validUTF8NoNUL(h.Result.Lease.TaskID) ||
 		!validUTF8NoNUL(h.Result.Lease.ProtocolID) || !validUTF8NoNUL(h.Result.Lease.WorkerID) ||
 		!validUTF8NoNUL(h.Result.Lease.RequestID) || !validUTF8NoNUL(h.Result.Head) ||
-		!validUTF8NoNUL(string(h.Result.Outcome)) {
+		!validUTF8NoNUL(string(h.Result.Outcome)) ||
+		!validSubLeaseStrings(h.Result.Lease.ParentLease, h.Result.Lease.Envelope) {
 		return false
 	}
 	for _, a := range h.Result.Artifacts {

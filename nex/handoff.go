@@ -60,8 +60,10 @@ func VerifyTaskHandoff(h TaskHandoff, expectedTaskID, expectedResultHash string)
 		GoalID: h.Claim.GoalID, TaskID: h.Claim.TaskID, ProtocolID: h.Claim.ProtocolID,
 		WorkerID: h.Claim.WorkerID, RequestID: h.Claim.RequestID,
 		Generation: h.Protocol.Spec.Generation, LeaseUntilHeight: h.Claim.LeaseUntilHeight,
+		ParentLease: cloneParentLeaseRef(h.Claim.ParentLease),
+		Envelope:    cloneAttenuatedEnvelope(h.Claim.Envelope),
 	}
-	if lease != h.Result.Lease {
+	if !TaskLeasesEqual(lease, h.Result.Lease) {
 		return TaskResult{}, ErrTaskHandoff
 	}
 	for _, artifact := range h.Result.Artifacts {
@@ -112,6 +114,9 @@ func (s *CoordinationStore) ExportHandoffRaw(request ClaimRequest, signature []b
 	if len(request.ResolvedDependencies) > 0 {
 		claimCopy.ResolvedDependencies = append([]TaskDependency(nil), request.ResolvedDependencies...)
 	}
+	claimCopy.ParentLease = cloneParentLeaseRef(request.ParentLease)
+	claimCopy.Envelope = cloneAttenuatedEnvelope(request.Envelope)
+	result.Lease = cloneTaskLease(result.Lease)
 	return TaskHandoff{
 		Task: task, Claim: claimCopy, ClaimSignature: append([]byte(nil), signature...),
 		Protocol: protocol, Result: result,

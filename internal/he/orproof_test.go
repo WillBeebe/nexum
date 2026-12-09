@@ -2,6 +2,7 @@ package he
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"math/big"
 	"slices"
@@ -109,8 +110,21 @@ func TestORProofRejectsNonBitsNonUnitsMalleationAndDomainReplay(t *testing.T) {
 		}
 	}
 
+	// Legacy JSON proof also verifies via decodeBitORProof backward-compat path,
+	// and is used to exercise every legacy JSON malleation case below.
+	jsonProof, err := pub.ProveBitJSON(new(big.Int).SetBytes(ct1), r1, 1, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.VerifyBit(ct1, jsonProof, domain); err != nil {
+		t.Fatalf("VerifyBit(legacy JSON): %v", err)
+	}
+	if err := pub.VerifyBitSeq(ct1, jsonProof, domain); err != nil {
+		t.Fatalf("VerifyBitSeq(legacy JSON): %v", err)
+	}
+
 	var pf bitORProof
-	if err := json.Unmarshal(proof, &pf); err != nil {
+	if err := json.Unmarshal(jsonProof, &pf); err != nil {
 		t.Fatal(err)
 	}
 	if len(pf.Rounds) != bitORRounds {
@@ -135,9 +149,28 @@ func TestORProofRejectsNonBitsNonUnitsMalleationAndDomainReplay(t *testing.T) {
 		name string
 		raw  []byte
 	}{
-		{"leading_space", append([]byte{' '}, proof...)},
-		{"trailing_space", append(bytes.Clone(proof), ' ')},
-		{"trailing_obj", append(bytes.Clone(proof), []byte("{}")...)},
+		{"bin_leading_space", append([]byte{' '}, proof...)},
+		{"bin_trailing_byte", append(bytes.Clone(proof), 0x00)},
+		{"bin_truncated_1", bytes.Clone(proof[:len(proof)-1])},
+		{"bin_truncated_header", []byte("NXOR")},
+		{"bin_bad_version", func() []byte { b := bytes.Clone(proof); b[4] = 0x02; return b }()},
+		{"bin_bad_magic", func() []byte { b := bytes.Clone(proof); b[0] = 'X'; return b }()},
+		{"bin_flipped_e0", func() []byte { b := bytes.Clone(proof); b[len(bitORBinaryMagicV1)] ^= 0x01; return b }()},
+		{"bin_flipped_z0", func() []byte { b := bytes.Clone(proof); b[len(bitORBinaryMagicV1)+66] ^= 0x01; return b }()},
+		{"bin_zero_z0_len", func() []byte {
+			b := bytes.Clone(proof)
+			binary.BigEndian.PutUint16(b[len(bitORBinaryMagicV1)+64:len(bitORBinaryMagicV1)+66], 0)
+			return b
+		}()},
+		{"bin_leading_zero_z0", func() []byte {
+			b := bytes.Clone(proof)
+			b[len(bitORBinaryMagicV1)+66] = 0
+			return b
+		}()},
+		{"bin_oversized", append([]byte(bitORBinaryMagicV1), bytes.Repeat([]byte{0x01}, maxBitProofBytes)...)},
+		{"json_leading_space", append([]byte{' '}, jsonProof...)},
+		{"json_trailing_space", append(bytes.Clone(jsonProof), ' ')},
+		{"json_trailing_obj", append(bytes.Clone(jsonProof), []byte("{}")...)},
 		{"unknown_field", func() []byte {
 			b, _ := json.Marshal(struct {
 				bitORProof
@@ -244,6 +277,130 @@ func TestORProofRejectsNonBitsNonUnitsMalleationAndDomainReplay(t *testing.T) {
 	c3 := bitORChallenges(priv.n, []byte("ab"), []byte("cd"), a0sMut, a1s)
 	if c1[0] == c3[0] {
 		t.Fatal("bitORChallenges failed joint binding across rounds")
+	}
+}
+
+func TestORProofBinaryWireFormatAndSizeReduction(t *testing.T) {
+	priv, err := NewPaillier(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := FromPublic(priv.N().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := []byte("accord-nx3|voter-1|opt-a|approve")
+
+	for _, bit := range []int{0, 1} {
+		ct, r, err := pub.EncryptBitWithR(bit)
+		if err != nil {
+			t.Fatalf("EncryptBitWithR(%d): %v", bit, err)
+		}
+		ctBig := new(big.Int).SetBytes(ct)
+		rounds, err := pub.proveBitRounds(ctBig, r, bit, domain)
+		if err != nil {
+			t.Fatalf("proveBitRounds(%d): %v", bit, err)
+		}
+
+		binProof, err := encodeBitORProofBinaryV1(rounds)
+		if err != nil {
+			t.Fatalf("encodeBitORProofBinaryV1(%d): %v", bit, err)
+		}
+		jsonProof, err := json.Marshal(bitORProof{Rounds: rounds})
+		if err != nil {
+			t.Fatalf("json.Marshal(%d): %v", bit, err)
+		}
+
+		// Header must be non-'{' tag-versioned magic.
+		if len(binProof) < len(bitORBinaryMagicV1) || binProof[0] == '{' ||
+			string(binProof[:len(bitORBinaryMagicV1)]) != bitORBinaryMagicV1 {
+			t.Fatalf("unexpected binary header: %q", binProof[:min(len(binProof), 8)])
+		}
+		if jsonProof[0] != '{' {
+			t.Fatalf("expected legacy JSON proof to start with '{'")
+		}
+
+		// Both encodings must verify identically under both VerifyBit and VerifyBitSeq.
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{
+			{"binary", binProof},
+			{"legacy_json", jsonProof},
+		} {
+			if err := pub.VerifyBit(ct, tc.raw, domain); err != nil {
+				t.Fatalf("VerifyBit(%s, bit=%d): %v", tc.name, bit, err)
+			}
+			if err := pub.VerifyBitSeq(ct, tc.raw, domain); err != nil {
+				t.Fatalf("VerifyBitSeq(%s, bit=%d): %v", tc.name, bit, err)
+			}
+		}
+
+		// ProveBit emits binary and achieves >= 2.5x size reduction vs legacy base64 JSON.
+		emittedBin, err := pub.ProveBit(ctBig, r, bit, domain)
+		if err != nil {
+			t.Fatalf("ProveBit(%d): %v", bit, err)
+		}
+		emittedJSON, err := pub.ProveBitJSON(ctBig, r, bit, domain)
+		if err != nil {
+			t.Fatalf("ProveBitJSON(%d): %v", bit, err)
+		}
+		if err := pub.VerifyBit(ct, emittedBin, domain); err != nil {
+			t.Fatalf("VerifyBit(ProveBit, bit=%d): %v", bit, err)
+		}
+		if err := pub.VerifyBit(ct, emittedJSON, domain); err != nil {
+			t.Fatalf("VerifyBit(ProveBitJSON, bit=%d): %v", bit, err)
+		}
+		ratio := float64(len(emittedJSON)) / float64(len(emittedBin))
+		t.Logf("CDS94 bit=%d: binary=%d bytes, legacy_json=%d bytes, reduction=%.2fx", bit, len(emittedBin), len(emittedJSON), ratio)
+		if ratio < 2.5 {
+			t.Fatalf("binary CDS94 size reduction too small: binary=%d json=%d ratio=%.2fx (want >= 2.5x)", len(emittedBin), len(emittedJSON), ratio)
+		}
+
+		// Reconstructed commitments from binary rounds must match full rounds byte-for-byte.
+		decoded, compressed, err := decodeBitORProof(binProof)
+		if err != nil || !compressed {
+			t.Fatalf("decodeBitORProof(binary): compressed=%v err=%v", compressed, err)
+		}
+		_, n2Len := pub.modulusByteLens()
+		u0 := ctBig
+		u1 := new(big.Int).Mod(new(big.Int).Mul(ctBig, pub.gInverse()), pub.n2)
+		u0Inv := new(big.Int).ModInverse(u0, pub.n2)
+		u1Inv := new(big.Int).ModInverse(u1, pub.n2)
+		for i, rd := range decoded.Rounds {
+			a0, ok0 := reconstructORCommitment(pub.n, pub.n2, n2Len, u0Inv, new(big.Int).SetBytes(rd.E0), new(big.Int).SetBytes(rd.Z0))
+			a1, ok1 := reconstructORCommitment(pub.n, pub.n2, n2Len, u1Inv, new(big.Int).SetBytes(rd.E1), new(big.Int).SetBytes(rd.Z1))
+			if !ok0 || !ok1 || !bytes.Equal(a0, rounds[i].A0) || !bytes.Equal(a1, rounds[i].A1) {
+				t.Fatalf("round %d reconstructed commitments diverged from original rounds", i)
+			}
+		}
+
+		// Mutating binary round fields (swapped branches, duplicated round 0, non-unit Z0/Z1) must fail.
+		swapped := make([]bitORRound, len(rounds))
+		copy(swapped, rounds)
+		swapped[0] = bitORRound{E0: rounds[0].E1, E1: rounds[0].E0, Z0: rounds[0].Z1, Z1: rounds[0].Z0}
+		if raw, err := encodeBitORProofBinaryV1(swapped); err == nil {
+			if err := pub.VerifyBit(ct, raw, domain); err == nil {
+				t.Fatalf("VerifyBit accepted binary proof with swapped round 0 branches")
+			}
+		}
+		duped := make([]bitORRound, len(rounds))
+		for i := range duped {
+			duped[i] = rounds[0]
+		}
+		if raw, err := encodeBitORProofBinaryV1(duped); err == nil {
+			if err := pub.VerifyBit(ct, raw, domain); err == nil {
+				t.Fatalf("VerifyBit accepted binary proof with duplicated round 0")
+			}
+		}
+		nonUnit := make([]bitORRound, len(rounds))
+		copy(nonUnit, rounds)
+		nonUnit[4].Z0 = priv.N().Bytes()
+		if raw, err := encodeBitORProofBinaryV1(nonUnit); err == nil {
+			if err := pub.VerifyBit(ct, raw, domain); err == nil {
+				t.Fatalf("VerifyBit accepted binary proof with non-unit Z0=N")
+			}
+		}
 	}
 }
 

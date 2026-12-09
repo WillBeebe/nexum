@@ -12,10 +12,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+var errReadOnlySQLTx = errors.New("nex: write attempted inside read-only SQL transaction")
 
 // SQLDialect identifies the SQL engine backing an encrypted checkpoint store.
 type SQLDialect string
@@ -61,6 +64,17 @@ func validateSQLNamespace(namespace string) error {
 // process with AAD bound to both namespace and record ID. Use distinct
 // namespaces when sharing one database across store types or tenants.
 func OpenSQLStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*Store, error) {
+	return OpenSQLStoreWithReadDB(ctx, db, nil, dialect, namespace, key)
+}
+
+// OpenSQLStoreWithReadDB opens an AES-256-GCM authenticated contract checkpoint
+// store backed by primary write handle db and optional read-only pool readDB.
+// When readDB is non-nil (for example, a SQLite WAL read pool with mode=ro and
+// MaxOpenConns > 1, or a PostgreSQL read-only / replica pool), read-only
+// checkpoint loads execute inside BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+// on readDB without acquiring the SQLite writer mutex or issuing write locks.
+// Passing nil for readDB preserves exact single-handle behavior.
+func OpenSQLStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*Store, error) {
 	if ctx == nil {
 		return nil, errors.New("nex: context is required")
 	}
@@ -79,7 +93,9 @@ func OpenSQLStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace
 	if len(key) != 32 {
 		return nil, errors.New("nex: storage key must be 32 random bytes")
 	}
-	block, err := aes.NewCipher(key)
+	keyCopy := append([]byte(nil), key...)
+	block, err := aes.NewCipher(keyCopy)
+	clear(keyCopy)
 	if err != nil {
 		return nil, err
 	}
@@ -91,42 +107,98 @@ func OpenSQLStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace
 		return nil, err
 	}
 	st := &Store{aead: aead}
-	st.backend = &sqlCheckpointBackend{
+	sb := &sqlCheckpointBackend{
 		db:        db,
 		dialect:   dialect,
 		namespace: namespace,
 		store:     st,
 	}
+	sb.readDB.Store(readDB)
+	st.backend = sb
 	return st, nil
+}
+
+// SetReadDB configures an optional lock-free read-only SQL pool on an
+// SQL-backed Store (such as a SQLite WAL reader pool or PostgreSQL read-only
+// pool). Passing nil disables the read pool and routes read-only loads back
+// through the primary write handle. Calling SetReadDB on a nil or local
+// filesystem Store is a safe no-op.
+func (s *Store) SetReadDB(readDB *sql.DB) {
+	if s == nil {
+		return
+	}
+	if sb, ok := s.backend.(*sqlCheckpointBackend); ok {
+		sb.readDB.Store(readDB)
+	}
 }
 
 // OpenSQLProtocolStore opens an encrypted SQL-backed ProtocolStore. Use a
 // namespace distinct from Contract, Goal, Coordination, and Accord stores.
 func OpenSQLProtocolStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*ProtocolStore, error) {
-	s, err := OpenSQLStore(ctx, db, dialect, namespace, key)
+	return OpenSQLProtocolStoreWithReadDB(ctx, db, nil, dialect, namespace, key)
+}
+
+// OpenSQLProtocolStoreWithReadDB opens an encrypted SQL-backed ProtocolStore
+// with an optional read-only SQL pool readDB. Passing nil for readDB behaves
+// identically to OpenSQLProtocolStore.
+func OpenSQLProtocolStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*ProtocolStore, error) {
+	s, err := OpenSQLStoreWithReadDB(ctx, db, readDB, dialect, namespace, key)
 	if err != nil {
 		return nil, err
 	}
 	return &ProtocolStore{store: s}, nil
 }
 
+// SetReadDB configures an optional lock-free read-only SQL pool on an
+// SQL-backed ProtocolStore. Passing nil disables the read pool.
+func (s *ProtocolStore) SetReadDB(readDB *sql.DB) {
+	if s == nil || s.store == nil {
+		return
+	}
+	s.store.SetReadDB(readDB)
+}
+
 // OpenSQLGoalStore opens an encrypted SQL-backed GoalStore. Use a namespace
 // distinct from Contract, Protocol, Coordination, and Accord stores.
 func OpenSQLGoalStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*GoalStore, error) {
-	s, err := OpenSQLStore(ctx, db, dialect, namespace, key)
+	return OpenSQLGoalStoreWithReadDB(ctx, db, nil, dialect, namespace, key)
+}
+
+// OpenSQLGoalStoreWithReadDB opens an encrypted SQL-backed GoalStore with an
+// optional read-only SQL pool readDB. Passing nil for readDB behaves identically
+// to OpenSQLGoalStore.
+func OpenSQLGoalStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*GoalStore, error) {
+	s, err := OpenSQLStoreWithReadDB(ctx, db, readDB, dialect, namespace, key)
 	if err != nil {
 		return nil, err
 	}
 	return &GoalStore{store: s}, nil
 }
 
+// SetReadDB configures an optional lock-free read-only SQL pool on an
+// SQL-backed GoalStore. Passing nil disables the read pool.
+func (s *GoalStore) SetReadDB(readDB *sql.DB) {
+	if s == nil || s.store == nil {
+		return
+	}
+	s.store.SetReadDB(readDB)
+}
+
 // OpenSQLCoordinationStore opens an encrypted SQL-backed CoordinationStore.
 // Use a namespace distinct from goals, attempts, and other stores.
 func OpenSQLCoordinationStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte, goals *GoalStore, attempts *ProtocolStore) (*CoordinationStore, error) {
+	return OpenSQLCoordinationStoreWithReadDB(ctx, db, nil, dialect, namespace, key, goals, attempts)
+}
+
+// OpenSQLCoordinationStoreWithReadDB opens an encrypted SQL-backed
+// CoordinationStore with an optional read-only SQL pool readDB for coordination
+// checkpoints. Passing nil for readDB behaves identically to
+// OpenSQLCoordinationStore.
+func OpenSQLCoordinationStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte, goals *GoalStore, attempts *ProtocolStore) (*CoordinationStore, error) {
 	if goals == nil || attempts == nil {
 		return nil, ErrTaskResult
 	}
-	s, err := OpenSQLStore(ctx, db, dialect, namespace, key)
+	s, err := OpenSQLStoreWithReadDB(ctx, db, readDB, dialect, namespace, key)
 	if err != nil {
 		return nil, err
 	}
@@ -137,14 +209,40 @@ func OpenSQLCoordinationStore(ctx context.Context, db *sql.DB, dialect SQLDialec
 	}, nil
 }
 
+// SetReadDB configures an optional lock-free read-only SQL pool on an
+// SQL-backed CoordinationStore's underlying checkpoint store. Passing nil
+// disables the read pool.
+func (s *CoordinationStore) SetReadDB(readDB *sql.DB) {
+	if s == nil || s.store == nil {
+		return
+	}
+	s.store.SetReadDB(readDB)
+}
+
 // OpenSQLAccordStore opens an encrypted SQL-backed AccordStore. Use a namespace
 // distinct from Contract, Protocol, Goal, and Coordination stores.
 func OpenSQLAccordStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*AccordStore, error) {
-	s, err := OpenSQLStore(ctx, db, dialect, namespace, key)
+	return OpenSQLAccordStoreWithReadDB(ctx, db, nil, dialect, namespace, key)
+}
+
+// OpenSQLAccordStoreWithReadDB opens an encrypted SQL-backed AccordStore with
+// an optional read-only SQL pool readDB. Passing nil for readDB behaves
+// identically to OpenSQLAccordStore.
+func OpenSQLAccordStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*AccordStore, error) {
+	s, err := OpenSQLStoreWithReadDB(ctx, db, readDB, dialect, namespace, key)
 	if err != nil {
 		return nil, err
 	}
 	return &AccordStore{store: s}, nil
+}
+
+// SetReadDB configures an optional lock-free read-only SQL pool on an
+// SQL-backed AccordStore. Passing nil disables the read pool.
+func (s *AccordStore) SetReadDB(readDB *sql.DB) {
+	if s == nil || s.store == nil {
+		return
+	}
+	s.store.SetReadDB(readDB)
 }
 
 func initSQLSchema(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string) error {
@@ -208,10 +306,18 @@ func initSQLSchema(ctx context.Context, db *sql.DB, dialect SQLDialect, namespac
 
 type sqlCheckpointBackend struct {
 	db        *sql.DB
+	readDB    atomic.Pointer[sql.DB]
 	dialect   SQLDialect
 	namespace string
 	store     *Store
 	mu        sync.Mutex
+}
+
+func (b *sqlCheckpointBackend) readExecutor() sqlQueryExecutor {
+	if rdb := b.readDB.Load(); rdb != nil {
+		return rdb
+	}
+	return b.db
 }
 
 func (b *sqlCheckpointBackend) aad(id string) []byte {
@@ -227,6 +333,9 @@ func (b *sqlCheckpointBackend) directTx() checkpointTx {
 }
 
 func (b *sqlCheckpointBackend) withLock(id string, fn func(checkpointTx) error) error {
+	if err := validateSQLDialect(b.dialect); err != nil {
+		return err
+	}
 	ctx := context.Background()
 	waitStart := time.Now()
 	if b.dialect == SQLDialectSQLite {
@@ -255,7 +364,11 @@ func (b *sqlCheckpointBackend) withLock(id string, fn func(checkpointTx) error) 
 		if err != nil {
 			return err
 		}
-		if rows, err := res.RowsAffected(); err == nil && rows == 0 {
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
 			return errors.New("nex: SQLite checkpoint lock row missing for namespace")
 		}
 	default:
@@ -282,6 +395,44 @@ func (b *sqlCheckpointBackend) withLock(id string, fn func(checkpointTx) error) 
 	return nil
 }
 
+// withReadOnly runs a read-only checkpoint snapshot on readDB when configured,
+// bypassing SQLite's writer mutex and write-lock table as well as PostgreSQL
+// exclusive advisory locks. When readDB is nil, it falls back to withLock for
+// full backward compatibility with single-handle callers.
+func (b *sqlCheckpointBackend) withReadOnly(id string, fn func(checkpointTx) error) error {
+	rdb := b.readDB.Load()
+	if rdb == nil {
+		return b.withLock(id, fn)
+	}
+	if err := validateSQLDialect(b.dialect); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	sqlTx, err := rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = sqlTx.Rollback()
+		}
+	}()
+
+	stx := &sqlCheckpointTx{backend: b, tx: sqlTx, readOnly: true}
+	if err := fn(stx); err != nil {
+		return err
+	}
+	if err := sqlTx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	for _, cb := range stx.afterCommit {
+		cb()
+	}
+	return nil
+}
+
 type sqlQueryExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -291,6 +442,7 @@ type sqlCheckpointTx struct {
 	backend     *sqlCheckpointBackend
 	tx          *sql.Tx
 	parent      *sqlCheckpointTx
+	readOnly    bool
 	wrote       bool
 	afterCommit []func()
 }
@@ -319,6 +471,9 @@ func (tx *sqlCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) {
 }
 
 func (tx *sqlCheckpointTx) writeRaw(id string, data []byte) error {
+	if tx.readOnly {
+		return errReadOnlySQLTx
+	}
 	if err := sqlWriteRaw(tx.backend, tx.tx, id, data); err != nil {
 		return err
 	}
@@ -334,15 +489,15 @@ type sqlDirectTx struct {
 }
 
 func (tx *sqlDirectTx) exists(id string) (bool, error) {
-	return sqlExists(tx.backend, tx.backend.db, id)
+	return sqlExists(tx.backend, tx.backend.readExecutor(), id)
 }
 
 func (tx *sqlDirectTx) stat(id string) (checkpointMeta, error) {
-	return sqlStat(tx.backend, tx.backend.db, id)
+	return sqlStat(tx.backend, tx.backend.readExecutor(), id)
 }
 
 func (tx *sqlDirectTx) readRaw(id string) ([]byte, checkpointMeta, error) {
-	return sqlReadRaw(tx.backend, tx.backend.db, id)
+	return sqlReadRaw(tx.backend, tx.backend.readExecutor(), id)
 }
 
 func (tx *sqlDirectTx) writeRaw(id string, data []byte) error {
@@ -426,6 +581,9 @@ func sqlReadRaw(b *sqlCheckpointBackend, exec sqlQueryExecutor, id string) ([]by
 }
 
 func sqlWriteRaw(b *sqlCheckpointBackend, exec sqlQueryExecutor, id string, data []byte) error {
+	if len(data) == 0 {
+		return ErrCorruptStore
+	}
 	var query string
 	switch b.dialect {
 	case SQLDialectPostgres:
@@ -456,7 +614,7 @@ func childSQLiteTx(parentTx checkpointTx, target *Store) (*sqlCheckpointTx, bool
 		return nil, false
 	}
 	parentSQL, ok := parentTx.(*sqlCheckpointTx)
-	if !ok || parentSQL == nil || parentSQL.tx == nil || parentSQL.backend == nil {
+	if !ok || parentSQL == nil || parentSQL.tx == nil || parentSQL.backend == nil || parentSQL.readOnly {
 		return nil, false
 	}
 	targetBackend, ok := target.backend.(*sqlCheckpointBackend)

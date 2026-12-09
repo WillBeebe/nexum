@@ -28,7 +28,9 @@ var (
 type ClaimRequest struct {
 	GoalID, TaskID, WorkerID, RequestID, ProtocolID string
 	ExpectedGeneration, LeaseUntilHeight            uint64
-	ResolvedDependencies                            []TaskDependency `json:"resolved_dependencies,omitempty"`
+	ResolvedDependencies                            []TaskDependency    `json:"resolved_dependencies,omitempty"`
+	ParentLease                                     *ParentLeaseRef     `json:"parent_lease,omitempty"`
+	Envelope                                        *AttenuatedEnvelope `json:"attenuated_envelope,omitempty"`
 }
 
 // TaskLease identifies one generation. A destination that accepts work during
@@ -36,6 +38,8 @@ type ClaimRequest struct {
 type TaskLease struct {
 	GoalID, TaskID, ProtocolID, WorkerID, RequestID string
 	Generation, LeaseUntilHeight                    uint64
+	ParentLease                                     *ParentLeaseRef     `json:"parent_lease,omitempty"`
+	Envelope                                        *AttenuatedEnvelope `json:"attenuated_envelope,omitempty"`
 }
 
 type TaskArtifact struct{ Slot, Digest string }
@@ -65,9 +69,11 @@ type cachedTaskCheckpoint struct {
 
 func cloneTaskCheckpoint(in taskCheckpoint) taskCheckpoint {
 	out := in
+	out.Lease = cloneTaskLease(in.Lease)
 	if in.Results != nil {
 		out.Results = make(map[string]TaskResult, len(in.Results))
 		for k, v := range in.Results {
+			v.Lease = cloneTaskLease(v.Lease)
 			v.Artifacts = slices.Clone(v.Artifacts)
 			out.Results[k] = v
 		}
@@ -234,10 +240,16 @@ func validateTaskCheckpoint(state taskCheckpoint, goalID, taskID string) error {
 		state.Lease.Generation == 0 || state.Results == nil || state.ClaimHash == "" {
 		return ErrCorruptStore
 	}
+	if err := validateSubLeaseCheckpoint(state.Lease); err != nil {
+		return ErrCorruptStore
+	}
 	accepted := 0
 	for id, result := range state.Results {
 		if id == "" || id != result.Lease.ProtocolID || result.Lease.GoalID != goalID || result.Lease.TaskID != taskID ||
 			result.Lease.Generation == 0 || result.Head == "" {
+			return ErrCorruptStore
+		}
+		if err := validateSubLeaseCheckpoint(result.Lease); err != nil {
 			return ErrCorruptStore
 		}
 		switch result.Outcome {
@@ -277,7 +289,7 @@ func (s *CoordinationStore) Current(goalID, taskID string) (TaskLease, error) {
 		if err != nil {
 			return err
 		}
-		lease = state.Lease
+		lease = cloneTaskLease(state.Lease)
 		return s.confirmRead(false)
 	})
 	if err != nil {
@@ -529,6 +541,8 @@ func (s *CoordinationStore) Result(goalID, taskID, protocolID string) (TaskResul
 		if !found {
 			return ErrNotFound
 		}
+		result.Lease = cloneTaskLease(result.Lease)
+		result.Artifacts = slices.Clone(result.Artifacts)
 		return s.confirmRead(fromCache)
 	})
 	if err != nil {
@@ -616,6 +630,9 @@ func checkAttempt(task TaskSpec, request ClaimRequest, spec ProtocolSpec) error 
 			return ErrTaskResult
 		}
 	}
+	if err := checkSubLeaseAttempt(request, spec); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -671,7 +688,7 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 		result, finalized := state.Results[state.Lease.ProtocolID]
 		active := state.Lease.Generation != 0 && height < state.Lease.LeaseUntilHeight && !finalized
 		if active && state.ClaimHash == claimHash {
-			lease = state.Lease
+			lease = cloneTaskLease(state.Lease)
 			return s.confirm()
 		}
 		for _, prior := range state.Results {
@@ -704,8 +721,10 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 			GoalID: request.GoalID, TaskID: request.TaskID, ProtocolID: request.ProtocolID,
 			WorkerID: request.WorkerID, RequestID: request.RequestID,
 			Generation: spec.Generation, LeaseUntilHeight: request.LeaseUntilHeight,
+			ParentLease: cloneParentLeaseRef(request.ParentLease),
+			Envelope:    cloneAttenuatedEnvelope(request.Envelope),
 		}
-		state.Lease = lease
+		state.Lease = cloneTaskLease(lease)
 		state.ClaimHash = claimHash
 		if len(request.ResolvedDependencies) > 0 {
 			if state.ResolvedDeps == nil {
@@ -743,13 +762,15 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 			return err
 		}
 		if prior, found := state.Results[lease.ProtocolID]; found {
-			if prior.Lease != lease || prior.Head != expectedHead {
+			if !TaskLeasesEqual(prior.Lease, lease) || prior.Head != expectedHead {
 				return ErrTaskStale
 			}
 			result = prior
+			result.Lease = cloneTaskLease(prior.Lease)
+			result.Artifacts = slices.Clone(prior.Artifacts)
 			return s.confirm()
 		}
-		if state.Lease != lease || height >= lease.LeaseUntilHeight {
+		if !TaskLeasesEqual(state.Lease, lease) || height >= lease.LeaseUntilHeight {
 			return ErrTaskStale
 		}
 		view, err := s.attempts.viewWithParent(tx, lease.ProtocolID)
@@ -784,7 +805,7 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 }
 
 func taskResult(task TaskSpec, lease TaskLease, view ProtocolView, resolvedDeps []TaskDependency) (TaskResult, error) {
-	result := TaskResult{Lease: lease, Head: view.Head}
+	result := TaskResult{Lease: cloneTaskLease(lease), Head: view.Head}
 	switch {
 	case view.Phase == "incomplete" && view.Incomplete != nil:
 		result.Outcome = TaskIncomplete

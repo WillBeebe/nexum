@@ -21,16 +21,16 @@ const (
 	AccordProofHashDomain   = "accord-evidence/v1"
 	AccordOutcomeHashDomain = "accord-outcome/v1"
 
-	maxAccordParticipants = 64
-	maxAccordRoles        = 128
+	maxAccordParticipants = 256
+	maxAccordRoles        = 512
 	maxAccordDomainRoles  = 16
 	maxAccordEvidence     = 16
 	maxAccordOptions      = 32
 	maxAccordPredicates   = 32
 	maxAccordVetoEvidence = 16
-	maxAccordEvents       = 1024
+	maxAccordEvents       = 4096
 	minAccordEvents       = 8
-	maxAccordSpecBytes    = 256 << 10 // 256 KiB
+	maxAccordSpecBytes    = 1 << 20   // 1 MiB
 	maxAccordCommandBytes = 64 << 10  // 64 KiB (non-attest)
 	maxAttestCommandBytes = 512 << 10 // 512 KiB (attest)
 	maxSealedCommandBytes = 4 << 20   // 4 MiB (8-round sealed vote / 32-option tally)
@@ -402,6 +402,16 @@ func (a *Accord) Bundle() AccordBundle {
 		Spec:   cloneAccordSpec(a.spec),
 		Events: cloneAccordEvents(a.events),
 	}
+}
+
+// restoreSnapshotState installs pre-validated snapshot events and view onto an
+// Accord freshly constructed by NewAccord(spec). Callers must have validated
+// events and view against a.spec via restoreAccordFromSnapshot.
+func (a *Accord) restoreSnapshotState(events []AccordEvent, view AccordView) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.events = events
+	a.view = view
 }
 
 // EvaluateGuards evaluates every registered option's evidence guard against

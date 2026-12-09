@@ -1701,3 +1701,186 @@ func BenchmarkVerifySealedAccord50Voters(b *testing.B) {
 		}
 	})
 }
+
+func TestSealedAccordBinaryCDS94AndLegacyJSONCompat(t *testing.T) {
+	sharedKey, err := NewSealedTallyKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf := newSealedAccordFixture(t, sharedKey)
+	sf.fx.spec.Rules.BallotMode = BallotSingleChoice
+	pub, err := he.FromPublic(sharedKey.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "sealed-compat")
+	key := bytes.Repeat([]byte{0x61}, 32)
+	store, err := OpenAccordStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.Create(sf.fx.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Voter 1 (release) casts a default binary CDS94 sealed ballot.
+	binBallot, err := EncryptSealedBallot(sf.fx.spec, id, sf.fx.release.pub.ID(), map[string]BallotPosition{"canary-rollout": BallotApprove}, Hash("bin-r1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(binBallot.Options) == 0 || binBallot.Options[0].ApproveProof[0] == '{' {
+		t.Fatalf("expected binary CDS94 proof header, got %q", binBallot.Options[0].ApproveProof[:min(len(binBallot.Options[0].ApproveProof), 8)])
+	}
+	cmd1, err := store.Prepare(id, sf.fx.release.pub.ID(), "release-vote", sf.fx.spec.Scope, "vote", "bin-v1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd1.Vote = &VotePayload{Sealed: binBallot}
+	sig1, err := SignAccordCommand(sf.fx.release.id, cmd1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Apply(id, cmd1, sig1, 2); err != nil {
+		t.Fatalf("Apply(binary CDS94): %v", err)
+	}
+
+	// Voter 2 (sre) casts a legacy JSON-encoded CDS94 sealed ballot constructed via ProveBitJSON.
+	opts := make([]AccordOption, len(sf.fx.spec.Options))
+	copy(opts, sf.fx.spec.Options)
+	slices.SortFunc(opts, func(a, b AccordOption) int { return strings.Compare(a.ID, b.ID) })
+	legacyOpts := make([]SealedOptionBallot, len(opts))
+	prodCT := []byte{1}
+	prodR := big.NewInt(1)
+	for i, opt := range opts {
+		appBit := 0
+		if opt.ID == "canary-rollout" {
+			appBit = 1
+		}
+		appCT, appR, err := pub.EncryptBitWithR(appBit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appProof, err := pub.ProveBitJSON(new(big.Int).SetBytes(appCT), appR, appBit, sealedProofDomain(id, sf.fx.sre.pub.ID(), opt.ID, sealedSlotApprove))
+		if err != nil {
+			t.Fatal(err)
+		}
+		disCT, disR, err := pub.EncryptBitWithR(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		disProof, err := pub.ProveBitJSON(new(big.Int).SetBytes(disCT), disR, 0, sealedProofDomain(id, sf.fx.sre.pub.ID(), opt.ID, sealedSlotDissent))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exclCT, err := pub.Add(appCT, disCT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exclProof, err := pub.ProveBitJSON(new(big.Int).SetBytes(exclCT), pub.MulUnits(appR, disR), appBit, sealedProofDomain(id, sf.fx.sre.pub.ID(), opt.ID, sealedSlotExclusive))
+		if err != nil {
+			t.Fatal(err)
+		}
+		prodCT, err = pub.Add(prodCT, appCT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prodR = pub.MulUnits(prodR, appR)
+		legacyOpts[i] = SealedOptionBallot{
+			OptionID: opt.ID, ApproveCT: appCT, ApproveProof: appProof,
+			DissentCT: disCT, DissentProof: disProof, ExclusiveProof: exclProof,
+		}
+	}
+	scProof, err := pub.ProveBitJSON(new(big.Int).SetBytes(prodCT), prodR, 1, sealedProofDomain(id, sf.fx.sre.pub.ID(), "", sealedSlotSingleChoice))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyOpts[0].ApproveProof[0] != '{' || scProof[0] != '{' {
+		t.Fatal("expected legacy JSON CDS94 proofs")
+	}
+	legacyBallot := &SealedBallotPayload{
+		Options: legacyOpts, SingleChoiceProof: scProof, RationaleHash: Hash("json-r2"),
+	}
+	cmd2, err := store.Prepare(id, sf.fx.sre.pub.ID(), "sre-vote", sf.fx.spec.Scope, "vote", "json-v2", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd2.Vote = &VotePayload{Sealed: legacyBallot}
+	sig2, err := SignAccordCommand(sf.fx.sre.id, cmd2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Apply(id, cmd2, sig2, 3); err != nil {
+		t.Fatalf("Apply(legacy JSON CDS94): %v", err)
+	}
+
+	// Voter 3 (safety) casts binary CDS94 ballot so quorum + mandatory roles pass.
+	binBallot3, err := EncryptSealedBallot(sf.fx.spec, id, sf.fx.safety.pub.ID(), map[string]BallotPosition{"canary-rollout": BallotApprove}, Hash("bin-r3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd3, err := store.Prepare(id, sf.fx.safety.pub.ID(), "safety-vote", sf.fx.spec.Scope, "vote", "bin-v3", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd3.Vote = &VotePayload{Sealed: binBallot3}
+	sig3, err := SignAccordCommand(sf.fx.safety.id, cmd3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Apply(id, cmd3, sig3, 4); err != nil {
+		t.Fatalf("Apply(binary CDS94 #3): %v", err)
+	}
+
+	// Compare serialized sizes of binary vs legacy JSON sealed vote commands!
+	rawBinVote, _ := json.Marshal(cmd1)
+	rawJSONVote, _ := json.Marshal(cmd2)
+	ratio := float64(len(rawJSONVote)) / float64(len(rawBinVote))
+	t.Logf("3-option sealed vote command: binary=%d bytes, legacy_json=%d bytes, reduction=%.2fx", len(rawBinVote), len(rawJSONVote), ratio)
+	if ratio < 2.5 {
+		t.Fatalf("sealed vote command size reduction %.2fx < 2.5x", ratio)
+	}
+
+	// Tally, resolve, cold-reopen snapshot load, and full offline VerifyAccordBundle must all succeed!
+	preBundle, err := store.Export(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tallyProof, err := sharedKey.TallyAccord(preBundle)
+	if err != nil {
+		t.Fatalf("TallyAccord(mixed binary+JSON): %v", err)
+	}
+	resCmd, err := store.Prepare(id, sf.tally.pub.ID(), "tally-resolve", sf.fx.spec.Scope, "resolve", "mixed-res", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resCmd.Resolve = &ResolvePayload{ReasonHash: Hash("mixed-done"), SealedTally: tallyProof}
+	resSig, err := SignAccordCommand(sf.tally.id, resCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalHead, err := store.Apply(id, resCmd, resSig, 10)
+	if err != nil {
+		t.Fatalf("Apply(resolve): %v", err)
+	}
+
+	reopened, err := OpenAccordStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := reopened.View(id)
+	if err != nil {
+		t.Fatalf("reopened View: %v", err)
+	}
+	if v.Phase != AccordPhaseDecided || v.Outcome == nil || v.Outcome.WinningOptionID != "canary-rollout" || v.Outcome.ParticipatingCount != 3 {
+		t.Fatalf("unexpected mixed outcome: %+v", v.Outcome)
+	}
+	fullBundle, err := reopened.Export(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAccordBundle(fullBundle, id, finalHead); err != nil {
+		t.Fatalf("VerifyAccordBundle(mixed binary+JSON): %v", err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v2/internal/he"
@@ -15,9 +16,10 @@ import (
 type AccordStep func(view AccordView) (cmd AccordCommand, signature []byte, apply bool, err error)
 
 type storedAccord struct {
-	Version int          `json:"version"`
-	Bundle  AccordBundle `json:"bundle"`
-	Head    string       `json:"head"`
+	Version  int             `json:"version"`
+	Bundle   AccordBundle    `json:"bundle"`
+	Head     string          `json:"head"`
+	Snapshot *accordSnapshot `json:"snapshot,omitempty"`
 }
 
 type cachedAccord struct {
@@ -37,9 +39,11 @@ type cachedAccord struct {
 // (512 entries by default, configurable via SetCacheLimits).
 // Use a separate private directory from Contract, Protocol, Goal, and Coordination stores.
 type AccordStore struct {
-	store *Store
-	mu    sync.Mutex
-	cache boundedCache[cachedAccord]
+	store              *Store
+	mu                 sync.Mutex
+	cache              boundedCache[cachedAccord]
+	snapshotRestores   atomic.Int64
+	snapshotTailEvents atomic.Int64
 }
 
 // OpenAccordStore opens or creates a private (0700) encrypted Accord store.
@@ -103,9 +107,22 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, err
 	if json.Unmarshal(plainJSON, &rec) != nil || rec.Version != accordStoreVersion {
 		return nil, false, ErrCorruptStore
 	}
-	a, err := replayAccordBundle(rec.Bundle, id, rec.Head)
-	if err != nil {
-		return nil, false, ErrCorruptStore
+	var a *Accord
+	if rec.Snapshot != nil {
+		tailCount := 0
+		a, tailCount, err = restoreAccordFromSnapshot(rec.Bundle, rec.Snapshot, id, rec.Head, 0)
+		if err != nil {
+			return nil, false, ErrCorruptStore
+		}
+		s.snapshotRestores.Add(1)
+		if tailCount > 0 {
+			s.snapshotTailEvents.Add(int64(tailCount))
+		}
+	} else {
+		a, err = replayAccordBundle(rec.Bundle, id, rec.Head)
+		if err != nil {
+			return nil, false, ErrCorruptStore
+		}
 	}
 
 	s.putCacheLocked(id, snapshotCachedAccord(meta, plainDigest, a), len(plainJSON))
@@ -192,9 +209,10 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 		}
 		s.invalidateCacheLocked(v.ID)
 		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, v.ID, storedAccord{
-			Version: accordStoreVersion,
-			Bundle:  a.Bundle(),
-			Head:    v.Head,
+			Version:  accordStoreVersion,
+			Bundle:   a.Bundle(),
+			Head:     v.Head,
+			Snapshot: buildAccordSnapshot(a),
 		})
 		if err != nil {
 			return err
@@ -267,9 +285,10 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 		}
 		s.invalidateCacheLocked(id)
 		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedAccord{
-			Version: accordStoreVersion,
-			Bundle:  a.Bundle(),
-			Head:    v.Head,
+			Version:  accordStoreVersion,
+			Bundle:   a.Bundle(),
+			Head:     v.Head,
+			Snapshot: buildAccordSnapshot(a),
 		})
 		if err != nil {
 			return err
@@ -335,9 +354,10 @@ func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (A
 		}
 		s.invalidateCacheLocked(id)
 		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedAccord{
-			Version: accordStoreVersion,
-			Bundle:  a.Bundle(),
-			Head:    v.Head,
+			Version:  accordStoreVersion,
+			Bundle:   a.Bundle(),
+			Head:     v.Head,
+			Snapshot: buildAccordSnapshot(a),
 		})
 		if err != nil {
 			return err

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1432,4 +1433,144 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 			t.Fatalf("expected 0 non-tx queries after race, got %d", backing.metrics().nonTxQueries)
 		}
 	})
+}
+
+func TestAccordGateScaleCaps128Gates(t *testing.T) {
+	const numGates = 128
+	if maxPlanGates != numGates || maxTaskGateDependencies != 256 {
+		t.Fatalf("unexpected gate caps: maxPlanGates=%d maxTaskGateDependencies=%d", maxPlanGates, maxTaskGateDependencies)
+	}
+
+	_, _, goals, _, _, _ := gateTestStores(t)
+	pf := newProtocolFixture(t)
+	owner := protocolPublic(pf.owner)
+	goalSpec := GoalSpec{
+		Nonce: "gate-scale-128", Purpose: "Verify 128 gates per revision and 256 task gate dependencies under -race",
+		ConstraintsHash: Hash("gc-128"), CompletionPolicyHash: Hash("gp-128"), Planners: []Public{owner},
+	}
+	goalID, err := goals.Create(goalSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeGates := func(prefix string, count int) []AccordGate {
+		out := make([]AccordGate, count)
+		for i := 0; i < count; i++ {
+			out[i] = AccordGate{
+				ID:             fmt.Sprintf("%s-%03d", prefix, i),
+				GoalID:         goalID,
+				AccordID:       Hash(fmt.Sprintf("%s-accord-%03d", prefix, i)),
+				Purpose:        fmt.Sprintf("Gate %s #%d", prefix, i),
+				AllowedOptions: []string{"approve", "reject"},
+			}
+		}
+		return out
+	}
+
+	// 129 gates in one revision must be rejected with ErrPlan.
+	revOver := PlanRevision{
+		GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "rev-129-gates",
+		Gates: makeGates("over", numGates+1),
+	}
+	if _, err := goals.Apply(revOver, Sign(pf.owner, PlanSignatureDomain, revOver)); !errors.Is(err, ErrPlan) {
+		t.Fatalf("129 gates got %v, want ErrPlan", err)
+	}
+
+	// Revision 1: 128 gates + 1 task depending on all 128 gates.
+	gates1 := makeGates("g1", numGates)
+	deps128 := make([]TaskGateDependency, numGates)
+	resolutions := make(map[string]GateResolution, numGates)
+	for i, g := range gates1 {
+		deps128[i] = TaskGateDependency{
+			GateID: g.ID, RequiredPhase: AccordPhaseDecided, OptionID: "approve",
+		}
+		resolutions[g.ID] = GateResolution{
+			GoalID: goalID, GateID: g.ID, AccordID: g.AccordID, Head: Hash("head-" + g.ID),
+			Phase: AccordPhaseDecided, WinningOptionID: "approve", WinningCommitment: Hash("commit-" + g.ID),
+			OutcomeHash: Hash("out-" + g.ID), ResolvedAtHeight: 10,
+		}
+	}
+	task128 := makeBranchTask(goalID, "task-128-gates", pf, owner, nil, deps128...)
+	rev1 := PlanRevision{
+		GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "rev-128-gates",
+		Gates: gates1, Tasks: []TaskSpec{task128},
+	}
+	head1, err := goals.Apply(rev1, Sign(pf.owner, PlanSignatureDomain, rev1))
+	if err != nil {
+		t.Fatalf("Apply(128 gates): %v", err)
+	}
+
+	// Revision 2: another 128 gates + 1 task depending on all 256 gates (maxTaskGateDependencies).
+	gates2 := makeGates("g2", numGates)
+	deps256 := make([]TaskGateDependency, 0, maxTaskGateDependencies)
+	deps256 = append(deps256, deps128...)
+	for _, g := range gates2 {
+		deps256 = append(deps256, TaskGateDependency{
+			GateID: g.ID, RequiredPhase: AccordPhaseDecided, OptionID: "approve",
+		})
+	}
+	task256 := makeBranchTask(goalID, "task-256-deps", pf, owner, nil, deps256...)
+	rev2 := PlanRevision{
+		GoalID: goalID, Head: head1, Planner: owner.ID(), RequestID: "rev-256-deps",
+		Gates: gates2, Tasks: []TaskSpec{task256},
+	}
+	head2, err := goals.Apply(rev2, Sign(pf.owner, PlanSignatureDomain, rev2))
+	if err != nil {
+		t.Fatalf("Apply(second 128 gates + 256 gate deps): %v", err)
+	}
+
+	// 257 gate dependencies must be rejected with ErrTaskSpec.
+	deps257 := append(slices.Clone(deps256), TaskGateDependency{GateID: "g1-000", RequiredPhase: AccordPhaseExpired})
+	overTask := makeBranchTask(goalID, "task-257-deps", pf, owner, nil, deps257...)
+	revOverDeps := PlanRevision{
+		GoalID: goalID, Head: head2, Planner: owner.ID(), RequestID: "rev-257-deps",
+		Tasks: []TaskSpec{overTask},
+	}
+	if _, err := goals.Apply(revOverDeps, Sign(pf.owner, PlanSignatureDomain, revOverDeps)); !errors.Is(err, ErrTaskSpec) {
+		t.Fatalf("257 gate deps got %v, want ErrTaskSpec", err)
+	}
+
+	plan, err := goals.View(goalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyGoalPlan(plan, goalID, head2); err != nil {
+		t.Fatalf("VerifyGoalPlan(256 gates): %v", err)
+	}
+
+	// With only the first 128 gates resolved, task128 is ready while task256 remains gated.
+	ready128 := plan.ReadyTasksWithGates(nil, resolutions)
+	if len(ready128) != 1 || ready128[0].Nonce != "task-128-gates" {
+		t.Fatalf("ReadyTasksWithGates(128 resolved) = %d tasks, want [task-128-gates]", len(ready128))
+	}
+
+	// Resolve remaining 128 gates -> both task128 and task256 become ready!
+	for _, g := range gates2 {
+		resolutions[g.ID] = GateResolution{
+			GoalID: goalID, GateID: g.ID, AccordID: g.AccordID, Head: Hash("head-" + g.ID),
+			Phase: AccordPhaseDecided, WinningOptionID: "approve", WinningCommitment: Hash("commit-" + g.ID),
+			OutcomeHash: Hash("out-" + g.ID), ResolvedAtHeight: 11,
+		}
+	}
+	readyAll := plan.ReadyTasksWithGates(nil, resolutions)
+	if len(readyAll) != 2 {
+		t.Fatalf("ReadyTasksWithGates(256 resolved) = %d tasks, want 2", len(readyAll))
+	}
+
+	// Concurrent GoalStore.Gate reads under -race across all 128 gates.
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := worker; i < numGates; i += 8 {
+				g, err := goals.Gate(goalID, gates1[i].ID)
+				if err != nil || g.AccordID != gates1[i].AccordID {
+					t.Errorf("Gate(%s): got=%+v err=%v", gates1[i].ID, g, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 }

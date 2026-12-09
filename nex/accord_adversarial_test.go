@@ -826,15 +826,15 @@ func TestAccordAdversarialWeightsDeterminismAndVetoGuardBounds(t *testing.T) {
 		}},
 		{"max_events_below_min", func(s *AccordSpec) { s.MaxEvents = minAccordEvents - 1 }},
 		{"max_events_above_max", func(s *AccordSpec) { s.MaxEvents = maxAccordEvents + 1 }},
-		{"spec_exceeds_256kib", func(s *AccordSpec) {
+		{"spec_exceeds_max_spec_bytes", func(s *AccordSpec) {
 			s.Options = nil
 			for i := 0; i < maxAccordOptions; i++ {
 				ps := cloneProtocolSpec(*newAccordFixture(t).spec.Options[0].Binding.ProtocolSpec)
-				ps.Nonce = fmt.Sprintf("huge-%d-%s", i, strings.Repeat("x", 3500))
-				ps.Purpose = strings.Repeat("p", 3500)
-				ps.IntendedOutcome = strings.Repeat("o", 3500)
+				ps.Nonce = fmt.Sprintf("huge-%d-%s", i, strings.Repeat("x", 10000))
+				ps.Purpose = strings.Repeat("p", 10000)
+				ps.IntendedOutcome = strings.Repeat("o", 10000)
 				s.Options = append(s.Options, AccordOption{
-					ID: fmt.Sprintf("opt-%02d", i), Title: strings.Repeat("t", 3500),
+					ID: fmt.Sprintf("opt-%02d", i), Title: strings.Repeat("t", 10000),
 					Binding: OptionBinding{Kind: BindingProtocolSpec, ProtocolSpec: &ps},
 				})
 			}
