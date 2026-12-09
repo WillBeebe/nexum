@@ -1,5 +1,41 @@
 # Changelog
 
+## v3.0.0
+
+### Module upgrade & zero-dependency guarantee (`go.mod`)
+
+- Upgraded Go module path from `github.com/WillBeebe/nexum/v2` to `github.com/WillBeebe/nexum/v3` on Go 1.26.0 while adding **0 new external dependencies** (`golang.org/x/sys v0.47.0` remains the sole module dependency in `go.mod`).
+
+### R1a: Tier-2 Multi-Authority Consensus & `ReplicatedAuthorityLog` (`internal/consensus`, `nex`)
+
+- Added multi-authority consensus (`internal/consensus/cluster.go`, `internal/consensus/raft_bft.go`, `nex/authority_cluster.go`) supporting Raft crash-fault majority (`QuorumMajority`, $\lfloor n/2 \rfloor + 1$) and HotStuff-style Byzantine fault tolerance (`QuorumBFT`, $\lceil (2n+1)/3 \rceil$) with two-phase `PhasePrepare` / `PhaseCommit` SafeNode locking (`AuthoritySigner`), view-independent commit digests, `ViewChangeVote.LockedQC` propagation, and recursively verified `JustifyQC` chains (`MaxJustifyChainDepth = 64`).
+- Added arrival-order-independent `EquivocationDetector` (`EquivocationProposal`, `EquivocationVote`, `EquivocationLockViolation`), `DetectConflictingCommits`, and pure offline verifiers (`VerifyQuorumCertificate`, `VerifyEpochCommit`, `VerifyEpochChain`, `VerifyEpochSubchain`, `VerifyEquivocation`).
+- Added `ReplicatedAuthorityLog` (`NewReplicatedAuthorityLog`, `OpenReplicatedAuthorityLog` with AES-256-GCM persistence) anchoring `CheckpointProtocol`, `CheckpointAccord`, `CheckpointGoal`, and `CheckpointBundle` heads under a deterministic cumulative SHA-256 `StateRoot` verified offline via `VerifyReplicatedCheckpoints`.
+
+### R1b: $(t,n)$-Threshold Paillier DKG & Chaum-Pedersen Verifiable Partial Decryption (`internal/he`, `nex`)
+
+- Added safe-prime $(t,n)$-Threshold Paillier DKG (`internal/he/threshold_paillier.go`: `GenerateThresholdKey`, `ThresholdPublicKey`, `ThresholdKeyShare`, Feldman share commitments, immediate master-secret wiping for zero single-host private key custody, Chaum-Pedersen ZK `PartialDecrypt` / `VerifyPartialDecryption` under `ThresholdShareProofDomain`, and Lagrange `CombinePartialDecryptions`).
+- Added `ThresholdAccordSession` (`nex/accord_threshold.go`: `NewThresholdKeyDistribution`, `EncryptThresholdBallot` with binary `NXOR\x01` CDS94 proofs, `ComputeThresholdPartialDecryption`, `VerifyThresholdPartialDecryption`, `FinalizeThresholdTally`, and pure offline `VerifyThresholdAccordTally`).
+
+### R2a: 100k-Task `ShardedGoalStore` & `StreamingWorkReport` (`nex`)
+
+- Added `ShardedGoalStore` (`nex/sharded_goal_store.go`: `OpenMemoryShardedGoalStore`, `OpenLocalShardedGoalStore`, `OpenSQLShardedGoalStore`, `OpenSQLShardedGoalStoreWithReadDB`, `SetReadDB`) partitioning 100k+ tasks across `1..1024` bounded shards (`< 16 MiB`) with zero-reflection binary frame/snapshot codecs (`NXBF`/`NXBS`), atomic all-or-nothing multi-shard `AppendBatch`, $O(1)$ ready queue / in-degree tracking, and $O(\text{batch} + E_{\text{batch}})$ in-batch cycle rejection.
+- Added `StreamingWorkReport` (`nex/streaming_report.go`: `NewStreamingWorkReport`, `AppendCheckpoint`, `Seal`, `SealSigned`, incremental $O(1)$ `StreamingReportVerifier`, `VerifyStreamingWorkReport`, and `VerifyStreamingWorkReportStrict` rejecting relay truncation + unsigned re-seal).
+
+### R2b: Programmable `ProtocolSpecV3` & `TwoPhaseSealedAccord` (`nex`)
+
+- Added `ProtocolSpecV3` (`nex/protocol_v3.go`): declarative multi-stage DAGs (Kahn acyclicity + entry reachability), `WitnessQuorum` (M-of-N cross-family quorums), `GradedReview` + `GradedReviewPolicy` pinned via `ComputeReviewChallengeDigest` and `SpecDigest`, `SpeculativeAttemptSet` (at-most-one Ed25519 winner commitment + irreversible loser prune receipts), pluggable `SoDValidator` hook, and pure offline `VerifyProtocolV3Transcript`.
+- Added `TwoPhaseSealedAccord` (`nex/accord_twophase_sealed.go`): Phase 1 dynamic signed proposals (`ProposeOption`, `AttestEvidence`) $\rightarrow$ atomic SHA-256 + Ed25519 `FreezeOptionsCommitment` (`FreezeProposals`) $\rightarrow$ Phase 2 binary `NXOR\x01` CDS94 sealed ballots pinned via `TwoPhaseBallotContextDigest` $\rightarrow$ homomorphic tally and pure offline `VerifyTwoPhaseSealedAccord`.
+
+### R2c: Blueprint §7.5 Hardened Causal Stage-Scoped SoD (`nex`)
+
+- Added `CausalSoDGraph` and pure $O(|E|\cdot|P|)$ offline `VerifyCausalSoDProof` (`nex/causal_sod.go`) enforcing $\text{CausalWriters}(e) \cap (\text{Reviewers}(e) \cup \text{Deciders}(e)) = \emptyset$ across Union-Find `ForkRootConvID` / `ForkSourceConvID` KV-prefix taint equivalence classes (`ErrForkTaintViolation`), cycle-safe `SubLeaseEdge` delegator lineage, and Anti-Dissent-to-Seize-Remediation (`ErrDissentSeizeViolation`) with key-pinned coordinator or independent-voter Accord `RemediationAuthorization` (`AuthorizeRemediationTransition`, `AdmitStageAction`, `RecordBlockingDissent`, `StageRoleBlockingDissenter`).
+
+### R1+R2 Integration Seams, End-to-End Suite & Documentation (`nex`, `docs`)
+
+- Added `nex/v3_bridge.go` wiring `CausalSoDGraph` into `ProtocolSpecV3.SoDValidator` (`NewCausalSoDValidator`, non-destructive `ValidateSoD`, runtime `AdmitAction`/`AdmitStageReport`/`AdmitGradedReview`/`AdmitStageTransition`, full-replay offline `VerifyTranscriptAndProof`), bridging $(t,n)$-Threshold Paillier into `TwoPhaseSealedAccord` (`PrepareTwoPhaseThresholdSnapshot`, `ComputeTwoPhaseThresholdPartial`, `FinalizeTwoPhaseThresholdTally`, `VerifyTwoPhaseThresholdAccord`), and anchoring v3 artifacts into `ReplicatedAuthorityLog` (`AnchorTwoPhaseThresholdAccord`, `VerifyAnchoredTwoPhaseThresholdAccord`, `AnchorProtocolV3Transcript`, `VerifyAnchoredProtocolV3Transcript`, `AnchorStreamingWorkReport`, `VerifyAnchoredStreamingWorkReport`).
+- Added end-to-end integration test suite (`nex/v3_integration_test.go`), architecture & migration documentation (`docs/NEXUM_V3_ARCHITECTURE.md`), and synchronized `SOURCE_MANIFEST.json`.
+
 ## v2.6.0
 
 ### Compact binary CDS94 proofs & legacy JSON compatibility (`internal/he`, `nex`, `adapter`)

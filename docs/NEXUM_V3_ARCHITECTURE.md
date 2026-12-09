@@ -1,0 +1,141 @@
+# Nexum v3 Architecture (`github.com/WillBeebe/nexum/v3`)
+
+Nexum v3 upgrades the embedded cryptographic coordination kernel from single-authority local checkpoints (v2) to **Tier-2 Sovereign Consensus (R1)** and **Scale-Hardened Programmable Protocols (R2)** while preserving **zero new external dependencies** (`golang.org/x/sys v0.47.0` remains the sole module dependency in `go.mod` under Go 1.26.0).
+
+Every v3 subsystem exposes a **pure public-key offline verifier** that replays cryptographic transcripts without private keys, host state, or network access.
+
+---
+
+## System Overview
+
+```
+┌────────────────────────────────────────────────────────────────────────────┐
+│                   R1a: Tier-2 Multi-Authority Consensus                    │
+│  AuthorityCluster (QuorumMajority | QuorumBFT) · SafeNode 2-Phase Voting   │
+│  PrepareQC -> LockedQC -> CommitQC -> EpochCommit · EquivocationDetector   │
+│  ReplicatedAuthorityLog (Cumulative SHA-256 StateRoot, AES-256-GCM Store)  │
+└───────────────▲────────────────────▲────────────────────▲──────────────────┘
+                │ AnchorStreaming    │ AnchorProtocolV3   │ AnchorTwoPhase
+                │ WorkReport         │ Transcript         │ ThresholdAccord
+┌───────────────┴──────────┐ ┌───────┴──────────────────┐ ┌┴─────────────────┐
+│ R2a: 100k+ Scale Storage │ │ R2b + R2c: Protocol v3   │ │ R1b + R2b:       │
+│ ShardedGoalStore (1..1024│ │ ProtocolSpecV3 DAG       │ │ TwoPhaseSealed   │
+│ shards, NXBF/NXBS codec, │ │ M-of-N Graded Reviews    │ │ Accord           │
+│ atomic multi-shard batch)│ │ SpeculativeAttemptSet    │ │ Phase 1 Propose  │
+│ StreamingWorkReport      │ │   <-> CausalSoDValidator │ │ FreezeCommitment │
+│ (monotonic chunks +      │ │ CausalSoDGraph (§7.5):   │ │ Phase 2 NXOR01   │
+│  SealSigned Merkle root) │ │  ForkRootConvID taint +  │ │ (t,n)-Threshold  │
+│                          │ │  Anti-Dissent-to-Seize   │ │ Paillier + ZK    │
+└──────────────────────────┘ └──────────────────────────┘ └──────────────────┘
+```
+
+---
+
+## R1: Tier-2 Sovereign Consensus & Threshold Cryptography
+
+### R1a. Multi-Authority Consensus & `ReplicatedAuthorityLog`
+- **Files:** `internal/consensus/cluster.go`, `internal/consensus/raft_bft.go`, `nex/authority_cluster.go`
+- **Fault Models (`QuorumMode`):**
+  - `QuorumMajority` (`raft_majority`): crash-fault majority quorum $\lfloor n/2 \rfloor + 1$ ($f = \lfloor (n-1)/2 \rfloor$).
+  - `QuorumBFT` (`hotstuff_bft`): HotStuff-style Byzantine quorum $\lceil (2n+1)/3 \rceil = n - \lfloor (n-1)/3 \rfloor$ ($f = \lfloor (n-1)/3 \rfloor$).
+- **Two-Phase Cross-View Safety:**
+  - Every consensus height runs `PhasePrepare` $\rightarrow$ `PrepareQC` (`LockedQC`) $\rightarrow$ `PhaseCommit` $\rightarrow$ `CommitQC` $\rightarrow$ hash-chained `EpochCommit`.
+  - `Proposal.ValueDigest()` and `EpochCommit.ComputeCommitHash()` are view-independent so locked cross-view re-proposals converge on identical commit hashes.
+  - `ViewChangeVote.LockedQC` is cryptographically signed under `ConsensusViewChangeDomain` so relays cannot strip safety locks during leader rotation (`AdvanceViewWithQuorum` extracts `highQC`).
+  - `Vote.JustifyQC` and `QuorumCertificate.JustifyQC` carry recursively verified quorum-certified `PrepareQC` links (bounded by `MaxJustifyChainDepth = 64`), verified fail-closed by `verifyJustifyQCLink` to eliminate self-attested justification spoofing.
+  - `AuthoritySigner` enforces per-authority SafeNode locking, monotonic `highestView` tracking across view changes, and atomic lock-before-`VoteCommit`.
+- **Equivocation Detection & Slashing:**
+  - `EquivocationDetector` detects `EquivocationProposal`, `EquivocationVote`, and cross-view `EquivocationLockViolation` across arbitrary multi-hop `JustifyQC` chains in arrival-order-independent linear time (and `DetectConflictingCommits` extracts offline proofs from conflicting same-height commits).
+- **Replicated State Anchoring:**
+  - `ReplicatedAuthorityLog` wraps `AuthorityCluster` (in-memory via `NewReplicatedAuthorityLog` or private AES-256-GCM disk-backed via `OpenReplicatedAuthorityLog`), maintaining a deterministic cumulative SHA-256 `StateRoot` over `(CheckpointProtocol | CheckpointAccord | CheckpointGoal, ObjectID -> Head)` entries.
+- **Offline Verifiers:** `VerifyQuorumCertificate`, `VerifyEpochCommit`, `VerifyEpochChain`, `VerifyEpochSubchain`, `VerifyEquivocation`, `VerifyReplicatedCheckpoints`.
+
+### R1b. $(t,n)$-Threshold Paillier DKG & Verifiable Partial Decryption
+- **Files:** `internal/he/threshold_paillier.go`, `nex/accord_threshold.go`
+- **Zero Single-Host Private Key Custody:**
+  - `he.GenerateThresholdKey(ThresholdParams{Bits, Threshold, Total})` generates a safe-prime RSA modulus $N = pq$ ($p = 2p'+1, q = 2q'+1$; default 2048 bits, allowed 512–8192 bits, $2 \le t \le n \le 64$), computes a degree-$(t-1)$ Shamir polynomial mod $Nm$ with $d \equiv 0 \pmod m$ and $d \equiv 1 \pmod N$, emits Feldman commitments $C_k = v^{\Delta a_k} \bmod N^2$ and per-authority verification keys $v_i = v^{\Delta s_i} \bmod N^2$, and immediately zeroes all master secret intermediates ($p, q, p', q', m, d, a_k$).
+  - Neither `he.ThresholdPublicKey` nor any single `he.ThresholdKeyShare` holds decryption authority alone ($t \ge 2$). `ThresholdKeyDistribution.TakeShare` + `WipeShares` enforces single-owner handoff.
+- **Chaum-Pedersen ZK Partial Decryption & Lagrange Combination:**
+  - Each authority computes $c_i = c^{2\Delta s_i} \bmod N^2$ alongside a non-interactive Fiat-Shamir Chaum-Pedersen proof of $\log_{c^4}(c_i^2) = \log_v(v_i) = \Delta s_i \pmod{N^2}$ pinned to `ThresholdShareProofDomain` (`"nexum/he/threshold-paillier-share/v3\x00"`) and the caller's context digest.
+  - `he.CombinePartialDecryptions` verifies all shares, rejects $<t$ or duplicate authority indices, interpolates $c_{\text{comb}} = \prod (c_i^2)^{\lambda_{0,i}^S} \bmod N^2$, and recovers $M = L(c_{\text{comb}}) \cdot (4\Delta^2)^{-1} \bmod N$.
+- **Threshold Sealed Accords:**
+  - `ThresholdAccordSession` runs voting (binary `NXOR\x01` CDS94 voter proofs + Ed25519 signatures) $\rightarrow$ `CloseVoting` (`ThresholdTallySnapshot`) $\rightarrow$ $\ge t$ `SubmitThresholdPartialDecryption` $\rightarrow$ `FinalizeThresholdTally`.
+- **Offline Verifiers:** `he.VerifyKeyShare`, `he.VerifyPartialDecryption`, `VerifyThresholdPartialDecryption`, `VerifyThresholdAccordTally`.
+
+---
+
+## R2: 100k-Task Sharded Storage, ProtocolSpec v3 & Hardened Causal SoD
+
+### R2a. Sharded Append-Only `GoalStore` & `StreamingWorkReport`
+- **Files:** `nex/sharded_goal_store.go`, `nex/streaming_report.go`
+- **`ShardedGoalStore`:**
+  - Hash-partitions 100k+ tasks across `1..1024` shards (`DefaultShardCount = 64`), bounding every shard payload strictly below the 16 MiB checkpoint cap (`DefaultMaxShardBytes = 8 MiB`, `MaxAllowedShardBytes = maxCheckpoint - 1024`).
+  - Zero-reflection binary frame/snapshot codec (`NXBF` / `NXBS`), $O(1)$ in-memory ready queue and dependency in-degree tracking, and $O(\text{batch} + E_{\text{batch}})$ in-batch cycle rejection (`PutTasksBatch`).
+  - Atomic all-or-nothing multi-shard `AppendBatch` in ascending shard order across all three backends:
+    - `OpenMemoryShardedGoalStore`
+    - `OpenLocalShardedGoalStore` (per-shard AES-256-GCM `shard_%04d.log` + atomic `shard_%04d.snap`, rollback on OS error, sticky `ErrCommitUncertain` on double fault)
+    - `OpenSQLShardedGoalStore` / `OpenSQLShardedGoalStoreWithReadDB` (`SQLDialectSQLite` & `SQLDialectPostgres`, single SQL transaction, sorted `pg_advisory_xact_lock` / `nex_checkpoint_locks`, lock-free `readDB` pool via `SetReadDB`).
+- **`StreamingWorkReport`:**
+  - Incrementally streams Ed25519-signed, hash-chained `WorkCheckpoint` chunks (`AppendCheckpoint`, monotonic `Seq`, unbroken `PrevCheckpointHash`, `ChunkSHA256`, non-decreasing UTC timestamps under `StreamingReportSignatureDomain`).
+  - `Seal` computes the domain-separated Merkle + chain-tip `SealedRootDigest`; `SealSigned` adds a worker Ed25519 `SealSignature` preventing relay truncation + unsigned re-seal.
+- **Offline Verifiers:** `StreamingReportVerifier` (`VerifyNext`, `VerifySeal`, `VerifySealStrict`), `VerifyStreamingWorkReport`, `VerifyStreamingWorkReportStrict`.
+
+### R2b. Programmable `ProtocolSpecV3` & `TwoPhaseSealedAccord`
+- **Files:** `nex/protocol_v3.go`, `nex/accord_twophase_sealed.go`
+- **`ProtocolSpecV3`:**
+  - Declarative multi-stage DAG (`StageKindWork`, `StageKindReview`, `StageKindSpeculative`, `StageKindAccord`, `StageKindTerminal`) with Kahn acyclicity checks, entry-stage BFS reachability, and deterministic `TopologicalOrder()`.
+  - `WitnessQuorum` (`RequiredM`, `TotalN`, `RequiredFamilies`, `RequireStrictCrossFamily`) + `GradedReviewPolicy` (`MaxAllowedMajor`, `BlockOnCritical`, `MinAverageScore`): early settlement once $M$ diverse approvals satisfy policy; early rejection once blocking dissents exceed $N - M$ or thresholds become unreachable.
+  - Every `GradedReview` pins `ChallengeDigest == ComputeReviewChallengeDigest(spec, stageID, targetDigest)` (binding `spec.Digest()`, `Nonce`, `StageID`, and `TargetDigest`), and every `StageReport` / `StageTransitionRecord` binds `SpecDigest == spec.Digest()`.
+  - `SpeculativeAttemptSet`: races up to $K$ hedged attempts with Ed25519-signed registration, reporting, at-most-one `CommitSpeculativeWinner` (`ErrWinnerAlreadyCommitted` on double-commit or committing pruned attempts), and irreversible `PruneSpeculativeLoser` receipts.
+  - Pluggable `SoDValidator` hook invoked during `Validate()`, runtime execution, and `VerifyProtocolV3Transcript()`.
+- **`TwoPhaseSealedAccord`:**
+  - Single verifiable Accord spanning **Phase 1 (`PhaseOpenProposals`)** dynamic signed `ProposeOption` + `AttestEvidence` $\rightarrow$ atomic SHA-256 + Ed25519 `FreezeOptionsCommitment` (`FreezeProposals`) $\rightarrow$ **Phase 2 (`PhaseSealedVoting`)** binary `NXOR\x01` CDS94 sealed ballots pinned via `TwoPhaseBallotContextDigest(accordID, freeze.CommitmentDigest)` $\rightarrow$ **Tally (`PhaseTallied`)**.
+  - Rejects post-freeze option additions, deletions, reorderings, or metadata tampering fail-closed (`ErrTwoPhaseFreezeMismatch`).
+- **Offline Verifiers:** `VerifyGradedReview`, `VerifySpeculativeAttemptSnapshot`, `VerifyProtocolV3Transcript`, `VerifyTwoPhaseSealedAccord`.
+
+### R2c. Hardened Causal Stage-Scoped SoD (Blueprint §7.5)
+- **File:** `nex/causal_sod.go`
+- **Core Invariant:** For every stage event $e$,
+  $$\text{CausalWriters}(e) \cap \bigl(\text{Reviewers}(e) \cup \text{Deciders}(e)\bigr) = \emptyset$$
+  verified statically (`ValidateStaticPlan`, `ValidateStaticPlanWithEdges`), dynamically (`CausalSoDGraph.AdmitStageAction`), and purely offline in $O(|E|\cdot|P|)$ time (`VerifyCausalSoDProof`).
+- **Transitive Closure Construction:**
+  - Union-Find equivalence classes over `ConvID` / `ForkSourceConvID` / `ForkRootConvID` prevent KV-prefix fork-taint laundering (`ErrForkTaintViolation`).
+  - Cycle-safe BFS over `SubLeaseEdge` + `DelegatorChain` closes multi-hop delegation lineage.
+  - Topological propagation carries `CausalWriters` across `TaintPropagating` parent stages.
+- **Anti-Dissent-to-Seize-Remediation (`ErrDissentSeizeViolation`):**
+  - Blocking dissenters cannot unilaterally seize remediation on a downstream or sibling stage (including via SubLease, `DelegatorChain`, or fork taint).
+  - Cross-generation remediation requires a signed `RemediationAuthorization` pinned to either a designated coordinator key (`Kind="coordinator"`) or an offline-verified independent-voter Accord (`Kind="accord"` via `AuthorizeTaskFromAccord`).
+  - `AuthorizeRemediationTransition` permanently strips the remediator from `Reviewers(e_2) \cup Deciders(e_2)`, enforces fresh unforked witnesses disjoint from both prior writers and prior reviewers (plus cross-family when enabled), and blocks `Deciders(e_2)` admission until at least one fresh witness has reviewed $e_2$.
+
+---
+
+## R1 + R2 Integration Bridges (`nex/v3_bridge.go`)
+
+`nex/v3_bridge.go` connects the R1 and R2 layers without modifying core Layer-1 wire formats:
+
+1. **`CausalSoDValidator` (`NewCausalSoDValidator`):**
+   - Implements `ProtocolSpecV3`'s `SoDValidator` interface on top of `*CausalSoDGraph`.
+   - `ValidateSoD` runs non-destructively on an immutable snapshot clone (safe for repeated/concurrent `ProtocolSpecV3.Validate()` and pure offline `VerifyProtocolV3Transcript()`), preserving typed `ErrProtocolV3SoD` + `ErrCausalSoDViolation` / `ErrForkTaintViolation` / `ErrDissentSeizeViolation` wrapping and enforcing `ModelFamily` consistency.
+   - `AdmitAction` enforces live runtime admission directly through `CausalSoDGraph.AdmitStageAction`, while `AdmitStageReport`, `AdmitGradedReview` (automatically calling `CausalSoDGraph.RecordBlockingDissent` / `StageRoleBlockingDissenter` whenever `rev.Severity.IsBlocking(policy)` holds), and `AdmitStageTransition` verify signed `ProtocolSpecV3` artifacts before mutating live `CausalSoDGraph` state with zero private field access.
+   - `VerifyTranscriptAndProof` runs `VerifyProtocolV3Transcript`, replays all stage workers, speculative hedgers, graded reviews (including blocking dissents), and transition deciders onto an isolated clone of `CausalSoDGraph`, and verifies the resulting `CausalSoDProofBundle` via `VerifyCausalSoDProof`.
+2. **Threshold Paillier $\leftrightarrow$ `TwoPhaseSealedAccord`:**
+   - Setting `TwoPhaseSealedAccordSpec.PaillierPublicKey = dist.PublicKey.NBytes()` (modulus $\ge 1024$ bits) conducts Phase 1 dynamic proposals, `FreezeOptionsCommitment`, and Phase 2 binary `NXOR\x01` CDS94 voting with zero single-host private key custody.
+   - `PrepareTwoPhaseThresholdSnapshot` computes homomorphic option + `MandatoryRoles` aggregates; $\ge t$ authorities generate Ed25519-signed Chaum-Pedersen partial decryptions via `ComputeTwoPhaseThresholdPartial`; `FinalizeTwoPhaseThresholdTally` verifies every proof, combines via Lagrange interpolation, evaluates `OptionGuards`/thresholds/tie-breaks, and atomically transitions the Accord to `TwoPhaseTallied`.
+   - `VerifyTwoPhaseThresholdAccord` replays the full Phase 1 $\rightarrow$ Freeze $\rightarrow$ Phase 2 $\rightarrow$ Threshold Tally bundle purely offline.
+3. **`ReplicatedAuthorityLog` Epoch Anchoring:**
+   - `AnchorStreamingWorkReport`, `AnchorProtocolV3Transcript`, and `AnchorTwoPhaseThresholdAccord` (plus symmetric offline verifiers `VerifyAnchoredStreamingWorkReport`, `VerifyAnchoredProtocolV3Transcript`, and `VerifyAnchoredTwoPhaseThresholdAccord`) verify each v3 artifact offline before committing its canonical digest into a quorum-certified `EpochCommit` chain (`CheckpointGoal`, `CheckpointProtocol`, `CheckpointAccord`).
+
+---
+
+## Migration Notes: Nexum v2 $\rightarrow$ v3
+
+1. **Module Path & Go Version:**
+   - Update imports from `github.com/WillBeebe/nexum/v2/...` to `github.com/WillBeebe/nexum/v3/...` (Go 1.26.0 required).
+   - No new third-party dependencies are introduced (`golang.org/x/sys v0.47.0` remains the only entry in `go.mod`).
+2. **Backward-Compatible Existing Surfaces:**
+   - All v2.6.0 primitives (`ProtocolSpec` v2, `Accord` / `AccordStore`, binary `NXOR\x01` + legacy JSON CDS94, `GoalStore`, `CoordinationStore`, `SubLease`, `SteerDirective`, `chargeledger`, `circuit`, `identity`, and `adapter`) remain intact and wire-compatible.
+3. **Opt-In v3 Upgrades:**
+   - **Single-authority checkpoint log $\rightarrow$ Multi-authority consensus:** Wrap store heads with `NewAuthorityCluster` (`QuorumMajority` or `QuorumBFT`) and `OpenReplicatedAuthorityLog` to emit hash-chained `EpochCommit` QCs and slashing `EquivocationEvidence`.
+   - **Single-host Paillier tally key $\rightarrow$ $(t,n)$-Threshold DKG:** Replace `NewSealedTallyKey` with `NewThresholdKeyDistribution` + `ThresholdAccordSession` (or `TwoPhaseSealedAccord` + `FinalizeTwoPhaseThresholdTally`) so no single host holds decryption capability.
+   - **Monolithic `GoalStore` $\rightarrow$ `ShardedGoalStore`:** Adopt `OpenLocalShardedGoalStore` / `OpenSQLShardedGoalStoreWithReadDB` (adapting existing `TaskSpec` via `ShardedTaskFromSpec`) for 100k+ task DAGs, paired with `StreamingWorkReport` (`SealSigned` + `VerifyStreamingWorkReportStrict`).
+   - **Static v2 protocols $\rightarrow$ `ProtocolSpecV3` + `CausalSoDGraph`:** Define multi-stage DAGs with `WitnessQuorum`, `GradedReviewPolicy`, and `SpeculativeAttemptSet`, and attach `NewCausalSoDValidator(graph)` to `ProtocolSpecV3.SoDValidator` for Blueprint §7.5 fork-taint and anti-dissent-to-seize enforcement.
