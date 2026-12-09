@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/settle"
+	"github.com/WillBeebe/nexum/v3/internal/settle"
 )
 
 // Move is one agent step in a Room two-agent escrow. The kernel

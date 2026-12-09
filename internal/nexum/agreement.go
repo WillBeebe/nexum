@@ -14,7 +14,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/settle"
+	"github.com/WillBeebe/nexum/v3/internal/settle"
 )
 
 // Status is the life of a Nexum. Terminal states do not reopen.

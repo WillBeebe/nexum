@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/WillBeebe/nexum/v2/internal/he"
+	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
 const (

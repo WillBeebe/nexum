@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 // Regression test for BUG-07: Outbox and EffectAdapter sharing one vault

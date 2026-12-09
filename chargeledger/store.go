@@ -16,7 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
 // SQLDialect selects SQL placeholder and DDL syntax for OpenSQLHost.

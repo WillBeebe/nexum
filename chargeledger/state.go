@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
 // Re-exported charge protocol types, constants, errors, and helpers so external

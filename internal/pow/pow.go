@@ -14,7 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/WillBeebe/nexum/v2/quarry/keccak"
+	"github.com/WillBeebe/nexum/v3/quarry/keccak"
 )
 
 // Header is what we seal. BatchRoot binds the L2 agreements.

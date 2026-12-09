@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/WillBeebe/nexum/v2/internal/he"
+	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
 // EncryptedLedger holds local Paillier keys and encryption randomness. It

@@ -6,7 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 
-	"github.com/WillBeebe/nexum/v2/internal/settle"
+	"github.com/WillBeebe/nexum/v3/internal/settle"
 )
 
 // SealedProofBundle is public settlement evidence. It never contains Paillier

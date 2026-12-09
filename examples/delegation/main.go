@@ -3,7 +3,7 @@ package main
 
 import (
 	"errors"
-	"github.com/WillBeebe/nexum/v2/examples/internal/lab"
+	"github.com/WillBeebe/nexum/v3/examples/internal/lab"
 	"sync"
 	"time"
 )

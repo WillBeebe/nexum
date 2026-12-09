@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/WillBeebe/nexum/v2/internal/he"
+	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
 // AccordStep builds one command inside AccordStore.Transact from the latest

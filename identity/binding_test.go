@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 )
 
 func TestDistributedSigningAndImmutableAuthority(t *testing.T) {

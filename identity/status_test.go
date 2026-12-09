@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 )
 
 const statusTestToken = "synthetic-status-read-token-32-bytes"

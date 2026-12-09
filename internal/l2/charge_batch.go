@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
-	"github.com/WillBeebe/nexum/v2/internal/pow"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/pow"
 )
 
 // ChargeHeader is a new protocol commitment; legacy escrow roots are unchanged.

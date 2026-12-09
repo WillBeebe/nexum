@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/WillBeebe/nexum/v2/internal/settle"
+	"github.com/WillBeebe/nexum/v3/internal/settle"
 )
 
 // PrivateCheckpoint includes local custody secrets. It must only be persisted

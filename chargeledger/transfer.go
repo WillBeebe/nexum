@@ -9,7 +9,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
 // ScopeAction classifies deterministic budget-conservation operations across

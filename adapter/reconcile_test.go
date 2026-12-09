@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 func TestLostResponseExactRetryStore(t *testing.T) {

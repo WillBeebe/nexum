@@ -1,9 +1,9 @@
 package nex
 
 import (
-	"github.com/WillBeebe/nexum/v2/internal/message"
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
-	"github.com/WillBeebe/nexum/v2/internal/settle"
+	"github.com/WillBeebe/nexum/v3/internal/message"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/settle"
 	"time"
 )
 

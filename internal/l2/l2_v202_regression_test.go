@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/he"
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
-	"github.com/WillBeebe/nexum/v2/internal/pow"
-	"github.com/WillBeebe/nexum/v2/quarry/keccak"
+	"github.com/WillBeebe/nexum/v3/internal/he"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/pow"
+	"github.com/WillBeebe/nexum/v3/quarry/keccak"
 )
 
 // TestV202_EmptyBatchRejected verifies BUG-35:

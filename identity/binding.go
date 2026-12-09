@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
-	"github.com/WillBeebe/nexum/v2/internal/message"
+	"github.com/WillBeebe/nexum/v3/circuit"
+	"github.com/WillBeebe/nexum/v3/internal/message"
 )
 
 type Identity = message.Identity

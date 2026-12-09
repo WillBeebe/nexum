@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
-	"github.com/WillBeebe/nexum/v2/internal/pow"
-	"github.com/WillBeebe/nexum/v2/quarry/keccak"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/pow"
+	"github.com/WillBeebe/nexum/v3/quarry/keccak"
 )
 
 // Batch is one L2 window of agreements.

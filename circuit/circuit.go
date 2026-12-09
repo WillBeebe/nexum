@@ -19,7 +19,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/message"
+	"github.com/WillBeebe/nexum/v3/internal/message"
 )
 
 type Identity = message.Identity

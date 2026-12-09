@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/settle"
+	"github.com/WillBeebe/nexum/v3/internal/settle"
 )
 
 // Sealed-path acceptance test: a two-agent Room escrow on ciphertext. The buyer's

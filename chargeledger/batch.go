@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/WillBeebe/nexum/v2/internal/l2"
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
-	"github.com/WillBeebe/nexum/v2/internal/pow"
+	"github.com/WillBeebe/nexum/v3/internal/l2"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/pow"
 )
 
 // ChargeHeader and SealHeader alias the internal batch header and PoW seal

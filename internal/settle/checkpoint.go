@@ -4,7 +4,7 @@ import (
 	"errors"
 	"math/big"
 
-	"github.com/WillBeebe/nexum/v2/internal/he"
+	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
 // PrivateState contains secrets. Persist only inside an authenticated encrypted

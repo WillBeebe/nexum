@@ -3,8 +3,8 @@ package l2
 import (
 	"fmt"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
-	"github.com/WillBeebe/nexum/v2/internal/pow"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/pow"
 )
 
 // Verify independently re-derives a seal instead of trusting the

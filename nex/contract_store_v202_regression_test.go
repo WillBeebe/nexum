@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
 func v202ContractParties(t *testing.T) (Identity, Identity, Public, Public) {

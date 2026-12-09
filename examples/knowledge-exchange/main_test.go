@@ -2,8 +2,8 @@ package main
 
 import (
 	"bytes"
-	"github.com/WillBeebe/nexum/v2/examples/internal/lab"
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/examples/internal/lab"
+	"github.com/WillBeebe/nexum/v3/nex"
 	"testing"
 	"time"
 )

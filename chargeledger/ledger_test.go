@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/l2"
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/l2"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
 var testContext = context.Background()

@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/pow"
-	"github.com/WillBeebe/nexum/v2/quarry/keccak"
+	"github.com/WillBeebe/nexum/v3/internal/pow"
+	"github.com/WillBeebe/nexum/v3/quarry/keccak"
 )
 
 // ReceiptCommitment carries no message plaintext or keys. A client holding

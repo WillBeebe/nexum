@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/he"
+	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
 type sealedAccordFixture struct {

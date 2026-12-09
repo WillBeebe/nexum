@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
-	"github.com/WillBeebe/nexum/v2/internal/pow"
-	"github.com/WillBeebe/nexum/v2/quarry/keccak"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/pow"
+	"github.com/WillBeebe/nexum/v3/quarry/keccak"
 )
 
 // closed builds a fully accepted house escrow, the barter unit.

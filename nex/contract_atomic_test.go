@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nexum/v2/internal/nexum"
+	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
 func TestFailedSettlementCanRetrySameSignedCommand(t *testing.T) {

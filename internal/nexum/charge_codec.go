@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 
-	"github.com/WillBeebe/nexum/v2/quarry/keccak"
+	"github.com/WillBeebe/nexum/v3/quarry/keccak"
 )
 
 // ChargeDigest uses domain-separated legacy Keccak-256, matching the local
