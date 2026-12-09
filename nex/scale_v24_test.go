@@ -27,8 +27,43 @@ func TestPublicValidateLowOrderAndCache(t *testing.T) {
 	lowOrder := [][]byte{
 		make([]byte, 32), // 0
 		func() []byte { b := make([]byte, 32); b[0] = 1; return b }(),
-		func() []byte { b := make([]byte, 32); b[0] = 0xe0; b[1] = 0xeb; b[2] = 0x7a; b[3] = 0x7c; b[4] = 0x3b; b[5] = 0x41; b[6] = 0xb8; b[7] = 0xae; b[8] = 0x16; b[9] = 0x56; b[10] = 0xe3; b[11] = 0xfa; b[12] = 0xf1; b[13] = 0x9f; b[14] = 0xc4; b[15] = 0x6a; b[16] = 0xda; b[17] = 0x09; b[18] = 0x8d; b[19] = 0xeb; b[20] = 0x9c; b[21] = 0x32; b[22] = 0xb1; b[23] = 0xfd; b[24] = 0x86; b[25] = 0x62; b[26] = 0x05; b[27] = 0x16; b[28] = 0x5f; b[29] = 0x49; b[30] = 0xb8; b[31] = 0x00; return b }(),
-		func() []byte { b := make([]byte, 32); b[31] = 0x80; return b }(), // 0 with top bit set
+		func() []byte {
+			b := make([]byte, 32)
+			b[0] = 0xe0
+			b[1] = 0xeb
+			b[2] = 0x7a
+			b[3] = 0x7c
+			b[4] = 0x3b
+			b[5] = 0x41
+			b[6] = 0xb8
+			b[7] = 0xae
+			b[8] = 0x16
+			b[9] = 0x56
+			b[10] = 0xe3
+			b[11] = 0xfa
+			b[12] = 0xf1
+			b[13] = 0x9f
+			b[14] = 0xc4
+			b[15] = 0x6a
+			b[16] = 0xda
+			b[17] = 0x09
+			b[18] = 0x8d
+			b[19] = 0xeb
+			b[20] = 0x9c
+			b[21] = 0x32
+			b[22] = 0xb1
+			b[23] = 0xfd
+			b[24] = 0x86
+			b[25] = 0x62
+			b[26] = 0x05
+			b[27] = 0x16
+			b[28] = 0x5f
+			b[29] = 0x49
+			b[30] = 0xb8
+			b[31] = 0x00
+			return b
+		}(),
+		func() []byte { b := make([]byte, 32); b[31] = 0x80; return b }(),                            // 0 with top bit set
 		func() []byte { b := bytes.Repeat([]byte{0xff}, 32); b[0] = 0xed; b[31] = 0x7f; return b }(), // p = 2^255-19
 	}
 	for i, badEnc := range lowOrder {
@@ -307,7 +342,7 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 				{ID: "v", Actor: witPub.ID(), Label: "v", Scope: ts.Scope, Permissions: []ProtocolPermission{PermitReview}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
 			},
 			WorkByHeight: 10, ReturnByHeight: 20, RequiredWitnesses: []string{witPub.ID()}, DissentPolicy: "block_fast",
-			Return: ReturnRequirements{SuccessArtifacts: ts.Outputs, FailureArtifacts: ts.FailureOutputs, AllowedDisposition: []string{"continue"}},
+			Return:    ReturnRequirements{SuccessArtifacts: ts.Outputs, FailureArtifacts: ts.FailureOutputs, AllowedDisposition: []string{"continue"}},
 			MaxEvents: 32,
 		}
 	}

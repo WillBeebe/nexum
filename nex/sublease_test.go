@@ -127,22 +127,22 @@ func (w *subleaseWorld) buildSpec(task TaskSpec, workerPub, witnessPub, deciderP
 	roles := []RoleGrant{
 		{
 			ID: "owner-commit", Actor: w.ownerPub.ID(), Label: "owner", Scope: task.Scope,
-			Permissions: []ProtocolPermission{PermitCommit, PermitReturn},
+			Permissions:     []ProtocolPermission{PermitCommit, PermitReturn},
 			ExpiresAtHeight: 40, LimitsHash: Hash("owner-limits"), EvidenceObligation: Hash("ev"),
 		},
 		{
 			ID: "worker", Actor: workerPub.ID(), Label: "worker", Scope: task.Scope,
-			Permissions: []ProtocolPermission{PermitWork, PermitReturn},
+			Permissions:     []ProtocolPermission{PermitWork, PermitReturn},
 			ExpiresAtHeight: 40, LimitsHash: Hash("worker-limits"), EvidenceObligation: Hash("ev"),
 		},
 		{
 			ID: "witness", Actor: witnessPub.ID(), Label: "witness", Scope: task.Scope,
-			Permissions: []ProtocolPermission{PermitReview},
+			Permissions:     []ProtocolPermission{PermitReview},
 			ExpiresAtHeight: 40, LimitsHash: Hash("witness-limits"), EvidenceObligation: Hash("ev"),
 		},
 		{
 			ID: "decider", Actor: deciderPub.ID(), Label: "decider", Scope: task.Scope,
-			Permissions: []ProtocolPermission{PermitDecide, PermitReturn},
+			Permissions:     []ProtocolPermission{PermitDecide, PermitReturn},
 			ExpiresAtHeight: 40, LimitsHash: Hash("decider-limits"), EvidenceObligation: Hash("ev"),
 		},
 	}
@@ -770,7 +770,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 		runHandoff bool
 	}{
 		{
-			name: "parent worker acts as child reviewer",
+			name:   "parent worker acts as child reviewer",
 			worker: childWorkerPub, witness: parentWorkerPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -780,7 +780,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "parent worker acts as child decider",
+			name:   "parent worker acts as child decider",
 			worker: childWorkerPub, witness: witnessPub, decider: parentWorkerPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -790,7 +790,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "ancestor worker acts as child reviewer",
+			name:   "ancestor worker acts as child reviewer",
 			worker: childWorkerPub, witness: grandWorkerPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -801,7 +801,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "ancestor worker acts as child decider",
+			name:   "ancestor worker acts as child decider",
 			worker: childWorkerPub, witness: witnessPub, decider: grandWorkerPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -812,7 +812,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "ancestor witness becomes child worker",
+			name:   "ancestor witness becomes child worker",
 			worker: childWorkerPub, witness: witnessPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -824,7 +824,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			runHandoff: true,
 		},
 		{
-			name: "ancestor witness overlaps parent worker",
+			name:   "ancestor witness overlaps parent worker",
 			worker: childWorkerPub, witness: witnessPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -835,7 +835,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "ancestor witness overlaps ancestor worker",
+			name:   "ancestor witness overlaps ancestor worker",
 			worker: childWorkerPub, witness: witnessPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -847,7 +847,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "self-parenting task cycle",
+			name:   "self-parenting task cycle",
 			worker: childWorkerPub, witness: witnessPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -857,7 +857,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "self-parenting protocol cycle",
+			name:   "self-parenting protocol cycle",
 			worker: childWorkerPub, witness: witnessPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
@@ -867,7 +867,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			},
 		},
 		{
-			name: "zero parent generation",
+			name:   "zero parent generation",
 			worker: childWorkerPub, witness: witnessPub, decider: deciderPub,
 			parentRef: func(task TaskSpec, protoID string) *ParentLeaseRef {
 				return &ParentLeaseRef{
