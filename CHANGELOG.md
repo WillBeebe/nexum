@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.5.0
+
+### Standalone Comlink circuit & identity protocol packages (`circuit`, `identity`)
+
+- Exported pure cryptographic `circuit` (`Identity`, `Public`, `Credential`, `Packet`, `State`, E2EE handshake/framing) and `identity` (`Binding`, `BindingDraft`, `FromComlink`, `Verify`, `PublishBinding`, `ReadBindingHistory`, SQLite-agnostic `database/sql` binding store) packages into public `github.com/WillBeebe/nexum/v2`.
+- Eliminates any sibling private `origin-nex` checkout requirement (`replace nexum => ../nex`) for downstream Comlink clients and exchanges while keeping `golang.org/x/sys` v0.47.0 as the sole external module dependency.
+
 ## v2.4.2
 
 ### Stdlib RFC 9180 HPKE (`internal/message`)

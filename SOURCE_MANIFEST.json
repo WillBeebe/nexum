@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "70210eb8b06feb7f89dca32185825289aeb855cdc4ee4168ea62915f6cf2fe84"
+    "sha256": "37b96471e5c56248453efad201945edc77953723fe1a035105b885ac22d59a3a"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -136,6 +136,14 @@
     "sha256": "eca1d952fa0cb568454d1e6a3bc5c3e619e6fb0d2f1e6a381695d68d069cf727"
   },
   {
+    "path": "circuit/circuit.go",
+    "sha256": "0462ce73c36c65c3cb124b4a31b86455f702deb4e5c3e53db171220ae80d7811"
+  },
+  {
+    "path": "circuit/circuit_test.go",
+    "sha256": "a63710e8dad2bb522c992c04efb6269d7685cdf68da1c3ba40241f9e8b677ea6"
+  },
+  {
     "path": "cmd/nex/main.go",
     "sha256": "8aa8e5589f417ef57a89a0380ae8d0c0cfae2e6bfeea8a8c61fd82f41046f93f"
   },
@@ -262,6 +270,26 @@
   {
     "path": "go.sum",
     "sha256": "59ff7906e3b7738fa8361e647f98c13c78417293ddb48f7c4f7ca8ead4531c63"
+  },
+  {
+    "path": "identity/binding.go",
+    "sha256": "3587fc90abd16a97695952b4a6c97fc79e9ed006a353e6cb66fd42118a9d9694"
+  },
+  {
+    "path": "identity/binding_test.go",
+    "sha256": "b3a32c0c07c1675ae2ae2245faf5a7e71269acf3bc541f2a7256a3bc1f77b1a3"
+  },
+  {
+    "path": "identity/status.go",
+    "sha256": "43047e4ec5511bd5cfc2d6a9704ffd538118555896a72a1c6f33f467478f0f01"
+  },
+  {
+    "path": "identity/status_test.go",
+    "sha256": "546d54217372a9a000ba66135eeb404dc06ada08c6cf2ae60fb24106a763ad6b"
+  },
+  {
+    "path": "identity/storage.go",
+    "sha256": "151213893c1dce825fdafd72d4eb5fc8fd927445ccde125be5a0fd9bb1ae29ff"
   },
   {
     "path": "internal/he/checkpoint.go",
