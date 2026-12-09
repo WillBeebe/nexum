@@ -1,5 +1,34 @@
 # Changelog
 
+## v2.6.0
+
+### Compact binary CDS94 proofs & legacy JSON compatibility (`internal/he`, `nex`, `adapter`)
+
+- Added compact binary wire encoding `NXOR\x01` (`bitORBinaryMagicV1`) in `internal/he/orproof.go` for 8-round parallel CDS94 disjunctive `{0,1}` Paillier OR-proofs, omitting redundant `A0`/`A1` commitments on the wire and deterministically reconstructing them via `reconstructORCommitment` during `VerifyBit` and `VerifyBitSeq` (`~3.78x` smaller sealed ballot payloads).
+- Preserved full backward compatibility with legacy JSON CDS94 proofs (`ProveBitJSON`, `decodeBitORProof` auto-detecting `{...}` vs `NXOR\x01`) across mixed binary and JSON sealed Accords (`TestSealedAccordBinaryCDS94AndLegacyJSONCompat`), and updated `adapter.Outbox` sealed-object boundary tests (`adapter/accord_authority_test.go`).
+
+### Successor protocol authorization, guard inspection, incremental Accord snapshots & scale caps (`nex`)
+
+- Added `nex/accord_successors.go` (`AccordSuccessorSetDomain`, `SuccessorHashesCommitment`, `SuccessorSpecsCommitment`, `ValidateSuccessorSpecs`, `AuthorizeSuccessorsFromAccord`, `CreateSuccessorsFromAccord`) to authorize 1–16 unique v2 `ProtocolSpec` successors from a decided `BindingProtocolSpec` or `"continue"`/`"retry"` `BindingDisposition`, cross-checked fail-closed against attested `ReturnManifest.SuccessorSpecs` projected onto `VerifiedEvidenceFact.SuccessorSpecs` (`nex/accord_evidence.go`).
+- Added `(*Accord).EvaluateGuards() []OptionGuardStatus` (`nex/accord.go`) for deterministic per-option guard inspection against attested evidence, and hardened `CreateProtocolFromAccord` (`nex/accord_authorize.go`) with explicit `validProtocolSpecStrings`, `ProtocolVersionV2`, and `spec.validate()` checks.
+- Added AEAD-protected incremental `accordSnapshot` checkpoints (`nex/accord_snapshot.go`, `nex/accord_store.go`, `AccordSnapshotHashDomain`, `AccordEventsHashDomain`) binding `AccordView` and `Events[:EventCount]` with `IntegrityDigest`, `EventsDigest`, `validateSnapshotViewAgainstPrefix` structural/projection verification, and fail-closed UTF-8/NUL/`protocolHash` validation over `VerifiedEvidenceFact.SuccessorSpecs`; `AccordStore` restores prefix state via `restoreAccordFromSnapshot` and cryptographically tail-replays only trailing events (including parallel `replaySealedAccordEvents`), while seamlessly migrating legacy snapshot-free v1 checkpoints on write.
+- Raised scale ceilings for 250-agent and deep-DAG deployments: `maxAccordParticipants` (`64 -> 256`), `maxAccordRoles` (`128 -> 512`), `maxAccordEvents` (`1024 -> 4096`), and `maxAccordSpecBytes` (`256 KiB -> 1 MiB`) in `nex/accord.go`; `maxPlanTasks` (`256 -> 2048`) and `maxPlanRevision` (`4 MiB -> 8 MiB`) in `nex/coordination_plan.go`; `maxPlanGates` (`32 -> 128`) and `maxTaskGateDependencies` (`64 -> 256`) in `nex/coordination_gate.go`.
+
+### L0–L5 signed Steering & zero-dependency `chargeledger` (`nex`, `chargeledger`, `internal/nexum`, `internal/l2`)
+
+- Added L1–L5 signed agent context steering (`nex/steering.go`: `SteerSignatureDomain`, `SteerDirective`, `SignedSteerDirective`, `SteerAuthority`, `SteerSelector`, `AgentProfile`, `ContextLayer`, `SignSteerDirective`, `VerifySteerDirective`, `ComposeContextStack`, `SteerAppend`/`SteerReplace`/`SteerRevoke`) with shard/layer authority bounds, height expiry, SHA-256 payload binding, deterministic layer composition, and fail-closed `ErrConstitutionalLock` rejecting any Layer 0 steering attempt.
+- Exported standalone, zero-external-driver `chargeledger` (`chargeledger/state.go`, `store.go`, `batch.go`, `transfer.go`, `clock.go`, backed by `internal/nexum/charge.go`, `charge_codec.go`, and `internal/l2/charge_batch.go`) delivering deterministic `Charge` reservation/consumption/rejection/expiry, PoW-sealed batch verification, `OpenSQLHost` (`DialectSQLite`, `DialectPostgres`, `WithDialect`, `WithCloseDB`, `WithSkipPragmas`), pure-Go in-memory `OpenMemoryHost`, `RunHeightClock`, and conservation-preserving `ScopeLedger` (`Reserve`, `Commit`, `Release`, `Transfer`, `Reclaim`, Ed25519 `SignedScopeReceipt`) while keeping `golang.org/x/sys` v0.47.0 as the sole external module dependency in `go.mod`.
+
+### Attenuated sub-task delegation (`SubLease`, `nex`)
+
+- Added `ParentLeaseRef`, `AttenuatedEnvelope`, `ErrSubLease`, `CanonicalSubLeasePath`, `SubLeasePathContained`, `ValidateAttenuatedEnvelope`, `DeriveParentLeaseRef`, `NarrowAttenuatedEnvelope`, and `TaskLeasesEqual` (`nex/coordination_sublease.go`), integrated across `ClaimRequest`, `TaskLease`, `checkAttempt`, `CoordinationStore`, and `VerifyTaskHandoff` (`nex/coordination.go`, `nex/handoff.go`).
+- Enforces fail-closed monotonic relative path-prefix containment, budget ceiling narrowing, delegation depth bounds (`CurrentDepth <= MaxDepth <= ParentMaxDepth`), cycle rejection, and cross-tree worker/witness lineage separation-of-duties while preserving 100% v2.4 wire compatibility when `ParentLease` and `Envelope` are nil.
+
+### PostgreSQL verification & lock-free SQLite `readDB` scaling (`nex`, `adapter`)
+
+- Added `OpenSQLStoreWithReadDB`, `OpenSQLProtocolStoreWithReadDB`, `OpenSQLGoalStoreWithReadDB`, `OpenSQLCoordinationStoreWithReadDB`, `OpenSQLAccordStoreWithReadDB`, and `SetReadDB` (`nex/sql_store.go`, `nex/store.go`), plus `OpenSQLCoordinatorWithReadDB` and `(*SQLCoordinator).SetReadDB` (`adapter/coordinator_sql.go`) routing read-only queries (`Store.View`, `SQLCoordinator.Current`/`Historical`/`Admission`/`ReadyForHandoff`) through `BeginTx(ctx, &sql.TxOptions{ReadOnly: true})` onto an optional `atomic.Pointer[sql.DB]` `readDB` pool (bypassing SQLite writer mutex / `nex_checkpoint_locks` and PostgreSQL exclusive advisory locks).
+- Verified strict `SQLDialectPostgres` (`$1..$N` placeholders, `BYTEA`/`BIGINT` DDL, `pg_advisory_xact_lock`) and concurrent SQLite WAL / PostgreSQL `readDB` operation under `-race` with zero external SQL driver dependencies (`nex/sql_store_nx6_test.go`, `adapter/coordinator_sql_nx6_test.go`).
+
 ## v2.5.0
 
 ### Standalone Comlink circuit & identity protocol packages (`circuit`, `identity`)

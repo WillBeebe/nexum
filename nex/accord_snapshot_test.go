@@ -6,6 +6,8 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -654,4 +656,130 @@ func TestAccordSnapshotTamperRejection(t *testing.T) {
 			t.Fatalf("expired snapshot view diverged from offline VerifyAccordBundle")
 		}
 	})
+}
+
+func TestAccordSnapshotSuccessorSpecsValidation(t *testing.T) {
+	fx := newAccordFixture(t)
+	succA := makeDownstreamProtocolSpec(t, fx.release, fx.sre, fx.safety, "snap-succ-a-v2", "release/snap-succ-a")
+	succB := makeDownstreamProtocolSpec(t, fx.release, fx.sre, fx.safety, "snap-succ-b-v2", "release/snap-succ-b")
+	wantSorted := []string{Hash(succA), Hash(succB)}
+	slices.Sort(wantSorted)
+
+	upstreamWithSucc, _, _ := makeCompletedProtocolBundleWithSuccessors(
+		t, TaskAccepted, false, "report", "snap-succ", []string{wantSorted[1], wantSorted[0]},
+	)
+
+	fx.spec.Roles = append(fx.spec.Roles, AccordRoleGrant{
+		ID: "release-attest", Actor: fx.release.pub.ID(), Scope: fx.spec.Scope,
+		Permissions: []AccordPermission{AccordPermitAttest}, ExpiresAtHeight: 10, LimitsHash: Hash("attest"),
+	})
+	fx.spec.Evidence = []EvidenceSlot{{
+		ID: "up", Kind: EvidenceProtocolBundle,
+		ProtocolID: Hash(upstreamWithSucc.Spec), ExpectedAuthority: upstreamWithSucc.Spec.Initiator,
+		ExpectedHead: upstreamWithSucc.Events[len(upstreamWithSucc.Events)-1].ReceiptHash,
+	}}
+
+	key := bytes.Repeat([]byte{0x44}, 32)
+	dir := filepath.Join(t.TempDir(), "acc-succ-snap")
+	st, err := OpenAccordStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := st.Create(fx.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := st.Prepare(id, fx.release.pub.ID(), "release-attest", fx.spec.Scope, "attest", "att-succ", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Attest = &AttestPayload{EvidenceID: "up", Protocol: &upstreamWithSucc}
+	sig, err := SignAccordCommand(fx.release.id, cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := st.Apply(id, cmd, sig, 1)
+	if err != nil {
+		t.Fatalf("Apply(attest): %v", err)
+	}
+
+	// Valid 64-hex SuccessorSpecs succeed across cold snapshot reload and match VerifyAccordBundle.
+	reopened, err := OpenAccordStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := reopened.View(id)
+	if err != nil {
+		t.Fatalf("View(valid SuccessorSpecs): %v", err)
+	}
+	if reopened.snapshotRestores.Load() != 1 || reopened.snapshotTailEvents.Load() != 0 {
+		t.Fatalf("expected (1, 0) snapshot counters, got (%d, %d)",
+			reopened.snapshotRestores.Load(), reopened.snapshotTailEvents.Load())
+	}
+	if len(v.Evidence) != 1 || !slices.Equal(v.Evidence[0].SuccessorSpecs, wantSorted) {
+		t.Fatalf("snapshot View Evidence[0].SuccessorSpecs = %+v, want %v", v.Evidence, wantSorted)
+	}
+	if !validVerifiedEvidenceFactStrings(v.Evidence[0]) {
+		t.Fatal("validVerifiedEvidenceFactStrings rejected valid 64-hex SuccessorSpecs")
+	}
+	bundle, err := reopened.Export(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offlineView, err := VerifyAccordBundle(bundle, id, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(v, offlineView) {
+		t.Fatalf("snapshot view diverged from VerifyAccordBundle")
+	}
+
+	validPlain, err := st.store.readEncrypted(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badCases := []struct {
+		name           string
+		successorSpecs []string
+	}{
+		{"nul_inside_hash_len", []string{Hash("a")[:63] + "\x00"}},
+		{"nul_appended", []string{Hash("a") + "\x00"}},
+		{"control_char", []string{Hash("a")[:63] + "\n"}},
+		{"invalid_utf8", []string{"\xff"}},
+		{"non_hash", []string{"not-a-hash"}},
+		{"uppercase_hex", []string{strings.ToUpper(Hash("a"))}},
+		{"empty_entry", []string{""}},
+		{"second_entry_malformed", []string{Hash("a"), "not-a-hash"}},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec storedAccord
+			if err := json.Unmarshal(validPlain, &rec); err != nil {
+				t.Fatal(err)
+			}
+			rec.Snapshot.View.Evidence[0].SuccessorSpecs = tc.successorSpecs
+			rec.Snapshot.IntegrityDigest = accordSnapshotDigest(*rec.Snapshot)
+
+			if validVerifiedEvidenceFactStrings(rec.Snapshot.View.Evidence[0]) {
+				t.Fatalf("validVerifiedEvidenceFactStrings unexpectedly accepted %s", tc.name)
+			}
+			if _, _, err := restoreAccordFromSnapshot(rec.Bundle, rec.Snapshot, id, rec.Head, 0); !errors.Is(err, ErrAccordSpec) {
+				t.Fatalf("restoreAccordFromSnapshot(%s) got %v, want ErrAccordSpec", tc.name, err)
+			}
+
+			td := filepath.Join(t.TempDir(), tc.name)
+			ts, err := OpenAccordStore(td, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ts.store.write(id, rec); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ts.View(id); !errors.Is(err, ErrCorruptStore) {
+				t.Fatalf("AccordStore.View(%s) got %v, want ErrCorruptStore", tc.name, err)
+			}
+		})
+	}
 }

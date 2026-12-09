@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "37b96471e5c56248453efad201945edc77953723fe1a035105b885ac22d59a3a"
+    "sha256": "951c7b6cdba6ccda2d3019660e6d271ba0fefaa65c067120e8aad66d7d6656bd"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -33,7 +33,7 @@
   },
   {
     "path": "adapter/accord_authority_test.go",
-    "sha256": "0a8f7a22e8c0f9101c87b3d0bd075363be80264edfe332832fe4d2d87599da3f"
+    "sha256": "db1ee0d76aee4eda5ab8cdaff605cfa2f5de8af036958bdd6ab94317faedc978"
   },
   {
     "path": "adapter/authority.go",
@@ -45,7 +45,11 @@
   },
   {
     "path": "adapter/coordinator_sql.go",
-    "sha256": "9a31be098f204eaa60bb788c66b4666b5eb476563ced09d162ef56ade32811f4"
+    "sha256": "32e11e399b11c7716d95c084e2225993646c7bd350d3c3dc2a212ddc83165c16"
+  },
+  {
+    "path": "adapter/coordinator_sql_nx6_test.go",
+    "sha256": "779b8699d298e70af5e49c81c8ef154d35f79bd50b4c4666fc68dfb2691bea48"
   },
   {
     "path": "adapter/coordinator_sql_row.go",
@@ -134,6 +138,30 @@
   {
     "path": "adapter/vault.go",
     "sha256": "eca1d952fa0cb568454d1e6a3bc5c3e619e6fb0d2f1e6a381695d68d069cf727"
+  },
+  {
+    "path": "chargeledger/batch.go",
+    "sha256": "5fa9060871ba578bbc109078eac12a477348406616415fafc94071f1073d9864"
+  },
+  {
+    "path": "chargeledger/clock.go",
+    "sha256": "d9258f0445b59a0ea7f2a116b90c747498ae6a44e036c9b3cfd57cd7aefe1421"
+  },
+  {
+    "path": "chargeledger/ledger_test.go",
+    "sha256": "cb28f2607d13733ad544e3a8df37e11e7a0a1a09992da08ca8b9c7325563132d"
+  },
+  {
+    "path": "chargeledger/state.go",
+    "sha256": "4509dac5504d930dd0c456bce38a0277ad9b4b87989428e237137fc52a099bef"
+  },
+  {
+    "path": "chargeledger/store.go",
+    "sha256": "3aa3d7f8b2c0beb4a494ab41ff3aab0f9e967687e10d1b93db3a9b48655efb4a"
+  },
+  {
+    "path": "chargeledger/transfer.go",
+    "sha256": "6c3e4af847a582ac695ed21965f550f5ce9c288a7d74dcc68c7eaea64d7ac892"
   },
   {
     "path": "circuit/circuit.go",
@@ -305,11 +333,11 @@
   },
   {
     "path": "internal/he/orproof.go",
-    "sha256": "97857262c6e7580ed521ab850a9bc366f5532a7b043abdc423fe9371463579db"
+    "sha256": "4891a7b4e539e37480ab4b6f4eb9c6e4f55de9f3a258ef94e460d0304019ffaa"
   },
   {
     "path": "internal/he/orproof_test.go",
-    "sha256": "f917fe73743bdda04117d34e921cc84473847b3f65b653f151b19f9e0c0cf765"
+    "sha256": "1abe52176f97ae45d879e73c645ef10b93bd48e3a52e8d3afaca2ea9b84dedc9"
   },
   {
     "path": "internal/he/paillier.go",
@@ -330,6 +358,10 @@
   {
     "path": "internal/l2/batch_test.go",
     "sha256": "0a83160c3e2322f908111b1f3a0f841b2cb6f46467d0f218e5c2f9f1ca37775f"
+  },
+  {
+    "path": "internal/l2/charge_batch.go",
+    "sha256": "71e5622556e7acecfe5c7411526f3a07637665331eafef0e508cfb27dd48b178"
   },
   {
     "path": "internal/l2/l2_v202_regression_test.go",
@@ -382,6 +414,18 @@
   {
     "path": "internal/nexum/agreement_test.go",
     "sha256": "3b6de17ba88939512fe822c51cd047d6730154e14725d134d86af3a1b25a065a"
+  },
+  {
+    "path": "internal/nexum/charge.go",
+    "sha256": "49ffaf24ccef46bbb8fc831d1dd50d1b70a968ebe7c1eb67c3d94d8ffc3dc648"
+  },
+  {
+    "path": "internal/nexum/charge_codec.go",
+    "sha256": "c22fbe1668540a5f6cd1dee36c66c31991e07f8cef644e5b61b37787016d3574"
+  },
+  {
+    "path": "internal/nexum/charge_test.go",
+    "sha256": "3008908071a19c03a5b47d85070f58963fda51844f5239203ec726fd45d7e686"
   },
   {
     "path": "internal/nexum/checkpoint.go",
@@ -493,23 +537,27 @@
   },
   {
     "path": "nex/accord.go",
-    "sha256": "22b2d6a0a4e43bd7271438d2e32d4287c714384427475d1fcbf8ede695cee0ac"
+    "sha256": "85a8c186621dda389959c7b014b64bc0b46c6bb45981c4de3dd809558a76cfdc"
   },
   {
     "path": "nex/accord_adversarial_test.go",
-    "sha256": "19f10cd787b08316c50e0fb3373d91deaf8053bf7c8053a7743122eb47e32af5"
+    "sha256": "c4a82c14db0ced5dbd8a7cdec7dc61cab069ae8006cac24a06273ac4b086a05c"
   },
   {
     "path": "nex/accord_authorize.go",
-    "sha256": "e1a84d27be08311d8067f19d08f5f894688bbfb0ab19816dc6149d345c716aae"
+    "sha256": "49912ef344af9c2cc26df3497954df10a37f2c961b2b4f84cbb4cdb32de28bed"
+  },
+  {
+    "path": "nex/accord_authorize_test.go",
+    "sha256": "3414544e634f5405bad7f26a1803f6f2ab6c7b2787cb98e6a00e6e19fb8e40a9"
   },
   {
     "path": "nex/accord_clone.go",
-    "sha256": "2f0842a8996065e9eda2359c3260e520fb8f763ed89a355359f696c7ef1ddcf2"
+    "sha256": "4f862840ac4872b13c2205dc332fd38ae237bcbee34b83922b387f1b20f9aae4"
   },
   {
     "path": "nex/accord_evidence.go",
-    "sha256": "2443c36f6a22487a12b047a5048562b34de94f9349a1eedf06496cd414bd673d"
+    "sha256": "fb8959f18e0458b2236478267d66ab86eca03bf47dcc2b330213d2653378bf65"
   },
   {
     "path": "nex/accord_rules.go",
@@ -517,23 +565,35 @@
   },
   {
     "path": "nex/accord_sealed.go",
-    "sha256": "53c4bdb2fbe65361ed0ddbe5fe39c90b1c5aa6a283649dbece29d0dca2f5eb5f"
+    "sha256": "1b731fbf570327a47182b380c331cd6093189e38cf6a7c0c99c62f53315c5b4a"
   },
   {
     "path": "nex/accord_sealed_test.go",
-    "sha256": "aa61d92e2b0856b2ca2e24620fd9b0d4c5ac8b28d5adabac02395e409814e428"
+    "sha256": "2c7d873b80aa4fd45beef6b2fd45174e74de42f28330a5d2ff1583ac6babbc33"
+  },
+  {
+    "path": "nex/accord_snapshot.go",
+    "sha256": "9217816503ffba4a3fe46be6829c585a4d70ee8213679a06c32af4af09a497d5"
+  },
+  {
+    "path": "nex/accord_snapshot_test.go",
+    "sha256": "74e78d0ed5b19e1af51715ffa5d6f2cd4383483703712c43ae52e8dc568ce3c8"
   },
   {
     "path": "nex/accord_store.go",
-    "sha256": "5d7fc6bb670ef1425ebaa018da17e231f070c99c5876ec68a2621e613f184a51"
+    "sha256": "60ccbc02e5cb1287930b1fe6ff015477d0bb3ddd48dd1205d737aa3fe92e4e96"
+  },
+  {
+    "path": "nex/accord_successors.go",
+    "sha256": "ac159e98e34ec9c7b76e917e4a4d29724b5910c3d7c8de66ed669a6ab968be0d"
   },
   {
     "path": "nex/accord_test.go",
-    "sha256": "4dc5da94c5f717ee233bf70163c7b6b8abd3188f6e0408f79bfab242e67ab170"
+    "sha256": "f772514a44598f87f89ec25e8b5a59923c7a50ba525389db350a17beb90fab87"
   },
   {
     "path": "nex/accord_validate.go",
-    "sha256": "21ce2ebee52b1c1fbd2d4983a06813b4c3d7455d14da18eeecd2f80d71980914"
+    "sha256": "bb2a36cb16a346a2205af0e5b609d12e9d15d3a16a081359de0d04129fde5dd2"
   },
   {
     "path": "nex/cache_limits.go",
@@ -561,7 +621,7 @@
   },
   {
     "path": "nex/coordination.go",
-    "sha256": "86e341e446a3441c5b34c501dd2a76153cca419d7882c22d53a145c642697541"
+    "sha256": "0005eb067875f71c6cf403c51da05d6a6349839c03817a4069efd2bd256efc53"
   },
   {
     "path": "nex/coordination_checkpoint_test.go",
@@ -569,19 +629,23 @@
   },
   {
     "path": "nex/coordination_gate.go",
-    "sha256": "47cf8da50159a9a05cb78da060f7e8395ee114d458e743dfb450496f54cd0e73"
+    "sha256": "7c6e323c5d08c230813f3ae084ab0ca24d8b37db809fa506942b95c9153db593"
   },
   {
     "path": "nex/coordination_gate_test.go",
-    "sha256": "42df5eb92f167f98909e2d6486c5d06575e74d4ebf5a5cde1852d330ac5d7ebb"
+    "sha256": "64a619c39e30c8756a6c1c7b4e6e0aa2cfb7b960038eef641fb7a88a5c91b165"
   },
   {
     "path": "nex/coordination_plan.go",
-    "sha256": "2a7885836f246b2a42154545d3c98298d531d8a9a6b0d3633628eae616c55fe0"
+    "sha256": "ce2ae2f438fa55395840f24d94851554c9f21550d322a8f4f699cb535c92c787"
   },
   {
     "path": "nex/coordination_plan_test.go",
-    "sha256": "e0ccac5bc1fed5130c64a2be0df1e83e9b373728b181a885d9f037528550623b"
+    "sha256": "911663ee272b0ac40c97b4bced787075967eaafed51199fc0c86669975ace309"
+  },
+  {
+    "path": "nex/coordination_sublease.go",
+    "sha256": "335f078cf1dbbbdd82eb9c756c82b579a852ab5c2b43c2d70397b03114f3d9c0"
   },
   {
     "path": "nex/coordination_test.go",
@@ -601,7 +665,7 @@
   },
   {
     "path": "nex/handoff.go",
-    "sha256": "69f0862b4a3aeffd404b35d5f8eab51eac304169b917b1552d7ade591c6ce404"
+    "sha256": "fdbdbe0cf1cd5e74608c8b5888f898ddde6f441f4d0bbdfe4743ff02f6dcbff7"
   },
   {
     "path": "nex/handoff_test.go",
@@ -649,15 +713,27 @@
   },
   {
     "path": "nex/sql_store.go",
-    "sha256": "213891cbcd700e46a461d2cc4afd6550177a009d2fce916223a8e671079b91fb"
+    "sha256": "7e4175411c34c07795c7f10098b371d5ae848aa4687ee5d6f98476731910faa1"
+  },
+  {
+    "path": "nex/sql_store_nx6_test.go",
+    "sha256": "556938be694f13f935f097b5e46311dcad414ae890283779fcfb9fe87fd300f3"
   },
   {
     "path": "nex/sql_store_test.go",
-    "sha256": "fba4987bf95c953cf5971741e3c1b98eab3301863e344c008a747554713c3457"
+    "sha256": "7d3b9e13291e885529f81e54d66ed1dfb0ea8db70da1882adb6de6bf17cd4923"
+  },
+  {
+    "path": "nex/steering.go",
+    "sha256": "df1ab23cc9900bea5bfc8edca638cae955c605f104690a82a5f36cc684662ea7"
+  },
+  {
+    "path": "nex/steering_test.go",
+    "sha256": "a352fbb0d9cd104d773ad38a9d99ad8ff525e232acc07c18d29de092f1a27e16"
   },
   {
     "path": "nex/store.go",
-    "sha256": "c7250e91ea6625a7e91bcceef9a9223ea4a21b968ae674e4772665898363de04"
+    "sha256": "a57e097085e09e69da45fab59099f5332255dccf55cad2c5b3798bed8d7a2383"
   },
   {
     "path": "nex/store_lock_other.go",
@@ -672,8 +748,12 @@
     "sha256": "42f6b615c51b7bc763c7e73d65c2f500383c241541830a2dfeb5db4bdb44fc02"
   },
   {
+    "path": "nex/sublease_test.go",
+    "sha256": "d584d7691963958ff1fe375ba158c9bfb2611db338b182089d0674cff0ceeb7f"
+  },
+  {
     "path": "nex/v210_adversarial_test.go",
-    "sha256": "647656218a2c8f4b0e2c2e74268c25b35cba27936ce6b4700bedf6baeabcc22a"
+    "sha256": "26f98a691f7b202bbd3a3dc314fc06b1447f76f997f2186d56d5729389a25e93"
   },
   {
     "path": "quarry/keccak/LICENSE",

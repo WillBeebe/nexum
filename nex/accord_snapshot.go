@@ -180,6 +180,11 @@ func validVerifiedEvidenceFactStrings(f VerifiedEvidenceFact) bool {
 			return false
 		}
 	}
+	for _, s := range f.SuccessorSpecs {
+		if !validUTF8NoControl(s) || !protocolHash(s) {
+			return false
+		}
+	}
 	return validNamedArtifactsStrings(f.ArtifactRefs)
 }
 
