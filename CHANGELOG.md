@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.4.2
+
+### Stdlib RFC 9180 HPKE (`internal/message`)
+
+- Switched RFC 9180 HPKE (`DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + AES-256-GCM`) from `github.com/cloudflare/circl/hpke` to Go 1.26 stdlib `crypto/hpke` (wire-identical; verified bidirectional interop with `circl` v1.6.5).
+- Dropped `github.com/cloudflare/circl` v1.6.5 and indirect `golang.org/x/crypto` v0.54.0, leaving `golang.org/x/sys` v0.47.0 as the sole external module dependency.
+- Bumped `go.mod` and GitHub Actions CI from Go 1.25 to Go 1.26, updated `DEPENDENCIES.json`, removed unused third-party notices, and regenerated `SOURCE_MANIFEST.json`.
+
 ## v2.4.1
 
 ### Runtime byte-bounded store caches & observability (`nex`)
