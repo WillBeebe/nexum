@@ -41,7 +41,7 @@ func TestSealedAcceptanceAndFailureAtomicity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := a.StartSealed(1024); err != nil {
+			if err := a.StartSealed(3072); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.Apply(Move{Actor: "buyer", Action: "seal", Partial: 4}, now); err != nil {

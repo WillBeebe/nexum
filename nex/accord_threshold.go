@@ -88,9 +88,10 @@ type ThresholdKeyDistribution struct {
 
 // NewThresholdKeyDistribution runs (threshold, len(authorities))-Threshold
 // Paillier DKG over a safe-prime modulus of length bits (0 defaults to
-// he.DefaultThresholdPaillierBits = 2048), binds each share to a distinct
-// Ed25519 authority Public identity, and verifies every share against Feldman
-// commitments before returning.
+// he.DefaultThresholdPaillierBits = 3072; explicit values below
+// he.MinThresholdPaillierBits = 3072 fail closed), binds each share to a
+// distinct Ed25519 authority Public identity, and verifies every share against
+// Feldman commitments before returning.
 func NewThresholdKeyDistribution(bits, threshold int, authorities []Public) (*ThresholdKeyDistribution, error) {
 	n := len(authorities)
 	if threshold < 2 || n < threshold || n > he.MaxThresholdParties {
@@ -1028,35 +1029,41 @@ func ComputeThresholdPartialDecryption(
 		}
 	}
 
-	optShares := make([]ThresholdOptionPartialShare, len(opts))
-	if err := runParallelOrdered(len(opts), 0, func(i int) error {
-		agg := snapshot.Aggregates[i]
-		ac, err := share.PartialDecrypt(agg.ApproveCountCT, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotApproveCount))
+	type partialSlot struct {
+		ct  []byte
+		ctx []byte
+		res he.ThresholdPartialShare
+	}
+	slots := make([]partialSlot, 0, len(opts)*4)
+	for _, agg := range snapshot.Aggregates {
+		slots = append(slots,
+			partialSlot{ct: agg.ApproveCountCT, ctx: thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotApproveCount)},
+			partialSlot{ct: agg.ApproveWeightCT, ctx: thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight)},
+			partialSlot{ct: agg.DissentCountCT, ctx: thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotDissentCount)},
+			partialSlot{ct: agg.DissentWeightCT, ctx: thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight)},
+		)
+	}
+	if err := runParallelOrdered(len(slots), 0, func(idx int) error {
+		ps, err := share.PartialDecrypt(slots[idx].ct, slots[idx].ctx)
 		if err != nil {
 			return err
 		}
-		aw, err := share.PartialDecrypt(agg.ApproveWeightCT, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight))
-		if err != nil {
-			return err
-		}
-		dc, err := share.PartialDecrypt(agg.DissentCountCT, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotDissentCount))
-		if err != nil {
-			return err
-		}
-		dw, err := share.PartialDecrypt(agg.DissentWeightCT, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight))
-		if err != nil {
-			return err
-		}
-		optShares[i] = ThresholdOptionPartialShare{
-			OptionID:           agg.OptionID,
-			ApproveCountShare:  *ac,
-			ApproveWeightShare: *aw,
-			DissentCountShare:  *dc,
-			DissentWeightShare: *dw,
-		}
+		slots[idx].res = *ps
 		return nil
 	}); err != nil {
 		return ThresholdPartialDecryption{}, err
+	}
+
+	optShares := make([]ThresholdOptionPartialShare, len(opts))
+	for i, agg := range snapshot.Aggregates {
+		base := i * 4
+		optShares[i] = ThresholdOptionPartialShare{
+			OptionID:           agg.OptionID,
+			ApproveCountShare:  slots[base].res,
+			ApproveWeightShare: slots[base+1].res,
+			DissentCountShare:  slots[base+2].res,
+			DissentWeightShare: slots[base+3].res,
+		}
 	}
 
 	partial := ThresholdPartialDecryption{
@@ -1355,9 +1362,14 @@ func combineThresholdOptionTallies(
 	if len(partials) < cfg.PublicKey.Threshold {
 		return nil, ErrThresholdQuorum
 	}
-	tallies := make([]ThresholdOptionTally, len(snap.Aggregates))
-	if err := runParallelOrdered(len(snap.Aggregates), 0, func(i int) error {
-		agg := snap.Aggregates[i]
+	type combineJob struct {
+		ct     []byte
+		shares []he.ThresholdPartialShare
+		ctx    []byte
+		val    uint64
+	}
+	jobs := make([]combineJob, 0, len(snap.Aggregates)*4)
+	for i, agg := range snap.Aggregates {
 		acShares := make([]he.ThresholdPartialShare, len(partials))
 		awShares := make([]he.ThresholdPartialShare, len(partials))
 		dcShares := make([]he.ThresholdPartialShare, len(partials))
@@ -1368,33 +1380,36 @@ func combineThresholdOptionTallies(
 			dcShares[j] = p.Options[i].DissentCountShare
 			dwShares[j] = p.Options[i].DissentWeightShare
 		}
+		jobs = append(jobs,
+			combineJob{ct: agg.ApproveCountCT, shares: acShares, ctx: thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveCount)},
+			combineJob{ct: agg.ApproveWeightCT, shares: awShares, ctx: thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight)},
+			combineJob{ct: agg.DissentCountCT, shares: dcShares, ctx: thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentCount)},
+			combineJob{ct: agg.DissentWeightCT, shares: dwShares, ctx: thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight)},
+		)
+	}
+	if err := runParallelOrdered(len(jobs), 0, func(idx int) error {
+		v, err := he.CombinePartialDecryptions(cfg.PublicKey, jobs[idx].ct, jobs[idx].shares, jobs[idx].ctx)
+		if err != nil || !v.IsUint64() {
+			return ErrAccordEvidence
+		}
+		jobs[idx].val = v.Uint64()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 
-		ac, err := he.CombinePartialDecryptions(cfg.PublicKey, agg.ApproveCountCT, acShares, thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveCount))
-		if err != nil || !ac.IsUint64() {
-			return ErrAccordEvidence
-		}
-		aw, err := he.CombinePartialDecryptions(cfg.PublicKey, agg.ApproveWeightCT, awShares, thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight))
-		if err != nil || !aw.IsUint64() {
-			return ErrAccordEvidence
-		}
-		dc, err := he.CombinePartialDecryptions(cfg.PublicKey, agg.DissentCountCT, dcShares, thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentCount))
-		if err != nil || !dc.IsUint64() {
-			return ErrAccordEvidence
-		}
-		dw, err := he.CombinePartialDecryptions(cfg.PublicKey, agg.DissentWeightCT, dwShares, thresholdShareContextDigest(cfg.AccordID, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight))
-		if err != nil || !dw.IsUint64() {
-			return ErrAccordEvidence
-		}
-
-		appCnt := ac.Uint64()
-		appWt := aw.Uint64()
-		disCnt := dc.Uint64()
-		disWt := dw.Uint64()
+	tallies := make([]ThresholdOptionTally, len(snap.Aggregates))
+	for i, agg := range snap.Aggregates {
+		base := i * 4
+		appCnt := jobs[base].val
+		appWt := jobs[base+1].val
+		disCnt := jobs[base+2].val
+		disWt := jobs[base+3].val
 		if appCnt > snap.ParticipatingCount || disCnt > snap.ParticipatingCount ||
 			appCnt > snap.ParticipatingCount-disCnt ||
 			appWt > snap.ParticipatingWeight || disWt > snap.ParticipatingWeight ||
 			appWt > snap.ParticipatingWeight-disWt {
-			return ErrAccordEvidence
+			return nil, ErrAccordEvidence
 		}
 
 		tallies[i] = ThresholdOptionTally{
@@ -1404,9 +1419,6 @@ func combineThresholdOptionTallies(
 			DissentCount:  disCnt,
 			DissentWeight: disWt,
 		}
-		return nil
-	}); err != nil {
-		return nil, err
 	}
 	return tallies, nil
 }

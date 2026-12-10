@@ -216,7 +216,9 @@ type SealedTallyKey struct {
 	p *he.Paillier
 }
 
-// NewSealedTallyKey generates a fresh Paillier tally key of bit length bits.
+// NewSealedTallyKey generates a fresh Paillier tally key of bit length bits
+// (even, [he.MinPaillierBits, he.MaxPaillierBits], i.e., 3072..8192;
+// he.DefaultPaillierBits = 3072). Values below 3072 fail closed.
 func NewSealedTallyKey(bits int) (*SealedTallyKey, error) {
 	p, err := he.NewPaillier(bits)
 	if err != nil {

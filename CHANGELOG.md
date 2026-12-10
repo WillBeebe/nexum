@@ -1,5 +1,20 @@
 # Changelog
 
+## v3.0.1
+
+### 3072-Bit Paillier & Threshold Paillier Hardening (`internal/he`, `internal/settle`, `internal/nexum`, `nex`, `adapter`, `examples`)
+
+- Raised minimum accepted modulus floor and default bit sizes to **3072 bits** (`384`-byte public modulus) across both single-host Paillier (`MinPaillierBits = 3072`, `DefaultPaillierBits = 3072`) and $(t,n)$-Threshold Paillier DKG (`MinThresholdPaillierBits = 3072`, `DefaultThresholdPaillierBits = 3072`), enforcing `len(N) >= 384` and `N.BitLen() >= 3072` in `he.FromPublic`, `he.ValidateThresholdPublicKey`, and `nexum.VerifySealedProofBundle`.
+- Fails closed on any sub-3072-bit key generation or public modulus (`512`, `1024`, `2048` bits rejected with `ErrKeyGen` / `ErrThresholdParams` / `ErrInvalid`).
+- Upgraded `nex` (`NewSealedTallyKey`, `NewThresholdKeyDistribution`, `NewEncryptedLedger`, `Contract` default), `adapter`, `examples` (`collective-fund`, `policy-graph`), `internal/settle`, fuzz seeds, and regression suites to `>= 3072`-bit keys with shared `sync.Once` test fixtures and explicit sub-3072 rejection checks.
+
+### Legacy Cleanup & SHA-256 ChargeLedger Hardening (`chargeledger`, `internal/message`, `internal/nexum`, `THIRD_PARTY.md`)
+
+- Switched `internal/nexum.ChargeDigest` (`chargeledger.ChargeDigest`) to Go standard-library `crypto/sha256` with domain-separated length-prefixed framing while preserving 100% of the conservation-preserving `chargeledger.ScopeLedger` and `SignedScopeReceipt` API; removed deprecated external hash/mining/batch packages and unused SQL host files from `chargeledger`, and cleaned vendored hash attributions from `THIRD_PARTY.md`.
+- Removed deprecated fallback key-wrapping paths, stub files, and unused trade wrapper types from `internal/message`, enforcing RFC 9180 HPKE (`HPKESuite`) fail-closed.
+- Removed unused v1 prototype ledgers from `internal/nexum`.
+- Synchronized `README.md`, `docs/`, and `SOURCE_MANIFEST.json` for `v3.0.1`.
+
 ## v3.0.0
 
 ### Module upgrade & zero-dependency guarantee (`go.mod`)
@@ -50,10 +65,10 @@
 - Added AEAD-protected incremental `accordSnapshot` checkpoints (`nex/accord_snapshot.go`, `nex/accord_store.go`, `AccordSnapshotHashDomain`, `AccordEventsHashDomain`) binding `AccordView` and `Events[:EventCount]` with `IntegrityDigest`, `EventsDigest`, `validateSnapshotViewAgainstPrefix` structural/projection verification, and fail-closed UTF-8/NUL/`protocolHash` validation over `VerifiedEvidenceFact.SuccessorSpecs`; `AccordStore` restores prefix state via `restoreAccordFromSnapshot` and cryptographically tail-replays only trailing events (including parallel `replaySealedAccordEvents`), while seamlessly migrating legacy snapshot-free v1 checkpoints on write.
 - Raised scale ceilings for 250-agent and deep-DAG deployments: `maxAccordParticipants` (`64 -> 256`), `maxAccordRoles` (`128 -> 512`), `maxAccordEvents` (`1024 -> 4096`), and `maxAccordSpecBytes` (`256 KiB -> 1 MiB`) in `nex/accord.go`; `maxPlanTasks` (`256 -> 2048`) and `maxPlanRevision` (`4 MiB -> 8 MiB`) in `nex/coordination_plan.go`; `maxPlanGates` (`32 -> 128`) and `maxTaskGateDependencies` (`64 -> 256`) in `nex/coordination_gate.go`.
 
-### L0–L5 signed Steering & zero-dependency `chargeledger` (`nex`, `chargeledger`, `internal/nexum`, `internal/l2`)
+### L0–L5 signed Steering & zero-dependency `chargeledger` (`nex`, `chargeledger`, `internal/nexum`)
 
 - Added L1–L5 signed agent context steering (`nex/steering.go`: `SteerSignatureDomain`, `SteerDirective`, `SignedSteerDirective`, `SteerAuthority`, `SteerSelector`, `AgentProfile`, `ContextLayer`, `SignSteerDirective`, `VerifySteerDirective`, `ComposeContextStack`, `SteerAppend`/`SteerReplace`/`SteerRevoke`) with shard/layer authority bounds, height expiry, SHA-256 payload binding, deterministic layer composition, and fail-closed `ErrConstitutionalLock` rejecting any Layer 0 steering attempt.
-- Exported standalone, zero-external-driver `chargeledger` (`chargeledger/state.go`, `store.go`, `batch.go`, `transfer.go`, `clock.go`, backed by `internal/nexum/charge.go`, `charge_codec.go`, and `internal/l2/charge_batch.go`) delivering deterministic `Charge` reservation/consumption/rejection/expiry, PoW-sealed batch verification, `OpenSQLHost` (`DialectSQLite`, `DialectPostgres`, `WithDialect`, `WithCloseDB`, `WithSkipPragmas`), pure-Go in-memory `OpenMemoryHost`, `RunHeightClock`, and conservation-preserving `ScopeLedger` (`Reserve`, `Commit`, `Release`, `Transfer`, `Reclaim`, Ed25519 `SignedScopeReceipt`) while keeping `golang.org/x/sys` v0.47.0 as the sole external module dependency in `go.mod`.
+- Exported standalone, zero-external-driver `chargeledger` (`chargeledger/state.go`, `transfer.go`, backed by `internal/nexum/charge.go`, `charge_codec.go`) delivering deterministic conservation-preserving `ScopeLedger` (`Reserve`, `Commit`, `Release`, `Transfer`, `Reclaim`, Ed25519 `SignedScopeReceipt`) and `ChargeDigest` while keeping `golang.org/x/sys` v0.47.0 as the sole external module dependency in `go.mod`.
 
 ### Attenuated sub-task delegation (`SubLease`, `nex`)
 
@@ -188,11 +203,11 @@
 - **Outbox concurrency & bounds (`adapter`):** `Outbox.SetNow` and clock reads
   synchronize under `o.mu`, and `Enqueue` checks pending quota and history limit
   in a single vault pass (`enforceBounds`).
-- **Cryptography & L2 (`internal/he`, `internal/l2`, `internal/pow`):**
+- **Cryptography (`internal/he`):**
   `he.NewPaillier` fails closed (`ErrKeyGen`) on invalid, odd, or out-of-range
-  bit lengths (`< 1024` or `> 8192`), and `Paillier` methods guard against nil
-  receivers (`Encrypt`, `EncryptWithR`, `KeySize`, `N`). Added `l2.PolicyDigest`
-  and `uint64` nonce overflow protection in `pow.SearchContext`.
+  bit lengths (raised to minimum `3072` bits, max `8192` in `v3.0.1`), and
+  `Paillier` methods guard against nil receivers (`Encrypt`, `EncryptWithR`,
+  `KeySize`, `N`).
 - **Site & CI:** Updated the static documentation site (`site/`) to the v2
   refresh (`site/v2-kit.css`, `site/v2-kit.js`) and extended `.github/workflows/ci.yml`
   to verify those built assets.
@@ -277,16 +292,17 @@
   coordination handoffs, plus unit and adversarial suites (`nex/accord_test.go`,
   `nex/accord_adversarial_test.go`, `examples/accord/main_test.go`).
 
-### Cryptography, Merkle, L2, PoW, and Keccak hardening
+### Cryptography and Merkle hardening
 
 - **Paillier modulus & equality proof soundness (`internal/he`, `internal/settle`):**
   `NewPaillier` enforces `gcd(N, lambda) == 1`. `FromPublic` rejects empty or
-  leading-zero moduli, enforces `128..1024` bytes (`BitLen >= 1024`), oddness,
-  trial division through `65537`, compositeness, and non-square checks.
+  leading-zero moduli, enforces valid modulus bounds (raised to `384..1024`
+  bytes / `BitLen >= 3072` in `v3.0.1`), oddness, trial division through
+  `65537`, compositeness, and non-square checks.
   `ProveEqual` and `VerifyEqual` embed and verify a Gennaro-Micciancio-Rabin
   coprimality NIZK (`k = 8` deterministic `Z_N^*` roots over domain-separated
   canonical `N`) closing prime-power modulus equivocation end-to-end across
-  `he`, `settle`, `nexum`, and `l2`.
+  `he`, `settle`, and `nexum`.
 - **Transcript framing & canonical encoding (`internal/he`, `internal/settle`):**
   `zkChallenge` is domain-separated and length-framed with canonical `N.Bytes()`,
   `ct`, `m`, and `commit`; leading-zero non-canonical encodings on ciphertexts,
@@ -300,12 +316,6 @@
   duplication, leaf/internal, hex-split, and empty-slice collisions).
   `EncryptedLedger.Aggregate` validates ciphertext group membership and returns
   a defensive copy on single-lock inputs.
-- **L2, PoW, and Keccak (`internal/l2`, `internal/pow`, `quarry/keccak`):**
-  `l2.Root`, `l2.Seal`, `l2.Verify`, and `l2.VerifyBatch` reject empty batches
-  and non-positive difficulty floors (`bits < 1` / `minBits < 1` / `DiffBits < 1`).
-  `pow.Header.Hash` encodes full 64-bit `DiffBits`. Vendored `quarry/keccak`
-  `UnmarshalBinary` rejects `n >= d.rate` in `spongeAbsorbing` state and
-  validates into a local buffer before mutating receiver state.
 
 ### Agreement kernel and encrypted message hardening
 
@@ -320,11 +330,9 @@
   non-empty parties, `Amount > 0`, valid `Format`/`Mode`), mode-consistent
   lock/seal transitions (forbidding mixed `lock`+`seal`), and future deadlines;
   `OpenAgreement`, `OpenAgreementV2`, and `OpenEscrow` reject empty `id`.
-  `SignReceipts` across `Agreement`, `Council`, `Delegate`, and `Workflow`
-  verifies Ed25519 seed/public-key consistency and deep-clones caller key maps
-  and slices. IEEE-754 `NaN`/`Inf` meter values are rejected everywhere;
-  `OpenCouncil`, `OpenDelegate`, and `OpenWorkflow` enforce `MaxSteps <= 128`;
-  Format-0 `Workflow` deduplicates `Node.Next` edges during replay.
+  `SignReceipts` on `Agreement` verifies Ed25519 seed/public-key consistency
+  and deep-clones caller key maps and slices. IEEE-754 `NaN`/`Inf` meter values
+  are rejected everywhere.
 - **Encrypted messages (`internal/message`):** `VerifyConversationOrder` enforces
   consistent `ConversationID`, non-dangling `ReplyTo`, `ReplyChain`-to-`ReplyTo`
   binding, and duplicate/cycle rejection. `ValidateTradeSuccessor` verifies
@@ -413,11 +421,9 @@
   `FOR UPDATE` and SQLite immediate-lock leases using stdlib `database/sql`),
   and durable outbox admission gating (`SealAdmission`, `ResumeAdmission`,
   `AdmissionSealed`).
-- Two-profile verification (`l2.ProfileReceiptChain` vs
-  `l2.ProfileSealedSettlement`) with `SealedProofBundle` /
-  `Agreement.VerifySealedSettlement`, plus Format 2 sealed/plaintext mode
-  commitment and Format 0 council/workflow state replay (`AssuranceStateReplay`
-  / `AssurancePathReplay`).
+- Sealed-settlement proof verification (`SealedProofBundle` /
+  `Agreement.VerifySealedSettlement`) plus Format 2 sealed/plaintext mode
+  commitment.
 
 ### Scale & durability hardening
 
@@ -447,18 +453,9 @@
   expected signatures. Unsigned legacy ledgers still verify.
 - Receipt hashing is JSON-canonical: the old `"|"`-separated encoding
   allowed distinct receipts to share a hash.
-- Council, workflow and delegation ledgers gained the same terms digests and
-  optional receipt signatures.
-- The L2 batch root derives its terms commitment from the kernel terms
-  digest and separately commits the deadline and complete meter snapshot.
-  Rewriting execution policy invalidates the existing seal.
-- Relay request replay tracking retains nonces for their full signed validity
-  window, including epoch boundaries. A full cache refuses new requests until
-  entries expire.
 - Optional `ReplyChain` on offers lets receiving agents verify a drained
   conversation has no gaps (`VerifyConversationOrder`).
-- PoW search is cancellable (`SearchContext`); `Meter.MaxSteps` is clamped
-  to 1..128 at open. Callers own accruing `CostUSD`.
+- `Meter.MaxSteps` is clamped to 1..128 at open. Callers own accruing `CostUSD`.
 - Format note: receipt hashes differ from earlier releases because the terms
   digest and canonical encoding are new. Existing stored records verify only
   against the ledger version that produced them; re-verify stored chains

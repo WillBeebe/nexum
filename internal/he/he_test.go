@@ -14,9 +14,9 @@ func TestBackboneIsRealNotCostume(t *testing.T) {
 	// The stronger schemes must still fail closed: no TFHE/BFV/CKKS
 	// implementation exists yet, so constructing a Paillier and asking
 	// for FHE behavior must be refused, not faked.
-	p, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatalf("keygen: %v", err)
+	p := sharedPaillier3072(t)
+	if p.KeySize() != DefaultPaillierBits {
+		t.Fatalf("KeySize = %d, want %d", p.KeySize(), DefaultPaillierBits)
 	}
 	if p.Scheme() != SchemePaillier {
 		t.Fatalf("got %q, want %q", p.Scheme(), SchemePaillier)

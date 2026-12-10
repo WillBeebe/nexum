@@ -50,7 +50,7 @@ single zero-external-dependency scenario:
 
 ## Trust boundaries
 
-- The demo uses an in-process SQL driver, ephemeral Ed25519 and 2048-bit
+- The demo uses an in-process SQL driver, ephemeral Ed25519 and 3072-bit
   Paillier keys, and a temporary outbox directory discarded on exit. Production
   deployments must connect `OpenSQL*Store` to a durable PostgreSQL or SQLite
   database, protect the 32-byte AES-GCM checkpoint key and `SealedTallyKey` in

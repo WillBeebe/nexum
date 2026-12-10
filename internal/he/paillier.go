@@ -19,6 +19,13 @@ import (
 )
 
 const (
+	// DefaultPaillierBits is the production default Paillier modulus size.
+	DefaultPaillierBits = 3072
+	// MinPaillierBits is the minimum accepted Paillier modulus bit length.
+	MinPaillierBits = 3072
+	// MaxPaillierBits bounds Paillier modulus size against resource exhaustion.
+	MaxPaillierBits = 8192
+
 	maxTrialPrime         = 65537
 	coprimeChallengeCount = 8
 	coprimeDomain         = "github.com/WillBeebe/nexum/v2/he/coprime-v1\x00"
@@ -84,11 +91,13 @@ func writeLenFramed(h hash.Hash, b []byte) {
 
 func validatePublicModulus(modulus []byte) (*big.Int, error) {
 	bad := errors.New("he: invalid public modulus")
-	if !isCanonicalPositive(modulus) || len(modulus) < 128 || len(modulus) > 1024 {
+	minBytes := MinPaillierBits / 8
+	maxBytes := MaxPaillierBits / 8
+	if !isCanonicalPositive(modulus) || len(modulus) < minBytes || len(modulus) > maxBytes {
 		return nil, bad
 	}
 	n := new(big.Int).SetBytes(modulus)
-	if n.BitLen() < 1024 || n.Bit(0) == 0 {
+	if n.BitLen() < MinPaillierBits || n.BitLen() > MaxPaillierBits || n.Bit(0) == 0 {
 		return nil, bad
 	}
 	if hasSmallOddPrimeFactor(n) {
@@ -224,9 +233,9 @@ func (p *Paillier) modulusByteLens() (int, int) {
 }
 
 // NewPaillier generates a fresh keypair with a modulus of bits
-// (1024..8192 even; 2048 default; 3072 for a stronger budget).
+// (MinPaillierBits..MaxPaillierBits even, i.e., 3072..8192; DefaultPaillierBits is 3072).
 func NewPaillier(bits int) (*Paillier, error) {
-	if bits < 1024 || bits > 8192 || bits%2 != 0 {
+	if bits < MinPaillierBits || bits > MaxPaillierBits || bits%2 != 0 {
 		return nil, ErrKeyGen
 	}
 	pBits := bits / 2

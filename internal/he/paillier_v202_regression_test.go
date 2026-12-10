@@ -8,11 +8,11 @@ import (
 	"testing"
 )
 
-// buildPrimePowerModulus constructs N = 3^650 (1031 bits, 129 bytes, odd),
+// buildPrimePowerModulus constructs N = 3^1939 (3074 bits, 385 bytes, odd),
 // which violates Paillier's requirement gcd(N, phi(N)) == 1 so g^3 = (1+N)^3
 // is an N-th power mod N^2.
 func buildPrimePowerModulus() (n, w *big.Int) {
-	n = new(big.Int).Exp(big.NewInt(3), big.NewInt(650), nil)
+	n = new(big.Int).Exp(big.NewInt(3), big.NewInt(1939), nil)
 	n2 := new(big.Int).Mul(n, n)
 	y := new(big.Int).Exp(big.NewInt(4), n, n2)
 	l := new(big.Int).Div(new(big.Int).Sub(y, big.NewInt(1)), n)
@@ -22,8 +22,8 @@ func buildPrimePowerModulus() (n, w *big.Int) {
 	return n, w
 }
 
-// buildLargePrimePowerModulus constructs N = p^65 with prime p = 65539 > 65537.
-// N is 1041 bits, odd, composite, non-square, and has NO prime factor <= 65537,
+// buildLargePrimePowerModulus constructs N = p^193 with prime p = 65539 > 65537.
+// N is 3089 bits (>= 3072), odd, composite, non-square, and has NO prime factor <= 65537,
 // so it passes cheap modulus filters and directly exercises the GMR coprimality NIZK.
 func buildLargePrimePowerModulus(t *testing.T) (p, n, w *big.Int) {
 	t.Helper()
@@ -31,9 +31,9 @@ func buildLargePrimePowerModulus(t *testing.T) (p, n, w *big.Int) {
 	if !p.ProbablyPrime(20) {
 		t.Fatal("65539 must be prime")
 	}
-	n = new(big.Int).Exp(p, big.NewInt(65), nil)
+	n = new(big.Int).Exp(p, big.NewInt(193), nil)
 	n2 := new(big.Int).Mul(n, n)
-	// By LTE, (1+p)^N = (1+p)^(p^65) == 1 + p*u*N (mod N^2) with u == 1 (mod p),
+	// By LTE, (1+p)^N = (1+p)^(p^193) == 1 + p*u*N (mod N^2) with u == 1 (mod p),
 	// so gcd(u, N) == 1 and w = (1+p)^(u^-1 mod N) mod N satisfies w^N == 1 + p*N == g^p (mod N^2).
 	base := new(big.Int).Add(p, big.NewInt(1))
 	y := new(big.Int).Exp(base, n, n2)
@@ -59,22 +59,22 @@ func buildLargePrimePowerModulus(t *testing.T) (p, n, w *big.Int) {
 }
 
 // TestV202_FromPublicRejectsPrimePowerAndInvalidModuli verifies BUG-01:
-// FromPublic rejects prime-power moduli with small prime factors (3^650, 3^651, 65537*q),
-// leading-zero encodings, probable primes, exact squares, even moduli, and short moduli.
+// FromPublic rejects prime-power moduli with small prime factors (3^1939, 3^1940, 65537*q),
+// leading-zero encodings, probable primes, exact squares, even moduli, and <3072-bit moduli.
 func TestV202_FromPublicRejectsPrimePowerAndInvalidModuli(t *testing.T) {
-	n3Pow650, _ := buildPrimePowerModulus()
-	if _, err := FromPublic(n3Pow650.Bytes()); err == nil {
-		t.Fatal("FromPublic accepted prime-power modulus N=3^650")
+	n3Pow1939, _ := buildPrimePowerModulus()
+	if _, err := FromPublic(n3Pow1939.Bytes()); err == nil {
+		t.Fatal("FromPublic accepted prime-power modulus N=3^1939")
 	}
 
-	// Non-square odd prime power with small prime factor.
-	n3Pow651 := new(big.Int).Exp(big.NewInt(3), big.NewInt(651), nil)
-	if _, err := FromPublic(n3Pow651.Bytes()); err == nil {
-		t.Fatal("FromPublic accepted prime-power modulus N=3^651")
+	// Non-square odd prime power with small prime factor (>= 3072 bits).
+	n3Pow1940 := new(big.Int).Exp(big.NewInt(3), big.NewInt(1940), nil)
+	if _, err := FromPublic(n3Pow1940.Bytes()); err == nil {
+		t.Fatal("FromPublic accepted prime-power modulus N=3^1940")
 	}
 
-	// Boundary small prime factor 65537 * 1024-bit prime.
-	bigPrime, err := rand.Prime(rand.Reader, 1024)
+	// Boundary small prime factor 65537 * 3072-bit prime.
+	bigPrime, err := rand.Prime(rand.Reader, 3072)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,21 +86,26 @@ func TestV202_FromPublicRejectsPrimePowerAndInvalidModuli(t *testing.T) {
 		t.Fatal("FromPublic accepted modulus divisible by 65537")
 	}
 
-	// Exact square p^2 of a 512-bit prime (no prime factor <= 65537, composite, odd, >= 1024 bits).
-	p512, err := rand.Prime(rand.Reader, 513)
+	// Exact square p^2 of a 1537-bit prime (no prime factor <= 65537, composite, odd, >= 3072 bits).
+	p1537, err := rand.Prime(rand.Reader, 1537)
 	if err != nil {
 		t.Fatal(err)
 	}
-	squareMod := new(big.Int).Mul(p512, p512)
+	squareMod := new(big.Int).Mul(p1537, p1537)
 	if _, err := FromPublic(squareMod.Bytes()); err == nil {
 		t.Fatal("FromPublic accepted exact square modulus p^2")
 	}
 
-	// Leading-zero non-canonical encoding of a valid modulus.
-	valid, err := NewPaillier(1024)
-	if err != nil {
-		t.Fatal(err)
+	// Sub-3072-bit well-formed RSA moduli (512, 1024, 2048, and 384-byte 3071-bit) rejected.
+	for _, weakBits := range []int{512, 1024, 2048, 3071} {
+		weakN := testRSAModulusOfBits(t, weakBits)
+		if _, err := FromPublic(weakN.Bytes()); err == nil {
+			t.Fatalf("FromPublic accepted sub-3072-bit (%d-bit) modulus", weakBits)
+		}
 	}
+
+	// Leading-zero non-canonical encoding of a valid 3072-bit modulus.
+	valid := sharedPaillier3072(t)
 	padded := append([]byte{0x00}, valid.N().Bytes()...)
 	if _, err := FromPublic(padded); err == nil {
 		t.Fatal("FromPublic accepted leading-zero non-canonical modulus")
@@ -108,14 +113,14 @@ func TestV202_FromPublicRejectsPrimePowerAndInvalidModuli(t *testing.T) {
 }
 
 // TestV202_GMRCoprimalityNIZKRejectsPrimePowerAboveTrialBound verifies BUG-01:
-// even for a composite prime-power modulus N = 65539^65 whose sole prime factor is
+// even for a composite prime-power modulus N = 65539^193 whose sole prime factor is
 // strictly above the 65537 trial-division bound (and non-square), the Gennaro-Micciancio-Rabin
 // coprimality NIZK in ProveEqual/VerifyEqual prevents equivocation.
 func TestV202_GMRCoprimalityNIZKRejectsPrimePowerAboveTrialBound(t *testing.T) {
 	p, n, w := buildLargePrimePowerModulus(t)
 	pub, err := FromPublic(n.Bytes())
 	if err != nil {
-		t.Fatalf("expected N=65539^65 (all factors > 65537, composite, non-square) to pass FromPublic, got %v", err)
+		t.Fatalf("expected N=65539^193 (all factors > 65537, composite, non-square, >=3072 bits) to pass FromPublic, got %v", err)
 	}
 
 	// Verify ProveEqual refuses both public-only key and non-coprime private key (gcd(N, lambda) = p != 1).
@@ -125,14 +130,14 @@ func TestV202_GMRCoprimalityNIZKRejectsPrimePowerAboveTrialBound(t *testing.T) {
 	if _, err := pub.ProveEqual(ct, p, r1); err == nil {
 		t.Fatal("ProveEqual succeeded on verification-only FromPublic key")
 	}
-	phi := new(big.Int).Mul(new(big.Int).Exp(p, big.NewInt(64), nil), new(big.Int).Sub(p, big.NewInt(1)))
+	phi := new(big.Int).Mul(new(big.Int).Exp(p, big.NewInt(192), nil), new(big.Int).Sub(p, big.NewInt(1)))
 	badPriv := &Paillier{n: n, n2: pub.n2, g: pub.g, lambda: phi, mu: big.NewInt(1)}
 	if _, err := badPriv.ProveEqual(ct, p, r1); err == nil {
 		t.Fatal("ProveEqual succeeded when gcd(N, lambda) != 1")
 	}
 
-	// Verify mathematically that the deterministic GMR challenges for N=65539^65 have NO N-th root mod N
-	// (an element y in Z_{p^65}^* is a p-th power only if y^(p-1) == 1 mod p^2).
+	// Verify mathematically that the deterministic GMR challenges for N=65539^193 have NO N-th root mod N
+	// (an element y in Z_{p^193}^* is a p-th power only if y^(p-1) == 1 mod p^2).
 	ys, err := coprimeChallenges(n)
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +151,7 @@ func TestV202_GMRCoprimalityNIZKRejectsPrimePowerAboveTrialBound(t *testing.T) {
 		}
 	}
 	if unsolvable == 0 {
-		t.Fatal("expected at least one GMR challenge to have no N-th root mod 65539^65")
+		t.Fatal("expected at least one GMR challenge to have no N-th root mod 65539^193")
 	}
 
 	// Forge a valid Schnorr (A, Z) tuple for ct=[]byte{1} claiming BOTH p and 1000*p,
@@ -196,16 +201,13 @@ func TestV202_GMRCoprimalityNIZKRejectsPrimePowerAboveTrialBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			if ok, err := pub.VerifyEqual(ct, claimed, raw); err != nil || ok {
-				t.Fatalf("VerifyEqual accepted forged GMR proof case %d for mult=%d on N=65539^65", idx, mult)
+				t.Fatalf("VerifyEqual accepted forged GMR proof case %d for mult=%d on N=65539^193", idx, mult)
 			}
 		}
 	}
 
-	// On a real 2048-bit key, missing/tampered/non-canonical R must also be rejected.
-	realKey, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// On a real 3072-bit key, missing/tampered/non-canonical R must also be rejected.
+	realKey := sharedPaillier3072(t)
 	m := big.NewInt(42)
 	r := big.NewInt(1337)
 	realCT, err := realKey.EncryptWithR(m, r)
@@ -217,7 +219,7 @@ func TestV202_GMRCoprimalityNIZKRejectsPrimePowerAboveTrialBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ok, err := realKey.VerifyEqual(realCT, m, realProof); err != nil || !ok {
-		t.Fatalf("honest 2048-bit proof rejected: ok=%v err=%v", ok, err)
+		t.Fatalf("honest 3072-bit proof rejected: ok=%v err=%v", ok, err)
 	}
 	var pf zkProof
 	if err := json.Unmarshal(realProof, &pf); err != nil {
@@ -253,14 +255,8 @@ func TestV202_GMRCoprimalityNIZKRejectsPrimePowerAboveTrialBound(t *testing.T) {
 // (2) VerifyEqual rejects leading-zero A/Z/R, unknown JSON fields, and trailing bytes;
 // (3) ProveEqual and VerifyEqual reject leading-zero non-canonical ct.
 func TestV202_ZKChallengeFramingBindingAndNonMalleability(t *testing.T) {
-	p1, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p2, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p1 := sharedPaillier3072(t)
+	p2 := sharedPaillier3072Alt(t)
 
 	e1 := zkChallenge([]byte{0x01, 0x02}, []byte{0x03}, []byte{0x04}, p1.n)
 	e2 := zkChallenge([]byte{0x01}, []byte{0x02, 0x03}, []byte{0x04}, p1.n)
@@ -337,13 +333,49 @@ func TestV202_ZKChallengeFramingBindingAndNonMalleability(t *testing.T) {
 	}
 }
 
+func testWeakPrivateState(t *testing.T, bits int) PrivateState {
+	t.Helper()
+	pBits := bits / 2
+	qBits := bits - pBits
+	one := big.NewInt(1)
+	for {
+		p, err := rand.Prime(rand.Reader, pBits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := rand.Prime(rand.Reader, qBits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Cmp(q) == 0 {
+			continue
+		}
+		n := new(big.Int).Mul(p, q)
+		if n.BitLen() != bits {
+			continue
+		}
+		lambda := lcm(pMinus1(p), pMinus1(q))
+		if new(big.Int).GCD(nil, nil, n, lambda).Cmp(one) != 0 {
+			continue
+		}
+		pub := newPaillierPublic(n)
+		x := pub.powG(lambda)
+		L := new(big.Int).Div(new(big.Int).Sub(x, one), n)
+		mu := new(big.Int).ModInverse(L, n)
+		if mu == nil {
+			continue
+		}
+		return PrivateState{N: n.Bytes(), Lambda: lambda.Bytes(), Mu: mu.Bytes()}
+	}
+}
+
 // TestV202_RestorePrivateRejectsWeakModulusAndBogusLambda verifies BUG-30:
-// RestorePrivate rejects leading-zero padded 4-bit N=15, prime-power/prime/square moduli,
-// bogus lambda=1/mu=1, and bogus lambda=3 with valid modular inverse, while accepting
-// genuine key checkpoints.
+// RestorePrivate rejects leading-zero padded 4-bit N=15, sub-3072-bit checkpoints,
+// prime-power/prime/square moduli, bogus lambda=1/mu=1, and bogus lambda=3 with valid
+// modular inverse, while accepting genuine 3072-bit key checkpoints.
 func TestV202_RestorePrivateRejectsWeakModulusAndBogusLambda(t *testing.T) {
-	padded15 := make([]byte, 128)
-	padded15[127] = 15
+	padded15 := make([]byte, 384)
+	padded15[383] = 15
 	if _, err := RestorePrivate(PrivateState{
 		N:      padded15,
 		Lambda: []byte{4},
@@ -352,10 +384,13 @@ func TestV202_RestorePrivateRejectsWeakModulusAndBogusLambda(t *testing.T) {
 		t.Fatal("RestorePrivate accepted 4-bit leading-zero padded N=15")
 	}
 
-	realKey, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
+	for _, weakBits := range []int{512, 1024, 2048} {
+		if _, err := RestorePrivate(testWeakPrivateState(t, weakBits)); err == nil {
+			t.Fatalf("RestorePrivate accepted %d-bit checkpoint (< 3072)", weakBits)
+		}
 	}
+
+	realKey := sharedPaillier3072(t)
 	state := realKey.PrivateState()
 
 	// Genuine checkpoint restores cleanly and round-trips encrypt/decrypt/prove/verify.
@@ -372,7 +407,7 @@ func TestV202_RestorePrivateRejectsWeakModulusAndBogusLambda(t *testing.T) {
 		t.Fatalf("restored key decrypt mismatch: got=%v err=%v", got, err)
 	}
 
-	// Fake lambda=1, mu=1 on valid 2048-bit N.
+	// Fake lambda=1, mu=1 on valid 3072-bit N.
 	if _, err := RestorePrivate(PrivateState{
 		N:      state.N,
 		Lambda: []byte{1},

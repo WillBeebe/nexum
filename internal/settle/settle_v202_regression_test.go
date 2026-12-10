@@ -2,6 +2,7 @@ package settle
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,27 +12,60 @@ import (
 	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
+func testSettleRSAModulusOfBits(t *testing.T, bits int) *big.Int {
+	t.Helper()
+	pBits := bits / 2
+	qBits := bits - pBits
+	for {
+		p, err := rand.Prime(rand.Reader, pBits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := rand.Prime(rand.Reader, qBits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Cmp(q) == 0 {
+			continue
+		}
+		n := new(big.Int).Mul(p, q)
+		if n.BitLen() == bits {
+			return n
+		}
+	}
+}
+
 // TestV202_VerifyPublicRejectsMaliciousPrimePowerModuli verifies BUG-01:
-// settle.VerifyPublic rejects both prime-power modulus N=3^650 (small prime factor)
-// and N=65539^65 (all prime factors > 65537, blocked by GMR coprimality NIZK).
+// settle.VerifyPublic rejects sub-3072-bit RSA moduli (512, 1024, 2048, 3071),
+// prime-power modulus N=3^1939 (>=3072 bits, small prime factor), and
+// N=65539^193 (>=3072 bits, all prime factors > 65537, blocked by GMR coprimality NIZK).
 func TestV202_VerifyPublicRejectsMaliciousPrimePowerModuli(t *testing.T) {
-	// Case 1: N = 3^650 rejected by FromPublic trial division / square checks.
-	n3 := new(big.Int).Exp(big.NewInt(3), big.NewInt(650), nil)
 	ct := []byte{1}
 	dummyProof := []byte(`{"a":"AQ==","z":"AQ==","r":["Ag==","Ag==","Ag==","Ag==","Ag==","Ag==","Ag==","Ag=="]}`)
-	if err := VerifyPublic(n3.Bytes(), [][]byte{ct}, ct, 3, dummyProof); err == nil {
-		t.Fatal("VerifyPublic accepted prime-power modulus N=3^650")
+
+	// Case 0: sub-3072-bit well-formed RSA moduli are rejected by FromPublic floor.
+	for _, weakBits := range []int{512, 1024, 2048, 3071} {
+		weakN := testSettleRSAModulusOfBits(t, weakBits)
+		if err := VerifyPublic(weakN.Bytes(), [][]byte{ct}, ct, 3, dummyProof); err == nil {
+			t.Fatalf("VerifyPublic accepted sub-3072-bit (%d-bit) modulus", weakBits)
+		}
 	}
 
-	// Case 2: N = 65539^65 passes FromPublic but fails GMR coprimality NIZK.
+	// Case 1: N = 3^1939 (3074 bits >= 3072) rejected by FromPublic trial division / square checks.
+	n3 := new(big.Int).Exp(big.NewInt(3), big.NewInt(1939), nil)
+	if err := VerifyPublic(n3.Bytes(), [][]byte{ct}, ct, 3, dummyProof); err == nil {
+		t.Fatal("VerifyPublic accepted prime-power modulus N=3^1939")
+	}
+
+	// Case 2: N = 65539^193 (3089 bits >= 3072) passes FromPublic but fails GMR coprimality NIZK.
 	p := big.NewInt(65539)
-	nLarge := new(big.Int).Exp(p, big.NewInt(65), nil)
+	nLarge := new(big.Int).Exp(p, big.NewInt(193), nil)
 	if _, err := he.FromPublic(nLarge.Bytes()); err != nil {
-		t.Fatalf("expected N=65539^65 to pass FromPublic so VerifyPublic tests GMR: %v", err)
+		t.Fatalf("expected N=65539^193 to pass FromPublic so VerifyPublic tests GMR: %v", err)
 	}
 	for _, amount := range []int64{65539, 65539 * 1000} {
 		if err := VerifyPublic(nLarge.Bytes(), [][]byte{ct}, ct, amount, dummyProof); err == nil {
-			t.Fatalf("VerifyPublic accepted prime-power modulus N=65539^65 for amount=%d", amount)
+			t.Fatalf("VerifyPublic accepted prime-power modulus N=65539^193 for amount=%d", amount)
 		}
 	}
 }
@@ -40,10 +74,7 @@ func TestV202_VerifyPublicRejectsMaliciousPrimePowerModuli(t *testing.T) {
 // VerifyPublic rejects leading-zero-padded ciphertexts, leading-zero-padded aggregate,
 // and malleated proof JSON (leading zeros in A/Z/R, unknown JSON fields, trailing bytes).
 func TestV202_VerifyPublicRejectsNonCanonicalCiphertextAndMalleatedProof(t *testing.T) {
-	l, err := NewEncryptedLedger(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := sharedLedger3072(t)
 	c1, err := l.SealLock(100)
 	if err != nil {
 		t.Fatal(err)
@@ -130,10 +161,7 @@ func TestV202_VerifyPublicRejectsNonCanonicalCiphertextAndMalleatedProof(t *test
 // EncryptedLedger.Aggregate validates canonical unit membership on single-element input
 // and returns a defensive copy that does not alias the caller's slice.
 func TestV202_AggregateSingleLockValidatesUnitCanonicalAndCopies(t *testing.T) {
-	l, err := NewEncryptedLedger(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := sharedLedger3072(t)
 	if _, err := l.Aggregate([][]byte{{0}}); err == nil {
 		t.Fatal("Aggregate accepted non-unit 0")
 	}
@@ -191,5 +219,36 @@ func TestV202_RootMerkleDomainSeparationAndCollisionResistance(t *testing.T) {
 	}
 	if Root(nil) == Root([]string{""}) {
 		t.Fatal("settle.Root collided empty slice with single empty string")
+	}
+}
+
+// TestV202_RestorePrivateEnforces3072BitModulus verifies that settle.RestorePrivate
+// accepts 3072-bit PrivateState checkpoints and rejects sub-3072-bit moduli.
+func TestV202_RestorePrivateEnforces3072BitModulus(t *testing.T) {
+	l := sharedLedger3072(t)
+	if _, err := l.SealLock(42); err != nil {
+		t.Fatal(err)
+	}
+	ps := l.PrivateState()
+	restored, err := RestorePrivate(ps)
+	if err != nil {
+		t.Fatalf("RestorePrivate 3072-bit checkpoint: %v", err)
+	}
+	if !bytes.Equal(restored.PublicModulus(), l.PublicModulus()) {
+		t.Fatal("RestorePrivate public modulus mismatch")
+	}
+
+	for _, weakBits := range []int{512, 1024, 2048} {
+		weakN := testSettleRSAModulusOfBits(t, weakBits)
+		bad := PrivateState{
+			Key: he.PrivateState{
+				N:      weakN.Bytes(),
+				Lambda: []byte{1},
+				Mu:     []byte{1},
+			},
+		}
+		if _, err := RestorePrivate(bad); err == nil {
+			t.Fatalf("RestorePrivate accepted sub-3072-bit (%d-bit) checkpoint", weakBits)
+		}
 	}
 }

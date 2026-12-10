@@ -10,10 +10,7 @@ import (
 )
 
 func TestORProofHonestAndPublicKeyOnly(t *testing.T) {
-	priv, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := sharedPaillier3072(t)
 	pub, err := FromPublic(priv.N().Bytes())
 	if err != nil {
 		t.Fatal(err)
@@ -55,10 +52,7 @@ func TestORProofHonestAndPublicKeyOnly(t *testing.T) {
 }
 
 func TestORProofRejectsNonBitsNonUnitsMalleationAndDomainReplay(t *testing.T) {
-	priv, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := sharedPaillier3072(t)
 	pub, err := FromPublic(priv.N().Bytes())
 	if err != nil {
 		t.Fatal(err)
@@ -281,10 +275,7 @@ func TestORProofRejectsNonBitsNonUnitsMalleationAndDomainReplay(t *testing.T) {
 }
 
 func TestORProofBinaryWireFormatAndSizeReduction(t *testing.T) {
-	priv, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := sharedPaillier3072(t)
 	pub, err := FromPublic(priv.N().Bytes())
 	if err != nil {
 		t.Fatal(err)
@@ -405,10 +396,7 @@ func TestORProofBinaryWireFormatAndSizeReduction(t *testing.T) {
 }
 
 func TestScaleAndDecryptAndProve(t *testing.T) {
-	priv, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := sharedPaillier3072(t)
 	pub, err := FromPublic(priv.N().Bytes())
 	if err != nil {
 		t.Fatal(err)

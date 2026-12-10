@@ -426,6 +426,7 @@ func makeNX6TestContract(t *testing.T, nonce string) (*Contract, Identity, Ident
 // ---------------------------------------------------------------------------
 
 func TestNX6PostgresStrictDriverAudit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	key := randomTestKey(t)
 	strict, writeDB, readDB := newNX6PGStrictDB(t)
@@ -522,6 +523,7 @@ func TestNX6PostgresStrictDriverAudit(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestNX6SQLiteLockFreeReadDBBypassesWriterMutex(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	key := randomTestKey(t)
 
@@ -692,170 +694,175 @@ func TestNX6SQLiteLockFreeReadDBBypassesWriterMutex(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestNX6ReadDBConcurrentReadWriteRaceStress(t *testing.T) {
-	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
-		ctx := context.Background()
-		key := randomTestKey(t)
+	t.Parallel()
+	for _, dialect := range []SQLDialect{SQLDialectPostgres, SQLDialectSQLite} {
+		dialect := dialect
+		t.Run(string(dialect), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			key := randomTestKey(t)
 
-		writeDB, backing := newTestSQLDB(t, dialect)
-		if dialect == SQLDialectSQLite {
-			writeDB.SetMaxOpenConns(1)
-		}
-		readDB := openPeerSQLDB(t, backing)
-		readDB.SetMaxOpenConns(16)
-
-		st, err := OpenSQLStoreWithReadDB(ctx, writeDB, readDB, dialect, "nx6-stress", key)
-		if err != nil {
-			t.Fatalf("OpenSQLStoreWithReadDB: %v", err)
-		}
-
-		const numContracts = 4
-		type contractFixture struct {
-			id     string
-			buyer  Identity
-			seller Identity
-			now    time.Time
-		}
-		fixtures := make([]contractFixture, numContracts)
-		for i := 0; i < numContracts; i++ {
-			c, buyer, seller, now := makeNX6TestContract(t, fmt.Sprintf("stress-%s-%d", dialect, i))
-			if err := st.Create(c); err != nil {
-				t.Fatalf("Create %d: %v", i, err)
+			writeDB, backing := newTestSQLDB(t, dialect)
+			if dialect == SQLDialectSQLite {
+				writeDB.SetMaxOpenConns(1)
 			}
-			fixtures[i] = contractFixture{id: c.ID(), buyer: buyer, seller: seller, now: now}
-		}
+			readDB := openPeerSQLDB(t, backing)
+			readDB.SetMaxOpenConns(16)
 
-		stop := make(chan struct{})
-		errs := make(chan error, 64)
-		var wg sync.WaitGroup
-
-		// 4 concurrent readers hitting View + Prepare, plus 8 fast lock-free
-		// withReadOnly + AEAD decrypt readers hammering readDB under -race.
-		for r := 0; r < 12; r++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				for i := 0; ; i++ {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					fx := fixtures[(idx+i)%numContracts]
-					if idx < 4 {
-						v, err := st.View(fx.id)
-						if err != nil {
-							errs <- fmt.Errorf("reader %d View: %w", idx, err)
-							return
-						}
-						switch v.Status {
-						case StatusOpen, StatusLocked, StatusAccepted:
-						default:
-							errs <- fmt.Errorf("reader %d invalid status %q", idx, v.Status)
-							return
-						}
-						if _, err := st.Prepare(fx.id, fmt.Sprintf("p-%d-%d", idx, i), "lock", "ev"); err != nil {
-							errs <- fmt.Errorf("reader %d Prepare: %w", idx, err)
-							return
-						}
-						time.Sleep(2 * time.Millisecond)
-					} else {
-						if err := st.withReadOnly(fx.id, func(tx checkpointTx) error {
-							plain, meta, err := st.readEncryptedWithMeta(tx, fx.id)
-							if err != nil {
-								return err
-							}
-							if len(plain) == 0 || !meta.exists || meta.version < 1 {
-								return fmt.Errorf("bad meta=%+v", meta)
-							}
-							return nil
-						}); err != nil {
-							errs <- fmt.Errorf("reader %d withReadOnly: %w", idx, err)
-							return
-						}
-					}
-				}
-			}(r)
-		}
-
-		// Dynamic SetReadDB toggler exercising atomic.Pointer race safety under -race.
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 20; i++ {
-				if i%2 == 0 {
-					st.SetReadDB(nil)
-				} else {
-					st.SetReadDB(readDB)
-				}
-				time.Sleep(time.Millisecond)
-			}
-			st.SetReadDB(readDB)
-		}()
-
-		// Writers transitioning every contract Open -> Locked -> Agreed -> Accepted.
-		var writerWG sync.WaitGroup
-		for i := 0; i < numContracts; i++ {
-			fx := fixtures[i]
-			writerWG.Add(1)
-			go func(f contractFixture, idx int) {
-				defer writerWG.Done()
-				op1, err := st.Prepare(f.id, fmt.Sprintf("lock-%d", idx), "lock", "e1")
-				if err != nil {
-					errs <- fmt.Errorf("writer %d prep lock: %w", idx, err)
-					return
-				}
-				if _, err := st.Apply(f.id, op1, Sign(f.buyer, "operation", op1), f.now); err != nil {
-					errs <- fmt.Errorf("writer %d apply lock: %w", idx, err)
-					return
-				}
-				op2, err := st.Prepare(f.id, fmt.Sprintf("agree-%d", idx), "agree", "")
-				if err != nil {
-					errs <- fmt.Errorf("writer %d prep agree: %w", idx, err)
-					return
-				}
-				if _, err := st.Apply(f.id, op2, Sign(f.seller, "operation", op2), f.now.Add(time.Minute)); err != nil {
-					errs <- fmt.Errorf("writer %d apply agree: %w", idx, err)
-					return
-				}
-				op3, err := st.Prepare(f.id, fmt.Sprintf("settle-%d", idx), "settle", "done")
-				if err != nil {
-					errs <- fmt.Errorf("writer %d prep settle: %w", idx, err)
-					return
-				}
-				res, err := st.Apply(f.id, op3, Sign(f.buyer, "operation", op3), f.now.Add(2*time.Minute))
-				if err != nil || res.Status != StatusAccepted {
-					errs <- fmt.Errorf("writer %d apply settle: res=%+v err=%v", idx, res, err)
-					return
-				}
-			}(fx, i)
-		}
-
-		writerWG.Wait()
-		close(stop)
-		wg.Wait()
-		close(errs)
-
-		for err := range errs {
+			st, err := OpenSQLStoreWithReadDB(ctx, writeDB, readDB, dialect, "nx6-stress", key)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("OpenSQLStoreWithReadDB: %v", err)
 			}
-		}
 
-		// Confirm final accepted state for all contracts and zero non-tx queries.
-		for i, fx := range fixtures {
-			v, err := st.View(fx.id)
-			if err != nil || v.Status != StatusAccepted || !v.Agreed {
-				t.Fatalf("contract %d final view=%+v err=%v", i, v, err)
+			const numContracts = 4
+			type contractFixture struct {
+				id     string
+				buyer  Identity
+				seller Identity
+				now    time.Time
 			}
-		}
-		m := backing.metrics()
-		if m.nonTxQueries != 0 {
-			t.Fatalf("expected 0 non-tx queries, got %d", m.nonTxQueries)
-		}
-		if m.readOnlyTxs == 0 || m.readOnlyQueries == 0 {
-			t.Fatalf("expected non-zero readOnlyTxs/Queries, got %+v", m)
-		}
-	})
+			fixtures := make([]contractFixture, numContracts)
+			for i := 0; i < numContracts; i++ {
+				c, buyer, seller, now := makeNX6TestContract(t, fmt.Sprintf("stress-%s-%d", dialect, i))
+				if err := st.Create(c); err != nil {
+					t.Fatalf("Create %d: %v", i, err)
+				}
+				fixtures[i] = contractFixture{id: c.ID(), buyer: buyer, seller: seller, now: now}
+			}
+
+			stop := make(chan struct{})
+			errs := make(chan error, 64)
+			var wg sync.WaitGroup
+
+			// 4 concurrent readers hitting View + Prepare, plus 8 fast lock-free
+			// withReadOnly + AEAD decrypt readers hammering readDB under -race.
+			for r := 0; r < 12; r++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					for i := 0; ; i++ {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						fx := fixtures[(idx+i)%numContracts]
+						if idx < 4 {
+							v, err := st.View(fx.id)
+							if err != nil {
+								errs <- fmt.Errorf("reader %d View: %w", idx, err)
+								return
+							}
+							switch v.Status {
+							case StatusOpen, StatusLocked, StatusAccepted:
+							default:
+								errs <- fmt.Errorf("reader %d invalid status %q", idx, v.Status)
+								return
+							}
+							if _, err := st.Prepare(fx.id, fmt.Sprintf("p-%d-%d", idx, i), "lock", "ev"); err != nil {
+								errs <- fmt.Errorf("reader %d Prepare: %w", idx, err)
+								return
+							}
+							time.Sleep(2 * time.Millisecond)
+						} else {
+							if err := st.withReadOnly(fx.id, func(tx checkpointTx) error {
+								plain, meta, err := st.readEncryptedWithMeta(tx, fx.id)
+								if err != nil {
+									return err
+								}
+								if len(plain) == 0 || !meta.exists || meta.version < 1 {
+									return fmt.Errorf("bad meta=%+v", meta)
+								}
+								return nil
+							}); err != nil {
+								errs <- fmt.Errorf("reader %d withReadOnly: %w", idx, err)
+								return
+							}
+						}
+					}
+				}(r)
+			}
+
+			// Dynamic SetReadDB toggler exercising atomic.Pointer race safety under -race.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					if i%2 == 0 {
+						st.SetReadDB(nil)
+					} else {
+						st.SetReadDB(readDB)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				st.SetReadDB(readDB)
+			}()
+
+			// Writers transitioning every contract Open -> Locked -> Agreed -> Accepted.
+			var writerWG sync.WaitGroup
+			for i := 0; i < numContracts; i++ {
+				fx := fixtures[i]
+				writerWG.Add(1)
+				go func(f contractFixture, idx int) {
+					defer writerWG.Done()
+					op1, err := st.Prepare(f.id, fmt.Sprintf("lock-%d", idx), "lock", "e1")
+					if err != nil {
+						errs <- fmt.Errorf("writer %d prep lock: %w", idx, err)
+						return
+					}
+					if _, err := st.Apply(f.id, op1, Sign(f.buyer, "operation", op1), f.now); err != nil {
+						errs <- fmt.Errorf("writer %d apply lock: %w", idx, err)
+						return
+					}
+					op2, err := st.Prepare(f.id, fmt.Sprintf("agree-%d", idx), "agree", "")
+					if err != nil {
+						errs <- fmt.Errorf("writer %d prep agree: %w", idx, err)
+						return
+					}
+					if _, err := st.Apply(f.id, op2, Sign(f.seller, "operation", op2), f.now.Add(time.Minute)); err != nil {
+						errs <- fmt.Errorf("writer %d apply agree: %w", idx, err)
+						return
+					}
+					op3, err := st.Prepare(f.id, fmt.Sprintf("settle-%d", idx), "settle", "done")
+					if err != nil {
+						errs <- fmt.Errorf("writer %d prep settle: %w", idx, err)
+						return
+					}
+					res, err := st.Apply(f.id, op3, Sign(f.buyer, "operation", op3), f.now.Add(2*time.Minute))
+					if err != nil || res.Status != StatusAccepted {
+						errs <- fmt.Errorf("writer %d apply settle: res=%+v err=%v", idx, res, err)
+						return
+					}
+				}(fx, i)
+			}
+
+			writerWG.Wait()
+			close(stop)
+			wg.Wait()
+			close(errs)
+
+			for err := range errs {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Confirm final accepted state for all contracts and zero non-tx queries.
+			for i, fx := range fixtures {
+				v, err := st.View(fx.id)
+				if err != nil || v.Status != StatusAccepted || !v.Agreed {
+					t.Fatalf("contract %d final view=%+v err=%v", i, v, err)
+				}
+			}
+			m := backing.metrics()
+			if m.nonTxQueries != 0 {
+				t.Fatalf("expected 0 non-tx queries, got %d", m.nonTxQueries)
+			}
+			if m.readOnlyTxs == 0 || m.readOnlyQueries == 0 {
+				t.Fatalf("expected non-zero readOnlyTxs/Queries, got %+v", m)
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +871,7 @@ func TestNX6ReadDBConcurrentReadWriteRaceStress(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestNX6AllConstructorsFallbackAndSecurity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()

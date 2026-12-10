@@ -37,28 +37,73 @@ func combinations(n, k int) [][]int {
 	return out
 }
 
+var (
+	sharedThresh2of3Once     sync.Once
+	sharedThresh2of3PK       *ThresholdPublicKey
+	sharedThresh2of3Shares   []*ThresholdKeyShare
+	sharedThresh2of3Err      error
+	sharedThresh2of3Duration time.Duration
+
+	sharedThresh3of5Once     sync.Once
+	sharedThresh3of5PK       *ThresholdPublicKey
+	sharedThresh3of5Shares   []*ThresholdKeyShare
+	sharedThresh3of5Err      error
+	sharedThresh3of5Duration time.Duration
+)
+
+func sharedThreshold2of3(t *testing.T) (*ThresholdPublicKey, []*ThresholdKeyShare) {
+	t.Helper()
+	sharedThresh2of3Once.Do(func() {
+		start := time.Now()
+		sharedThresh2of3PK, sharedThresh2of3Shares, sharedThresh2of3Err = GenerateThresholdKey(ThresholdParams{
+			Bits:      0, // defaults to DefaultThresholdPaillierBits (3072)
+			Threshold: 2,
+			Total:     3,
+		})
+		sharedThresh2of3Duration = time.Since(start)
+	})
+	if sharedThresh2of3Err != nil {
+		t.Fatalf("shared GenerateThresholdKey(2-of-3, default bits): %v", sharedThresh2of3Err)
+	}
+	return sharedThresh2of3PK, sharedThresh2of3Shares
+}
+
+func sharedThreshold3of5(t *testing.T) (*ThresholdPublicKey, []*ThresholdKeyShare) {
+	t.Helper()
+	sharedThresh3of5Once.Do(func() {
+		start := time.Now()
+		sharedThresh3of5PK, sharedThresh3of5Shares, sharedThresh3of5Err = GenerateThresholdKey(ThresholdParams{
+			Bits:      MinThresholdPaillierBits, // 3072
+			Threshold: 3,
+			Total:     5,
+		})
+		sharedThresh3of5Duration = time.Since(start)
+	})
+	if sharedThresh3of5Err != nil {
+		t.Fatalf("shared GenerateThresholdKey(3-of-5, %d): %v", MinThresholdPaillierBits, sharedThresh3of5Err)
+	}
+	return sharedThresh3of5PK, sharedThresh3of5Shares
+}
+
 func TestThresholdPaillierDKGAndAllSubsets(t *testing.T) {
 	cases := []struct {
 		name      string
 		threshold int
 		total     int
+		getKey    func(*testing.T) (*ThresholdPublicKey, []*ThresholdKeyShare)
 	}{
-		{name: "2-of-3", threshold: 2, total: 3},
-		{name: "3-of-5", threshold: 3, total: 5},
+		{name: "2-of-3", threshold: 2, total: 3, getKey: sharedThreshold2of3},
+		{name: "3-of-5", threshold: 3, total: 5, getKey: sharedThreshold3of5},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pk, shares, err := GenerateThresholdKey(ThresholdParams{
-				Bits:      512,
-				Threshold: tc.threshold,
-				Total:     tc.total,
-			})
-			if err != nil {
-				t.Fatalf("GenerateThresholdKey(%s): %v", tc.name, err)
+			pk, shares := tc.getKey(t)
+			if pk.KeySize() != 3072 {
+				t.Fatalf("expected 3072-bit key, got %d", pk.KeySize())
 			}
-			if pk.KeySize() != 512 {
-				t.Fatalf("expected 512-bit key, got %d", pk.KeySize())
+			if len(pk.NBytes()) != 384 {
+				t.Fatalf("expected 384-byte modulus, got %d", len(pk.NBytes()))
 			}
 			if err := pk.Validate(); err != nil {
 				t.Fatalf("pk.Validate(): %v", err)
@@ -198,21 +243,23 @@ func mustEncrypt(t *testing.T, pk *ThresholdPublicKey, m *big.Int) []byte {
 }
 
 func TestThresholdPaillierProductionKeySizeAndInterop(t *testing.T) {
-	// Test 1024-bit interop with existing FromPublic + binary NXOR01 CDS94 ProveBit/VerifyBit.
-	start1024 := time.Now()
-	pk1024, shares1024, err := GenerateThresholdKey(ThresholdParams{
-		Bits:      1024,
-		Threshold: 2,
-		Total:     3,
-	})
-	if err != nil {
-		t.Fatalf("GenerateThresholdKey(1024): %v", err)
+	if DefaultThresholdPaillierBits != 3072 || MinThresholdPaillierBits != 3072 {
+		t.Fatalf("unexpected threshold constants: Default=%d Min=%d, want 3072/3072", DefaultThresholdPaillierBits, MinThresholdPaillierBits)
 	}
-	t.Logf("1024-bit safe-prime threshold DKG completed in %s", time.Since(start1024))
 
-	pub, err := FromPublic(pk1024.NBytes())
+	// Verify 3072-bit DefaultThresholdPaillierBits keygen, FromPublic interop, binary NXOR01 bit proofs, and decrypt soundness.
+	pk, shares := sharedThreshold2of3(t)
+	t.Logf("3072-bit safe-prime threshold DKG completed in %s", sharedThresh2of3Duration)
+	if pk.KeySize() != DefaultThresholdPaillierBits {
+		t.Fatalf("expected %d-bit default key, got %d", DefaultThresholdPaillierBits, pk.KeySize())
+	}
+	if len(pk.NBytes()) != 384 {
+		t.Fatalf("expected 384-byte modulus, got %d", len(pk.NBytes()))
+	}
+
+	pub, err := FromPublic(pk.NBytes())
 	if err != nil {
-		t.Fatalf("FromPublic(pk1024.NBytes()): %v", err)
+		t.Fatalf("FromPublic(3072): %v", err)
 	}
 	domain := []byte("nexum/v3/test-interop/bit")
 	ct0, r0, err := pub.EncryptBitWithR(0)
@@ -250,71 +297,59 @@ func TestThresholdPaillierProductionKeySizeAndInterop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Add 2: %v", err)
 	}
-	ctx := testContextDigest("1024-interop")
-	p1, err := shares1024[0].PartialDecrypt(ctSum, ctx)
+	ctx := testContextDigest("3072-interop")
+	p1, err := shares[0].PartialDecrypt(ctSum, ctx)
 	if err != nil {
 		t.Fatalf("PartialDecrypt(1): %v", err)
 	}
-	p3, err := shares1024[2].PartialDecrypt(ctSum, ctx)
+	p3, err := shares[2].PartialDecrypt(ctSum, ctx)
 	if err != nil {
 		t.Fatalf("PartialDecrypt(3): %v", err)
 	}
-	got, err := CombinePartialDecryptions(pk1024, ctSum, []ThresholdPartialShare{*p1, *p3}, ctx)
+	got, err := CombinePartialDecryptions(pk, ctSum, []ThresholdPartialShare{*p1, *p3}, ctx)
 	if err != nil {
-		t.Fatalf("CombinePartialDecryptions(1024): %v", err)
+		t.Fatalf("CombinePartialDecryptions(3072): %v", err)
 	}
 	if got.Cmp(big.NewInt(2)) != 0 {
-		t.Fatalf("1024-bit tally: got %s, want 2", got)
+		t.Fatalf("3072-bit tally: got %s, want 2", got)
 	}
 
-	// Verify 2048-bit DefaultThresholdPaillierBits production keygen & decrypt soundness.
-	start2048 := time.Now()
-	pk2048, shares2048, err := GenerateThresholdKey(ThresholdParams{
-		Bits:      0, // defaults to DefaultThresholdPaillierBits (2048)
-		Threshold: 2,
-		Total:     3,
-	})
+	ctDirect, err := pk.Encrypt(big.NewInt(1337))
 	if err != nil {
-		t.Fatalf("GenerateThresholdKey(2048 default): %v", err)
+		t.Fatalf("Encrypt(3072): %v", err)
 	}
-	t.Logf("2048-bit safe-prime threshold DKG completed in %s", time.Since(start2048))
-	if pk2048.KeySize() != DefaultThresholdPaillierBits {
-		t.Fatalf("expected %d-bit default key, got %d", DefaultThresholdPaillierBits, pk2048.KeySize())
-	}
-	if _, err := FromPublic(pk2048.NBytes()); err != nil {
-		t.Fatalf("FromPublic(2048): %v", err)
-	}
-	ct2048, err := pk2048.Encrypt(big.NewInt(1337))
+	ctxDirect := testContextDigest("3072-prod")
+	q2, err := shares[1].PartialDecrypt(ctDirect, ctxDirect)
 	if err != nil {
-		t.Fatalf("Encrypt(2048): %v", err)
+		t.Fatalf("PartialDecrypt(3072, auth=2): %v", err)
 	}
-	ctx2048 := testContextDigest("2048-prod")
-	q2, err := shares2048[1].PartialDecrypt(ct2048, ctx2048)
+	q3, err := shares[2].PartialDecrypt(ctDirect, ctxDirect)
 	if err != nil {
-		t.Fatalf("PartialDecrypt(2048, auth=2): %v", err)
+		t.Fatalf("PartialDecrypt(3072, auth=3): %v", err)
 	}
-	q3, err := shares2048[2].PartialDecrypt(ct2048, ctx2048)
+	gotDirect, err := CombinePartialDecryptions(pk, ctDirect, []ThresholdPartialShare{*q2, *q3}, ctxDirect)
 	if err != nil {
-		t.Fatalf("PartialDecrypt(2048, auth=3): %v", err)
+		t.Fatalf("CombinePartialDecryptions(3072 direct): %v", err)
 	}
-	got2048, err := CombinePartialDecryptions(pk2048, ct2048, []ThresholdPartialShare{*q2, *q3}, ctx2048)
-	if err != nil {
-		t.Fatalf("CombinePartialDecryptions(2048): %v", err)
-	}
-	if got2048.Cmp(big.NewInt(1337)) != 0 {
-		t.Fatalf("2048-bit decrypt: got %s, want 1337", got2048)
+	if gotDirect.Cmp(big.NewInt(1337)) != 0 {
+		t.Fatalf("3072-bit decrypt: got %s, want 1337", gotDirect)
 	}
 }
 
 func TestThresholdPaillierAdversarial(t *testing.T) {
-	// Invalid parameters fail closed.
+	// Invalid parameters fail closed, including 512, 1024, and 2048-bit moduli.
 	invalidParams := []ThresholdParams{
-		{Bits: 512, Threshold: 1, Total: 3},  // single-host custody rejected
-		{Bits: 512, Threshold: 4, Total: 3},  // t > n
-		{Bits: 512, Threshold: 0, Total: 3},  // t == 0
-		{Bits: 256, Threshold: 2, Total: 3},  // bits < 512
-		{Bits: 513, Threshold: 2, Total: 3},  // odd bits
-		{Bits: 512, Threshold: 2, Total: 65}, // n > MaxThresholdParties
+		{Bits: 3072, Threshold: 1, Total: 3},  // single-host custody rejected
+		{Bits: 3072, Threshold: 4, Total: 3},  // t > n
+		{Bits: 3072, Threshold: 0, Total: 3},  // t == 0
+		{Bits: 256, Threshold: 2, Total: 3},   // bits < 3072
+		{Bits: 512, Threshold: 2, Total: 3},   // 512 rejected (< 3072)
+		{Bits: 1024, Threshold: 2, Total: 3},  // 1024 rejected (< 3072)
+		{Bits: 2048, Threshold: 2, Total: 3},  // 2048 rejected (< 3072)
+		{Bits: 3070, Threshold: 2, Total: 3},  // 3070 rejected (< 3072)
+		{Bits: 3073, Threshold: 2, Total: 3},  // odd bits
+		{Bits: 8194, Threshold: 2, Total: 3},  // > MaxThresholdPaillierBits
+		{Bits: 3072, Threshold: 2, Total: 65}, // n > MaxThresholdParties
 	}
 	for _, p := range invalidParams {
 		if _, _, err := GenerateThresholdKey(p); !errors.Is(err, ErrThresholdParams) {
@@ -322,14 +357,26 @@ func TestThresholdPaillierAdversarial(t *testing.T) {
 		}
 	}
 
-	pk, shares, err := GenerateThresholdKey(ThresholdParams{
-		Bits:      512,
-		Threshold: 3,
-		Total:     5,
-	})
-	if err != nil {
-		t.Fatalf("GenerateThresholdKey(3-of-5): %v", err)
+	// Sub-3072-bit and <384-byte moduli rejected by validateThresholdModulus and ThresholdPublicKey.Validate.
+	for _, weakBits := range []int{512, 1024, 2048, 3064, 3071} {
+		weakN := testRSAModulusOfBits(t, weakBits)
+		if _, err := validateThresholdModulus(weakN.Bytes()); !errors.Is(err, ErrThresholdPublicKey) {
+			t.Fatalf("validateThresholdModulus(%d bits / %d bytes): got %v, want ErrThresholdPublicKey", weakBits, len(weakN.Bytes()), err)
+		}
+		badModPK := &ThresholdPublicKey{
+			N:                weakN.Bytes(),
+			V:                []byte{4},
+			Threshold:        2,
+			Total:            3,
+			VerificationKeys: [][]byte{{2}, {2}, {2}},
+			Commitments:      [][]byte{{2}, {2}},
+		}
+		if err := badModPK.Validate(); !errors.Is(err, ErrThresholdPublicKey) {
+			t.Fatalf("ThresholdPublicKey.Validate(%d bits): got %v, want ErrThresholdPublicKey", weakBits, err)
+		}
 	}
+
+	pk, shares := sharedThreshold3of5(t)
 
 	// Zero single-host custody: JSON encoding of ThresholdPublicKey has only public fields.
 	pubJSON, err := json.Marshal(pk)
@@ -405,7 +452,8 @@ func TestThresholdPaillierAdversarial(t *testing.T) {
 	tamperProof("Proof.Z", func(p *ThresholdPartialShare) { p.Proof.Z[len(p.Proof.Z)-1] ^= 0x01 })
 	tamperProof("leading-zero-Z", func(p *ThresholdPartialShare) { p.Proof.Z = append([]byte{0x00}, p.Proof.Z...) })
 	tamperProof("oversized-Z", func(p *ThresholdPartialShare) {
-		huge := new(big.Int).Lsh(big.NewInt(1), 5000)
+		maxBits := maxThresholdZKResponseBits(pk.KeySize(), factorialBig(pk.Total).BitLen())
+		huge := new(big.Int).Lsh(big.NewInt(1), uint(maxBits+1))
 		p.Proof.Z = huge.Bytes()
 	})
 	tamperProof("non-unit-c_i", func(p *ThresholdPartialShare) { p.PartialCiphertext = n.Bytes() })
@@ -482,14 +530,7 @@ func TestThresholdPaillierAdversarial(t *testing.T) {
 }
 
 func TestThresholdPaillierConcurrentRace(t *testing.T) {
-	pk, shares, err := GenerateThresholdKey(ThresholdParams{
-		Bits:      512,
-		Threshold: 3,
-		Total:     5,
-	})
-	if err != nil {
-		t.Fatalf("GenerateThresholdKey: %v", err)
-	}
+	pk, shares := sharedThreshold3of5(t)
 	ct := mustEncrypt(t, pk, big.NewInt(2026))
 	ctx := testContextDigest("race-ctx")
 

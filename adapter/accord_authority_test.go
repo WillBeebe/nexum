@@ -1195,14 +1195,15 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 	}
 	respAuthPub := mustPublic(t, respAuth)
 
-	// 1024-bit Paillier keeps keygen/proofs fast under -race while a 32-option
-	// 8-round CDS94 sealed ballot still exceeds the old 516 KiB Outbox cap (>1.2 MiB).
-	tallyKey, err := nex.NewSealedTallyKey(1024)
+	// 3072-bit Paillier (minimum enforced modulus) with 18 options keeps -race
+	// runtime within budget while producing real 8-round binary CDS94 sealed
+	// ballots above the 516 KiB Outbox attest cap (>520 KiB).
+	tallyKey, err := nex.NewSealedTallyKey(3072)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	const numOptions = 32
+	const numOptions = 18
 	opts := make([]nex.AccordOption, numOptions)
 	for i := 0; i < numOptions; i++ {
 		opts[i] = nex.AccordOption{
@@ -1222,7 +1223,7 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 	spec := nex.AccordSpec{
 		Version:      nex.AccordVersion,
 		Nonce:        "adapter-sealed-32-options",
-		Purpose:      "Verify 32-option Paillier sealed ballots and GMR tallies through Outbox",
+		Purpose:      "Verify 18-option 3072-bit Paillier sealed ballots and GMR tallies through Outbox",
 		Scope:        scope,
 		PolicyHash:   nex.Hash("sealed-max-policy"),
 		Participants: []nex.Public{voter1.pub, voter2.pub, tallyAuth.pub},
@@ -1318,7 +1319,7 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(raw) <= maxDefaultSignedObjectBytes+4096 || len(raw) > maxAccordSealedSignedObjectBytes {
-			t.Fatalf("expected 32-option binary CDS94 sealed vote (%d bytes) in (%d, %d]", len(raw), maxDefaultSignedObjectBytes+4096, maxAccordSealedSignedObjectBytes)
+			t.Fatalf("expected 18-option binary CDS94 sealed vote (%d bytes) in (%d, %d]", len(raw), maxDefaultSignedObjectBytes+4096, maxAccordSealedSignedObjectBytes)
 		}
 		item := OutboundItem{
 			Version:      Version,
@@ -1361,7 +1362,7 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 	}
 	tallyProof, err := tallyKey.TallyAccord(preResolveBundle)
 	if err != nil {
-		t.Fatalf("TallyAccord(32 options): %v", err)
+		t.Fatalf("TallyAccord(18 options): %v", err)
 	}
 	curHeight.Store(10)
 	resCmd, err := store.Prepare(accordID, tallyAuth.pub.ID(), "tally-resolve", scope, "resolve", "sealed-resolve-32", 10)
@@ -1381,7 +1382,7 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(resRaw) <= maxDefaultSignedObjectBytes+4096 {
-		t.Fatalf("expected 32-option sealed resolve (%d bytes) to exceed 68 KiB cap", len(resRaw))
+		t.Fatalf("expected 18-option sealed resolve (%d bytes) to exceed 68 KiB cap", len(resRaw))
 	}
 	resItem := OutboundItem{
 		Version:      Version,
@@ -1420,7 +1421,7 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := nex.VerifyAccordBundle(finalBundle, accordID, resResp.ReceiptHead); err != nil {
-		t.Fatalf("VerifyAccordBundle(32-option sealed): %v", err)
+		t.Fatalf("VerifyAccordBundle(18-option sealed): %v", err)
 	}
 
 	// Negative boundary checks:

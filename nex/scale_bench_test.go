@@ -14,7 +14,9 @@ import (
 )
 
 func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
+	t.Parallel()
 	t.Run("GoalStore256MultiGoalCacheAndFIFOEviction", func(t *testing.T) {
+		t.Parallel()
 		planner, err := NewIdentity()
 		if err != nil {
 			t.Fatal(err)
@@ -88,10 +90,8 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 	})
 
 	t.Run("AccordStoreWriteWarmsCacheAcrossSequentialSealedVotes", func(t *testing.T) {
-		tallyKey, err := NewSealedTallyKey(1024)
-		if err != nil {
-			t.Fatal(err)
-		}
+		t.Parallel()
+		tallyKey := sharedTestSealedTallyKey(t)
 		fx := newAccordFixture(t)
 		tally := newAccordActor(t)
 		fx.spec.Evidence = nil
@@ -103,11 +103,12 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 		})
 		fx.spec.Rules.BallotPrivacy = BallotPrivacySealedPaillier
 		fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		fx.spec.Rules.MandatoryRoles = nil
+		fx.spec.Options = []AccordOption{fx.spec.Options[1]}
 		fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		fx.spec.SealedTally = &SealedTallyConfig{PublicKey: tallyKey.PublicKey(), TallyAuthority: tally.pub.ID()}
-		for i := range fx.spec.Options {
-			fx.spec.Options[i].Guard = OptionGuard{}
-		}
+		fx.spec.Options[0].Guard = OptionGuard{}
+		fx.spec.Options[0].ExtraMandatoryRoles = nil
 
 		store, err := OpenAccordStore(filepath.Join(t.TempDir(), "accords-warm"), bytes.Repeat([]byte{63}, 32))
 		if err != nil {
@@ -201,6 +202,7 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 }
 
 func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
+	t.Parallel()
 	_, _, goals, attempts, coord, accords := gateTestStores(t)
 	pf := newProtocolFixture(t)
 	owner := protocolPublic(pf.owner)
@@ -327,6 +329,7 @@ func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 }
 
 func TestContractConcurrentRaceAndTryHash(t *testing.T) {
+	t.Parallel()
 	// 1. TryHash returns exact Hash on valid inputs and error (no panic) on unmarshalable inputs.
 	type sample struct {
 		Name string `json:"name"`
@@ -412,6 +415,7 @@ func TestContractConcurrentRaceAndTryHash(t *testing.T) {
 }
 
 func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
+	t.Parallel()
 	t.Run("SQLMonotonicVersionGuardAcrossStores", func(t *testing.T) {
 		id := Hash("monotonic-cache-id")
 		v5 := checkpointMeta{exists: true, version: 5}

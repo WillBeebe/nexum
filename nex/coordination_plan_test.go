@@ -245,6 +245,7 @@ func TestGoalSpecMultiPlannerScale(t *testing.T) {
 }
 
 func TestGoalPlanReadyTasksDAGScheduling(t *testing.T) {
+	t.Parallel()
 	planner, goal, base := planFixture(t)
 	store, err := OpenGoalStore(filepath.Join(t.TempDir(), "goals"), bytes.Repeat([]byte{31}, 32))
 	if err != nil {
@@ -424,6 +425,7 @@ func TestGoalStoreLoadRejectsDivergentHead(t *testing.T) {
 }
 
 func TestGoalPlanReadyTasksWithGates(t *testing.T) {
+	t.Parallel()
 	_, _, goals, attempts, coord, accords := gateTestStores(t)
 	pf := newProtocolFixture(t)
 	owner := protocolPublic(pf.owner)
@@ -723,6 +725,7 @@ func TestGoalPlanReadyTasksWithGates(t *testing.T) {
 }
 
 func TestGoalPlanScaleCaps2048Tasks(t *testing.T) {
+	t.Parallel()
 	const numTasks = 2048
 	if maxPlanTasks != numTasks {
 		t.Fatalf("maxPlanTasks = %d, want %d", maxPlanTasks, numTasks)

@@ -35,7 +35,7 @@ func newFund(id string, target int64, members []lab.Public, verifier lab.Public,
 	if e := verifier.Validate(); e != nil {
 		return nil, e
 	}
-	l, e := nex.NewEncryptedLedger(2048)
+	l, e := nex.NewEncryptedLedger(3072)
 	if e != nil {
 		return nil, e
 	}

@@ -3,15 +3,18 @@ package nex
 import (
 	"bytes"
 	"errors"
+	"math/big"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/WillBeebe/nexum/v3/internal/he"
 	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
 func TestFailedSettlementCanRetrySameSignedCommand(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	buyer, err := NewIdentity()
 	if err != nil {
@@ -32,6 +35,10 @@ func TestFailedSettlementCanRetrySameSignedCommand(t *testing.T) {
 	c, err := New("work.bounty", bp, sp, 10, "scope", now, now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(c.agreement.PublicKey) != he.DefaultPaillierBits/8 || new(big.Int).SetBytes(c.agreement.PublicKey).BitLen() != he.DefaultPaillierBits {
+		t.Fatalf("Contract.New armed %d-bit (%d-byte) Paillier key, want %d bits",
+			new(big.Int).SetBytes(c.agreement.PublicKey).BitLen(), len(c.agreement.PublicKey), he.DefaultPaillierBits)
 	}
 	if c.agreement.Kind != "work.bounty" || c.agreement.Receipts[0].Note != "agreement opened" {
 		t.Fatal("client still initializes escrow")
@@ -65,6 +72,7 @@ func TestFailedSettlementCanRetrySameSignedCommand(t *testing.T) {
 }
 
 func TestRebuildConsentIgnoresBuyerSettleEvidencePrefix(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	buyer, err := NewIdentity()
 	if err != nil {
@@ -85,6 +93,10 @@ func TestRebuildConsentIgnoresBuyerSettleEvidencePrefix(t *testing.T) {
 	c, err := New("work.bounty", bp, sp, 10, "scope", now, now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(c.agreement.PublicKey) != he.DefaultPaillierBits/8 || new(big.Int).SetBytes(c.agreement.PublicKey).BitLen() != he.DefaultPaillierBits {
+		t.Fatalf("Contract.New armed %d-bit (%d-byte) Paillier key, want %d bits",
+			new(big.Int).SetBytes(c.agreement.PublicKey).BitLen(), len(c.agreement.PublicKey), he.DefaultPaillierBits)
 	}
 	// Rejecting before lock must fail without mutating state.
 	before := *c.agreement

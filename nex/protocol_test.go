@@ -512,6 +512,7 @@ func TestProtocolStoreTransactAtomicityAndCacheCoherence(t *testing.T) {
 }
 
 func TestProtocolStoreCacheBoundedAndExportConfirmsDurability(t *testing.T) {
+	t.Parallel()
 	f := newProtocolFixture(t)
 	key := bytes.Repeat([]byte{51}, 32)
 	store, err := OpenProtocolStore(filepath.Join(t.TempDir(), "protocols-bounded"), key)

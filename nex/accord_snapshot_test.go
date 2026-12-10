@@ -13,6 +13,7 @@ import (
 )
 
 func TestAccordSnapshotCorrectnessAndReplayEquivalence(t *testing.T) {
+	t.Parallel()
 	key := bytes.Repeat([]byte{0x41}, 32)
 
 	t.Run("public_propose_vote_veto_resolve", func(t *testing.T) {
@@ -130,11 +131,12 @@ func TestAccordSnapshotCorrectnessAndReplayEquivalence(t *testing.T) {
 	})
 
 	t.Run("sealed_snapshot_tail_replay_and_equivalence", func(t *testing.T) {
-		sharedKey, err := NewSealedTallyKey(2048)
-		if err != nil {
-			t.Fatal(err)
-		}
+		sharedKey := sharedTestSealedTallyKey(t)
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = []AccordOption{sf.fx.spec.Options[1]}
+		sf.fx.spec.Rules.MandatoryRoles = nil
+		sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		dir := filepath.Join(t.TempDir(), "acc-sealed")
 		st, err := OpenAccordStore(dir, key)
 		if err != nil {
@@ -309,6 +311,7 @@ func TestAccordSnapshotCorrectnessAndReplayEquivalence(t *testing.T) {
 }
 
 func TestAccordSnapshotLegacyV1Migration(t *testing.T) {
+	t.Parallel()
 	fx := newAccordFixture(t)
 	key := bytes.Repeat([]byte{0x42}, 32)
 	dir := filepath.Join(t.TempDir(), "acc-legacy")
@@ -401,6 +404,7 @@ func TestAccordSnapshotLegacyV1Migration(t *testing.T) {
 }
 
 func TestAccordSnapshotTamperRejection(t *testing.T) {
+	t.Parallel()
 	fx := newAccordFixture(t)
 	key := bytes.Repeat([]byte{0x43}, 32)
 	dir := filepath.Join(t.TempDir(), "acc-tamper")
@@ -519,11 +523,12 @@ func TestAccordSnapshotTamperRejection(t *testing.T) {
 	// Also verify sealed snapshot tamper rejection even when the attacker recomputes IntegrityDigest
 	// (e.g. flipping a ciphertext byte or forging a tally count in Snapshot.View).
 	t.Run("sealed_snapshot_forged_view_with_rehash", func(t *testing.T) {
-		sharedKey, err := NewSealedTallyKey(1024)
-		if err != nil {
-			t.Fatal(err)
-		}
+		sharedKey := sharedTestSealedTallyKey(t)
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = []AccordOption{sf.fx.spec.Options[1]}
+		sf.fx.spec.Rules.MandatoryRoles = nil
+		sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		sDir := filepath.Join(t.TempDir(), "sealed-tamper")
 		sStore, err := OpenAccordStore(sDir, key)
 		if err != nil {
@@ -659,6 +664,7 @@ func TestAccordSnapshotTamperRejection(t *testing.T) {
 }
 
 func TestAccordSnapshotSuccessorSpecsValidation(t *testing.T) {
+	t.Parallel()
 	fx := newAccordFixture(t)
 	succA := makeDownstreamProtocolSpec(t, fx.release, fx.sre, fx.safety, "snap-succ-a-v2", "release/snap-succ-a")
 	succB := makeDownstreamProtocolSpec(t, fx.release, fx.sre, fx.safety, "snap-succ-b-v2", "release/snap-succ-b")

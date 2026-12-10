@@ -18,7 +18,7 @@ func TestRoomSealedEscrow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.StartSealed(2048); err != nil {
+	if err := a.StartSealed(3072); err != nil {
 		t.Fatal(err)
 	}
 	// Two sealed partials via the Room move interface.
@@ -63,7 +63,7 @@ func TestRoomSealedEscrow(t *testing.T) {
 func TestRoomSealedSumMismatchFailsClosed(t *testing.T) {
 	now := time.Now().UTC()
 	a, _ := OpenEscrow("room-bad", "buyer", "seller", 350_000, Meter{}, now)
-	if err := a.StartSealed(2048); err != nil {
+	if err := a.StartSealed(3072); err != nil {
 		t.Fatal(err)
 	}
 	// Partial sums to 300k, committed says 350k.
@@ -97,7 +97,7 @@ func TestRoomSealedSumMismatchFailsClosed(t *testing.T) {
 func TestRoomSealedTamperFailsClosed(t *testing.T) {
 	now := time.Now().UTC()
 	a, _ := OpenEscrow("room-tamper", "buyer", "seller", 350_000, Meter{}, now)
-	if err := a.StartSealed(2048); err != nil {
+	if err := a.StartSealed(3072); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Apply(Move{Actor: "buyer", Action: "seal", Partial: 350_000}, now); err != nil {
@@ -117,7 +117,7 @@ func TestRoomSealedTamperFailsClosed(t *testing.T) {
 func TestRoomSealedRejectKeepsSumSealed(t *testing.T) {
 	now := time.Now().UTC()
 	a, _ := OpenEscrow("room-reject", "buyer", "seller", 350_000, Meter{}, now)
-	if err := a.StartSealed(2048); err != nil {
+	if err := a.StartSealed(3072); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Apply(Move{Actor: "buyer", Action: "seal", Partial: 350_000}, now); err != nil {
@@ -154,7 +154,7 @@ func TestRoomSealedRequiresArming(t *testing.T) {
 func TestRoomSealedWrongPartySeal(t *testing.T) {
 	now := time.Now().UTC()
 	a, _ := OpenEscrow("room-wrong", "buyer", "seller", 350_000, Meter{}, now)
-	if err := a.StartSealed(2048); err != nil {
+	if err := a.StartSealed(3072); err != nil {
 		t.Fatal(err)
 	}
 	err := a.Apply(Move{Actor: "seller", Action: "seal", Partial: 350_000}, now)

@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/WillBeebe/nexum/v3/internal/he"
@@ -77,33 +79,57 @@ func testBitORChallengesV2(mod *big.Int, domain, ct []byte, a0s, a1s [][]byte) [
 	return out
 }
 
-// buildSmallFactorRSAModulus constructs a deterministic 1024-bit RSA modulus
+var (
+	smallFactorModOnce sync.Once
+	smallFactorP       *big.Int
+	smallFactorQ       *big.Int
+	smallFactorN       *big.Int
+)
+
+// buildSmallFactorRSAModulus constructs a deterministic 3072-bit RSA modulus
 // N = p * q where p = 65539 (smallest prime strictly above maxTrialPrime=65537)
-// and q is a 1009-bit prime with gcd(N, phi(N)) == 1.
+// and q is a 3057-bit prime with gcd(N, phi(N)) == 1.
 func buildSmallFactorRSAModulus(t *testing.T) (p, q, n *big.Int) {
 	t.Helper()
-	p = big.NewInt(65539)
-	one := big.NewInt(1)
-	two := big.NewInt(2)
-	q = new(big.Int).Lsh(one, 1008)
-	q.Add(q, one)
-	for {
-		if q.ProbablyPrime(20) {
-			qMinus1 := new(big.Int).Sub(q, one)
-			if new(big.Int).Rem(qMinus1, p).Sign() != 0 {
-				n = new(big.Int).Mul(p, q)
-				if n.BitLen() >= 1024 {
-					pMinus1 := new(big.Int).Sub(p, one)
-					g := new(big.Int).GCD(nil, nil, pMinus1, qMinus1)
-					lambda := new(big.Int).Div(new(big.Int).Mul(pMinus1, qMinus1), g)
-					if new(big.Int).GCD(nil, nil, n, lambda).Cmp(one) == 0 {
-						return p, q, n
+	smallFactorModOnce.Do(func() {
+		pVal := big.NewInt(65539)
+		one := big.NewInt(1)
+		two := big.NewInt(2)
+		smallPrimes := []uint64{3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97}
+		qCand := new(big.Int).Lsh(one, 3056)
+		qCand.Add(qCand, one)
+		var mod, rem big.Int
+		for {
+			divisible := false
+			for _, sp := range smallPrimes {
+				mod.SetUint64(sp)
+				rem.Rem(qCand, &mod)
+				if rem.Sign() == 0 {
+					divisible = true
+					break
+				}
+			}
+			if !divisible && qCand.ProbablyPrime(20) {
+				qMinus1 := new(big.Int).Sub(qCand, one)
+				if new(big.Int).Rem(qMinus1, pVal).Sign() != 0 {
+					nCand := new(big.Int).Mul(pVal, qCand)
+					if nCand.BitLen() >= he.MinPaillierBits {
+						pMinus1 := new(big.Int).Sub(pVal, one)
+						g := new(big.Int).GCD(nil, nil, pMinus1, qMinus1)
+						lambda := new(big.Int).Div(new(big.Int).Mul(pMinus1, qMinus1), g)
+						if new(big.Int).GCD(nil, nil, nCand, lambda).Cmp(one) == 0 {
+							smallFactorP = pVal
+							smallFactorQ = qCand
+							smallFactorN = nCand
+							return
+						}
 					}
 				}
 			}
+			qCand.Add(qCand, two)
 		}
-		q.Add(q, two)
-	}
+	})
+	return new(big.Int).Set(smallFactorP), new(big.Int).Set(smallFactorQ), new(big.Int).Set(smallFactorN)
 }
 
 // forgeSingleRoundORForQ attempts to forge round 0 of an 8-round CDS94 proof
@@ -137,10 +163,6 @@ func forgeSingleRoundORForQ(t *testing.T, p, n, ct, r *big.Int, domain []byte) [
 		a1s[i] = a1Bytes
 	}
 
-	a0 := new(big.Int).Set(step)
-	var e0Bytes [sha256.Size]byte
-	e0Int := new(big.Int)
-	rem := new(big.Int)
 	var prefixBuf bytes.Buffer
 	const dom = "github.com/WillBeebe/nexum/v2/he/bit-or-v2\x00"
 	prefixBuf.WriteString(dom)
@@ -157,73 +179,116 @@ func forgeSingleRoundORForQ(t *testing.T, p, n, ct, r *big.Int, domain []byte) [
 	}
 	suffix := suffixBuf.Bytes()
 
-	hRoot := sha256.New()
-	hRound := sha256.New()
-	var lenBuf [8]byte
-	var zeroIdx [4]byte
-	var rootSum [sha256.Size]byte
-	var ch0 [sha256.Size]byte
-
-	for k := int64(1); k <= 20*65539; k++ {
-		a0b := a0.Bytes()
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(a0b)))
-		hRoot.Reset()
-		hRoot.Write(prefix)
-		hRoot.Write(lenBuf[:])
-		hRoot.Write(a0b)
-		hRoot.Write(suffix)
-		hRoot.Sum(rootSum[:0])
-
-		hRound.Reset()
-		hRound.Write([]byte(dom))
-		hRound.Write(rootSum[:])
-		hRound.Write(zeroIdx[:])
-		hRound.Sum(ch0[:0])
-
-		for j := range e0Bytes {
-			e0Bytes[j] = ch0[j] ^ e1Bytes[j]
-		}
-		e0Int.SetBytes(e0Bytes[:])
-		rem.Rem(e0Int, p)
-		if rem.Sign() == 0 {
-			a0s[0] = a0b
-			chs := testBitORChallengesV2(n, domain, ctBytes, a0s, a1s)
-			w0 := new(big.Int).Exp(big.NewInt(2), big.NewInt(k), n)
-			z0 := new(big.Int).Exp(r, e0Int, n)
-			z0.Mul(z0, w0)
-			z0.Mod(z0, n)
-
-			rounds := make([]rawBitORRound, testBitORRounds)
-			rounds[0] = rawBitORRound{
-				A0: a0s[0], A1: a1Bytes,
-				E0: slices.Clone(e0Bytes[:]), E1: slices.Clone(e1Bytes[:]),
-				Z0: z0.Bytes(), Z1: z1.Bytes(),
-			}
-			for i := 1; i < testBitORRounds; i++ {
-				e0i := make([]byte, sha256.Size)
-				for j := range e0i {
-					e0i[j] = chs[i][j] ^ e1Bytes[j]
-				}
-				z0i := new(big.Int).Exp(r, new(big.Int).SetBytes(e0i), n)
-				z0i.Mul(z0i, big.NewInt(2))
-				z0i.Mod(z0i, n)
-				rounds[i] = rawBitORRound{
-					A0: a0s[i], A1: a1Bytes,
-					E0: e0i, E1: slices.Clone(e1Bytes[:]),
-					Z0: z0i.Bytes(), Z1: z1.Bytes(),
-				}
-			}
-			raw, err := json.Marshal(rawBitORProof{Rounds: rounds})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return raw
-		}
-		a0.Mul(a0, step)
-		a0.Mod(a0, n2)
+	const maxK = int64(20 * 65539)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
 	}
-	t.Fatalf("failed to forge single round 0 within bound")
-	return nil
+	if workers > 16 {
+		workers = 16
+	}
+	stepW := new(big.Int).Exp(step, big.NewInt(int64(workers)), n2)
+
+	var found atomic.Bool
+	var winMu sync.Mutex
+	winK := maxK + 1
+	var winA0 []byte
+	var winE0 [sha256.Size]byte
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		w := w
+		go func() {
+			defer wg.Done()
+			hRoot := sha256.New()
+			hRound := sha256.New()
+			var lenBuf [8]byte
+			var zeroIdx [4]byte
+			var rootSum [sha256.Size]byte
+			var ch0 [sha256.Size]byte
+			var e0Bytes [sha256.Size]byte
+			e0Int := new(big.Int)
+			rem := new(big.Int)
+
+			k := int64(w + 1)
+			a0 := new(big.Int).Exp(step, big.NewInt(k), n2)
+			for ; k <= maxK && !found.Load(); k += int64(workers) {
+				a0b := a0.Bytes()
+				binary.BigEndian.PutUint64(lenBuf[:], uint64(len(a0b)))
+				hRoot.Reset()
+				hRoot.Write(prefix)
+				hRoot.Write(lenBuf[:])
+				hRoot.Write(a0b)
+				hRoot.Write(suffix)
+				hRoot.Sum(rootSum[:0])
+
+				hRound.Reset()
+				hRound.Write([]byte(dom))
+				hRound.Write(rootSum[:])
+				hRound.Write(zeroIdx[:])
+				hRound.Sum(ch0[:0])
+
+				for j := range e0Bytes {
+					e0Bytes[j] = ch0[j] ^ e1Bytes[j]
+				}
+				e0Int.SetBytes(e0Bytes[:])
+				rem.Rem(e0Int, p)
+				if rem.Sign() == 0 {
+					winMu.Lock()
+					if k < winK {
+						winK = k
+						winA0 = slices.Clone(a0b)
+						winE0 = e0Bytes
+						found.Store(true)
+					}
+					winMu.Unlock()
+					return
+				}
+				a0.Mul(a0, stepW)
+				a0.Mod(a0, n2)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if !found.Load() {
+		t.Fatalf("failed to forge single round 0 within bound")
+		return nil
+	}
+	a0s[0] = winA0
+	e0Int := new(big.Int).SetBytes(winE0[:])
+	chs := testBitORChallengesV2(n, domain, ctBytes, a0s, a1s)
+	w0 := new(big.Int).Exp(big.NewInt(2), big.NewInt(winK), n)
+	z0 := new(big.Int).Exp(r, e0Int, n)
+	z0.Mul(z0, w0)
+	z0.Mod(z0, n)
+
+	rounds := make([]rawBitORRound, testBitORRounds)
+	rounds[0] = rawBitORRound{
+		A0: a0s[0], A1: a1Bytes,
+		E0: slices.Clone(winE0[:]), E1: slices.Clone(e1Bytes[:]),
+		Z0: z0.Bytes(), Z1: z1.Bytes(),
+	}
+	for i := 1; i < testBitORRounds; i++ {
+		e0i := make([]byte, sha256.Size)
+		for j := range e0i {
+			e0i[j] = chs[i][j] ^ e1Bytes[j]
+		}
+		z0i := new(big.Int).Exp(r, new(big.Int).SetBytes(e0i), n)
+		z0i.Mul(z0i, big.NewInt(2))
+		z0i.Mod(z0i, n)
+		rounds[i] = rawBitORRound{
+			A0: a0s[i], A1: a1Bytes,
+			E0: e0i, E1: slices.Clone(e1Bytes[:]),
+			Z0: z0i.Bytes(), Z1: z1.Bytes(),
+		}
+	}
+	raw, err := json.Marshal(rawBitORProof{Rounds: rounds})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 // ---------------------------------------------------------------------------
@@ -231,10 +296,8 @@ func forgeSingleRoundORForQ(t *testing.T, p, n, ct, r *big.Int, domain []byte) [
 // ---------------------------------------------------------------------------
 
 func TestV210Adversarial_ORProofBoundaryCanonicalAndReplay(t *testing.T) {
-	priv, err := he.NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	priv := sharedTestHePaillier3072(t)
 	pub, err := he.FromPublic(priv.N().Bytes())
 	if err != nil {
 		t.Fatal(err)
@@ -397,6 +460,7 @@ func TestV210Adversarial_ORProofBoundaryCanonicalAndReplay(t *testing.T) {
 // Regression test for Defect #3: 8-round jointly-bound CDS94 OR-proofs defeat
 // single-round Fiat-Shamir forgery on small-factor RSA modulus N = 65539 * q.
 func TestV210Adversarial_SmallFactorModulusMultiRoundSoundness(t *testing.T) {
+	t.Parallel()
 	p, q, n := buildSmallFactorRSAModulus(t)
 	pub, err := he.FromPublic(n.Bytes())
 	if err != nil {
@@ -444,11 +508,10 @@ func TestV210Adversarial_SmallFactorModulusMultiRoundSoundness(t *testing.T) {
 	}
 
 	// Submitting a forged E(q) sealed ballot into a live Accord MUST fail with ErrAccordEvidence!
-	dummyKey, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	dummyKey := sharedTestSealedTallyKey(t)
 	sf := newSealedAccordFixture(t, dummyKey)
+	sf.fx.spec.Options = sf.fx.spec.Options[:1]
+	sf.fx.spec.Rules.MandatoryRoles = nil
 	sf.fx.spec.SealedTally.PublicKey = n.Bytes()
 	sf.fx.spec.Rules.BallotMode = BallotApproval
 	a, err := NewAccord(sf.fx.spec)
@@ -472,20 +535,22 @@ func TestV210Adversarial_SmallFactorModulusMultiRoundSoundness(t *testing.T) {
 // Regression test for Defect #4: Veto-dissent opening prevents vote+veto equivocation
 // in BOTH orders (veto-then-vote and vote-then-veto) without leaking non-vetoed options.
 func TestV210Adversarial_SealedVoteAndVetoEquivocationBlocked(t *testing.T) {
-	sharedKey, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	sharedKey := sharedTestSealedTallyKey(t)
 
 	t.Run("veto_then_vote_equivocation_and_honest_opening", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = sf.fx.spec.Options[:2]
 		sf.fx.spec.Rules.Veto = VetoPolicy{
 			Mode:               VetoOverridable,
 			MaxVetoesPerActor:  1,
 			OverrideWeight:     5,
 			AllowedDomainRoles: []string{"safety"},
 		}
-		sf.fx.spec.Rules.MandatoryRoles = []RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}}
+		sf.fx.spec.Rules.MandatoryRoles = nil
+		sf.fx.spec.Rules.MinParticipationCount = 2
+		sf.fx.spec.Rules.MinParticipationWeight = 4
 		sf.fx.spec.Rules.MinApprovalCount = 2
 		sf.fx.spec.Rules.MinApprovalWeight = 3
 		sf.fx.spec.Rules.MinApprovalMarginWeight = 0
@@ -588,7 +653,9 @@ func TestV210Adversarial_SealedVoteAndVetoEquivocationBlocked(t *testing.T) {
 	})
 
 	t.Run("vote_then_veto_equivocation_and_honest_opening", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Rules.MandatoryRoles = nil
 		sf.fx.spec.Rules.Veto = VetoPolicy{
 			Mode:               VetoBlocking,
 			MaxVetoesPerActor:  2,
@@ -660,41 +727,67 @@ func TestV210Adversarial_SealedVoteAndVetoEquivocationBlocked(t *testing.T) {
 	})
 }
 
-func TestV210Adversarial_SealedAccordTallyModulusAliasingAnd32Options(t *testing.T) {
-	sharedKey, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
+var (
+	maliciousPrimesOnce sync.Once
+	maliciousP1537      *big.Int
+	maliciousP1025      *big.Int
+	maliciousQ1025      *big.Int
+	maliciousP3072      *big.Int
+	maliciousPrimesErr  error
+)
+
+func sharedMaliciousModuliPrimes(tb testing.TB) (p1537, p1025, q1025, p3072 *big.Int) {
+	tb.Helper()
+	maliciousPrimesOnce.Do(func() {
+		bits := []int{1537, 1025, 1025, 3072}
+		res := make([]*big.Int, 4)
+		errs := make([]error, 4)
+		var wg sync.WaitGroup
+		wg.Add(4)
+		for i := 0; i < 4; i++ {
+			i := i
+			go func() {
+				defer wg.Done()
+				res[i], errs[i] = rand.Prime(rand.Reader, bits[i])
+			}()
+		}
+		wg.Wait()
+		for _, e := range errs {
+			if e != nil {
+				maliciousPrimesErr = e
+				return
+			}
+		}
+		maliciousP1537, maliciousP1025, maliciousQ1025, maliciousP3072 = res[0], res[1], res[2], res[3]
+	})
+	if maliciousPrimesErr != nil {
+		tb.Fatal(maliciousPrimesErr)
 	}
+	return new(big.Int).Set(maliciousP1537), new(big.Int).Set(maliciousP1025), new(big.Int).Set(maliciousQ1025), new(big.Int).Set(maliciousP3072)
+}
+
+func TestV210Adversarial_SealedAccordTallyModulusAliasingAnd32Options(t *testing.T) {
+	t.Parallel()
+	sharedKey := sharedTestSealedTallyKey(t)
 
 	t.Run("malicious_moduli_in_sealed_spec_and_p2q_gmr", func(t *testing.T) {
-		p512, err := rand.Prime(rand.Reader, 513)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p350, err := rand.Prime(rand.Reader, 350)
-		if err != nil {
-			t.Fatal(err)
-		}
-		q350, err := rand.Prime(rand.Reader, 350)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p1024, err := rand.Prime(rand.Reader, 1024)
-		if err != nil {
-			t.Fatal(err)
-		}
-		evenMod := new(big.Int).Lsh(big.NewInt(1), 1024)
+		t.Parallel()
+		p1537, p1025, q1025, p3072 := sharedMaliciousModuliPrimes(t)
+		evenMod := new(big.Int).Lsh(big.NewInt(1), 3072)
 
 		badModuli := []struct {
 			name string
 			mod  []byte
 		}{
-			{"even_1024", evenMod.Bytes()},
-			{"prime_1024", p1024.Bytes()},
-			{"exact_square", new(big.Int).Mul(p512, p512).Bytes()},
-			{"small_512bit", new(big.Int).Mul(p350, big.NewInt(3)).Bytes()},
-			{"prime_power_3_650", new(big.Int).Exp(big.NewInt(3), big.NewInt(650), nil).Bytes()},
-			{"factor_65537", new(big.Int).Mul(big.NewInt(65537), p1024).Bytes()},
+			{"even_3072", evenMod.Bytes()},
+			{"prime_3072", p3072.Bytes()},
+			{"exact_square_3074", new(big.Int).Mul(p1537, p1537).Bytes()},
+			{"sub3072_512bit", testNexRSAModulusOfBits(t, 512).Bytes()},
+			{"sub3072_1024bit", testNexRSAModulusOfBits(t, 1024).Bytes()},
+			{"sub3072_2048bit", testNexRSAModulusOfBits(t, 2048).Bytes()},
+			{"sub3072_3071bit", testNexRSAModulusOfBits(t, 3071).Bytes()},
+			{"prime_power_3_1939", new(big.Int).Exp(big.NewInt(3), big.NewInt(1939), nil).Bytes()},
+			{"factor_65537", new(big.Int).Mul(big.NewInt(65537), p3072).Bytes()},
 			{"oversized_gt_1024_bytes", bytes.Repeat([]byte{0xff}, 1025)},
 		}
 		for _, tc := range badModuli {
@@ -705,9 +798,12 @@ func TestV210Adversarial_SealedAccordTallyModulusAliasingAnd32Options(t *testing
 			}
 		}
 
-		// Non-square-free N = p^2 * q (all prime factors > 65537, >1024 bit, odd, non-square):
+		// Non-square-free N = p^2 * q (all prime factors > 65537, >=3072 bit, odd, non-square):
 		// passes cheap FromPublic checks, MUST be rejected by GMR VerifyEqual at resolve time!
-		nP2Q := new(big.Int).Mul(new(big.Int).Mul(p350, p350), q350)
+		nP2Q := new(big.Int).Mul(new(big.Int).Mul(p1025, p1025), q1025)
+		if nP2Q.BitLen() < he.MinPaillierBits {
+			t.Fatalf("unexpected p^2*q bitlen %d < %d", nP2Q.BitLen(), he.MinPaillierBits)
+		}
 		sfP2Q := newSealedAccordFixture(t, sharedKey)
 		sfP2Q.fx.spec.SealedTally.PublicKey = nP2Q.Bytes()
 		sfP2Q.fx.spec.Rules.MandatoryRoles = nil
@@ -736,8 +832,15 @@ func TestV210Adversarial_SealedAccordTallyModulusAliasingAnd32Options(t *testing
 	})
 
 	t.Run("mismatched_gmr_proof_replay_missing_role_and_aliasing", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = sf.fx.spec.Options[:2]
 		sf.fx.spec.Rules.MandatoryRoles = []RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}}
+		sf.fx.spec.Rules.MinParticipationCount = 2
+		sf.fx.spec.Rules.MinParticipationWeight = 4
+		sf.fx.spec.Rules.MinApprovalCount = 2
+		sf.fx.spec.Rules.MinApprovalWeight = 4
+		sf.fx.spec.Rules.MinApprovalMarginWeight = 0
 		a, err := NewAccord(sf.fx.spec)
 		if err != nil {
 			t.Fatal(err)
@@ -776,7 +879,6 @@ func TestV210Adversarial_SealedAccordTallyModulusAliasingAnd32Options(t *testing
 		vMid.SealedBallots[0].DomainRoles[0] = "evil-role"
 
 		castSealedVote(t, a, sf.fx.sre, "sre-vote", 3, "v-sre", map[string]BallotPosition{"canary-rollout": BallotApprove}, "sre")
-		castSealedVote(t, a, sf.fx.security, "security-vote", 4, "v-sec", map[string]BallotPosition{"canary-rollout": BallotApprove}, "sec")
 
 		honestTally, err := sharedKey.TallyAccord(a.Bundle())
 		if err != nil {
@@ -831,9 +933,10 @@ func TestV210Adversarial_SealedAccordTallyModulusAliasingAnd32Options(t *testing
 	})
 
 	t.Run("max_32_options_sealed_vote_and_tally_within_4mib_cap", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
 		sf.fx.spec.Rules.BallotMode = BallotSingleChoice
-		sf.fx.spec.Rules.MandatoryRoles = []RoleRequirement{{Role: "sre", MinApprovals: 1, MinWeight: 2}}
+		sf.fx.spec.Rules.MandatoryRoles = nil
 		sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
 		sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		sf.fx.spec.Rules.MinParticipationCount = 1
@@ -870,6 +973,7 @@ func TestV210Adversarial_SealedAccordTallyModulusAliasingAnd32Options(t *testing
 // ---------------------------------------------------------------------------
 
 func TestV210Adversarial_SQLCrossNamespaceAndCrossIDTransplants(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		db, backing := newTestSQLDB(t, dialect)
@@ -977,6 +1081,7 @@ func TestV210Adversarial_SQLCrossNamespaceAndCrossIDTransplants(t *testing.T) {
 // checkpoint bytes before serving cached entries, catching in-place SQL corruption
 // while still hitting cache (skipping replay) on valid warm reads!
 func TestV210Adversarial_SQLGoalStoreAuthenticatedWarmCache(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		dbA, backing := newTestSQLDB(t, dialect)
@@ -1095,6 +1200,7 @@ func TestV210Adversarial_SQLGoalStoreAuthenticatedWarmCache(t *testing.T) {
 }
 
 func TestV210Adversarial_SQLWarmCacheSameVersionReencryptedMutation(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		dbA, backing := newTestSQLDB(t, dialect)
@@ -1163,6 +1269,7 @@ func TestV210Adversarial_SQLWarmCacheSameVersionReencryptedMutation(t *testing.T
 // ALL fail closed with ErrCorruptStore on mismatched AccordID, disallowed WinningOptionID,
 // invalid TaskGateDependency, and dangling gate references.
 func TestV210Adversarial_GateCheckpointFailClosedConsistency(t *testing.T) {
+	t.Parallel()
 	_, _, goals, _, tasks, accords := gateTestStores(t)
 	pf := newProtocolFixture(t)
 	owner := protocolPublic(pf.owner)
@@ -1283,6 +1390,7 @@ func TestV210Adversarial_GateCheckpointFailClosedConsistency(t *testing.T) {
 }
 
 func TestV210Adversarial_AccordGateCorruptPlanAndSwappedCheckpoints(t *testing.T) {
+	t.Parallel()
 	_, _, goals, _, tasks, accords := gateTestStores(t)
 	pf := newProtocolFixture(t)
 	owner := protocolPublic(pf.owner)
@@ -1408,10 +1516,8 @@ func TestV210Adversarial_AccordGateCorruptPlanAndSwappedCheckpoints(t *testing.T
 }
 
 func TestV210Adversarial_SQLMultiPodSealedAccordAndGateRace(t *testing.T) {
-	sharedKey, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	sharedKey := sharedTestSealedTallyKey(t)
 
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
@@ -1434,6 +1540,10 @@ func TestV210Adversarial_SQLMultiPodSealedAccordAndGateRace(t *testing.T) {
 		accordsB, _ := OpenSQLAccordStore(ctx, dbB, dialect, "adv-accords", key)
 
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = []AccordOption{sf.fx.spec.Options[1]}
+		sf.fx.spec.Rules.MandatoryRoles = nil
+		sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		aid, err := accordsA.Create(sf.fx.spec)
 		if err != nil {
 			t.Fatal(err)
@@ -1509,7 +1619,7 @@ func TestV210Adversarial_SQLMultiPodSealedAccordAndGateRace(t *testing.T) {
 		gate := AccordGate{ID: "sealed-gate", GoalID: goalID, AccordID: aid, Purpose: "Sealed gate", AllowedOptions: []string{"canary-rollout", "full-rollout"}}
 		canTask := makeBranchTask(goalID, "can", pf, owner, nil, TaskGateDependency{
 			GateID: "sealed-gate", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout",
-			ExpectedCommitment: sf.fx.spec.Options[1].Binding.Commitment(),
+			ExpectedCommitment: sf.fx.spec.Options[0].Binding.Commitment(),
 		})
 		rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "r1", Gates: []AccordGate{gate}, Tasks: []TaskSpec{canTask}}
 		if _, err := goalsA.Apply(rev, Sign(pf.owner, PlanSignatureDomain, rev)); err != nil {

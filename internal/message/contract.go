@@ -24,6 +24,8 @@ const (
 	HPKESuite     = "HPKE-X25519-HKDF-SHA256-AES256GCM"
 )
 
+func supportedKeySuite(s string) bool { return s == HPKESuite }
+
 var (
 	ErrInvalid  = errors.New("message: invalid signed envelope or receipt")
 	ErrParty    = errors.New("message: wrong party")
@@ -171,7 +173,6 @@ type Terms struct {
 	ConversationID string     `json:"conversation_id,omitempty"`
 	ReplyTo        string     `json:"reply_to,omitempty"`
 	ReplyChain     string     `json:"reply_chain,omitempty"`
-	Trade          *TradeLink `json:"trade,omitempty"`
 }
 
 type Offer struct {
@@ -189,12 +190,6 @@ func (o Offer) Verify() error {
 		(t.ReplyChain != "" && !validHash(t.ReplyChain)) {
 		return ErrInvalid
 	}
-	if t.KeySuite == RekeySuite && !validID(t.ConversationID) {
-		return ErrInvalid
-	}
-	if t.Trade != nil && t.Trade.Validate() != nil {
-		return ErrInvalid
-	}
 	if t.ReleaseBy != nil && !t.ReleaseBy.After(t.ExpiresAt) {
 		return ErrInvalid
 	}
@@ -209,23 +204,15 @@ func (o Offer) Verify() error {
 }
 
 type Decision struct {
-	Rekey        *RekeyPublic `json:"rekey,omitempty"`
-	EnvelopeHash string       `json:"envelope_hash"`
-	Action       string       `json:"action"` // agree | reject
-	At           time.Time    `json:"at"`
-	Signature    []byte       `json:"signature"`
+	EnvelopeHash string    `json:"envelope_hash"`
+	Action       string    `json:"action"` // agree | reject
+	At           time.Time `json:"at"`
+	Signature    []byte    `json:"signature"`
 }
 
 func (d Decision) unsigned() Decision { d.Signature = nil; return d }
 func (d Decision) Hash() string       { return digest("decision", d.unsigned()) }
 func (d Decision) Verify(o Offer) error {
-	if o.Terms.KeySuite == RekeySuite && d.Action == "agree" {
-		if d.Rekey == nil || d.Rekey.Validate() != nil {
-			return ErrInvalid
-		}
-	} else if d.Rekey != nil {
-		return ErrInvalid
-	}
 	if o.Verify() != nil || d.EnvelopeHash != o.Hash() || (d.Action != "agree" && d.Action != "reject") ||
 		d.At.Before(o.Terms.CreatedAt) || !d.At.Before(o.Terms.ExpiresAt) ||
 		!verify(o.Terms.Recipient, "decision", d.unsigned(), d.Signature) {
@@ -235,10 +222,6 @@ func (d Decision) Verify(o Offer) error {
 }
 
 func Decide(i Identity, o Offer, action string, now time.Time) (Decision, error) {
-	return decide(i, o, action, now, nil)
-}
-
-func decide(i Identity, o Offer, action string, now time.Time, rekey *RekeyPublic) (Decision, error) {
 	p, err := i.Public()
 	if err != nil {
 		return Decision{}, err
@@ -259,14 +242,7 @@ func decide(i Identity, o Offer, action string, now time.Time, rekey *RekeyPubli
 	if at.Before(o.Terms.CreatedAt) {
 		return Decision{}, ErrInvalid
 	}
-	if o.Terms.KeySuite == RekeySuite && action == "agree" {
-		if rekey == nil || rekey.Validate() != nil {
-			return Decision{}, ErrInvalid
-		}
-	} else if rekey != nil {
-		return Decision{}, ErrInvalid
-	}
-	d := Decision{EnvelopeHash: o.Hash(), Action: action, At: at, Rekey: rekey}
+	d := Decision{EnvelopeHash: o.Hash(), Action: action, At: at}
 	d.Signature = sign(i, "decision", d.unsigned())
 	if err := d.Verify(o); err != nil {
 		return Decision{}, err
@@ -275,7 +251,6 @@ func decide(i Identity, o Offer, action string, now time.Time, rekey *RekeyPubli
 }
 
 type Release struct {
-	KEMCiphertext  []byte `json:"kem_ciphertext,omitempty"`
 	EnvelopeHash   string `json:"envelope_hash"`
 	AcceptanceHash string `json:"acceptance_hash"`
 	Ephemeral      []byte `json:"ephemeral_key"`
@@ -285,19 +260,8 @@ type Release struct {
 
 func (r Release) unsigned() Release { r.Signature = nil; return r }
 func (r Release) Verify(o Offer, d Decision) error {
-	if o.Terms.KeySuite == RekeySuite {
-		if len(r.KEMCiphertext) != rekeyCiphertextSize {
-			return ErrInvalid
-		}
-	} else if len(r.KEMCiphertext) != 0 {
-		return ErrInvalid
-	}
-	wrappedLen := 60
-	if o.Terms.KeySuite == HPKESuite {
-		wrappedLen = 48
-	}
 	if d.Verify(o) != nil || d.Action != "agree" || r.EnvelopeHash != o.Hash() ||
-		r.AcceptanceHash != d.Hash() || len(r.Ephemeral) != 32 || len(r.WrappedKey) != wrappedLen ||
+		r.AcceptanceHash != d.Hash() || len(r.Ephemeral) != 32 || len(r.WrappedKey) != 48 ||
 		!verify(o.Terms.Sender, "release", r.unsigned(), r.Signature) {
 		return ErrInvalid
 	}

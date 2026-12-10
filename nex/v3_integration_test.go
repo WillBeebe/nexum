@@ -74,6 +74,7 @@ func v3IntegSignedGradedReview(
 // TwoPhaseSealedAccord, and R2c Hardened Causal Stage-Scoped SoD) together end-to-end
 // with pure offline verification and adversarial rejection tests.
 func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_ShardedStore_ProtocolV3_CausalSoD(t *testing.T) {
+	t.Parallel()
 	baseTS := time.Date(2026, 12, 9, 21, 0, 0, 0, time.UTC)
 
 	// =========================================================================
@@ -695,10 +696,16 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 	// 4. R1b (t,n)-Threshold Paillier DKG + Direct ThresholdAccord +
 	//    TwoPhaseSealedAccord Threshold Tally Bridge + EpochCommit Anchoring
 	// =========================================================================
-	// (3, 4)-Threshold Paillier DKG over 1024-bit safe-prime modulus (zero single-host secret custody).
-	dist, err := NewThresholdKeyDistribution(1024, 3, authPubs)
+	// (3, 5)-Threshold Paillier DKG over 3072-bit safe-prime modulus (reuses shared 3-of-5 fixture; zero single-host secret custody).
+	_, extraAuthPub := v3IntegNewIdentity(t)
+	threshPubs := append(slices.Clone(authPubs), extraAuthPub)
+	dist, err := cloneSharedThreshold3of5(t, threshPubs)
 	if err != nil {
-		t.Fatalf("NewThresholdKeyDistribution(1024, 3, 4): %v", err)
+		t.Fatalf("cloneSharedThreshold3of5(3072, 3, 5): %v", err)
+	}
+	if dist.PublicKey.KeySize() != 3072 || len(dist.PublicKey.NBytes()) != 384 {
+		t.Fatalf("expected 3072-bit (384-byte) threshold modulus, got %d bits (%d bytes)",
+			dist.PublicKey.KeySize(), len(dist.PublicKey.NBytes()))
 	}
 	// Transfer shares to each authority and immediately wipe distributor map.
 	s0, ok := dist.TakeShare(authPubs[0].ID())
@@ -721,6 +728,11 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 		t.Fatal("missing share 3")
 	}
 	defer s3.Wipe()
+	s4, ok := dist.TakeShare(extraAuthPub.ID())
+	if !ok {
+		t.Fatal("missing share 4")
+	}
+	defer s4.Wipe()
 	dist.WipeShares()
 
 	// 4a. Direct R1b ThresholdAccordSession + VerifyThresholdAccordTally offline check.
@@ -761,18 +773,21 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 		t.Fatalf("CloseVoting: %v", err)
 	}
 	// Subset {1, 2, 4} of 4 authorities compute Chaum-Pedersen verifiable partial decryptions.
-	dp0, err := ComputeThresholdPartialDecryption(directCfg, directSnap, authIDs[0], s0)
-	if err != nil {
-		t.Fatalf("ComputeThresholdPartialDecryption(0): %v", err)
+	dpAuths := []int{0, 1, 3}
+	dpShares := []*he.ThresholdKeyShare{s0, s1, s3}
+	dps := make([]ThresholdPartialDecryption, len(dpAuths))
+	if err := runParallelOrdered(len(dpAuths), 0, func(i int) error {
+		ai := dpAuths[i]
+		dp, err := ComputeThresholdPartialDecryption(directCfg, directSnap, authIDs[ai], dpShares[i])
+		if err != nil {
+			return fmt.Errorf("ComputeThresholdPartialDecryption(%d): %w", ai, err)
+		}
+		dps[i] = dp
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	dp1, err := ComputeThresholdPartialDecryption(directCfg, directSnap, authIDs[1], s1)
-	if err != nil {
-		t.Fatalf("ComputeThresholdPartialDecryption(1): %v", err)
-	}
-	dp3, err := ComputeThresholdPartialDecryption(directCfg, directSnap, authIDs[3], s3)
-	if err != nil {
-		t.Fatalf("ComputeThresholdPartialDecryption(3): %v", err)
-	}
+	dp0, dp1, dp3 := dps[0], dps[1], dps[2]
 	for _, dp := range []ThresholdPartialDecryption{dp0, dp1, dp3} {
 		if err := directSess.SubmitThresholdPartialDecryption(dp); err != nil {
 			t.Fatalf("SubmitThresholdPartialDecryption: %v", err)
@@ -886,18 +901,28 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 	if err != nil {
 		t.Fatalf("PrepareTwoPhaseThresholdSnapshot: %v", err)
 	}
-	tpP0, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[0], s0, 205)
-	if err != nil {
-		t.Fatalf("ComputeTwoPhaseThresholdPartial(0): %v", err)
+	tpInputs := []struct {
+		idx       int
+		share     *he.ThresholdKeyShare
+		createdAt int64
+	}{
+		{0, s0, 205},
+		{2, s2, 208},
+		{3, s3, 210},
 	}
-	tpP2, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[2], s2, 208)
-	if err != nil {
-		t.Fatalf("ComputeTwoPhaseThresholdPartial(2): %v", err)
+	tpPartials := make([]TwoPhaseThresholdPartialDecryption, len(tpInputs))
+	if err := runParallelOrdered(len(tpInputs), 0, func(i int) error {
+		in := tpInputs[i]
+		p, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[in.idx], in.share, in.createdAt)
+		if err != nil {
+			return fmt.Errorf("ComputeTwoPhaseThresholdPartial(%d): %w", in.idx, err)
+		}
+		tpPartials[i] = p
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	tpP3, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, tpSnap, authIDs[3], s3, 210)
-	if err != nil {
-		t.Fatalf("ComputeTwoPhaseThresholdPartial(3): %v", err)
-	}
+	tpP0, tpP2, tpP3 := tpPartials[0], tpPartials[1], tpPartials[2]
 
 	// Adversarial threshold checks before finalization:
 	// 1. Fewer than t=3 shares -> ErrThresholdQuorum!
@@ -1088,6 +1113,7 @@ func TestV3Integration_SovereignEndToEnd_R1Consensus_ThresholdTwoPhaseAccord_Sha
 // (nil guards, model-family spoofing rejection, and concurrent non-mutating
 // CausalSoDValidator.ValidateSoD under -race).
 func TestV3Integration_BridgeSafetyAndConcurrency(t *testing.T) {
+	t.Parallel()
 	// 1. Nil graph & nil log fail closed.
 	nilValidator := NewCausalSoDValidator(nil)
 	if err := nilValidator.ValidateSoD(ProtocolSpecV3{}, SoDAction{StageID: "s1", ActorID: "a1", Role: "worker"}); !errors.Is(err, ErrCausalSoDViolation) {
@@ -1182,6 +1208,7 @@ func TestV3Integration_BridgeSafetyAndConcurrency(t *testing.T) {
 // AdmitGradedReview, VerifyTranscriptAndProof) enforce Anti-Dissent-to-Seize
 // both at runtime and purely offline from transcripts with zero private field access.
 func TestV3Integration_ExternalAPIAntiDissentToSeizeAndOfflineReplay(t *testing.T) {
+	t.Parallel()
 	wID, wPub := v3IntegNewIdentity(t)
 	wForkID, wForkPub := v3IntegNewIdentity(t)
 	_ = wForkID
@@ -1327,6 +1354,7 @@ func TestV3Integration_ExternalAPIAntiDissentToSeizeAndOfflineReplay(t *testing.
 // offline VerifyProtocolV3Transcript + VerifyTranscriptAndProof while allowing
 // properly authorized RemediationAuth + fresh cross-family witness review.
 func TestV3Integration_Finding1_ApproveFalseNonBlockingSeverityAntiDissentToSeize(t *testing.T) {
+	t.Parallel()
 	wID, wPub := v3IntegNewIdentity(t)
 	dissentWitID, dissentWitPub := v3IntegNewIdentity(t)
 	freshWitID, freshWitPub := v3IntegNewIdentity(t)
@@ -1510,16 +1538,17 @@ func TestV3Integration_Finding1_ApproveFalseNonBlockingSeverityAntiDissentToSeiz
 // ZK binding to AuthorityActor & AuthorityPubKey (stopping key-replacement +
 // proof transplantation), and unforgeable TalliedAt == max(partial.CreatedAt).
 func TestV3Integration_Finding2_ThresholdTwoPhaseSpecMutationAuthoritiesSpoofAndTalliedAtTamper(t *testing.T) {
-	authIDs := make([]Identity, 4)
-	authPubs := make([]Public, 4)
+	t.Parallel()
+	authIDs := make([]Identity, 5)
+	authPubs := make([]Public, 5)
 	for i := range authIDs {
 		authIDs[i], authPubs[i] = v3IntegNewIdentity(t)
 	}
-	dist, err := NewThresholdKeyDistribution(1024, 3, authPubs)
+	dist, err := cloneSharedThreshold3of5(t, authPubs)
 	if err != nil {
-		t.Fatalf("NewThresholdKeyDistribution: %v", err)
+		t.Fatalf("cloneSharedThreshold3of5: %v", err)
 	}
-	shares := make([]*he.ThresholdKeyShare, 4)
+	shares := make([]*he.ThresholdKeyShare, 5)
 	for i := range shares {
 		sh, ok := dist.TakeShare(authPubs[i].ID())
 		if !ok {
@@ -1619,18 +1648,23 @@ func TestV3Integration_Finding2_ThresholdTwoPhaseSpecMutationAuthoritiesSpoofAnd
 	if err != nil {
 		t.Fatalf("PrepareTwoPhaseThresholdSnapshot: %v", err)
 	}
-	p0, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap, authIDs[0], shares[0], 190)
-	if err != nil {
+	f2Inputs := []struct {
+		idx       int
+		createdAt int64
+	}{{0, 190}, {1, 195}, {2, 200}}
+	f2Partials := make([]TwoPhaseThresholdPartialDecryption, len(f2Inputs))
+	if err := runParallelOrdered(len(f2Inputs), 0, func(i int) error {
+		in := f2Inputs[i]
+		p, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap, authIDs[in.idx], shares[in.idx], in.createdAt)
+		if err != nil {
+			return err
+		}
+		f2Partials[i] = p
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	p1, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap, authIDs[1], shares[1], 195)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p2, err := ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snap, authIDs[2], shares[2], 200)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p0, p1, p2 := f2Partials[0], f2Partials[1], f2Partials[2]
 	bundle, err := FinalizeTwoPhaseThresholdTally(acc, dist.PublicKey, dist.Authorities, []TwoPhaseThresholdPartialDecryption{p0, p1, p2}, 0)
 	if err != nil {
 		t.Fatalf("FinalizeTwoPhaseThresholdTally: %v", err)
@@ -1679,10 +1713,10 @@ func TestV3Integration_Finding2_ThresholdTwoPhaseSpecMutationAuthoritiesSpoofAnd
 		})
 	}
 
-	// 4. Authorities spoofing exploit: attacker mints n=4 fresh Ed25519 keys, copies genuine
+	// 4. Authorities spoofing exploit: attacker mints n=5 fresh Ed25519 keys, copies genuine
 	//    Chaum-Pedersen proofs verbatim, re-signs TwoPhaseThresholdPartialDecryption, recomputes TallyDigest!
-	forgedIDs := make([]Identity, 4)
-	forgedAuths := make([]ThresholdAuthority, 4)
+	forgedIDs := make([]Identity, 5)
+	forgedAuths := make([]ThresholdAuthority, 5)
 	for i := range forgedIDs {
 		fid, fpub := v3IntegNewIdentity(t)
 		forgedIDs[i] = fid
@@ -1802,6 +1836,7 @@ func TestV3Integration_Finding2_ThresholdTwoPhaseSpecMutationAuthoritiesSpoofAnd
 // (VerifyProtocolV3Transcript + VerifyTranscriptAndProof), and cross-Nonce
 // speculative snapshots fail closed.
 func TestV3Integration_Finding3_SpeculativePruneForkTaintedAndRivalWorker(t *testing.T) {
+	t.Parallel()
 	w1ID, w1Pub := v3IntegNewIdentity(t)
 	w2ID, w2Pub := v3IntegNewIdentity(t)
 	w1ForkID, w1ForkPub := v3IntegNewIdentity(t)

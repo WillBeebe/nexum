@@ -583,6 +583,7 @@ func TestAccordGateBackwardCompatibilityV202HashesAndGoalRecord(t *testing.T) {
 }
 
 func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
+	t.Parallel()
 	for _, sealedMode := range []bool{false, true} {
 		name := "plaintext"
 		if sealedMode {
@@ -600,6 +601,9 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 			)
 			if sealedMode {
 				sf := newSealedAccordFixture(t, nil)
+				sf.fx.spec.Rules.MandatoryRoles = nil
+				sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+				sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 				fx = sf.fx
 				tallyKey = sf.tallyKey
 				tallyActor = sf.tally

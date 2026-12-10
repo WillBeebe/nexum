@@ -30,7 +30,7 @@ func fuzzBuildSealedSeeds(tb testing.TB) ([]Agreement, []SealedProofBundle) {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	if err := a1.StartSealed(2048); err != nil {
+	if err := a1.StartSealed(3072); err != nil {
 		tb.Fatal(err)
 	}
 	if err := a1.Apply(Move{Actor: "buyer", Action: "seal", Partial: 200_000}, now.Add(time.Minute)); err != nil {
@@ -61,7 +61,7 @@ func fuzzBuildSealedSeeds(tb testing.TB) ([]Agreement, []SealedProofBundle) {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	a2, err := OpenAgreementV2("fuzz-sealed-v2", KindHouseEscrow, "buyer", "seller", 42_000, Meter{BudgetUSD: 5, MaxSteps: 32}, now, ModeSealed, 2048)
+	a2, err := OpenAgreementV2("fuzz-sealed-v2", KindHouseEscrow, "buyer", "seller", 42_000, Meter{BudgetUSD: 5, MaxSteps: 32}, now, ModeSealed, 3072)
 	if err != nil {
 		tb.Fatal(err)
 	}

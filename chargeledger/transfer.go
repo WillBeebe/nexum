@@ -105,7 +105,7 @@ func (r ScopeReceipt) Canonical() []byte {
 	return b.Bytes()
 }
 
-// Hash returns the domain-separated Keccak-256 digest of r.
+// Hash returns the domain-separated SHA-256 digest of r.
 func (r ScopeReceipt) Hash() Hash {
 	return nexum.ChargeDigest(scopeReceiptDomain, r.Canonical())
 }

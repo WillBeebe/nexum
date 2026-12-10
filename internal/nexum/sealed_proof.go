@@ -29,6 +29,7 @@ const (
 	maxSealedLocks     = 128
 	maxCiphertextBytes = 8192
 	maxProofBytes      = 8192
+	minPublicKeyBytes  = 384
 	maxPublicKeyBytes  = 1024
 )
 
@@ -80,7 +81,7 @@ func VerifySealedProofBundle(b SealedProofBundle) error {
 	if b.Version != 1 || b.Scheme != SchemePaillier || b.Amount <= 0 {
 		return ErrInvalid
 	}
-	if len(b.PublicKey) < 128 || len(b.PublicKey) > maxPublicKeyBytes || len(b.EqualityProof) == 0 || len(b.EqualityProof) > maxProofBytes {
+	if len(b.PublicKey) < minPublicKeyBytes || len(b.PublicKey) > maxPublicKeyBytes || len(b.EqualityProof) == 0 || len(b.EqualityProof) > maxProofBytes {
 		return ErrInvalid
 	}
 	if len(b.Ciphertexts) == 0 || len(b.Ciphertexts) > maxSealedLocks || len(b.Commitments) != len(b.Ciphertexts) {

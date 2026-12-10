@@ -703,6 +703,7 @@ func randomTestKey(t *testing.T) []byte {
 // ---------------------------------------------------------------------------
 
 func TestSQLOpenValidationFailClosed(t *testing.T) {
+	t.Parallel()
 	key := randomTestKey(t)
 	ctx := context.Background()
 	canceledCtx, cancel := context.WithCancel(ctx)
@@ -809,6 +810,7 @@ func TestSQLOpenValidationFailClosed(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSQLStoreContractLifecycleAndPodFailover(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		dbA, backing := newTestSQLDB(t, dialect)
@@ -894,6 +896,7 @@ func TestSQLStoreContractLifecycleAndPodFailover(t *testing.T) {
 }
 
 func TestSQLProtocolStoreLifecycleFailoverAndCache(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		dbA, backing := newTestSQLDB(t, dialect)
@@ -1033,6 +1036,7 @@ func TestSQLProtocolStoreLifecycleFailoverAndCache(t *testing.T) {
 }
 
 func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		dbA, backing := newTestSQLDB(t, dialect)
@@ -1207,6 +1211,7 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 }
 
 func TestSQLAccordStoreLifecycleFailoverAndRollback(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		dbA, backing := newTestSQLDB(t, dialect)
@@ -1345,6 +1350,7 @@ func TestSQLAccordStoreLifecycleFailoverAndRollback(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSQLSecurityAADWrongKeyAndWarmCacheTamper(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		db, backing := newTestSQLDB(t, dialect)
@@ -1578,6 +1584,7 @@ func TestSQLSecurityAADWrongKeyAndWarmCacheTamper(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSQLCacheBoundedEvictionAndWriteCommitFaults(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		db, backing := newTestSQLDB(t, dialect)
@@ -1676,6 +1683,7 @@ func TestSQLCacheBoundedEvictionAndWriteCommitFaults(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
+	t.Parallel()
 	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
 		ctx := context.Background()
 		dbA, backing := newTestSQLDB(t, dialect)

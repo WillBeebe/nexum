@@ -40,7 +40,7 @@ func TestV202_VerifySealedSettlementRejectsNonAcceptedAndMismatchedProof(t *test
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 	newLocked := func(id string) *Agreement {
-		a, err := OpenAgreementV2(id, "work", "buyer", "seller", 100, Meter{MaxSteps: 16}, now, ModeSealed, 2048)
+		a, err := OpenAgreementV2(id, "work", "buyer", "seller", 100, Meter{MaxSteps: 16}, now, ModeSealed, 3072)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,10 +164,11 @@ func TestV202_VerifySealedSettlementRejectsNonAcceptedAndMismatchedProof(t *test
 }
 
 // TestV202_VerifySealedProofBundleRejectsMaliciousPrimePowerModulus verifies
-// BUG-01 across the nexum boundary: VerifySealedProofBundle must reject the
-// non-coprime prime-power modulus N = 3^650 and prevent amount equivocation.
+// BUG-01 across the nexum boundary: VerifySealedProofBundle must reject
+// sub-384-byte public keys and the non-coprime prime-power modulus N = 3^1939
+// (>= 3072 bits) to prevent amount equivocation.
 func TestV202_VerifySealedProofBundleRejectsMaliciousPrimePowerModulus(t *testing.T) {
-	n := new(big.Int).Exp(big.NewInt(3), big.NewInt(650), nil)
+	n := new(big.Int).Exp(big.NewInt(3), big.NewInt(1939), nil)
 	n2 := new(big.Int).Mul(n, n)
 	y := new(big.Int).Exp(big.NewInt(4), n, n2)
 	l := new(big.Int).Div(new(big.Int).Sub(y, big.NewInt(1)), n)
@@ -180,9 +181,27 @@ func TestV202_VerifySealedProofBundleRejectsMaliciousPrimePowerModulus(t *testin
 	commit := sha256.Sum256(ct)
 	digestHex := hex.EncodeToString(commit[:])
 
+	for _, shortBytes := range []int{128, 256, 383} {
+		shortBundle := SealedProofBundle{
+			Version:       1,
+			Scheme:        SchemePaillier,
+			PublicKey:     bytes.Repeat([]byte{0x01}, shortBytes),
+			Ciphertexts:   [][]byte{ct},
+			Commitments:   [][]byte{commit[:]},
+			Aggregate:     ct,
+			Amount:        3,
+			EqualityProof: []byte(`{"a":"AQ==","z":"AQ=="}`),
+			TermsDigest:   digestHex,
+			ReceiptHead:   digestHex,
+		}
+		if err := VerifySealedProofBundle(shortBundle); err == nil {
+			t.Fatalf("VerifySealedProofBundle accepted short PublicKey of %d bytes (< 384)", shortBytes)
+		}
+	}
+
 	pub, err := he.FromPublic(n.Bytes())
 	if err != nil {
-		// he.FromPublic rejects N=3^650; confirm VerifySealedProofBundle also rejects it.
+		// he.FromPublic rejects N=3^1939; confirm VerifySealedProofBundle also rejects it.
 		b := SealedProofBundle{
 			Version:       1,
 			Scheme:        SchemePaillier,
@@ -196,7 +215,7 @@ func TestV202_VerifySealedProofBundleRejectsMaliciousPrimePowerModulus(t *testin
 			ReceiptHead:   digestHex,
 		}
 		if err := VerifySealedProofBundle(b); err == nil {
-			t.Fatal("VerifySealedProofBundle accepted prime-power modulus N=3^650")
+			t.Fatal("VerifySealedProofBundle accepted prime-power modulus N=3^1939")
 		}
 		return
 	}
@@ -220,7 +239,7 @@ func TestV202_VerifySealedProofBundleRejectsMaliciousPrimePowerModulus(t *testin
 			ReceiptHead:   digestHex,
 		}
 		if err := VerifySealedProofBundle(b); err == nil {
-			t.Fatalf("VerifySealedProofBundle accepted malicious prime-power modulus N=3^650 for Amount=%d", amount)
+			t.Fatalf("VerifySealedProofBundle accepted malicious prime-power modulus N=3^1939 for Amount=%d", amount)
 		}
 	}
 }
@@ -252,7 +271,7 @@ func TestV202_VerifyReceiptsRejectsModeViolationsPastDeadlinesAndInvalidTerms(t 
 	sealedWithLock := &Agreement{
 		ID: "mode-sealed-lock", Kind: "work", Buyer: "buyer", Seller: "seller",
 		Amount: 10, Format: FormatV2, Mode: ModeSealed, Scheme: SchemePaillier,
-		PublicKey: bytes.Repeat([]byte{1}, 128),
+		PublicKey: bytes.Repeat([]byte{1}, 384),
 		Status:    StatusLocked, CreatedAt: now, LockedAt: &t1,
 		Receipts: []Receipt{
 			{At: now, Action: "open", Actor: "buyer", Note: "agreement opened"},
@@ -324,14 +343,9 @@ func TestV202_VerifyReceiptsRejectsModeViolationsPastDeadlinesAndInvalidTerms(t 
 }
 
 // TestV202_MeterRejectsNaNInfAndNegativeAcrossLedgers verifies BUG-33 across
-// constructors, post-open transitions, and VerifyReceipts for Agreement,
-// Council, Delegate, and Workflow.
+// constructors, post-open transitions, and VerifyReceipts for Agreement.
 func TestV202_MeterRejectsNaNInfAndNegativeAcrossLedgers(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	nodes := map[string]Node{
-		"start": {ID: "start", Kind: "gate", Next: []string{"done"}},
-		"done":  {ID: "done", Kind: "action"},
-	}
 
 	badMeters := []struct {
 		name  string
@@ -358,15 +372,6 @@ func TestV202_MeterRejectsNaNInfAndNegativeAcrossLedgers(t *testing.T) {
 			if _, err := OpenEscrow("m-esc", "buyer", "seller", 10, tc.meter, now); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("OpenEscrow(%s): got %v, want ErrInvalid", tc.name, err)
 			}
-			if _, err := OpenCouncil("m-c", []Party{"a", "b", "c"}, []Requirement{{ID: "r1", Holder: "a"}}, "ship", tc.meter, now); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("OpenCouncil(%s): got %v, want ErrInvalid", tc.name, err)
-			}
-			if _, err := OpenDelegate("m-d", "parent", "intern", 10, Task{Offer: "do work"}, tc.meter, now); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("OpenDelegate(%s): got %v, want ErrInvalid", tc.name, err)
-			}
-			if _, err := OpenWorkflow("m-w", "runner", "start", nodes, tc.meter, now); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("OpenWorkflow(%s): got %v, want ErrInvalid", tc.name, err)
-			}
 		})
 	}
 
@@ -384,48 +389,11 @@ func TestV202_MeterRejectsNaNInfAndNegativeAcrossLedgers(t *testing.T) {
 			if err := a.VerifyReceipts(); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("Agreement.VerifyReceipts(%s): got %v, want ErrInvalid", tc.name, err)
 			}
-
-			c, err := OpenCouncil("mut-c", []Party{"a", "b", "c"}, []Requirement{{ID: "r1", Holder: "a"}}, "ship", Meter{BudgetUSD: 1, MaxSteps: 8}, now)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c.Meter = tc.meter
-			if err := c.Satisfy("a", "r1", "cite", now.Add(time.Second)); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Council.Satisfy(%s): got %v, want ErrInvalid", tc.name, err)
-			}
-			if err := c.VerifyReceipts(); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Council.VerifyReceipts(%s): got %v, want ErrInvalid", tc.name, err)
-			}
-
-			d, err := OpenDelegate("mut-d", "parent", "intern", 10, Task{Offer: "do work"}, Meter{BudgetUSD: 1, MaxSteps: 8}, now)
-			if err != nil {
-				t.Fatal(err)
-			}
-			d.Meter = tc.meter
-			if err := d.Claim("intern", now.Add(time.Second)); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Delegate.Claim(%s): got %v, want ErrInvalid", tc.name, err)
-			}
-			if err := d.VerifyReceipts(); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Delegate.VerifyReceipts(%s): got %v, want ErrInvalid", tc.name, err)
-			}
-
-			w, err := OpenWorkflow("mut-w", "runner", "start", nodes, Meter{MaxSteps: 8}, now)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w.Meter = tc.meter
-			if err := w.Execute("runner", map[string]bool{}, now.Add(time.Second)); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Workflow.Execute(%s): got %v, want ErrInvalid", tc.name, err)
-			}
-			if err := w.VerifyReceipts(); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Workflow.VerifyReceipts(%s): got %v, want ErrInvalid", tc.name, err)
-			}
 		})
 	}
 }
 
-// TestV202_SignReceiptsRejectsCorruptedKeyAndDeepClones verifies BUG-15 across
-// Agreement, Council, Delegate, and Workflow.
+// TestV202_SignReceiptsRejectsCorruptedKeyAndDeepClones verifies BUG-15 on Agreement.
 func TestV202_SignReceiptsRejectsCorruptedKeyAndDeepClones(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
@@ -436,41 +404,13 @@ func TestV202_SignReceiptsRejectsCorruptedKeyAndDeepClones(t *testing.T) {
 	corruptKey := append(ed25519.PrivateKey(nil), goodKey...)
 	corruptKey[len(corruptKey)-1] ^= 0x01
 
-	// 1. Corrupted 64-byte ed25519 key must be rejected with ErrInvalid on all 4 ledgers.
+	// 1. Corrupted 64-byte ed25519 key must be rejected with ErrInvalid.
 	a, err := OpenAgreement("sig-corrupt-agr", "work", "buyer", "seller", 10, Meter{MaxSteps: 8}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := a.SignReceipts(map[Party]ed25519.PrivateKey{"buyer": corruptKey}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Agreement.SignReceipts corrupted key: got %v, want ErrInvalid", err)
-	}
-
-	c, err := OpenCouncil("sig-corrupt-c", []Party{"a", "b", "c"}, []Requirement{{ID: "r1", Holder: "a"}}, "ship", Meter{MaxSteps: 8}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.SignReceipts(map[Party]ed25519.PrivateKey{"a": corruptKey}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Council.SignReceipts corrupted key: got %v, want ErrInvalid", err)
-	}
-
-	d, err := OpenDelegate("sig-corrupt-d", "parent", "intern", 10, Task{Offer: "job"}, Meter{MaxSteps: 8}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.SignReceipts(map[Party]ed25519.PrivateKey{"intern": corruptKey}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Delegate.SignReceipts corrupted key: got %v, want ErrInvalid", err)
-	}
-
-	nodes := map[string]Node{
-		"start": {ID: "start", Kind: "gate", Next: []string{"done"}},
-		"done":  {ID: "done", Kind: "action"},
-	}
-	w, err := OpenWorkflow("sig-corrupt-w", "runner", "start", nodes, Meter{MaxSteps: 8}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.SignReceipts(map[Party]ed25519.PrivateKey{"runner": corruptKey}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Workflow.SignReceipts corrupted key: got %v, want ErrInvalid", err)
 	}
 
 	// 2. Deep-cloning prevents caller map AND byte-slice mutations from aliasing ledger state.
@@ -507,7 +447,7 @@ func TestV202_DecodedSealedSnapshotEnforcesCustody(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 	// (1) FormatV2 ModeSealed decoded snapshot refuses WithUnitAt.
-	v2, err := OpenAgreementV2("v2-sealed-unit", "work", "buyer", "seller", 10, Meter{MaxSteps: 8}, now, ModeSealed, 2048)
+	v2, err := OpenAgreementV2("v2-sealed-unit", "work", "buyer", "seller", 10, Meter{MaxSteps: 8}, now, ModeSealed, 3072)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +471,7 @@ func TestV202_DecodedSealedSnapshotEnforcesCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := v1.StartSealed(2048); err != nil {
+	if err := v1.StartSealed(3072); err != nil {
 		t.Fatal(err)
 	}
 	origPub := append([]byte(nil), v1.PublicKey...)
@@ -552,71 +492,11 @@ func TestV202_DecodedSealedSnapshotEnforcesCustody(t *testing.T) {
 	if err := decV1A.WithUnitAt(TokenNEX, now.Add(time.Second)); !errors.Is(err, ErrBadState) {
 		t.Fatalf("decoded Format-1 StartSealed WithUnitAt: got %v, want ErrBadState", err)
 	}
-	if err := decV1B.StartSealed(2048); !errors.Is(err, ErrBadState) {
+	if err := decV1B.StartSealed(3072); !errors.Is(err, ErrBadState) {
 		t.Fatalf("decoded Format-1 StartSealed second StartSealed: got %v, want ErrBadState", err)
 	}
 	if !bytes.Equal(origPub, decV1B.PublicKey) {
 		t.Fatal("failed StartSealed replaced PublicKey")
-	}
-}
-
-// TestV202_SiblingLedgersEnforceMaxSteps128Bound verifies BUG-42: OpenCouncil,
-// OpenDelegate, and OpenWorkflow enforce MaxSteps <= 128 like Agreement.
-func TestV202_SiblingLedgersEnforceMaxSteps128Bound(t *testing.T) {
-	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	nodes := map[string]Node{
-		"start": {ID: "start", Kind: "gate", Next: []string{"done"}},
-		"done":  {ID: "done", Kind: "action"},
-	}
-
-	for _, steps := range []int{129, 1_000_000} {
-		over := Meter{MaxSteps: steps}
-		if _, err := OpenCouncil("cap-c", []Party{"a", "b", "c"}, nil, "ship", over, now); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("OpenCouncil(MaxSteps=%d): got %v, want ErrInvalid", steps, err)
-		}
-		if _, err := OpenDelegate("cap-d", "p", "i", 10, Task{Offer: "job"}, over, now); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("OpenDelegate(MaxSteps=%d): got %v, want ErrInvalid", steps, err)
-		}
-		if _, err := OpenWorkflow("cap-w", "runner", "start", nodes, over, now); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("OpenWorkflow(MaxSteps=%d): got %v, want ErrInvalid", steps, err)
-		}
-	}
-
-	// Boundary value 128 remains accepted.
-	atCap := Meter{MaxSteps: 128}
-	if _, err := OpenCouncil("ok-c", []Party{"a", "b", "c"}, nil, "ship", atCap, now); err != nil {
-		t.Fatalf("OpenCouncil(MaxSteps=128): %v", err)
-	}
-	if _, err := OpenDelegate("ok-d", "p", "i", 10, Task{Offer: "job"}, atCap, now); err != nil {
-		t.Fatalf("OpenDelegate(MaxSteps=128): %v", err)
-	}
-	if _, err := OpenWorkflow("ok-w", "runner", "start", nodes, atCap, now); err != nil {
-		t.Fatalf("OpenWorkflow(MaxSteps=128): %v", err)
-	}
-}
-
-// TestV202_LegacyWorkflowDuplicateNextRetainsPathReplayAssurance verifies
-// BUG-43: duplicate edges in Node.Next do not double-count an unambiguous
-// Format-0 walk or downgrade ReceiptAssurance from path-replay.
-func TestV202_LegacyWorkflowDuplicateNextRetainsPathReplayAssurance(t *testing.T) {
-	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	nodes := map[string]Node{
-		"start gate": {ID: "start gate", Kind: "gate", Next: []string{"finish", "finish"}},
-		"finish":     {ID: "finish", Kind: "action"},
-	}
-	w, err := openWorkflow(0, "dup-next", "runner", "start gate", nodes, Meter{MaxSteps: 8}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Execute("runner", map[string]bool{}, now.Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	assurance, err := w.ReceiptAssurance()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if assurance != AssurancePathReplay {
-		t.Fatalf("got assurance %q, want %q", assurance, AssurancePathReplay)
 	}
 }
 

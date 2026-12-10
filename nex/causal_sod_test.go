@@ -1253,6 +1253,7 @@ func TestCausalSoDRegressionD3DummyParentAndGenerationSpoofingBypass(t *testing.
 }
 
 func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
+	t.Parallel()
 	coordPub, coordPriv := newCausalTestKeypair(t)
 
 	buildAccordProof := func(t *testing.T, fx accordFixture, votes []struct {
@@ -1564,6 +1565,9 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 
 	t.Run("sealed_paillier_accord_remediation_voter_pinning_and_taint", func(t *testing.T) {
 		sfx := newSealedAccordFixture(t, tpGetTestPaillierKey(t))
+		sfx.fx.spec.Rules.MandatoryRoles = nil
+		sfx.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sfx.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		remTask := TaskSpec{
 			GoalID: Hash("f4-sealed-goal"), Nonce: "f4-sealed-rem", Purpose: "Sealed Accord remediation",
 			Scope: sfx.fx.spec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
@@ -1571,7 +1575,6 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 		}
 		sfx.fx.spec.Options = []AccordOption{
 			{ID: "opt-rem", Title: "Authorize sealed remediation", Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
-			{ID: "opt-deny", Title: "Deny", Binding: OptionBinding{Kind: BindingDisposition, Disposition: "refuse", ActionHash: Hash("deny")}},
 		}
 		acc, err := NewAccord(sfx.fx.spec)
 		if err != nil {

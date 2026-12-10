@@ -41,4 +41,6 @@ func Open(i Identity, r Record) ([]byte, error) { return message.Open(i, r) }
 // sees inputs; ciphertext evaluation does not establish privacy from that owner.
 type EncryptedLedger = settle.EncryptedLedger
 
+// NewEncryptedLedger mints an EncryptedLedger with a bits-bit Paillier modulus
+// (even, 3072..8192; values below 3072 fail closed).
 func NewEncryptedLedger(bits int) (*EncryptedLedger, error) { return settle.NewEncryptedLedger(bits) }

@@ -19,7 +19,7 @@ func TestSealedModeGuardsAndPublicProof(t *testing.T) {
 	if err = plain.Lock("buyer", now); err != nil {
 		t.Fatal(err)
 	}
-	if err = plain.StartSealed(2048); err == nil {
+	if err = plain.StartSealed(3072); err == nil {
 		t.Fatal("plaintext lock accepted sealing")
 	}
 
@@ -27,10 +27,10 @@ func TestSealedModeGuardsAndPublicProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = a.StartSealed(2048); err != nil {
+	if err = a.StartSealed(3072); err != nil {
 		t.Fatal(err)
 	}
-	if err = a.StartSealed(2048); err == nil {
+	if err = a.StartSealed(3072); err == nil {
 		t.Fatal("replaced an existing ledger")
 	}
 	before := snapshot(t, a)
@@ -142,21 +142,33 @@ func TestV2SealedModeIsCommittedBeforeOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = plain.StartSealed(2048); err == nil {
+	if err = plain.StartSealed(3072); err == nil {
 		t.Fatal("v2 plaintext mode accepted StartSealed")
 	}
 	if err = plain.VerifyReceipts(); err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := OpenAgreementV2("v2-sealed", KindHouseEscrow, "buyer", "seller", 9, Meter{}, now, ModeSealed, 2048)
+	sealed, err := OpenAgreementV2("v2-sealed", KindHouseEscrow, "buyer", "seller", 9, Meter{}, now, ModeSealed, 3072)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = sealed.Lock("buyer", now); err == nil {
 		t.Fatal("v2 sealed mode accepted plaintext lock")
 	}
-	if err = sealed.StartSealed(2048); err == nil {
+	if err = sealed.StartSealed(3072); err == nil {
 		t.Fatal("v2 replaced a committed ledger")
+	}
+	for _, weakBits := range []int{512, 1024, 2048} {
+		if _, err = OpenAgreementV2("v2-weak", KindHouseEscrow, "buyer", "seller", 9, Meter{}, now, ModeSealed, weakBits); err == nil {
+			t.Fatalf("OpenAgreementV2 accepted sub-3072-bit (%d-bit) sealed key", weakBits)
+		}
+		weakV1, wErr := OpenEscrow("v1-weak", "buyer", "seller", 9, Meter{}, now)
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		if err = weakV1.StartSealed(weakBits); err == nil {
+			t.Fatalf("StartSealed accepted sub-3072-bit (%d-bit) sealed key", weakBits)
+		}
 	}
 	key := append([]byte(nil), sealed.PublicKey...)
 	if err = sealed.Apply(Move{Actor: "buyer", Action: "seal", Partial: 9}, now); err != nil {

@@ -107,148 +107,6 @@ func TestV202_VerifyConversationOrderRejectsSplicingMismatchDanglingAndDuplicate
 	}
 }
 
-// TestV202_ValidateTradeSuccessorRejectsForgedRejectedAndMismatchedChain
-// verifies BUG-18: ValidateTradeSuccessor calls parent.Verify() and child.Verify(),
-// requires parent.Decision != nil && parent.Decision.Action == "agree", and
-// verifies child.Terms.ReplyChain matches ReplyChainHash(parent) when set.
-func TestV202_ValidateTradeSuccessorRejectsForgedRejectedAndMismatchedChain(t *testing.T) {
-	a, b := identity(t), identity(t)
-	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	tradeID := strings.Repeat("1", 64)
-	commit := strings.Repeat("2", 64)
-
-	// (1) Unsigned/forged/rejected parent with dummy Release and unsigned/expired child.
-	forgedParent := Record{
-		Offer: Offer{
-			Terms: Terms{
-				Kind:           Kind,
-				ID:             strings.Repeat("3", 64),
-				Sender:         public(t, a),
-				Recipient:      public(t, b),
-				CreatedAt:      now,
-				ExpiresAt:      now.Add(time.Hour),
-				ConversationID: strings.Repeat("4", 64),
-				Trade:          &TradeLink{ID: tradeID, Action: "request", Commitment: commit},
-			},
-			Ciphertext: []byte("not-even-valid"),
-			Signature:  nil,
-		},
-		Decision: &Decision{Action: "reject"},
-		Release:  &Release{},
-	}
-	forgedChild := Offer{
-		Terms: Terms{
-			Kind:           Kind,
-			ID:             strings.Repeat("5", 64),
-			Sender:         public(t, b),
-			Recipient:      public(t, a),
-			CreatedAt:      now,
-			ExpiresAt:      now.Add(-time.Hour),
-			ConversationID: forgedParent.Offer.Terms.ConversationID,
-			ReplyTo:        forgedParent.Offer.Terms.ID,
-			ReplyChain:     strings.Repeat("9", 64),
-			Trade:          &TradeLink{ID: tradeID, Action: "offer", Parent: forgedParent.Offer.Hash(), Commitment: commit},
-		},
-		Signature: nil,
-	}
-	if err := ValidateTradeSuccessor(forgedParent, forgedChild); err == nil {
-		t.Fatal("ValidateTradeSuccessor accepted forged/unsigned/rejected parent and forged child")
-	}
-
-	// Build a legitimate agreed & released parent trade request.
-	reqOffer, reqKey, err := SealWithOptions(a, public(t, b), []byte("trade request"), "req", now, now.Add(time.Hour), SendOptions{
-		Trade: &TradeLink{ID: tradeID, Action: "request", Commitment: commit},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reqDecision, err := Decide(b, reqOffer, "agree", now.Add(time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
-	reqRec, err := (Record{Offer: reqOffer}).ApplyDecision(reqDecision, now.Add(time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
-	reqRel, err := WrapKey(a, reqOffer, reqDecision, reqKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reqRec, err = reqRec.ApplyRelease(reqRel)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// (2) Valid child with matching ReplyChain succeeds.
-	goodChild, _, err := SealWithOptions(b, public(t, a), []byte("trade offer"), "offer", now.Add(2*time.Minute), now.Add(time.Hour), SendOptions{
-		ConversationID: reqOffer.Terms.ConversationID,
-		ReplyTo:        reqOffer.Terms.ID,
-		ReplyChain:     ReplyChainHash(reqRec),
-		Trade:          &TradeLink{ID: tradeID, Action: "offer", Parent: reqOffer.Hash(), Commitment: commit},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateTradeSuccessor(reqRec, goodChild); err != nil {
-		t.Fatalf("valid trade successor rejected: %v", err)
-	}
-
-	// (3) Valid child with omitted ReplyChain (backwards compatible) succeeds.
-	noChainChild, _, err := SealWithOptions(b, public(t, a), []byte("trade offer"), "offer", now.Add(2*time.Minute), now.Add(time.Hour), SendOptions{
-		ConversationID: reqOffer.Terms.ConversationID,
-		ReplyTo:        reqOffer.Terms.ID,
-		Trade:          &TradeLink{ID: tradeID, Action: "offer", Parent: reqOffer.Hash(), Commitment: commit},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateTradeSuccessor(reqRec, noChainChild); err != nil {
-		t.Fatalf("valid trade successor without ReplyChain rejected: %v", err)
-	}
-
-	// (4) Validly signed child with mismatched ReplyChain is rejected.
-	badChainChild, _, err := SealWithOptions(b, public(t, a), []byte("trade offer"), "offer", now.Add(2*time.Minute), now.Add(time.Hour), SendOptions{
-		ConversationID: reqOffer.Terms.ConversationID,
-		ReplyTo:        reqOffer.Terms.ID,
-		ReplyChain:     strings.Repeat("9", 64),
-		Trade:          &TradeLink{ID: tradeID, Action: "offer", Parent: reqOffer.Hash(), Commitment: commit},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateTradeSuccessor(reqRec, badChainChild); !errors.Is(err, ErrState) {
-		t.Fatalf("mismatched ReplyChain got %v, want ErrState", err)
-	}
-
-	// (5) Tampered child signature is rejected.
-	tamperedChild := goodChild
-	tamperedChild.Signature = append([]byte(nil), goodChild.Signature...)
-	tamperedChild.Signature[0] ^= 0x01
-	if err := ValidateTradeSuccessor(reqRec, tamperedChild); err == nil {
-		t.Fatal("ValidateTradeSuccessor accepted child with forged signature")
-	}
-
-	// (6) Tampered parent release signature is rejected.
-	tamperedParent := clone(t, reqRec)
-	tamperedParent.Release.Signature[0] ^= 0x01
-	if err := ValidateTradeSuccessor(tamperedParent, goodChild); err == nil {
-		t.Fatal("ValidateTradeSuccessor accepted parent with forged release")
-	}
-
-	// (7) Rejected parent (even with valid signature) is rejected.
-	rejDec, err := Decide(b, reqOffer, "reject", now.Add(time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rejRec, err := (Record{Offer: reqOffer}).ApplyDecision(rejDec, now.Add(time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateTradeSuccessor(rejRec, goodChild); err == nil {
-		t.Fatal("ValidateTradeSuccessor accepted rejected parent")
-	}
-}
-
 // TestV202_DecideValidatesBeforeSigningAndReturnsZeroOnError verifies BUG-34:
 // Decide validates the Offer and all inputs before signing and returns a zero
 // Decision{} on any error so no recipient signature is ever created or leaked.
@@ -286,6 +144,16 @@ func TestV202_DecideValidatesBeforeSigningAndReturnsZeroOnError(t *testing.T) {
 	}
 	if d, err := Decide(b, validOffer, "agree", now.Add(-time.Second)); err == nil || len(d.Signature) != 0 || d.EnvelopeHash != "" {
 		t.Fatalf("Decide before CreatedAt: d=%+v err=%v", d, err)
+	}
+
+	// (3) Signed offer with legacy empty or unknown KeySuite returns zero Decision.
+	for _, suite := range []string{"", "unsupported"} {
+		legacy := validOffer
+		legacy.Terms.KeySuite = suite
+		legacy.Signature = sign(a, "offer", legacy.unsigned())
+		if d, err := Decide(b, legacy, "agree", now.Add(time.Second)); !errors.Is(err, ErrInvalid) || len(d.Signature) != 0 || d.EnvelopeHash != "" {
+			t.Fatalf("Decide(%q suite) leaked or accepted: d=%+v err=%v", suite, d, err)
+		}
 	}
 }
 

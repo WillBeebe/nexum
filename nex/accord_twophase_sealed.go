@@ -2060,9 +2060,11 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 			return ErrTwoPhaseEquivocation
 		}
 		seenVoterBallot[b.VoterID] = true
-		if err := verifyTwoPhaseBallotWithPub(spec, specDigest, freeze, participants, voters, pub, b); err != nil {
-			return err
-		}
+	}
+	if err := runParallelOrdered(len(bundle.Ballots), 0, func(i int) error {
+		return verifyTwoPhaseBallotWithPub(spec, specDigest, freeze, participants, voters, pub, bundle.Ballots[i])
+	}); err != nil {
+		return err
 	}
 
 	// 5. Verify homomorphic tally, GMR equality proofs, signature, and deterministic outcome.

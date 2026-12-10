@@ -106,7 +106,7 @@ func TestReceiptReplayPreservesSupportedTransitions(t *testing.T) {
 				t.Fatal(err)
 			}
 			if action == "seal" {
-				if err := a.StartSealed(1024); err != nil {
+				if err := a.StartSealed(3072); err != nil {
 					t.Fatal(err)
 				}
 				for i, partial := range []int64{3, 4} {

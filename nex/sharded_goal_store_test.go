@@ -80,6 +80,7 @@ func TestShardedGoalStore_ConfigAndRouting(t *testing.T) {
 }
 
 func TestShardedGoalStore_AllBackendsLifecycleAndCompaction(t *testing.T) {
+	t.Parallel()
 	runLifecycle := func(t *testing.T, name string, openFn func(t *testing.T) *ShardedGoalStore) {
 		t.Run(name, func(t *testing.T) {
 			s := openFn(t)
@@ -221,6 +222,7 @@ func TestShardedGoalStore_AllBackendsLifecycleAndCompaction(t *testing.T) {
 }
 
 func TestShardedGoalStore_SQLReadDBLockFreeAndPostgresStrict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	key := randomTestKey(t)
 
@@ -299,6 +301,7 @@ func TestShardedGoalStore_SQLReadDBLockFreeAndPostgresStrict(t *testing.T) {
 }
 
 func TestShardedGoalStore_LocalAEADTamperAndBounds(t *testing.T) {
+	t.Parallel()
 	key := randomTestKey(t)
 	wrongKey := randomTestKey(t)
 	dir := filepath.Join(t.TempDir(), "tamper-shards")
@@ -395,6 +398,7 @@ func TestShardedGoalStore_LocalAEADTamperAndBounds(t *testing.T) {
 }
 
 func TestShardedGoalStore_MultiShardBatchAtomicityOnErrShardTooLarge(t *testing.T) {
+	t.Parallel()
 	// Reproduces and verifies fix for multi-shard ErrShardTooLarge partial commit / Seq reuse
 	// across Memory, LocalAEAD, SQL_postgres, and SQL_sqlite backends for PutTasksBatch,
 	// ReadyBatch, and CompleteTasksBatch.
@@ -563,6 +567,7 @@ func TestShardedGoalStore_MultiShardBatchAtomicityOnErrShardTooLarge(t *testing.
 }
 
 func TestShardedGoalStore_SQLBatchAtomicRollbackOnWriteAndCommitFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	key := randomTestKey(t)
 
@@ -668,6 +673,7 @@ func TestShardedGoalStore_SQLBatchAtomicRollbackOnWriteAndCommitFailure(t *testi
 }
 
 func TestShardedGoalStore_100KTasks(t *testing.T) {
+	t.Parallel()
 	const (
 		totalTasks   = 100_000
 		tier0Roots   = 10_000

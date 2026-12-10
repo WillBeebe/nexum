@@ -1,17 +1,71 @@
 package he
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"math/big"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func TestEqualityProofRejectsPublicModulusForgery(t *testing.T) {
-	p, err := NewPaillier(1024)
-	if err != nil {
-		t.Fatal(err)
+var (
+	sharedPaillierOnce sync.Once
+	sharedPaillierKey  *Paillier
+	sharedPaillierErr  error
+
+	sharedPaillierAltOnce sync.Once
+	sharedPaillierAltKey  *Paillier
+	sharedPaillierAltErr  error
+)
+
+func sharedPaillier3072(t *testing.T) *Paillier {
+	t.Helper()
+	sharedPaillierOnce.Do(func() {
+		sharedPaillierKey, sharedPaillierErr = NewPaillier(DefaultPaillierBits)
+	})
+	if sharedPaillierErr != nil {
+		t.Fatalf("shared NewPaillier(%d): %v", DefaultPaillierBits, sharedPaillierErr)
 	}
+	return sharedPaillierKey
+}
+
+func sharedPaillier3072Alt(t *testing.T) *Paillier {
+	t.Helper()
+	sharedPaillierAltOnce.Do(func() {
+		sharedPaillierAltKey, sharedPaillierAltErr = NewPaillier(DefaultPaillierBits)
+	})
+	if sharedPaillierAltErr != nil {
+		t.Fatalf("shared alt NewPaillier(%d): %v", DefaultPaillierBits, sharedPaillierAltErr)
+	}
+	return sharedPaillierAltKey
+}
+
+func testRSAModulusOfBits(t *testing.T, bits int) *big.Int {
+	t.Helper()
+	pBits := bits / 2
+	qBits := bits - pBits
+	for {
+		p, err := rand.Prime(rand.Reader, pBits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := rand.Prime(rand.Reader, qBits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Cmp(q) == 0 {
+			continue
+		}
+		n := new(big.Int).Mul(p, q)
+		if n.BitLen() == bits {
+			return n
+		}
+	}
+}
+
+func TestEqualityProofRejectsPublicModulusForgery(t *testing.T) {
+	p := sharedPaillier3072(t)
 	// This forgery needs only the public modulus. Previously c=n, a=n, z=0
 	// made both sides zero modulo n² for every positive challenge, so it
 	// passed for any claimed message despite c not being a ciphertext.
@@ -95,15 +149,21 @@ func TestBackboneIsReal(t *testing.T) {
 	if err := Backbone(); err != nil {
 		t.Fatalf("Backbone must be wired now (paillier): %v", err)
 	}
-	p, err := NewPaillier(2048)
+	if MinPaillierBits != 3072 || DefaultPaillierBits != 3072 {
+		t.Fatalf("unexpected Paillier constants: Min=%d Default=%d, want 3072/3072", MinPaillierBits, DefaultPaillierBits)
+	}
+	p, err := NewPaillier(DefaultPaillierBits)
 	if err != nil {
 		t.Fatalf("keygen: %v", err)
 	}
 	if p.Scheme() != SchemePaillier {
 		t.Fatalf("scheme = %q, want paillier", p.Scheme())
 	}
-	if got := p.KeySize(); got != 2048 {
-		t.Fatalf("KeySize = %d, want 2048", got)
+	if got := p.KeySize(); got != 3072 {
+		t.Fatalf("KeySize = %d, want 3072", got)
+	}
+	if gotLen := len(p.N().Bytes()); gotLen != 384 {
+		t.Fatalf("len(N) = %d bytes, want 384", gotLen)
 	}
 
 	a := big.NewInt(350000)
@@ -146,10 +206,7 @@ func TestBackboneIsReal(t *testing.T) {
 // TestMulFailsClosed: additive PHE must refuse multiplication,
 // not silently return garbage.
 func TestMulFailsClosed(t *testing.T) {
-	p, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatalf("keygen: %v", err)
-	}
+	p := sharedPaillier3072(t)
 	ca, _ := p.Encrypt(big.NewInt(7))
 	cb, _ := p.Encrypt(big.NewInt(9))
 	if _, err := p.Mul(ca, cb); err == nil {
@@ -161,10 +218,7 @@ func TestMulFailsClosed(t *testing.T) {
 // locked obligations without ever seeing them. Three encrypted
 // locks, one homomorphic sum, decrypt at the parties only.
 func TestBudgetOnCiphertext(t *testing.T) {
-	p, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatalf("keygen: %v", err)
-	}
+	p := sharedPaillier3072(t)
 	locks := []*big.Int{big.NewInt(1200), big.NewInt(350000), big.NewInt(999000)}
 	acc, err := p.Encrypt(big.NewInt(0))
 	if err != nil {
@@ -192,10 +246,7 @@ func TestBudgetOnCiphertext(t *testing.T) {
 // TestDecryptRejectsGarbage: tampered/out-of-range ciphertexts
 // fail closed rather than decode to attacker-chosen values.
 func TestDecryptRejectsGarbage(t *testing.T) {
-	p, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatalf("keygen: %v", err)
-	}
+	p := sharedPaillier3072(t)
 	if _, err := p.Decrypt(nil); err == nil {
 		t.Fatal("nil ciphertext must fail")
 	}
@@ -219,10 +270,7 @@ func TestDecryptRejectsGarbage(t *testing.T) {
 // encrypts the claimed message WITHOUT revealing it; the verifier uses
 // the public key only. Wrong claim must fail; tamper must fail.
 func TestProveEqualBranchesOnCiphertext(t *testing.T) {
-	p, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := sharedPaillier3072(t)
 	m := big.NewInt(350_000)
 	r := big.NewInt(1234567)
 	ct, err := p.EncryptWithR(m, r)
@@ -272,10 +320,7 @@ func TestProveEqualBranchesOnCiphertext(t *testing.T) {
 // PRODUCT of the randomness (mod n) — the homomorphic-add rule the
 // ledger relies on for the sealed escrow branch.
 func TestAggregateProofViaRandomnessProduct(t *testing.T) {
-	p, err := NewPaillier(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := sharedPaillier3072(t)
 	n := p.N()
 	parts := []struct {
 		m, r *big.Int
@@ -293,6 +338,7 @@ func TestAggregateProofViaRandomnessProduct(t *testing.T) {
 	}
 	sum := cts[0]
 	for _, c := range cts[1:] {
+		var err error
 		sum, err = p.Add(sum, c)
 		if err != nil {
 			t.Fatal(err)
@@ -311,9 +357,18 @@ func TestAggregateProofViaRandomnessProduct(t *testing.T) {
 }
 
 func TestNewPaillierFailsClosedAndNilReceiverSafe(t *testing.T) {
-	for _, badBits := range []int{-1, 0, 512, 1023, 1025, 8194} {
+	for _, badBits := range []int{-1, 0, 512, 1023, 1024, 1025, 2048, 3070, 3071, 3073, 8194} {
 		if _, err := NewPaillier(badBits); err != ErrKeyGen {
 			t.Fatalf("NewPaillier(%d) = %v, want ErrKeyGen", badBits, err)
+		}
+	}
+	for _, smallBits := range []int{512, 1024, 2048, 3064, 3071} {
+		smallN := testRSAModulusOfBits(t, smallBits)
+		if _, err := validatePublicModulus(smallN.Bytes()); err == nil {
+			t.Fatalf("validatePublicModulus accepted %d-bit (%d-byte) modulus", smallBits, len(smallN.Bytes()))
+		}
+		if _, err := FromPublic(smallN.Bytes()); err == nil {
+			t.Fatalf("FromPublic accepted %d-bit (%d-byte) modulus", smallBits, len(smallN.Bytes()))
 		}
 	}
 	var nilP *Paillier

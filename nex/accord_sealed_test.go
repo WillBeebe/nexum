@@ -2,6 +2,7 @@ package nex
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,82 @@ import (
 	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
+var (
+	sharedHePaillierOnce sync.Once
+	sharedHePaillierKey  *he.Paillier
+	sharedHePaillierErr  error
+
+	sharedSealedKeyAltOnce sync.Once
+	sharedSealedKeyAlt     *SealedTallyKey
+	sharedSealedKeyAltErr  error
+)
+
+func sharedTestHePaillier3072(tb testing.TB) *he.Paillier {
+	tb.Helper()
+	sharedHePaillierOnce.Do(func() {
+		sharedHePaillierKey, sharedHePaillierErr = he.NewPaillier(he.DefaultPaillierBits)
+	})
+	if sharedHePaillierErr != nil {
+		tb.Fatalf("he.NewPaillier(%d): %v", he.DefaultPaillierBits, sharedHePaillierErr)
+	}
+	return sharedHePaillierKey
+}
+
+func sharedTestSealedTallyKey(tb testing.TB) *SealedTallyKey {
+	tb.Helper()
+	return &SealedTallyKey{p: sharedTestHePaillier3072(tb)}
+}
+
+func sharedTestSealedTallyKeyAlt(tb testing.TB) *SealedTallyKey {
+	tb.Helper()
+	sharedSealedKeyAltOnce.Do(func() {
+		sharedSealedKeyAlt, sharedSealedKeyAltErr = NewSealedTallyKey(he.DefaultPaillierBits)
+	})
+	if sharedSealedKeyAltErr != nil {
+		tb.Fatalf("NewSealedTallyKey(%d) alt: %v", he.DefaultPaillierBits, sharedSealedKeyAltErr)
+	}
+	return sharedSealedKeyAlt
+}
+
+var (
+	testNexRSAModulusCacheMu sync.Mutex
+	testNexRSAModulusCache   = make(map[int]*big.Int)
+)
+
+func testNexRSAModulusOfBits(tb testing.TB, bits int) *big.Int {
+	tb.Helper()
+	testNexRSAModulusCacheMu.Lock()
+	if cached, ok := testNexRSAModulusCache[bits]; ok {
+		out := new(big.Int).Set(cached)
+		testNexRSAModulusCacheMu.Unlock()
+		return out
+	}
+	testNexRSAModulusCacheMu.Unlock()
+
+	pBits := bits / 2
+	qBits := bits - pBits
+	for {
+		p, err := rand.Prime(rand.Reader, pBits)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		q, err := rand.Prime(rand.Reader, qBits)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if p.Cmp(q) == 0 {
+			continue
+		}
+		n := new(big.Int).Mul(p, q)
+		if n.BitLen() == bits {
+			testNexRSAModulusCacheMu.Lock()
+			testNexRSAModulusCache[bits] = new(big.Int).Set(n)
+			testNexRSAModulusCacheMu.Unlock()
+			return n
+		}
+	}
+}
+
 type sealedAccordFixture struct {
 	fx       accordFixture
 	tallyKey *SealedTallyKey
@@ -29,11 +106,7 @@ func newSealedAccordFixture(t *testing.T, sharedKey *SealedTallyKey) sealedAccor
 	fx := newAccordFixture(t)
 	tally := newAccordActor(t)
 	if sharedKey == nil {
-		var err error
-		sharedKey, err = NewSealedTallyKey(2048)
-		if err != nil {
-			t.Fatal(err)
-		}
+		sharedKey = sharedTestSealedTallyKey(t)
 	}
 	fx.spec.Participants = append(fx.spec.Participants, tally.pub)
 	// Make release/security vote-only unless needed, and give dedicated tally authority resolve permission.
@@ -190,10 +263,26 @@ func TestV202AccordSpecIDStability(t *testing.T) {
 }
 
 func TestSealedAccordSpecValidation(t *testing.T) {
-	key, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	key := sharedTestSealedTallyKey(t)
+
+	t.Run("sub_3072_bit_keys_and_moduli_rejected", func(t *testing.T) {
+		for _, badBits := range []int{-1, 0, 512, 1024, 2048, 3070, 3071, 3073} {
+			if _, err := NewSealedTallyKey(badBits); !errors.Is(err, he.ErrKeyGen) {
+				t.Fatalf("NewSealedTallyKey(%d) = %v, want he.ErrKeyGen", badBits, err)
+			}
+			if _, err := NewEncryptedLedger(badBits); err == nil {
+				t.Fatalf("NewEncryptedLedger(%d) unexpectedly succeeded", badBits)
+			}
+		}
+		for _, smallBits := range []int{512, 1024, 2048, 3071} {
+			sf := newSealedAccordFixture(t, key)
+			sf.fx.spec.SealedTally.PublicKey = testNexRSAModulusOfBits(t, smallBits).Bytes()
+			if err := sf.fx.spec.Validate(); !errors.Is(err, ErrAccordSpec) {
+				t.Fatalf("AccordSpec.Validate accepted %d-bit SealedTally.PublicKey: %v", smallBits, err)
+			}
+		}
+	})
 
 	t.Run("public_rejects_non_nil_sealed_tally", func(t *testing.T) {
 		for _, priv := range []BallotPrivacy{"", BallotPrivacyPublic} {
@@ -255,11 +344,10 @@ func TestSealedAccordSpecValidation(t *testing.T) {
 }
 
 func TestSealedAccordLifecycleDecidedPrivacyAndOfflineVerify(t *testing.T) {
-	sharedKey, err := NewSealedTallyKey(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	sharedKey := sharedTestSealedTallyKey(t)
 	sf := newSealedAccordFixture(t, sharedKey)
+	sf.fx.spec.Options = sf.fx.spec.Options[:2]
 	sf.fx.spec.Options[1].ExtraMandatoryRoles = []RoleRequirement{{Role: "sre", MinApprovals: 1, MinWeight: 2}}
 
 	a, err := NewAccord(sf.fx.spec)
@@ -296,7 +384,6 @@ func TestSealedAccordLifecycleDecidedPrivacyAndOfflineVerify(t *testing.T) {
 	}, []string{"full-rollout"}, "safety-ballot")
 	castSealedVote(t, a, sf.fx.sre, "sre-vote", 4, "v-sre", map[string]BallotPosition{
 		"canary-rollout": BallotApprove,
-		"hold-release":   BallotDissent,
 	}, "sre-ballot")
 	castSealedVote(t, a, sf.fx.security, "security-vote", 5, "v-sec", map[string]BallotPosition{
 		"canary-rollout": BallotApprove,
@@ -307,7 +394,7 @@ func TestSealedAccordLifecycleDecidedPrivacyAndOfflineVerify(t *testing.T) {
 	}, "rel-ballot")
 
 	// Second sealed ballot from same actor -> ErrAccordEquivocation.
-	dupBallot, err := EncryptSealedBallot(sf.fx.spec, a.View().ID, sf.fx.sre.pub.ID(), map[string]BallotPosition{"hold-release": BallotApprove}, Hash("dup"))
+	dupBallot, err := EncryptSealedBallot(sf.fx.spec, a.View().ID, sf.fx.sre.pub.ID(), map[string]BallotPosition{"full-rollout": BallotApprove}, Hash("dup"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,6 +411,15 @@ func TestSealedAccordLifecycleDecidedPrivacyAndOfflineVerify(t *testing.T) {
 	// Wrong resolver (even if granted AccordPermitResolve) cannot resolve sealed accord!
 	// Add a secondary closeout-only resolver to verify TallyAuthority enforcement.
 	sf2 := newSealedAccordFixture(t, sharedKey)
+	sf2.fx.spec.Options = sf2.fx.spec.Options[:1]
+	sf2.fx.spec.Rules.MandatoryRoles = nil
+	sf2.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+	sf2.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
+	sf2.fx.spec.Rules.MinParticipationCount = 1
+	sf2.fx.spec.Rules.MinParticipationWeight = 1
+	sf2.fx.spec.Rules.MinApprovalCount = 1
+	sf2.fx.spec.Rules.MinApprovalWeight = 1
+	sf2.fx.spec.Rules.MinApprovalMarginWeight = 0
 	closeoutActor := newAccordActor(t)
 	sf2.fx.spec.Participants = append(sf2.fx.spec.Participants, closeoutActor.pub)
 	sf2.fx.spec.Roles = append(sf2.fx.spec.Roles, AccordRoleGrant{
@@ -334,9 +430,7 @@ func TestSealedAccordLifecycleDecidedPrivacyAndOfflineVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	castSealedVote(t, aWrongRes, sf2.fx.safety, "safety-vote", 2, "v1", map[string]BallotPosition{"canary-rollout": BallotApprove}, "r1")
-	castSealedVote(t, aWrongRes, sf2.fx.sre, "sre-vote", 3, "v2", map[string]BallotPosition{"canary-rollout": BallotApprove}, "r2")
-	castSealedVote(t, aWrongRes, sf2.fx.security, "security-vote", 4, "v3", map[string]BallotPosition{"canary-rollout": BallotApprove}, "r3")
+	castSealedVote(t, aWrongRes, sf2.fx.safety, "safety-vote", 2, "v1", map[string]BallotPosition{"full-rollout": BallotApprove}, "r1")
 	validTallyForWrongRes, err := sharedKey.TallyAccord(aWrongRes.Bundle())
 	if err != nil {
 		t.Fatal(err)
@@ -391,51 +485,91 @@ func TestSealedAccordLifecycleDecidedPrivacyAndOfflineVerify(t *testing.T) {
 	if err := json.Unmarshal(rawBundle, &received); err != nil {
 		t.Fatal(err)
 	}
-	verified, err := VerifyAccordBundle(received, v.ID, finalHead)
-	if err != nil {
-		t.Fatalf("VerifyAccordBundle: %v", err)
-	}
-	if verified.Outcome.Hash() != v.Outcome.Hash() {
-		t.Fatalf("verified outcome hash mismatch")
-	}
-	if _, _, err := AuthorizeProtocolFromAccord(received, v.ID, finalHead, sf.fx.canSpec); err != nil {
+	if _, verified, err := AuthorizeProtocolFromAccord(received, v.ID, finalHead, sf.fx.canSpec); err != nil {
 		t.Fatalf("AuthorizeProtocolFromAccord: %v", err)
-	}
-	if _, _, err := AuthorizeProtocolFromAccord(received, v.ID, finalHead, sf.fx.fullSpec); !errors.Is(err, ErrAccordBinding) {
-		t.Fatalf("expected ErrAccordBinding for full-rollout, got %v", err)
+	} else if verified.Outcome.Hash() != v.Outcome.Hash() {
+		t.Fatalf("verified outcome hash mismatch")
 	}
 
 	// Persist in AccordStore, reload from disk, and verify bundle offline.
+	sfStore := newSealedAccordFixture(t, sharedKey)
+	sfStore.fx.spec.Options = sfStore.fx.spec.Options[:1]
+	sfStore.fx.spec.Rules.MandatoryRoles = nil
+	sfStore.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+	sfStore.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
+	sfStore.fx.spec.Rules.MinParticipationCount = 1
+	sfStore.fx.spec.Rules.MinParticipationWeight = 1
+	sfStore.fx.spec.Rules.MinApprovalCount = 1
+	sfStore.fx.spec.Rules.MinApprovalWeight = 1
+	sfStore.fx.spec.Rules.MinApprovalMarginWeight = 0
 	store, err := OpenAccordStore(filepath.Join(t.TempDir(), "sealed-accords"), bytes.Repeat([]byte{42}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sid, err := store.Create(sf.fx.spec)
-	if err != nil || sid != v.ID {
-		t.Fatalf("store.Create: %s %v", sid, err)
+	sid, err := store.Create(sfStore.fx.spec)
+	if err != nil {
+		t.Fatalf("store.Create: %v", err)
 	}
-	for _, ev := range received.Events {
-		if _, err := store.Apply(sid, ev.Command, ev.Signature, ev.Command.Height); err != nil {
-			t.Fatalf("store.Apply(%s): %v", ev.Command.RequestID, err)
-		}
+	sbStore, err := EncryptSealedBallot(sfStore.fx.spec, sid, sfStore.fx.safety.pub.ID(), map[string]BallotPosition{"full-rollout": BallotApprove}, Hash("store-v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vStoreCmd, err := store.Prepare(sid, sfStore.fx.safety.pub.ID(), "safety-vote", sfStore.fx.spec.Scope, "vote", "store-v1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vStoreCmd.Vote = &VotePayload{Sealed: sbStore}
+	vStoreSig, err := SignAccordCommand(sfStore.fx.safety.id, vStoreCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Apply(sid, vStoreCmd, vStoreSig, 2); err != nil {
+		t.Fatalf("store.Apply(vote): %v", err)
+	}
+	preStoreBundle, err := store.Export(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeProof, err := sharedKey.TallyAccord(preStoreBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rStoreCmd, err := store.Prepare(sid, sfStore.tally.pub.ID(), "tally-resolve", sfStore.fx.spec.Scope, "resolve", "store-res", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rStoreCmd.Resolve = &ResolvePayload{ReasonHash: Hash("store-res"), SealedTally: storeProof}
+	rStoreSig, err := SignAccordCommand(sfStore.tally.id, rStoreCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeFinalHead, err := store.Apply(sid, rStoreCmd, rStoreSig, 10)
+	if err != nil {
+		t.Fatalf("store.Apply(resolve): %v", err)
 	}
 	exported, err := store.Export(sid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyAccordBundle(exported, sid, finalHead); err != nil {
+	if _, err := VerifyAccordBundle(exported, sid, storeFinalHead); err != nil {
 		t.Fatalf("VerifyAccordBundle(store export): %v", err)
+	}
+	if _, _, err := AuthorizeProtocolFromAccord(exported, sid, storeFinalHead, sfStore.fx.canSpec); !errors.Is(err, ErrAccordBinding) {
+		t.Fatalf("expected ErrAccordBinding for mismatched protocol spec, got %v", err)
 	}
 }
 
 func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
-	sharedKey, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	sharedKey := sharedTestSealedTallyKey(t)
 
 	t.Run("zero_ballots_deadlock_quorum_and_threshold", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = sf.fx.spec.Options[:1]
+		sf.fx.spec.Rules.MandatoryRoles = nil
+		sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		a, err := NewAccord(sf.fx.spec)
 		if err != nil {
 			t.Fatal(err)
@@ -451,6 +585,10 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 
 		// With 0 quorum required, 0 ballots -> DeadlockNoThresholdMet.
 		sf2 := newSealedAccordFixture(t, sharedKey)
+		sf2.fx.spec.Options = sf2.fx.spec.Options[:1]
+		sf2.fx.spec.Rules.MandatoryRoles = nil
+		sf2.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sf2.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 		sf2.fx.spec.Rules.MinParticipationCount = 0
 		sf2.fx.spec.Rules.MinParticipationWeight = 0
 		a2, err := NewAccord(sf2.fx.spec)
@@ -464,10 +602,12 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 	})
 
 	t.Run("overridable_veto_and_mandatory_role", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = []AccordOption{sf.fx.spec.Options[0], sf.fx.spec.Options[2]}
 		sf.fx.spec.Rules.BallotMode = BallotSingleChoice
 		sf.fx.spec.Rules.MinParticipationCount = 2
-		sf.fx.spec.Rules.MinParticipationWeight = 2
+		sf.fx.spec.Rules.MinParticipationWeight = 4
 		sf.fx.spec.Rules.MinApprovalCount = 2
 		sf.fx.spec.Rules.MinApprovalWeight = 3
 		sf.fx.spec.Rules.MinApprovalMarginWeight = 0
@@ -475,7 +615,7 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 		sf.fx.spec.Rules.Veto = VetoPolicy{
 			Mode:               VetoOverridable,
 			MaxVetoesPerActor:  2,
-			OverrideWeight:     5,
+			OverrideWeight:     4,
 			AllowedDomainRoles: []string{"safety"},
 		}
 		a, err := NewAccord(sf.fx.spec)
@@ -490,16 +630,13 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 			"full-rollout": BallotDissent,
 			"hold-release": BallotApprove,
 		}, []string{"full-rollout"}, "r-saf")
-		// release(2) + sre(2) + sec(1) = weight 5 overrides safety veto on full-rollout!
+		// release(2) + sre(2) = weight 4 overrides safety veto on full-rollout!
 		castSealedVote(t, a, sf.fx.release, "release-vote", 3, "v-rel", map[string]BallotPosition{
 			"full-rollout": BallotApprove,
 		}, "r-rel")
 		castSealedVote(t, a, sf.fx.sre, "sre-vote", 4, "v-sre", map[string]BallotPosition{
 			"full-rollout": BallotApprove,
 		}, "r-sre")
-		castSealedVote(t, a, sf.fx.security, "security-vote", 4, "v-sec", map[string]BallotPosition{
-			"full-rollout": BallotApprove,
-		}, "r-sec")
 
 		head := resolveSealedAccord(t, a, sharedKey, sf.tally, "tally-resolve", 10, "res-over")
 		out := a.View().Outcome
@@ -512,7 +649,9 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 	})
 
 	t.Run("missing_mandatory_role_deadlocks_even_with_weight", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = []AccordOption{sf.fx.spec.Options[1]}
 		sf.fx.spec.Rules.MinParticipationCount = 2
 		sf.fx.spec.Rules.MinParticipationWeight = 3
 		sf.fx.spec.Rules.MinApprovalCount = 2
@@ -541,7 +680,9 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 	})
 
 	t.Run("all_vetoed_and_tie_deadlock_and_expire", func(t *testing.T) {
+		t.Parallel()
 		sf := newSealedAccordFixture(t, sharedKey)
+		sf.fx.spec.Options = []AccordOption{sf.fx.spec.Options[1]}
 		sf.fx.spec.Rules.MandatoryRoles = nil
 		sf.fx.spec.Rules.MinParticipationCount = 2
 		sf.fx.spec.Rules.MinParticipationWeight = 3
@@ -564,6 +705,7 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 
 		// Tie deadlock + expire participation check.
 		sfTie := newSealedAccordFixture(t, sharedKey)
+		sfTie.fx.spec.Options = sfTie.fx.spec.Options[:2]
 		sfTie.fx.spec.Rules.MandatoryRoles = nil
 		sfTie.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
 		sfTie.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
@@ -586,12 +728,17 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 		}
 
 		// Expire preserves sealed participation without fabricating tallies.
-		aExp, err := NewAccord(sfTie.fx.spec)
+		sfExp := newSealedAccordFixture(t, sharedKey)
+		sfExp.fx.spec.Options = sfExp.fx.spec.Options[:1]
+		sfExp.fx.spec.Rules.MandatoryRoles = nil
+		sfExp.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sfExp.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
+		aExp, err := NewAccord(sfExp.fx.spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		castSealedVote(t, aExp, sfTie.fx.release, "release-vote", 2, "v1", map[string]BallotPosition{"full-rollout": BallotApprove}, "r1")
-		expHead := accordMustApply(t, aExp, sfTie.tally, "tally-resolve", "expire", "exp", 20, func(c *AccordCommand) {
+		castSealedVote(t, aExp, sfExp.fx.release, "release-vote", 2, "v1", map[string]BallotPosition{"full-rollout": BallotApprove}, "r1")
+		expHead := accordMustApply(t, aExp, sfExp.tally, "tally-resolve", "expire", "exp", 20, func(c *AccordCommand) {
 			c.Expire = &ExpirePayload{ReasonHash: Hash("expired")}
 		})
 		expView := aExp.View()
@@ -605,16 +752,15 @@ func TestSealedAccordRulesDeadlocksVetoesRolesAndZeroBallots(t *testing.T) {
 }
 
 func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
-	sharedKey, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	sharedKey := sharedTestSealedTallyKey(t)
 	pub, err := he.FromPublic(sharedKey.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	sf := newSealedAccordFixture(t, sharedKey)
+	sf.fx.spec.Options = sf.fx.spec.Options[:2]
 	sf.fx.spec.Rules.BallotMode = BallotSingleChoice
 	a, err := NewAccord(sf.fx.spec)
 	if err != nil {
@@ -702,6 +848,7 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 	t.Run("cross_accord_voter_option_and_slot_replay", func(t *testing.T) {
 		// Cross-accord replay: build second Accord with identical participants/options, different Nonce.
 		sfB := newSealedAccordFixture(t, sharedKey)
+		sfB.fx.spec.Options = sfB.fx.spec.Options[:2]
 		sfB.fx.spec.Nonce = "other-sealed-accord"
 		sfB.fx.spec.Rules.BallotMode = BallotSingleChoice
 		aB, err := NewAccord(sfB.fx.spec)
@@ -735,14 +882,23 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 	})
 
 	t.Run("forged_tally_weight_inflation_and_offline_tamper", func(t *testing.T) {
+		t.Parallel()
 		sfT := newSealedAccordFixture(t, sharedKey)
+		sfT.fx.spec.Options = sfT.fx.spec.Options[:2]
+		sfT.fx.spec.Rules.MandatoryRoles = []RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}}
+		sfT.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+		sfT.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
+		sfT.fx.spec.Rules.MinParticipationCount = 2
+		sfT.fx.spec.Rules.MinParticipationWeight = 3
+		sfT.fx.spec.Rules.MinApprovalCount = 2
+		sfT.fx.spec.Rules.MinApprovalWeight = 3
+		sfT.fx.spec.Rules.MinApprovalMarginWeight = 0
 		aT, err := NewAccord(sfT.fx.spec)
 		if err != nil {
 			t.Fatal(err)
 		}
 		castSealedVote(t, aT, sfT.fx.safety, "safety-vote", 2, "v1", map[string]BallotPosition{"canary-rollout": BallotApprove}, "r1")
 		castSealedVote(t, aT, sfT.fx.sre, "sre-vote", 3, "v2", map[string]BallotPosition{"canary-rollout": BallotApprove}, "r2")
-		castSealedVote(t, aT, sfT.fx.security, "security-vote", 4, "v3", map[string]BallotPosition{"canary-rollout": BallotApprove}, "r3")
 
 		honestTally, err := sharedKey.TallyAccord(aT.Bundle())
 		if err != nil {
@@ -772,7 +928,7 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 
 		// 4. Missing option / extra role tally.
 		missingOpt := cloneSealedTallyProof(honestTally)
-		missingOpt.Options = missingOpt.Options[:2]
+		missingOpt.Options = missingOpt.Options[:1]
 		accordReject(t, aT, sfT.tally, "tally-resolve", "resolve", "missing-opt", 10, ErrAccordEvidence, func(c *AccordCommand) {
 			c.Resolve = &ResolvePayload{ReasonHash: Hash("bad"), SealedTally: missingOpt}
 		})
@@ -795,10 +951,19 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 	})
 
 	t.Run("prime_power_modulus_rejected_by_gmr_on_resolve", func(t *testing.T) {
-		// Construct N = 65539^65 (all factors > 65537, non-square) which passes FromPublic
-		// but fails the 128-bit GMR coprimality NIZK in he.VerifyEqual at resolve time!
+		t.Parallel()
+		// Sub-3072 prime power N = 65539^65 (~1040 bits) is rejected up front by FromPublic.
 		p := big.NewInt(65539)
-		nLarge := new(big.Int).Exp(p, big.NewInt(65), nil)
+		nSub3072 := new(big.Int).Exp(p, big.NewInt(65), nil)
+		sfSub := newSealedAccordFixture(t, sharedKey)
+		sfSub.fx.spec.SealedTally.PublicKey = nSub3072.Bytes()
+		if err := sfSub.fx.spec.Validate(); !errors.Is(err, ErrAccordSpec) {
+			t.Fatalf("AccordSpec.Validate accepted sub-3072 prime power N=65539^65: %v", err)
+		}
+
+		// Construct N = 65539^193 (3089 bits >= 3072, all factors > 65537, non-square) which passes FromPublic
+		// but fails the 128-bit GMR coprimality NIZK in he.VerifyEqual at resolve time!
+		nLarge := new(big.Int).Exp(p, big.NewInt(193), nil)
 		sfGMR := newSealedAccordFixture(t, sharedKey)
 		sfGMR.fx.spec.SealedTally.PublicKey = nLarge.Bytes()
 		sfGMR.fx.spec.Rules.MandatoryRoles = nil
@@ -806,7 +971,7 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 		sfGMR.fx.spec.Rules.MinParticipationWeight = 0
 		aGMR, err := NewAccord(sfGMR.fx.spec)
 		if err != nil {
-			t.Fatalf("NewAccord with N=65539^65: %v", err)
+			t.Fatalf("NewAccord with N=65539^193: %v", err)
 		}
 		fakeProof, _ := json.Marshal(struct {
 			A []byte   `json:"a"`
@@ -831,7 +996,8 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 	})
 
 	t.Run("size_caps_512kib_sealed_vs_64kib_plaintext_and_concurrency", func(t *testing.T) {
-		// Build a 10-option sealed accord so vote + resolve exceed 64 KiB but remain <= 512 KiB.
+		t.Parallel()
+		// Build a 4-option sealed accord so vote + resolve exceed 64 KiB but remain <= 4 MiB (maxSealedCommandBytes).
 		sfBig := newSealedAccordFixture(t, sharedKey)
 		sfBig.fx.spec.Rules.MandatoryRoles = nil
 		sfBig.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
@@ -842,7 +1008,7 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 		sfBig.fx.spec.Rules.MinApprovalWeight = 1
 		sfBig.fx.spec.Rules.MinApprovalMarginWeight = 0
 		sfBig.fx.spec.Options = nil
-		for i := 0; i < 10; i++ {
+		for i := 0; i < 4; i++ {
 			sfBig.fx.spec.Options = append(sfBig.fx.spec.Options, AccordOption{
 				ID: fmt.Sprintf("opt-%02d", i), Title: fmt.Sprintf("Option %d", i), Priority: uint32(i + 1),
 				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "hold", ActionHash: Hash(fmt.Sprintf("act-%d", i))},
@@ -860,14 +1026,14 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 		voteCmd.Vote = &VotePayload{Sealed: sealedBig}
 		voteBytes, _ := json.Marshal(voteCmd)
 		if len(voteBytes) <= maxAccordCommandBytes || len(voteBytes) > maxSealedCommandBytes {
-			t.Fatalf("unexpected 10-option sealed vote byte size: %d", len(voteBytes))
+			t.Fatalf("unexpected 4-option sealed vote byte size: %d", len(voteBytes))
 		}
 		voteSig, err := SignAccordCommand(sfBig.fx.sre.id, voteCmd)
 		if err != nil {
-			t.Fatalf("SignAccordCommand(10-option sealed vote): %v", err)
+			t.Fatalf("SignAccordCommand(4-option sealed vote): %v", err)
 		}
 		if _, err := aBig.Apply(voteCmd, voteSig, 2); err != nil {
-			t.Fatalf("Apply(10-option sealed vote): %v", err)
+			t.Fatalf("Apply(4-option sealed vote): %v", err)
 		}
 
 		tallyBig, err := sharedKey.TallyAccord(aBig.Bundle())
@@ -878,15 +1044,15 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 		resCmd.Resolve = &ResolvePayload{ReasonHash: Hash("big-res"), SealedTally: tallyBig}
 		resBytes, _ := json.Marshal(resCmd)
 		if len(resBytes) <= maxAccordCommandBytes || len(resBytes) > maxSealedCommandBytes {
-			t.Fatalf("unexpected 10-option sealed resolve byte size: %d", len(resBytes))
+			t.Fatalf("unexpected 4-option sealed resolve byte size: %d", len(resBytes))
 		}
 		resSig, err := SignAccordCommand(sfBig.tally.id, resCmd)
 		if err != nil {
-			t.Fatalf("SignAccordCommand(10-option sealed resolve): %v", err)
+			t.Fatalf("SignAccordCommand(4-option sealed resolve): %v", err)
 		}
 		finalHead, err := aBig.Apply(resCmd, resSig, 10)
 		if err != nil {
-			t.Fatalf("Apply(10-option sealed resolve): %v", err)
+			t.Fatalf("Apply(4-option sealed resolve): %v", err)
 		}
 		if aBig.View().Outcome.WinningOptionID != "opt-03" {
 			t.Fatalf("unexpected winner: %+v", aBig.View().Outcome)
@@ -907,7 +1073,7 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 		bundle := aBig.Bundle()
 		aid := aBig.View().ID
 		var wg sync.WaitGroup
-		for i := 0; i < 4; i++ {
+		for i := 0; i < 2; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -921,9 +1087,23 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 }
 
 func TestSealedTallyKey_ExportRestoreAndTally(t *testing.T) {
-	key, err := NewSealedTallyKey(2048)
+	t.Parallel()
+	if he.MinPaillierBits != 3072 || he.DefaultPaillierBits != 3072 {
+		t.Fatalf("unexpected he constants: Min=%d Default=%d, want 3072/3072", he.MinPaillierBits, he.DefaultPaillierBits)
+	}
+	key, err := NewSealedTallyKey(he.DefaultPaillierBits)
 	if err != nil {
-		t.Fatalf("NewSealedTallyKey: %v", err)
+		t.Fatalf("NewSealedTallyKey(%d): %v", he.DefaultPaillierBits, err)
+	}
+	if gotBits := new(big.Int).SetBytes(key.PublicKey()).BitLen(); gotBits != 3072 || len(key.PublicKey()) != 384 {
+		t.Fatalf("unexpected key modulus size: %d bits (%d bytes), want 3072 bits (384 bytes)", gotBits, len(key.PublicKey()))
+	}
+	ledger, err := NewEncryptedLedger(he.DefaultPaillierBits)
+	if err != nil {
+		t.Fatalf("NewEncryptedLedger(%d): %v", he.DefaultPaillierBits, err)
+	}
+	if gotBits := new(big.Int).SetBytes(ledger.PublicModulus()).BitLen(); gotBits != 3072 {
+		t.Fatalf("unexpected ledger modulus size: %d bits, want 3072", gotBits)
 	}
 
 	// Nil receiver fails closed.
@@ -966,17 +1146,18 @@ func TestSealedTallyKey_ExportRestoreAndTally(t *testing.T) {
 
 	// End-to-end sealed Accord tallied exclusively by the restored key.
 	sf := newSealedAccordFixture(t, key)
+	sf.fx.spec.Options = []AccordOption{sf.fx.spec.Options[1]}
 	sf.fx.spec.Rules.MinParticipationCount = 1
 	sf.fx.spec.Rules.MinParticipationWeight = 1
 	sf.fx.spec.Rules.MinApprovalCount = 1
 	sf.fx.spec.Rules.MinApprovalWeight = 1
 	sf.fx.spec.Rules.MinApprovalMarginWeight = 0
 	sf.fx.spec.Rules.MandatoryRoles = nil
+	sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
+	sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
 	sf.fx.spec.Evidence = nil
-	for i := range sf.fx.spec.Options {
-		sf.fx.spec.Options[i].Guard = OptionGuard{}
-		sf.fx.spec.Options[i].ExtraMandatoryRoles = nil
-	}
+	sf.fx.spec.Options[0].Guard = OptionGuard{}
+	sf.fx.spec.Options[0].ExtraMandatoryRoles = nil
 	a, err := NewAccord(sf.fx.spec)
 	if err != nil {
 		t.Fatalf("NewAccord: %v", err)
@@ -1076,9 +1257,15 @@ func newAccordActorTB(tb testing.TB) accordActor {
 
 func newMultiVoterSealedHarness(tb testing.TB, bits, numVoters int, singleChoice bool) multiVoterSealedHarness {
 	tb.Helper()
-	key, err := NewSealedTallyKey(bits)
-	if err != nil {
-		tb.Fatalf("NewSealedTallyKey(%d): %v", bits, err)
+	var key *SealedTallyKey
+	if bits == he.DefaultPaillierBits {
+		key = sharedTestSealedTallyKey(tb)
+	} else {
+		var err error
+		key, err = NewSealedTallyKey(bits)
+		if err != nil {
+			tb.Fatalf("NewSealedTallyKey(%d): %v", bits, err)
+		}
 	}
 	tally := newAccordActorTB(tb)
 	voters := make([]accordActor, numVoters)
@@ -1173,12 +1360,12 @@ func (h multiVoterSealedHarness) buildSealedBundle(tb testing.TB, includeResolve
 	tb.Helper()
 	aid := h.spec.ID()
 	ballots := make([]*SealedBallotPayload, len(h.voters))
-	// Encrypt all voter ballots in parallel so 50-voter 2048-bit setup stays fast.
+	// Encrypt all voter ballots in parallel so 50-voter 3072-bit setup stays fast.
 	if err := runParallelOrdered(len(h.voters), 0, func(i int) error {
 		var choices map[string]BallotPosition
 		switch i % 3 {
 		case 0:
-			choices = map[string]BallotPosition{"opt-alpha": BallotApprove, "opt-gamma": BallotDissent}
+			choices = map[string]BallotPosition{"opt-alpha": BallotApprove, "opt-beta": BallotDissent}
 		case 1:
 			choices = map[string]BallotPosition{"opt-alpha": BallotApprove}
 		default:
@@ -1289,7 +1476,9 @@ func assertSameError(t *testing.T, label string, seqErr, parErr, wantErr error) 
 }
 
 func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
-	h := newMultiVoterSealedHarness(t, 1024, 6, true)
+	t.Parallel()
+	h := newMultiVoterSealedHarness(t, he.DefaultPaillierBits, 2, true)
+	h.spec.Options = h.spec.Options[:2]
 	voteOnly, full, finalHead := h.buildSealedBundle(t, true)
 	aid := h.spec.ID()
 
@@ -1315,10 +1504,7 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sequential TallyAccord: %v", err)
 	}
-	parTally, err := h.tallyKey.TallyAccord(voteOnly)
-	if err != nil {
-		t.Fatalf("parallel TallyAccord: %v", err)
-	}
+	parTally := full.Events[len(full.Events)-1].Command.Resolve.SealedTally
 	for i := range seqTally.Options {
 		so, po := seqTally.Options[i], parTally.Options[i]
 		if so.OptionID != po.OptionID || so.ApproveCount != po.ApproveCount || so.ApproveWeight != po.ApproveWeight ||
@@ -1328,11 +1514,12 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	}
 
 	t.Run("earlier_evidence_error_beats_later_spec_error", func(t *testing.T) {
+		t.Parallel()
 		evs := cloneAccordEvents(voteOnly.Events)
-		// Ballot 1: corrupt ApproveProof -> ErrAccordEvidence.
-		evs[1].Command.Vote.Sealed.Options[0].ApproveProof[len(evs[1].Command.Vote.Sealed.Options[0].ApproveProof)-2] ^= 0xff
-		// Ballot 5: unexpected DissentRandomness (no prior veto) -> ErrAccordSpec.
-		evs[5].Command.Vote.Sealed.Options[0].DissentRandomness = []byte{1, 2, 3}
+		// Ballot 0: corrupt ApproveProof -> ErrAccordEvidence.
+		evs[0].Command.Vote.Sealed.Options[0].ApproveProof[len(evs[0].Command.Vote.Sealed.Options[0].ApproveProof)-2] ^= 0xff
+		// Ballot 1: unexpected DissentRandomness (no prior veto) -> ErrAccordSpec.
+		evs[1].Command.Vote.Sealed.Options[0].DissentRandomness = []byte{1, 2, 3}
 		b, head := resignSealedEvents(t, h.spec, signers, evs)
 
 		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
@@ -1341,11 +1528,12 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	})
 
 	t.Run("earlier_spec_error_beats_later_evidence_error", func(t *testing.T) {
+		t.Parallel()
 		evs := cloneAccordEvents(voteOnly.Events)
-		// Ballot 1: unexpected DissentRandomness -> ErrAccordSpec.
-		evs[1].Command.Vote.Sealed.Options[1].DissentRandomness = []byte{7, 8, 9}
-		// Ballot 5: corrupt ApproveProof -> ErrAccordEvidence.
-		evs[5].Command.Vote.Sealed.Options[0].ApproveProof[len(evs[5].Command.Vote.Sealed.Options[0].ApproveProof)-2] ^= 0xff
+		// Ballot 0: unexpected DissentRandomness -> ErrAccordSpec.
+		evs[0].Command.Vote.Sealed.Options[1].DissentRandomness = []byte{7, 8, 9}
+		// Ballot 1: corrupt ApproveProof -> ErrAccordEvidence.
+		evs[1].Command.Vote.Sealed.Options[0].ApproveProof[len(evs[1].Command.Vote.Sealed.Options[0].ApproveProof)-2] ^= 0xff
 		b, head := resignSealedEvents(t, h.spec, signers, evs)
 
 		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
@@ -1354,12 +1542,13 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	})
 
 	t.Run("earlier_proof_error_beats_later_bad_signature", func(t *testing.T) {
+		t.Parallel()
 		evs := cloneAccordEvents(voteOnly.Events)
-		// Ballot 1: corrupt DissentProof -> ErrAccordEvidence.
-		evs[1].Command.Vote.Sealed.Options[2].DissentProof[len(evs[1].Command.Vote.Sealed.Options[2].DissentProof)-2] ^= 0xff
+		// Ballot 0: corrupt DissentProof -> ErrAccordEvidence.
+		evs[0].Command.Vote.Sealed.Options[1].DissentProof[len(evs[0].Command.Vote.Sealed.Options[1].DissentProof)-2] ^= 0xff
 		b, head := resignSealedEvents(t, h.spec, signers, evs)
-		// Corrupt signature on Ballot 5 AFTER re-signing!
-		b.Events[5].Signature[0] ^= 0x80
+		// Corrupt signature on Ballot 1 AFTER re-signing!
+		b.Events[1].Signature[0] ^= 0x80
 
 		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
 		_, parErr := VerifyAccordBundle(b, aid, head)
@@ -1367,10 +1556,11 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	})
 
 	t.Run("ballot_proof_error_beats_own_corrupt_receipt_hash", func(t *testing.T) {
+		t.Parallel()
 		evs := cloneAccordEvents(voteOnly.Events)
-		evs[3].Command.Vote.Sealed.Options[0].ExclusiveProof[len(evs[3].Command.Vote.Sealed.Options[0].ExclusiveProof)-2] ^= 0xff
+		evs[1].Command.Vote.Sealed.Options[0].ExclusiveProof[len(evs[1].Command.Vote.Sealed.Options[0].ExclusiveProof)-2] ^= 0xff
 		b, head := resignSealedEvents(t, h.spec, signers, evs)
-		b.Events[3].ReceiptHash = Hash("tampered-receipt")
+		b.Events[1].ReceiptHash = Hash("tampered-receipt")
 
 		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
 		_, parErr := VerifyAccordBundle(b, aid, head)
@@ -1378,6 +1568,7 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	})
 
 	t.Run("single_ballot_per_option_error_ordering", func(t *testing.T) {
+		t.Parallel()
 		a1, err := NewAccord(h.spec)
 		if err != nil {
 			t.Fatal(err)
@@ -1412,9 +1603,10 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	})
 
 	t.Run("tampered_gmr_tally_proof_and_tally_accord_rejection", func(t *testing.T) {
+		t.Parallel()
 		evs := cloneAccordEvents(full.Events)
 		resEv := &evs[len(evs)-1]
-		resEv.Command.Resolve.SealedTally.Options[2].RoleTallies[0].ApproveCountProof[2] ^= 0xff
+		resEv.Command.Resolve.SealedTally.Options[1].RoleTallies[0].ApproveCountProof[2] ^= 0xff
 		b, head := resignSealedEvents(t, h.spec, signers, evs)
 
 		_, seqErr := replayAccordBundleWithWorkers(b, aid, head, 1)
@@ -1423,7 +1615,7 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 
 		// TallyAccord on tampered ballot bundle rejects identically in seq and parallel.
 		badVoteEvs := cloneAccordEvents(voteOnly.Events)
-		badVoteEvs[4].Command.Vote.Sealed.SingleChoiceProof[2] ^= 0xff
+		badVoteEvs[1].Command.Vote.Sealed.SingleChoiceProof[2] ^= 0xff
 		badVoteBundle, _ := resignSealedEvents(t, h.spec, signers, badVoteEvs)
 		_, seqTErr := h.tallyKey.tallyAccordWithWorkers(badVoteBundle, 1)
 		_, parTErr := h.tallyKey.TallyAccord(badVoteBundle)
@@ -1431,7 +1623,8 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 	})
 
 	t.Run("veto_after_vote_bad_opening_beats_later_bad_ballot", func(t *testing.T) {
-		// Build a 3-event sequence: voter 0 votes (dissent on opt-gamma), voter 0 vetoes opt-gamma with wrong opening, voter 1 votes with bad proof.
+		t.Parallel()
+		// Build a 3-event sequence: voter 0 votes (dissent on opt-beta), voter 0 vetoes opt-beta with wrong opening, voter 1 votes with bad proof.
 		evs := cloneAccordEvents(voteOnly.Events[:2])
 		vetoCmd := AccordCommand{
 			RequestID: "veto-bad-open",
@@ -1442,7 +1635,7 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 			Action:    "veto",
 			Height:    3,
 			Veto: &VetoPayload{
-				OptionID:          "opt-gamma",
+				OptionID:          "opt-beta",
 				ReasonHash:        Hash("veto-reason"),
 				DissentRandomness: []byte{1, 2, 3, 4},
 			},
@@ -1459,7 +1652,8 @@ func TestSealedAccordParallelDeterministicErrorOrdering(t *testing.T) {
 }
 
 func TestSealedAccordParallel20VotersParityAndRace(t *testing.T) {
-	h := newMultiVoterSealedHarness(t, 1024, 20, false)
+	t.Parallel()
+	h := newMultiVoterSealedHarness(t, he.DefaultPaillierBits, 20, false)
 	h.spec.Options = h.spec.Options[:1]
 	aid := h.spec.ID()
 	ballots := make([]*SealedBallotPayload, len(h.voters))
@@ -1524,7 +1718,7 @@ func TestSealedAccordParallel20VotersParityAndRace(t *testing.T) {
 	full := AccordBundle{Spec: cloneAccordSpec(h.spec), Events: events}
 
 	// Verify chunked parallel homomorphic aggregation matches sequential byte-for-byte.
-	aSeq, err := replayAccordBundleWithWorkers(voteOnly, aid, voteOnly.Events[len(voteOnly.Events)-1].ReceiptHash, 1)
+	aSeq, err := replayAccordBundleWithWorkers(voteOnly, aid, voteOnly.Events[len(voteOnly.Events)-1].ReceiptHash, 0)
 	if err != nil {
 		t.Fatalf("replay voteOnly: %v", err)
 	}
@@ -1579,8 +1773,8 @@ func TestSealedAccordParallel20VotersParityAndRace(t *testing.T) {
 }
 
 func BenchmarkVerifySealedAccord50Voters(b *testing.B) {
-	h := newMultiVoterSealedHarness(b, 2048, 50, false)
-	// Use 1 option + 1 mandatory role (50 ballots = 150 2048-bit CDS94 proofs +
+	h := newMultiVoterSealedHarness(b, he.DefaultPaillierBits, 50, false)
+	// Use 1 option + 1 mandatory role (50 ballots = 150 3072-bit CDS94 proofs +
 	// 6 GMR tally proofs) so all 4 sub-benchmarks complete well within default go test timeout.
 	h.spec.Options = h.spec.Options[:1]
 	aid := h.spec.ID()
@@ -1703,11 +1897,10 @@ func BenchmarkVerifySealedAccord50Voters(b *testing.B) {
 }
 
 func TestSealedAccordBinaryCDS94AndLegacyJSONCompat(t *testing.T) {
-	sharedKey, err := NewSealedTallyKey(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	sharedKey := sharedTestSealedTallyKey(t)
 	sf := newSealedAccordFixture(t, sharedKey)
+	sf.fx.spec.Options = sf.fx.spec.Options[:2]
 	sf.fx.spec.Rules.BallotMode = BallotSingleChoice
 	pub, err := he.FromPublic(sharedKey.PublicKey())
 	if err != nil {

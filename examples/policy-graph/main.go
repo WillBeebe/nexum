@@ -947,7 +947,7 @@ func execute(dir string) (runArtifacts, error) {
 	// Pillar 3: Pod A creates a Sealed-Ballot Paillier Accord (BallotPrivacySealedPaillier +
 	// BallotSingleChoice + mandatory safety role + 3 competing options) and registers a
 	// conditional DAG PlanRevision with an AccordGate gating 3 mutually exclusive downstream tasks.
-	tallyKey, err := nex.NewSealedTallyKey(2048)
+	tallyKey, err := nex.NewSealedTallyKey(3072)
 	if err != nil {
 		return runArtifacts{}, err
 	}
@@ -1383,8 +1383,8 @@ func execute(dir string) (runArtifacts, error) {
 	opaqueCiphertexts := 0
 	for _, sb := range openView.SealedBallots {
 		for _, ob := range sb.Options {
-			if len(ob.ApproveCT) < 256 || len(ob.DissentCT) < 256 {
-				return runArtifacts{}, fmt.Errorf("expected opaque 2048-bit Paillier ciphertexts, got lens %d/%d",
+			if len(ob.ApproveCT) < 384 || len(ob.DissentCT) < 384 {
+				return runArtifacts{}, fmt.Errorf("expected opaque 3072-bit Paillier ciphertexts, got lens %d/%d",
 					len(ob.ApproveCT), len(ob.DissentCT))
 			}
 			opaqueCiphertexts += 2

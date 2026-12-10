@@ -26,9 +26,9 @@ import (
 
 const (
 	// DefaultThresholdPaillierBits is the production default modulus size.
-	DefaultThresholdPaillierBits = 2048
-	// MinThresholdPaillierBits allows fast unit/adversarial test keys (>= 512 bits).
-	MinThresholdPaillierBits = 512
+	DefaultThresholdPaillierBits = 3072
+	// MinThresholdPaillierBits is the minimum accepted threshold modulus size.
+	MinThresholdPaillierBits = 3072
 	// MaxThresholdPaillierBits bounds modulus size against resource exhaustion.
 	MaxThresholdPaillierBits = 8192
 	// MaxThresholdParties caps the authority committee size n.
@@ -56,7 +56,7 @@ var (
 
 // ThresholdParams configures (Threshold, Total)-Threshold Paillier DKG.
 type ThresholdParams struct {
-	Bits      int // modulus bit length (even, [512, 8192]; 0 defaults to DefaultThresholdPaillierBits)
+	Bits      int // modulus bit length (even, [3072, 8192]; 0 defaults to DefaultThresholdPaillierBits)
 	Threshold int // t: minimum shares required to decrypt (2 <= t <= Total)
 	Total     int // n: total authorities (t <= n <= MaxThresholdParties)
 }

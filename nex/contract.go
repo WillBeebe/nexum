@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nexum/v3/internal/he"
 	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
@@ -47,6 +48,8 @@ type Terms struct {
 	Created, Deadline time.Time
 }
 
+// New opens a bilateral agreement with immutable terms and arms a
+// 3072-bit (he.DefaultPaillierBits) sealed Paillier ledger.
 func New(kind string, buyer, seller Public, amount int64, spec any, now, deadline time.Time) (*Contract, error) {
 	if !utf8.ValidString(kind) || strings.ContainsRune(kind, 0) {
 		return nil, errors.New("nex: agreement kind must be valid UTF-8 without NUL bytes")
@@ -84,7 +87,7 @@ func New(kind string, buyer, seller Public, amount int64, spec any, now, deadlin
 	if err = a.SetDeadline(a.Buyer, deadline, now); err != nil {
 		return nil, err
 	}
-	if err = a.StartSealed(2048); err != nil {
+	if err = a.StartSealed(he.DefaultPaillierBits); err != nil {
 		return nil, err
 	}
 	// Own the key slices rather than retaining caller-mutable identity data.

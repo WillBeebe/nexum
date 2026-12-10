@@ -2,11 +2,46 @@ package settle
 
 import (
 	"errors"
+	"sync"
 	"testing"
+
+	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
+var (
+	sharedSettleOnce   sync.Once
+	sharedSettleLedger *EncryptedLedger
+	sharedSettleErr    error
+)
+
+func sharedLedger3072(t *testing.T) *EncryptedLedger {
+	t.Helper()
+	sharedSettleOnce.Do(func() {
+		sharedSettleLedger, sharedSettleErr = NewEncryptedLedger(he.DefaultPaillierBits)
+	})
+	if sharedSettleErr != nil {
+		t.Fatalf("shared NewEncryptedLedger(%d): %v", he.DefaultPaillierBits, sharedSettleErr)
+	}
+	return sharedSettleLedger.Clone()
+}
+
+func TestNewEncryptedLedgerRejectsSub3072Bits(t *testing.T) {
+	for _, badBits := range []int{-1, 0, 512, 1024, 2048, 3070, 3071, 3073} {
+		if _, err := NewEncryptedLedger(badBits); !errors.Is(err, he.ErrKeyGen) {
+			t.Fatalf("NewEncryptedLedger(%d) = %v, want he.ErrKeyGen", badBits, err)
+		}
+	}
+	l, err := NewEncryptedLedger(he.DefaultPaillierBits)
+	if err != nil {
+		t.Fatalf("NewEncryptedLedger(%d): %v", he.DefaultPaillierBits, err)
+	}
+	if got := len(l.PublicModulus()); got != 384 {
+		t.Fatalf("PublicModulus len = %d, want 384", got)
+	}
+}
+
 func TestEncryptedSettlementSumsOnCiphertext(t *testing.T) {
-	l, err := NewEncryptedLedger(1024)
+	l, err := NewEncryptedLedger(3072)
 	if err != nil {
 		t.Fatalf("ledger: %v", err)
 	}
@@ -34,7 +69,7 @@ func TestEncryptedSettlementSumsOnCiphertext(t *testing.T) {
 }
 
 func TestReleaseRejectsWrongCommittedAmount(t *testing.T) {
-	l, _ := NewEncryptedLedger(1024)
+	l := sharedLedger3072(t)
 	sealed, err := l.SealLock(700)
 	if err != nil {
 		t.Fatalf("seal: %v", err)
@@ -49,14 +84,14 @@ func TestReleaseRejectsWrongCommittedAmount(t *testing.T) {
 }
 
 func TestAggregateFailsClosedOnEmpty(t *testing.T) {
-	l, _ := NewEncryptedLedger(1024)
+	l := sharedLedger3072(t)
 	if _, err := l.Aggregate(nil); !errors.Is(err, ErrNoLocks) {
 		t.Fatalf("want ErrNoLocks, got %v", err)
 	}
 }
 
 func TestSealLockRejectsNonPositive(t *testing.T) {
-	l, _ := NewEncryptedLedger(1024)
+	l := sharedLedger3072(t)
 	if _, err := l.SealLock(0); !errors.Is(err, ErrBadLock) {
 		t.Fatalf("zero lock must refuse with ErrBadLock, got %v", err)
 	}
@@ -66,7 +101,7 @@ func TestSealLockRejectsNonPositive(t *testing.T) {
 }
 
 func TestReleaseRejectsTamperedCiphertext(t *testing.T) {
-	l, _ := NewEncryptedLedger(1024)
+	l := sharedLedger3072(t)
 	c, err := l.SealLock(500)
 	if err != nil {
 		t.Fatalf("seal: %v", err)
@@ -81,10 +116,7 @@ func TestReleaseRejectsTamperedCiphertext(t *testing.T) {
 // The aggregate of sealed locks must prove it encrypts the committed
 // amount — public key only, no Decrypt anywhere on the path.
 func TestProveEqualBranchesWithoutDecrypt(t *testing.T) {
-	l, err := NewEncryptedLedger(2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := sharedLedger3072(t)
 	locks := make([][]byte, 2)
 	for i, amt := range []int64{200_000, 150_000} {
 		ct, err := l.SealLock(amt)

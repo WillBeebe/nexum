@@ -1076,6 +1076,7 @@ func TestAccordSpecHardeningAndNoAliasing(t *testing.T) {
 }
 
 func TestAccordStoreDurabilityRetryCacheAndConcurrency(t *testing.T) {
+	t.Parallel()
 	fx := newAccordFixture(t)
 	dir := filepath.Join(t.TempDir(), "accords")
 	key := bytes.Repeat([]byte{33}, 32)
@@ -1535,6 +1536,7 @@ func TestAccordArtifactRefsStrictlyMatchReturnedArtifacts(t *testing.T) {
 }
 
 func TestAccordScaleCaps256Participants(t *testing.T) {
+	t.Parallel()
 	const numParticipants = 256
 	if maxAccordParticipants != numParticipants {
 		t.Fatalf("maxAccordParticipants = %d, want %d", maxAccordParticipants, numParticipants)

@@ -91,6 +91,7 @@ func viewStore(t *testing.T, s *Store, id string) ContractState {
 }
 
 func TestStoreRestartAndStableRetryResults(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	initial := viewStore(t, f.store, id)
@@ -155,6 +156,7 @@ func TestStoreRestartAndStableRetryResults(t *testing.T) {
 }
 
 func TestStoreRetryAuthenticationAndIDConflict(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	op, sig := f.prepare(t, "request-1", "lock")
@@ -184,6 +186,7 @@ func TestStoreRetryAuthenticationAndIDConflict(t *testing.T) {
 }
 
 func TestStoreFailedCommandsDoNotConsumeID(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	op, sig := f.prepare(t, "retry-time", "lock")
@@ -200,8 +203,10 @@ func TestStoreFailedCommandsDoNotConsumeID(t *testing.T) {
 }
 
 func TestStoreWriteFailuresAreAtomic(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"after-write", "before-rename", "after-rename", "after-sync"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			f := newStoreFixture(t)
 			id := f.contract.ID()
 			op, sig := f.prepare(t, "retry-io", "lock")
@@ -241,6 +246,7 @@ func TestStoreWriteFailuresAreAtomic(t *testing.T) {
 }
 
 func TestStoreConcurrentHandles(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	op, sig := f.prepare(t, "same-request", "lock")
@@ -275,6 +281,7 @@ func TestStoreConcurrentHandles(t *testing.T) {
 }
 
 func TestStoreRejectsCorruptionWrongKeysAndVersions(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	original, err := os.ReadFile(f.store.path(id))
@@ -381,8 +388,10 @@ func runStoreProcess(t *testing.T, request processRequest) (*exec.Cmd, string) {
 }
 
 func TestStoreProcessCrashRecovery(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"before-rename", "after-rename", "after-sync"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			f := newStoreFixture(t)
 			id := f.contract.ID()
 			op, sig := f.prepare(t, "crash-request", "lock")
@@ -416,6 +425,7 @@ func TestStoreProcessCrashRecovery(t *testing.T) {
 }
 
 func TestStoreConcurrentProcesses(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	op, sig := f.prepare(t, "cross-process", "lock")
@@ -454,6 +464,7 @@ func TestStoreConcurrentProcesses(t *testing.T) {
 }
 
 func TestStoreRestoresMeterAndAtomicSettlement(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	for _, action := range []string{"lock", "agree"} {
@@ -506,8 +517,10 @@ func TestStoreRestoresMeterAndAtomicSettlement(t *testing.T) {
 }
 
 func TestStoreTerminalRecovery(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"reject", "expire"} {
 		t.Run(action, func(t *testing.T) {
+			t.Parallel()
 			f := newStoreFixture(t)
 			id := f.contract.ID()
 			op, sig := f.prepare(t, "lock", "lock")
@@ -540,6 +553,7 @@ func TestStoreTerminalRecovery(t *testing.T) {
 }
 
 func TestStoreDifferentCommandsAgainstSameHead(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	op, sig := f.prepare(t, "lock", "lock")
@@ -570,6 +584,7 @@ func TestStoreDifferentCommandsAgainstSameHead(t *testing.T) {
 }
 
 func TestStoreBindsCheckpointToContractID(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	other := Hash("other contract")
@@ -586,6 +601,7 @@ func TestStoreBindsCheckpointToContractID(t *testing.T) {
 }
 
 func TestContractDefinitionCompatibilityAndOwnership(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	original := Hash(struct {
 		Kind              string
@@ -620,6 +636,7 @@ func TestContractDefinitionCompatibilityAndOwnership(t *testing.T) {
 }
 
 func TestStoreRejectsInvalidTextBeforeCommit(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	op, sig := f.prepare(t, "valid", "lock")
@@ -640,6 +657,7 @@ func TestStoreRejectsInvalidTextBeforeCommit(t *testing.T) {
 }
 
 func TestStoreRejectsInconsistentAuthenticatedCheckpoint(t *testing.T) {
+	t.Parallel()
 	f := newStoreFixture(t)
 	id := f.contract.ID()
 	op, sig := f.prepare(t, "lock", "lock")

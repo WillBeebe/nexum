@@ -35,7 +35,8 @@ var (
 	ErrBadLock = errors.New("settle: lock amount must be positive")
 )
 
-// NewEncryptedLedger mints a ledger with an `bits`-bit Paillier modulus.
+// NewEncryptedLedger mints a ledger with a `bits`-bit Paillier modulus
+// (even, 3072..8192; values below he.MinPaillierBits fail closed).
 func NewEncryptedLedger(bits int) (*EncryptedLedger, error) {
 	p, err := he.NewPaillier(bits)
 	if err != nil {
@@ -53,8 +54,8 @@ func (l *EncryptedLedger) SealLock(amount int64) ([]byte, error) {
 	m := big.NewInt(amount)
 	n := l.p.N()
 	// Draw a unit r (the prover-side randomness); gcd(r,n)=1. With
-	// 1024-bit p, q the non-unit probability is ~2^-1022 — the loop is
-	// defense, not expectation.
+	// 1536-bit p, q (3072-bit N) the non-unit probability is ~2^-1534 —
+	// the loop is defense, not expectation.
 	for attempt := 0; attempt < 8; attempt++ {
 		r, err := rand.Int(rand.Reader, n)
 		if err != nil || r.Sign() == 0 {

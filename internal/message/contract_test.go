@@ -219,41 +219,98 @@ func TestRejectExpiryAndBounds(t *testing.T) {
 	}
 }
 
-func TestLegacySuiteWriteDeprecated(t *testing.T) {
+func TestLegacyAndUnsupportedSuitesFailClosed(t *testing.T) {
 	a, b := identity(t), identity(t)
-	// A fresh offer signed today with the empty (legacy) suite: reading it
-	// is fine, but WrapKey must refuse to release under it.
 	now := time.Now().UTC()
-	o, key := offer(t, a, b, now)
-	o.Terms.KeySuite = ""
-	var err error
-	o.Ciphertext, err = encrypt(key, []byte("legacy message"), wire("text", o.Terms))
-	if err != nil {
-		t.Fatal(err)
+
+	for _, suite := range []string{"unsupported", "unregistered-suite", "X25519-HKDF"} {
+		if _, _, err := SealWithOptions(a, public(t, b), []byte("bad suite"), "hi", now, now.Add(time.Hour), SendOptions{KeySuite: suite}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("SealWithOptions(%q) error = %v, want ErrInvalid", suite, err)
+		}
 	}
-	o.Signature = sign(a, "offer", o.unsigned())
+	explicitHPKE, _, err := SealWithOptions(a, public(t, b), []byte("hpke explicit"), "hi", now, now.Add(time.Hour), SendOptions{KeySuite: HPKESuite})
+	if err != nil || explicitHPKE.Terms.KeySuite != HPKESuite {
+		t.Fatalf("SealWithOptions(HPKESuite) failed: suite=%q err=%v", explicitHPKE.Terms.KeySuite, err)
+	}
+
+	preCutoff := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		suite     string
+		createdAt time.Time
+	}{
+		{name: "legacy-empty-current", suite: "", createdAt: now},
+		{name: "legacy-empty-pre-cutoff", suite: "", createdAt: preCutoff},
+		{name: "unsupported", suite: "unsupported", createdAt: now},
+		{name: "unregistered", suite: "unregistered-suite", createdAt: now},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o, key := offer(t, a, b, tc.createdAt)
+			o.Terms.KeySuite = tc.suite
+			o.Ciphertext, err = encrypt(key, []byte("legacy message"), wire("text", o.Terms))
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.Signature = sign(a, "offer", o.unsigned())
+
+			if err := o.Verify(); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Offer.Verify() = %v, want ErrInvalid", err)
+			}
+			if d, err := Decide(b, o, "agree", tc.createdAt.Add(time.Minute)); !errors.Is(err, ErrInvalid) || len(d.Signature) != 0 || d.EnvelopeHash != "" {
+				t.Fatalf("Decide() = (%+v, %v), want zero Decision and ErrInvalid", d, err)
+			}
+
+			// Even with a directly constructed recipient Decision and sender Release,
+			// every verification and crypto entrypoint must still fail closed.
+			d := Decision{EnvelopeHash: o.Hash(), Action: "agree", At: tc.createdAt.Add(time.Minute)}
+			d.Signature = sign(b, "decision", d.unsigned())
+			if err := d.Verify(o); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Decision.Verify() = %v, want ErrInvalid", err)
+			}
+			if _, err := WrapKey(a, o, d, key); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("WrapKey() = %v, want ErrInvalid", err)
+			}
+			for _, wrappedLen := range []int{48, 60} {
+				rel := Release{
+					EnvelopeHash:   o.Hash(),
+					AcceptanceHash: d.Hash(),
+					Ephemeral:      make([]byte, 32),
+					WrappedKey:     make([]byte, wrappedLen),
+				}
+				rel.Signature = sign(a, "release", rel.unsigned())
+				if err := rel.Verify(o, d); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Release.Verify(wrappedLen=%d) = %v, want ErrInvalid", wrappedLen, err)
+				}
+				rec := Record{Offer: o, Decision: &d, Release: &rel}
+				if err := rec.Verify(); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Record.Verify(wrappedLen=%d) = %v, want ErrInvalid", wrappedLen, err)
+				}
+				if _, err := Open(b, rec); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Open(wrappedLen=%d) = %v, want ErrInvalid", wrappedLen, err)
+				}
+			}
+		})
+	}
+
+	// Reject a legacy 60-byte WrappedKey even under an otherwise valid HPKE offer/decision.
+	o, _ := offer(t, a, b, now)
 	d, err := Decide(b, o, "agree", now.Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = WrapKey(a, o, d, key); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("legacy release after cutoff: %v", err)
+	legacySizedRel := Release{
+		EnvelopeHash:   o.Hash(),
+		AcceptanceHash: d.Hash(),
+		Ephemeral:      make([]byte, 32),
+		WrappedKey:     make([]byte, 60),
 	}
-	// The same offer signed before the cutoff still releases (read compat).
-	old := o
-	old.Terms.CreatedAt = time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
-	old.Terms.ExpiresAt = old.Terms.CreatedAt.Add(time.Hour)
-	old.Ciphertext, err = encrypt(key, []byte("legacy message"), wire("text", old.Terms))
-	if err != nil {
-		t.Fatal(err)
+	legacySizedRel.Signature = sign(a, "release", legacySizedRel.unsigned())
+	if err := legacySizedRel.Verify(o, d); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Release.Verify(60-byte HPKE wrapped key) = %v, want ErrInvalid", err)
 	}
-	old.Signature = sign(a, "offer", old.unsigned())
-	dOld, err := Decide(b, old, "agree", time.Date(2026, 10, 1, 0, 1, 0, 0, time.UTC))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = WrapKey(a, old, dOld, key); err != nil {
-		t.Fatalf("pre-cutoff legacy release: %v", err)
+	if _, err := Open(b, Record{Offer: o, Decision: &d, Release: &legacySizedRel}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Open(60-byte HPKE wrapped key) = %v, want ErrInvalid", err)
 	}
 }
 
@@ -293,18 +350,17 @@ func TestOfferReleaseByInvarianceAndDeadline(t *testing.T) {
 		t.Fatalf("nil ReleaseBy changed serialized terms: %s", rawTerms)
 	}
 	type v1Terms struct {
-		Kind           string     `json:"kind"`
-		ID             string     `json:"id"`
-		Sender         Public     `json:"sender"`
-		Recipient      Public     `json:"recipient"`
-		Invitation     string     `json:"invitation"`
-		CreatedAt      time.Time  `json:"created_at"`
-		ExpiresAt      time.Time  `json:"expires_at"`
-		KeySuite       string     `json:"key_suite,omitempty"`
-		ConversationID string     `json:"conversation_id,omitempty"`
-		ReplyTo        string     `json:"reply_to,omitempty"`
-		ReplyChain     string     `json:"reply_chain,omitempty"`
-		Trade          *TradeLink `json:"trade,omitempty"`
+		Kind           string    `json:"kind"`
+		ID             string    `json:"id"`
+		Sender         Public    `json:"sender"`
+		Recipient      Public    `json:"recipient"`
+		Invitation     string    `json:"invitation"`
+		CreatedAt      time.Time `json:"created_at"`
+		ExpiresAt      time.Time `json:"expires_at"`
+		KeySuite       string    `json:"key_suite,omitempty"`
+		ConversationID string    `json:"conversation_id,omitempty"`
+		ReplyTo        string    `json:"reply_to,omitempty"`
+		ReplyChain     string    `json:"reply_chain,omitempty"`
 	}
 	type v1Offer struct {
 		Terms      v1Terms `json:"terms"`
@@ -316,7 +372,7 @@ func TestOfferReleaseByInvarianceAndDeadline(t *testing.T) {
 			Kind: o.Terms.Kind, ID: o.Terms.ID, Sender: o.Terms.Sender, Recipient: o.Terms.Recipient,
 			Invitation: o.Terms.Invitation, CreatedAt: o.Terms.CreatedAt, ExpiresAt: o.Terms.ExpiresAt,
 			KeySuite: o.Terms.KeySuite, ConversationID: o.Terms.ConversationID, ReplyTo: o.Terms.ReplyTo,
-			ReplyChain: o.Terms.ReplyChain, Trade: o.Terms.Trade,
+			ReplyChain: o.Terms.ReplyChain,
 		},
 		Ciphertext: o.Ciphertext,
 	}

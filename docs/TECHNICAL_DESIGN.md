@@ -20,7 +20,7 @@ or turn a signature into permission to run a tool. Those effects belong to an
 application adapter that owns the relevant resource and enforces the agreement.
 
 **Nexum** names the framework. **nex** names its public client. The intended
-public import is `github.com/WillBeebe/nexum/v2/nex`. An application embeds that
+public import is `github.com/WillBeebe/nexum/v3/nex`. An application embeds that
 client in its own infrastructure; no hosted Nexum account is required.
 
 The trust boundary has three parts:
@@ -97,7 +97,7 @@ ships in this release. A signature alone does not sandbox a tool or perform work
 
 `New` binds kind, parties, amount, application specification, creation time and
 deadline into a SHA-256 digest of a JSON struct. It creates an actual kernel
-agreement, fixes the deadline and arms a 2048-bit Paillier ledger. The digest is
+agreement, fixes the deadline and arms a 3072-bit Paillier ledger. The digest is
 the agreement ID and command terms commitment. The client sets a 128-step bound.
 
 `spec` must be JSON-serializable; `New` returns an error when specification
@@ -202,15 +202,13 @@ plaintext transition. Format 2 commits plaintext or sealed mode before the
 opening receipt. Its terms digest uses `nex/nexum/v2/terms` and includes mode,
 scheme, and public key. Sealed acceptance checks the equality proof, clears
 the mutable sum, and retains the aggregate and proof. Existing format 1
-receipt hashes are not rewritten. An L2 format 1 execution-policy digest is
-unchanged. Format 2 agreements use `nex/l2/v2/execution-policy`, which includes
-mode, scheme, and an RFC3339Nano deadline.
+receipt hashes are not rewritten.
 
 “No takeback” means that the allowed transition API refuses reversal. It does
 not mean a malicious operator cannot replace memory or restore an old backup.
 Protecting against that requires authoritative history and anti-rollback rules.
 
-### Kernel execution and optional batch verification
+### Kernel execution
 
 This is the execution path beneath the client authorization layer. For sealed
 acceptance, the kernel checks the encrypted sum against the public committed
@@ -237,15 +235,6 @@ flowchart TD
     Verify -->|Valid| Meter
     Verify -->|Invalid| Refuse["Refuse acceptance"]
     Update --> Chain["SHA-256 receipt chain: actor, action, citation, previous hash"]
-    Terms["Agreement terms: parties, amount, meter, deadline"]
-    subgraph Batch["Optional L2 path — explicitly invoked by the application"]
-        Root["Bind terms digest and receipt tail into batch root"]
-        Seal["Keccak proof-of-work seal"]
-        Check["Independent batch verification: recompute root, check seal and minimum difficulty"]
-        Root --> Seal --> Check
-    end
-    Chain -.-> Root
-    Terms -.-> Root
 ```
 
 Actor/state failures and failed metering checks also refuse the operation; they
@@ -255,18 +244,12 @@ Failed agreement commands preserve state: settlement stages evidence and
 acceptance together, and sealing stages encryption randomness before committing.
 Section 6 details the in-memory scope of this guarantee.
 
-The L2 arrows are optional: `nex` does not automatically batch or seal a command.
-Independent batch verification checks the supplied history and proof-of-work
-against a verifier-selected difficulty floor. It is not a consensus protocol or
-proof that the application's evidence is true. The ledger owner still holds
-Paillier keys even though equality verification does not decrypt.
+The ledger owner still holds Paillier keys even though equality verification does
+not decrypt.
 
-## 5. Other kernel agreement shapes
+## 5. Collective decisions (`Accord`)
 
-These state machines are implemented, but authenticated public `nex` adapters
-for them are not yet supplied. Exposing raw actor strings would omit identity
-verification; a service must provide an authorization layer first. For
-authenticated multi-agent collective decisions gated by replayed upstream
+For authenticated multi-agent collective decisions gated by replayed upstream
 evidence, use the public `nex.Accord` / `nex.AccordStore` API (see
 `examples/accord`).
 
@@ -290,87 +273,8 @@ private keys or source stores.
 
 #### Sealed-ballot Paillier Accords and `AccordGate` conditional DAGs
 
-- **Sealed ballots (`BallotPrivacySealedPaillier`):** Participants encrypt per-option `{0,1}` approve and dissent ciphertexts (`EncryptSealedBallot`, `EncryptSealedBallotWithVetoes`, `EncryptSealedBallotWithOpenings`) accompanied by 8-round parallel CDS94 OR-proofs (`he.ProveBit` / `he.VerifyBit`, `< 2^-128` soundness against small-factor moduli `> 65537`), mutual-exclusion proofs (`ExclusiveProof`), optional `SingleChoiceProof`, and `DissentRandomness` openings when a voter publicly vetoes an option. During voting and after resolution, `AccordView` and `AccordOutcome` omit plaintext `Votes`, `WinningOptionDissents`, and per-option voter lists. At resolution, the `TallyAuthority` invokes `SealedTallyKey.TallyAccord` to decrypt only kernel-computed homomorphic option and mandatory-role aggregates and attaches GMR-backed `he.VerifyEqual` proofs verified offline by `VerifyAccordBundle`. **Trust boundary:** additive Paillier hides individual ballots during voting and after resolution from public observers and other voters, while the `TallyAuthority` private-key holder can decrypt ciphertexts and must be protected; this is not general FHE or threshold distributed key generation (DKG).
+- **Sealed ballots (`BallotPrivacySealedPaillier`):** Participants encrypt per-option `{0,1}` approve and dissent ciphertexts (`EncryptSealedBallot`, `EncryptSealedBallotWithVetoes`, `EncryptSealedBallotWithOpenings`) accompanied by 8-round parallel CDS94 OR-proofs (`he.ProveBit` / `he.VerifyBit`, `< 2^-128` soundness against small-factor moduli `> 65537`), mutual-exclusion proofs (`ExclusiveProof`), optional `SingleChoiceProof`, and `DissentRandomness` openings when a voter publicly vetoes an option. During voting and after resolution, `AccordView` and `AccordOutcome` omit plaintext `Votes`, `WinningOptionDissents`, and per-option voter lists. At resolution, the `TallyAuthority` invokes `SealedTallyKey.TallyAccord` to decrypt only kernel-computed homomorphic option and mandatory-role aggregates and attaches GMR-backed `he.VerifyEqual` proofs verified offline by `VerifyAccordBundle`. **Trust boundary:** additive Paillier (`>= 3072`-bit modulus) hides individual ballots during voting and after resolution from public observers and other voters, while the `TallyAuthority` private-key holder can decrypt ciphertexts and must be protected; this is not general FHE or threshold distributed key generation (DKG). For threshold custody, see `ThresholdAccordSession` and `TwoPhaseSealedAccord` in [v3 architecture](NEXUM_V3_ARCHITECTURE.md).
 - **Conditional DAG policy gates (`AccordGate`, `TaskGateDependency`):** `PlanRevision.Gates` registers immutable `AccordGate` nodes pinned to an `AccordSpec.ID()` and optional `AllowedOptions`, while `TaskSpec.GateDependencies` binds downstream tasks to explicit terminal Accord phases (`decided` with `OptionID` and optional `ExpectedCommitment`, `deadlocked` with optional `ExpectedDeadlockReason`, or `expired`). `CoordinationStore.RecordAccord` verifies an exported `AccordBundle` offline via `VerifyAccordBundle`, enforces `AllowedOptions`, persists an authenticated `GateResolution` under domain-separated `gateRecordKey(goalID, gateID)` (idempotent on exact head retry, `ErrOperationConflict` on conflicting terminal heads), and gates both `DiscoverGoal` (`GatesReady`, `GatesMismatch`) and `CoordinationStore.Claim` (`ErrTaskDependency`). Gate-free `TaskSpec.ID()`, `SignedPlanRevision.Head()`, and `goalRecord` JSON remain unchanged via `omitempty`.
-
-### Council: requirements, unanimous consent, execution
-
-A council contains 3–7 distinct parties, requirements assigned to holders and
-a named decision. Only the holder can satisfy its requirement, with a citation.
-A party can opt in after its own requirements are satisfied. `ready` means all
-requirements are satisfied; it does not itself mean unanimous consent.
-
-Any participating actor can execute only when every requirement is satisfied
-and every party has opted in. Execution records a terminal `executed` outcome.
-A party can instead refuse before terminal state, producing `refused`. Refusal
-after opt-in stays legal, and the opt-in remains history. Recording execution
-does not run the named decision in external infrastructure.
-
-`OpenCouncil` commits format 2 and rejects `:` or untrimmed whitespace in
-requirement IDs. The decision is in the terms digest and the genesis event. A
-different decision is a new council. A format 2 council with no requirements
-starts `ready` and still needs unanimous opt-in before execute. Format 0
-councils keep their original notes and terms digest, and replay actor roles,
-phase transitions, `OptedIn`, `Status`, `Decision`, and `ClosedAt` against the
-snapshot. Format 0 `satisfy` notes (`reqID + ":" + citation`) are prefix-matched
-against the `Reqs` committed in the terms digest: when the assignment is
-unambiguous (including citations containing colons), `ReceiptAssurance` reports
-`state-replay` (`AssuranceStateReplay`). Only when a single holder had
-prefix-colliding requirement IDs with multiple valid snapshot assignments does
-`ReceiptAssurance` report `legacy-chain-only` (`AssuranceLegacyChain`), while
-still enforcing full phase, consent, decision, and close-time replay. An
-embedded key shows who signed the bytes. The actor still has to be a council
-party.
-
-### Delegation: claim, proof, reward
-
-A parent offers a task and reward to an intern. The intern claims, then submits
-a nonempty proof citation. The parent accepts that proof to record terminal
-`paid`, or rejects from claimed/proven state to record terminal `rejected`.
-The parent may cancel only while the task is still offered. Once claimed, a
-cancellation attempt is refused. The `paid` status assigns the recorded reward;
-a separate custody adapter must perform any real transfer.
-
-`OpenDelegate` commits format 2. Rejection from claimed or proven state stays
-legal. Format 2 uses `reject` with stage `claimed` when no proof was submitted,
-and `reject-proof` only after proof. Format 0 keeps the historical receipt
-text and still replays the chain. The proof, when present, is the whole note.
-`DerivedRejectStage` distinguishes a pre-proof rejection. An embedded key is
-not by itself the parent or the intern.
-
-### Workflow: facts select a deterministic path
-
-A workflow names a root, an authorized actor and gate/action nodes. A gate picks
-the first child, in listed order, whose required facts are true. Walking detects
-missing paths and loops. Executing records the selected path/action and becomes
-terminal. Missing or false facts cannot satisfy a requirement. Supplied facts
-are committed, not verified. `FactsAssurance` is `committed` when the facts were
-supplied and the tree was walked. A facts digest without the facts is
-`commitment-only`: it establishes the digest and the recorded path, not an
-independent branch selection. This kernel rejects `verified` because it has no
-host-fact proof.
-
-`OpenWorkflow` commits format 2, keeps the step-only meter, and rejects
-whitespace or `[` and `]` in new node IDs. `Require` and `Next` are copied at
-construction. Map keys must match normalized node IDs, duplicate normalized IDs
-are rejected, and child references are checked against that graph. Format 0
-workflows keep their original terms digest and receipt hashes, replay the
-`[open, execute]` sequence, `Status`, and `ClosedAt`, and match the `execute`
-note against simple walks through the committed `Nodes` graph to verify `Path`
-and `Action`. When a unique walk matches, `ReceiptAssurance` reports
-`path-replay` (`AssurancePathReplay`) — distinct from `state-replay`
-(`AssuranceStateReplay`) because format 0 receipts did not commit the input
-`facts` map (`FactsAssurance` stays empty). If historical format 0 node IDs
-contained whitespace that makes multiple graph walks format identically,
-verification still requires `(Path, Action)` to match one of those walks and
-reports `legacy-chain-only` (`AssuranceLegacyChain`). A failed step bound does
-not choose a path or move the receipt head.
-
-A failed maximum-step or budget check on any of these ledgers leaves the prior
-head in place. It does not increment steps, satisfy a requirement, consume an
-opt-in, store a proof, or choose a workflow path. Empty receipt history cannot
-establish a terminal snapshot. Format 0 hashes are not rewritten, and old
-events are not re-signed.
 
 ## 6. Receipts, metering and failure semantics
 
@@ -384,23 +288,21 @@ a portable set of signed commands, or prevent an owner from replacing and
 rehashing the entire chain. The current receipt hash encoding also needs a
 canonical-format review before it is a stable cross-language wire contract.
 
-Two verification profiles separate chain integrity from cryptographic
-settlement proof. The `receipt-chain` profile (`Agreement.VerifyReceipts`, and
-`l2.Verify` / `l2.VerifyBatch` under `l2.ProfileReceiptChain`) checks receipt
+Two verification surfaces separate chain integrity from cryptographic settlement
+proof. Receipt-chain verification (`Agreement.VerifyReceipts`) checks receipt
 sequencing, hashes, embedded signatures when present, and replayed snapshot
-outcomes. The `sealed-settlement` profile (`l2.ProfileSealedSettlement`)
-requires a `SealedProofBundle` built by `Agreement.PublicSealedProof()`.
-`nexum.VerifySealedProofBundle` and `l2.VerifySealed` check the public Paillier
-modulus validity (canonical encoding, size, compositeness, small-factor,
-non-square, and Gennaro-Micciancio-Rabin coprimality NIZK), group membership,
-ciphertext SHA-256 commitments (at most 128 locks), homomorphic aggregate, and
-domain-separated equality proof against the public amount without Paillier
-private factors or encryption randomness.
-`Agreement.VerifySealedSettlement` requires `StatusAccepted` and binds that
-verified bundle to the agreement's verified receipt chain, `"accept"` receipt
-equality-proof commitment, ordered `seal` notes, terms digest, and receipt
-head. Missing proof material is refused rather than downgraded; a
-`receipt-chain` success is not a `sealed-settlement` success.
+outcomes. Sealed-settlement verification (`Agreement.PublicSealedProof`,
+`nexum.VerifySealedProofBundle`, and `Agreement.VerifySealedSettlement`) checks
+the public Paillier modulus validity (canonical encoding, `384..1024` bytes /
+`BitLen >= 3072`, compositeness, small-factor, non-square, and
+Gennaro-Micciancio-Rabin coprimality NIZK), group membership, ciphertext SHA-256
+commitments (at most 128 locks), homomorphic aggregate, and domain-separated
+equality proof against the public amount without Paillier private factors or
+encryption randomness. `Agreement.VerifySealedSettlement` requires
+`StatusAccepted` and binds that verified bundle to the agreement's verified
+receipt chain, `"accept"` receipt equality-proof commitment, ordered `seal` notes,
+terms digest, and receipt head. Missing proof material is refused rather than
+downgraded; receipt-chain success is not sealed-settlement success.
 
 The public client exposes a head and verification operation, not a complete
 signed receipt export/import API. For independent verification, the proposed
@@ -409,17 +311,12 @@ resulting transitions, the expected previous head and the relevant public keys.
 Sensitive evidence can be represented by commitments and controlled references;
 its plaintext need not enter the general-purpose audit stream.
 
-Local L2 primitives bind terms and receipt tails into a Keccak root and verify
-proof-of-work headers. They are not automatically invoked by `nex`. They do not
-supply owner election, replicated state, durable finality or an operating GPU
-mesh. Anchoring a head only helps if the verifier independently trusts the anchor.
-
 ### Metering is not an infrastructure limit
 
 Cost, effort, budget and maximum steps describe agreement accounting. The
-client sets a 128-step bound. Core escrow/council/delegation compare the supplied
-cost with a positive budget during receipt append; workflow append enforces its
-step bound. These fields do not measure CPU, memory, actual inference charges or
+client sets a 128-step bound. Core agreement transitions compare the supplied
+cost with a positive budget and enforce the step bound during receipt append.
+These fields do not measure CPU, memory, actual inference charges or
 cluster-wide spending. Applications need separate resource quotas and durable
 budget reservations where multiple agreements share a budget.
 
@@ -439,8 +336,8 @@ Callers must still serialize access across the entire command.
 These kernel guarantees cover in-memory bilateral agreement operations. The
 optional `Store` adds versioned encrypted checkpoints and commits state plus
 successful operation results together across local process restarts. It does
-not add transactional external effects or change council/delegation/workflow
-semantics. The original `Contract` object remains memory-only.
+not add transactional external effects. The original `Contract` object remains
+memory-only.
 
 ## 7. Cryptography and custody
 
@@ -459,15 +356,14 @@ from JSON when unset so existing v1 offer hashes and signatures are unchanged).
 When `ReleaseBy` is set, `Offer.Verify` requires it to strictly follow
 `ExpiresAt`, and `Record.ApplyReleaseAt` refuses sender key release at or after
 `ReleaseBy` with `ErrExpired`. `Decide` signs recipient consent to the envelope
-hash. `WrapKey` verifies consent and wraps the content key for that recipient
-using X25519/HKDF-SHA256/AES-256-GCM HPKE. `Open` verifies the linked record
-before decrypting. The implementation uses Cloudflare CIRCL for HPKE and Go
-cryptographic libraries for supporting operations.
+hash. `WrapKey` verifies consent and wraps the content key for that recipient using
+X25519/HKDF-SHA256/AES-256-GCM HPKE. `Open` verifies the linked record before
+decrypting. The implementation uses Go 1.26 standard-library `crypto/hpke` (RFC
+9180) and standard Go cryptography libraries.
 
-The envelope codec also retains the existing legacy empty-suite path for
-compatibility. New `Seal` calls select HPKE. The public build rejects unsupported
-key suites and excludes the private experimental rekey algorithm. It does not
-claim post-quantum authentication, forward secrecy or secure deletion.
+New and verified envelopes require `HPKESuite` fail-closed; unsupported key
+suites are rejected. It does not claim post-quantum authentication, forward
+secrecy or secure deletion.
 
 Consent gates receipt of this envelope; it is not consent to hidden contents.
 Once a recipient has plaintext, no contract can revoke that knowledge or enforce
@@ -702,7 +598,6 @@ state and external effect, not merely that a request returned an error.
 3. Define jointly authorized amendments, identity changes and expiry authority.
 4. Expose a portable signed receipt bundle with explicit verification guarantees.
 5. Decide the boundary between local cryptographic custody and remote evaluation.
-6. Add authenticated client adapters for council, delegation and workflow.
 
 These decisions govern the kernel and its deployment contract. Packaging and
 release mechanics are documented separately so they do not obscure the agreement

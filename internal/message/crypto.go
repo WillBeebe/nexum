@@ -4,10 +4,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
-	"crypto/hkdf"
 	"crypto/hpke"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"time"
 	"unicode/utf8"
@@ -27,6 +25,9 @@ func SealWithOptions(i Identity, recipient Public, text []byte, invitation strin
 	if len(text) > MaxText || !utf8.Valid(text) || recipient.Validate() != nil {
 		return Offer{}, nil, ErrInvalid
 	}
+	if options.KeySuite != "" && !supportedKeySuite(options.KeySuite) {
+		return Offer{}, nil, ErrInvalid
+	}
 	id, key := make([]byte, 32), make([]byte, 32)
 	if _, err := rand.Read(id); err != nil {
 		return Offer{}, nil, err
@@ -35,10 +36,7 @@ func SealWithOptions(i Identity, recipient Public, text []byte, invitation strin
 		return Offer{}, nil, err
 	}
 	o := Offer{Terms: Terms{Kind: Kind, ID: hex.EncodeToString(id), Sender: p, Recipient: recipient,
-		Invitation: invitation, CreatedAt: now.UTC(), ExpiresAt: expiry.UTC(), KeySuite: HPKESuite, ConversationID: options.ConversationID, ReplyTo: options.ReplyTo, ReplyChain: options.ReplyChain, Trade: options.Trade}}
-	if options.KeySuite != "" {
-		o.Terms.KeySuite = options.KeySuite
-	}
+		Invitation: invitation, CreatedAt: now.UTC(), ExpiresAt: expiry.UTC(), KeySuite: HPKESuite, ConversationID: options.ConversationID, ReplyTo: options.ReplyTo, ReplyChain: options.ReplyChain}}
 	if o.Terms.ConversationID == "" {
 		o.Terms.ConversationID = o.Terms.ID
 	}
@@ -56,9 +54,10 @@ func SealWithOptions(i Identity, recipient Public, text []byte, invitation strin
 }
 
 // WrapKey releases a content key only against the intended recipient's signed
-// acceptance. X25519 + HKDF-SHA256 derives an AES-256-GCM wrapping key, bound to
-// both identities, the exact envelope and its acceptance. The relay sees only
-// the ephemeral public key and encrypted content key.
+// acceptance. RFC 9180 HPKE (DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 +
+// AES-256-GCM) wraps the content key, bound to both identities, the exact
+// envelope, and its acceptance. The relay sees only the HPKE encapsulated key
+// and wrapped content key.
 func WrapKey(i Identity, o Offer, d Decision, contentKey []byte) (Release, error) {
 	p, err := i.Public()
 	if err != nil {
@@ -67,7 +66,7 @@ func WrapKey(i Identity, o Offer, d Decision, contentKey []byte) (Release, error
 	if p.ID() != o.Terms.Sender.ID() {
 		return Release{}, ErrParty
 	}
-	if d.Verify(o) != nil || d.Action != "agree" || len(contentKey) != 32 {
+	if d.Verify(o) != nil || d.Action != "agree" || !supportedKeySuite(o.Terms.KeySuite) || len(contentKey) != 32 {
 		return Release{}, ErrInvalid
 	}
 	// Refuse a damaged/mismatched local outbox key before releasing it.
@@ -76,50 +75,20 @@ func WrapKey(i Identity, o Offer, d Decision, contentKey []byte) (Release, error
 		return Release{}, err
 	}
 	clear(plain)
-	if o.Terms.KeySuite == RekeySuite {
-		return wrapRekey(i, o, d, contentKey)
-	}
-	// Write deprecation: the legacy v1 suite wraps the content key to the
-	// recipient's long-lived identity key — one compromise retroactively
-	// unwraps every recorded release. New releases use HPKE (or the rekey
-	// suite for forward secrecy); legacy is read-compat for already-signed
-	// v1 offers only, enforced by the offer's signature below.
-	if o.Terms.KeySuite == "" && o.Terms.CreatedAt.After(legacySuiteWriteCutoff) {
-		return Release{}, ErrInvalid
-	}
-	if o.Terms.KeySuite == HPKESuite {
-		ecdhPub, err := ecdh.X25519().NewPublicKey(o.Terms.Recipient.Encryption)
-		if err != nil {
-			return Release{}, err
-		}
-		public, err := hpke.NewDHKEMPublicKey(ecdhPub)
-		if err != nil {
-			return Release{}, err
-		}
-		enc, sender, err := hpke.NewSender(public, hpke.HKDFSHA256(), hpke.AES256GCM(), hpkeInfo(o, d))
-		if err != nil {
-			return Release{}, err
-		}
-		r := Release{EnvelopeHash: o.Hash(), AcceptanceHash: d.Hash(), Ephemeral: enc}
-		r.WrappedKey, err = sender.Seal(r.context(), contentKey)
-		if err != nil {
-			return Release{}, err
-		}
-		r.Signature = sign(i, "release", r.unsigned())
-		return r, r.Verify(o, d)
-	}
-	// Read compatibility for already-signed v1 offers only.
-	ephemeral, err := ecdh.X25519().GenerateKey(rand.Reader)
+	ecdhPub, err := ecdh.X25519().NewPublicKey(o.Terms.Recipient.Encryption)
 	if err != nil {
 		return Release{}, err
 	}
-	r := Release{EnvelopeHash: o.Hash(), AcceptanceHash: d.Hash(), Ephemeral: ephemeral.PublicKey().Bytes()}
-	wrappingKey, err := derive(ephemeral, o.Terms.Recipient.Encryption, r.context())
+	public, err := hpke.NewDHKEMPublicKey(ecdhPub)
 	if err != nil {
 		return Release{}, err
 	}
-	defer clear(wrappingKey)
-	r.WrappedKey, err = encrypt(wrappingKey, contentKey, r.context())
+	enc, sender, err := hpke.NewSender(public, hpke.HKDFSHA256(), hpke.AES256GCM(), hpkeInfo(o, d))
+	if err != nil {
+		return Release{}, err
+	}
+	r := Release{EnvelopeHash: o.Hash(), AcceptanceHash: d.Hash(), Ephemeral: enc}
+	r.WrappedKey, err = sender.Seal(r.context(), contentKey)
 	if err != nil {
 		return Release{}, err
 	}
@@ -141,63 +110,32 @@ func Open(i Identity, r Record) ([]byte, error) {
 	if r.Release == nil {
 		return nil, ErrNotReady
 	}
-	// Long-lived identity keys cannot open the one-time-key suite.
-	if r.Offer.Terms.KeySuite == RekeySuite {
-		return nil, ErrNotReady
+	if !supportedKeySuite(r.Offer.Terms.KeySuite) {
+		return nil, ErrInvalid
 	}
-	if r.Offer.Terms.KeySuite == HPKESuite {
-		ecdhPriv, err := ecdh.X25519().NewPrivateKey(i.Encryption)
-		if err != nil {
-			return nil, err
-		}
-		private, err := hpke.NewDHKEMPrivateKey(ecdhPriv)
-		if err != nil {
-			return nil, err
-		}
-		recipient, err := hpke.NewRecipient(r.Release.Ephemeral, private, hpke.HKDFSHA256(), hpke.AES256GCM(), hpkeInfo(r.Offer, *r.Decision))
-		if err != nil {
-			return nil, err
-		}
-		key, err := recipient.Open(r.Release.context(), r.Release.WrappedKey)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(key)
-		return decrypt(key, r.Offer.Ciphertext, wire("text", r.Offer.Terms))
-	}
-	private, err := ecdh.X25519().NewPrivateKey(i.Encryption)
+	ecdhPriv, err := ecdh.X25519().NewPrivateKey(i.Encryption)
 	if err != nil {
 		return nil, err
 	}
-	key, err := derive(private, r.Release.Ephemeral, r.Release.context())
+	private, err := hpke.NewDHKEMPrivateKey(ecdhPriv)
+	if err != nil {
+		return nil, err
+	}
+	recipient, err := hpke.NewRecipient(r.Release.Ephemeral, private, hpke.HKDFSHA256(), hpke.AES256GCM(), hpkeInfo(r.Offer, *r.Decision))
+	if err != nil {
+		return nil, err
+	}
+	key, err := recipient.Open(r.Release.context(), r.Release.WrappedKey)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(key)
-	contentKey, err := decrypt(key, r.Release.WrappedKey, r.Release.context())
-	if err != nil {
-		return nil, err
-	}
-	defer clear(contentKey)
-	return decrypt(contentKey, r.Offer.Ciphertext, wire("text", r.Offer.Terms))
+	return decrypt(key, r.Offer.Ciphertext, wire("text", r.Offer.Terms))
 }
 
 func (r Release) context() []byte {
 	r.Signature, r.WrappedKey = nil, nil
 	return wire("key-wrap", r)
-}
-func derive(private *ecdh.PrivateKey, public, context []byte) ([]byte, error) {
-	peer, err := ecdh.X25519().NewPublicKey(public)
-	if err != nil {
-		return nil, err
-	}
-	secret, err := private.ECDH(peer)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(secret)
-	salt := sha256.Sum256(context)
-	return hkdf.Key(sha256.New, secret, salt[:], "nex/message/v1/content-key", 32)
 }
 func aead(key []byte) (cipher.AEAD, error) {
 	if len(key) != 32 {
@@ -234,7 +172,3 @@ func decrypt(key, ciphertext, aad []byte) ([]byte, error) {
 func hpkeInfo(o Offer, d Decision) []byte {
 	return wire("hpke", []string{HPKESuite, o.Hash(), d.Hash()})
 }
-
-// legacySuiteWriteCutoff freezes new legacy-suite releases at this instant;
-// offers signed before it still release, later ones must pick a suite.
-var legacySuiteWriteCutoff = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)

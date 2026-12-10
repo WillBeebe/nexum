@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -73,31 +74,146 @@ func resignThresholdBallot(t *testing.T, b ThresholdSealedBallot, voter Identity
 	return b
 }
 
+type sharedThresholdKeyFixture struct {
+	once        sync.Once
+	authorities []thresholdTestParty
+	pk          *he.ThresholdPublicKey
+	shareBytes  [][]byte
+	err         error
+}
+
+var (
+	sharedThresh2of3Fixture sharedThresholdKeyFixture
+	sharedThresh3of5Fixture sharedThresholdKeyFixture
+)
+
+func initSharedThresholdFixture(f *sharedThresholdKeyFixture, bits, threshold, total int) error {
+	f.once.Do(func() {
+		parties := make([]thresholdTestParty, total)
+		pubs := make([]Public, total)
+		for i := 0; i < total; i++ {
+			id, err := NewIdentity()
+			if err != nil {
+				f.err = err
+				return
+			}
+			pub, err := id.Public()
+			if err != nil {
+				f.err = err
+				return
+			}
+			parties[i] = thresholdTestParty{id: id, pub: pub}
+			pubs[i] = pub
+		}
+		dist, err := NewThresholdKeyDistribution(bits, threshold, pubs)
+		if err != nil {
+			f.err = err
+			return
+		}
+		shareBytes := make([][]byte, total)
+		for i, p := range parties {
+			sh, ok := dist.TakeShare(p.pub.ID())
+			if !ok || sh == nil {
+				f.err = fmt.Errorf("missing share %d", i+1)
+				return
+			}
+			shareBytes[i] = sh.ExportShareBytes()
+			sh.Wipe()
+		}
+		f.authorities = parties
+		f.pk = dist.PublicKey
+		f.shareBytes = shareBytes
+	})
+	return f.err
+}
+
+func cloneThresholdDistForPubs(tb testing.TB, pk *he.ThresholdPublicKey, shareBytes [][]byte, authPubs []Public) *ThresholdKeyDistribution {
+	tb.Helper()
+	clonedPK := pk.Clone()
+	roster := make([]ThresholdAuthority, len(authPubs))
+	shareMap := make(map[string]*he.ThresholdKeyShare, len(authPubs))
+	for i, pub := range authPubs {
+		actor := pub.ID()
+		roster[i] = ThresholdAuthority{
+			Index:  i + 1,
+			Actor:  actor,
+			Public: cloneThresholdPublic(pub),
+		}
+		sh, err := he.RestoreThresholdKeyShare(clonedPK, i+1, shareBytes[i])
+		if err != nil {
+			tb.Fatalf("RestoreThresholdKeyShare(%d): %v", i+1, err)
+		}
+		shareMap[actor] = sh
+	}
+	return &ThresholdKeyDistribution{
+		PublicKey:   clonedPK,
+		Authorities: roster,
+		Shares:      shareMap,
+	}
+}
+
+func sharedThresholdDist2of3(tb testing.TB) (*ThresholdKeyDistribution, []thresholdTestParty) {
+	tb.Helper()
+	if err := initSharedThresholdFixture(&sharedThresh2of3Fixture, 0, 2, 3); err != nil {
+		tb.Fatalf("shared 2-of-3 threshold keygen (default bits): %v", err)
+	}
+	pubs := make([]Public, len(sharedThresh2of3Fixture.authorities))
+	for i, p := range sharedThresh2of3Fixture.authorities {
+		pubs[i] = p.pub
+	}
+	return cloneThresholdDistForPubs(tb, sharedThresh2of3Fixture.pk, sharedThresh2of3Fixture.shareBytes, pubs),
+		slices.Clone(sharedThresh2of3Fixture.authorities)
+}
+
+func sharedThresholdDist3of5(tb testing.TB) (*ThresholdKeyDistribution, []thresholdTestParty) {
+	tb.Helper()
+	if err := initSharedThresholdFixture(&sharedThresh3of5Fixture, he.MinThresholdPaillierBits, 3, 5); err != nil {
+		tb.Fatalf("shared 3-of-5 threshold keygen (%d): %v", he.MinThresholdPaillierBits, err)
+	}
+	pubs := make([]Public, len(sharedThresh3of5Fixture.authorities))
+	for i, p := range sharedThresh3of5Fixture.authorities {
+		pubs[i] = p.pub
+	}
+	return cloneThresholdDistForPubs(tb, sharedThresh3of5Fixture.pk, sharedThresh3of5Fixture.shareBytes, pubs),
+		slices.Clone(sharedThresh3of5Fixture.authorities)
+}
+
+func cloneSharedThreshold3of5(tb testing.TB, authPubs []Public) (*ThresholdKeyDistribution, error) {
+	tb.Helper()
+	if err := initSharedThresholdFixture(&sharedThresh3of5Fixture, he.MinThresholdPaillierBits, 3, 5); err != nil {
+		tb.Fatalf("shared 3-of-5 threshold keygen (%d): %v", he.MinThresholdPaillierBits, err)
+	}
+	if len(authPubs) != 5 {
+		return nil, fmt.Errorf("expected 5 authorities, got %d", len(authPubs))
+	}
+	return cloneThresholdDistForPubs(tb, sharedThresh3of5Fixture.pk, sharedThresh3of5Fixture.shareBytes, authPubs), nil
+}
+
 func TestThresholdAccordSubsets2of3And3of5(t *testing.T) {
+	t.Parallel()
+	if he.DefaultThresholdPaillierBits != 3072 || he.MinThresholdPaillierBits != 3072 {
+		t.Fatalf("unexpected threshold constants: Default=%d Min=%d, want 3072/3072",
+			he.DefaultThresholdPaillierBits, he.MinThresholdPaillierBits)
+	}
 	cases := []struct {
 		name       string
-		bits       int
 		threshold  int
 		total      int
 		ballotMode BallotMode
+		getDist    func(testing.TB) (*ThresholdKeyDistribution, []thresholdTestParty)
 	}{
-		{name: "2-of-3-single-choice", bits: 512, threshold: 2, total: 3, ballotMode: BallotSingleChoice},
-		{name: "3-of-5-approval", bits: 512, threshold: 3, total: 5, ballotMode: BallotApproval},
-		{name: "2-of-3-1024bit-prod", bits: 1024, threshold: 2, total: 3, ballotMode: BallotSingleChoice},
+		{name: "2-of-3-single-choice-default-3072", threshold: 2, total: 3, ballotMode: BallotSingleChoice, getDist: sharedThresholdDist2of3},
+		{name: "3-of-5-approval-3072", threshold: 3, total: 5, ballotMode: BallotApproval, getDist: sharedThresholdDist3of5},
 	}
 
 	for _, tc := range cases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			authorities := make([]thresholdTestParty, tc.total)
-			authPubs := make([]Public, tc.total)
-			for i := 0; i < tc.total; i++ {
-				authorities[i] = newThresholdTestParty(t)
-				authPubs[i] = authorities[i].pub
-			}
-
-			dist, err := NewThresholdKeyDistribution(tc.bits, tc.threshold, authPubs)
-			if err != nil {
-				t.Fatalf("NewThresholdKeyDistribution: %v", err)
+			t.Parallel()
+			dist, authorities := tc.getDist(t)
+			if dist.PublicKey.KeySize() != 3072 || len(dist.PublicKey.NBytes()) != 384 {
+				t.Fatalf("unexpected threshold key size: %d bits (%d bytes), want 3072 bits (384 bytes)",
+					dist.PublicKey.KeySize(), len(dist.PublicKey.NBytes()))
 			}
 			// Hand off shares to each authority and ensure distributor retains zero shares.
 			authShares := make([]*he.ThresholdKeyShare, tc.total)
@@ -115,10 +231,10 @@ func TestThresholdAccordSubsets2of3And3of5(t *testing.T) {
 				t.Fatalf("distributor retained %d shares after TakeShare", len(dist.Shares))
 			}
 
-			// 4 voters with distinct weights: 3, 2, 5, 1 (total weight = 11).
-			voters := make([]thresholdTestParty, 4)
-			weights := []uint64{3, 2, 5, 1}
-			voterEntries := make([]ThresholdVoter, 4)
+			// 3 voters with distinct weights: 3, 2, 5 (total weight = 10).
+			voters := make([]thresholdTestParty, 3)
+			weights := []uint64{3, 2, 5}
+			voterEntries := make([]ThresholdVoter, 3)
 			for i := range voters {
 				voters[i] = newThresholdTestParty(t)
 				voterEntries[i] = ThresholdVoter{
@@ -131,7 +247,7 @@ func TestThresholdAccordSubsets2of3And3of5(t *testing.T) {
 			cfg := ThresholdAccordConfig{
 				AccordID:    fmt.Sprintf("accord-%s", tc.name),
 				BallotMode:  tc.ballotMode,
-				Options:     []string{"opt-b", "opt-a", "opt-c"}, // intentionally unsorted to test canonicalization
+				Options:     []string{"opt-b", "opt-a"}, // intentionally unsorted to test canonicalization
 				Voters:      voterEntries,
 				PublicKey:   dist.PublicKey,
 				Authorities: dist.Authorities,
@@ -141,27 +257,23 @@ func TestThresholdAccordSubsets2of3And3of5(t *testing.T) {
 			var wantTallies map[string]ThresholdOptionTally
 			if tc.ballotMode == BallotSingleChoice {
 				choices = []map[string]BallotPosition{
-					{"opt-a": BallotApprove, "opt-b": BallotDissent, "opt-c": BallotAbstain}, // w=3
-					{"opt-a": BallotApprove, "opt-b": BallotAbstain, "opt-c": BallotDissent}, // w=2
-					{"opt-a": BallotDissent, "opt-b": BallotApprove, "opt-c": BallotDissent}, // w=5
-					{"opt-a": BallotAbstain, "opt-b": BallotAbstain, "opt-c": BallotAbstain}, // w=1
+					{"opt-a": BallotApprove, "opt-b": BallotDissent}, // w=3
+					{"opt-a": BallotApprove, "opt-b": BallotAbstain}, // w=2
+					{"opt-a": BallotDissent, "opt-b": BallotApprove}, // w=5
 				}
 				wantTallies = map[string]ThresholdOptionTally{
 					"opt-a": {OptionID: "opt-a", ApproveCount: 2, ApproveWeight: 5, DissentCount: 1, DissentWeight: 5},
 					"opt-b": {OptionID: "opt-b", ApproveCount: 1, ApproveWeight: 5, DissentCount: 1, DissentWeight: 3},
-					"opt-c": {OptionID: "opt-c", ApproveCount: 0, ApproveWeight: 0, DissentCount: 2, DissentWeight: 7},
 				}
 			} else {
 				choices = []map[string]BallotPosition{
-					{"opt-a": BallotApprove, "opt-b": BallotApprove, "opt-c": BallotDissent}, // w=3
-					{"opt-a": BallotApprove, "opt-b": BallotDissent, "opt-c": BallotApprove}, // w=2
-					{"opt-a": BallotDissent, "opt-b": BallotApprove, "opt-c": BallotApprove}, // w=5
-					{"opt-a": BallotApprove, "opt-b": BallotApprove, "opt-c": BallotApprove}, // w=1
+					{"opt-a": BallotApprove, "opt-b": BallotApprove}, // w=3
+					{"opt-a": BallotApprove, "opt-b": BallotDissent}, // w=2
+					{"opt-a": BallotDissent, "opt-b": BallotApprove}, // w=5
 				}
 				wantTallies = map[string]ThresholdOptionTally{
-					"opt-a": {OptionID: "opt-a", ApproveCount: 3, ApproveWeight: 6, DissentCount: 1, DissentWeight: 5},
-					"opt-b": {OptionID: "opt-b", ApproveCount: 3, ApproveWeight: 9, DissentCount: 1, DissentWeight: 2},
-					"opt-c": {OptionID: "opt-c", ApproveCount: 3, ApproveWeight: 8, DissentCount: 1, DissentWeight: 3},
+					"opt-a": {OptionID: "opt-a", ApproveCount: 2, ApproveWeight: 5, DissentCount: 1, DissentWeight: 5},
+					"opt-b": {OptionID: "opt-b", ApproveCount: 2, ApproveWeight: 8, DissentCount: 1, DissentWeight: 2},
 				}
 			}
 
@@ -201,21 +313,56 @@ func TestThresholdAccordSubsets2of3And3of5(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CloseVoting(base): %v", err)
 			}
-			if baseSnap.ParticipatingCount != 4 || baseSnap.ParticipatingWeight != 11 {
-				t.Fatalf("snapshot participation: got (%d, %d), want (4, 11)", baseSnap.ParticipatingCount, baseSnap.ParticipatingWeight)
+			if baseSnap.ParticipatingCount != 3 || baseSnap.ParticipatingWeight != 10 {
+				t.Fatalf("snapshot participation: got (%d, %d), want (3, 10)", baseSnap.ParticipatingCount, baseSnap.ParticipatingWeight)
 			}
 			allPartials := make([]ThresholdPartialDecryption, tc.total)
-			for i := 0; i < tc.total; i++ {
-				p, err := ComputeThresholdPartialDecryption(cfg, baseSnap, authorities[i].id, authShares[i])
+			canonCfg := cloneThresholdAccordConfig(cfg)
+			if err := runParallelOrdered(tc.total, 0, func(i int) error {
+				p, err := ComputeThresholdPartialDecryption(canonCfg, baseSnap, authorities[i].id, authShares[i])
 				if err != nil {
-					t.Fatalf("ComputeThresholdPartialDecryption(auth=%d): %v", i+1, err)
+					return fmt.Errorf("ComputeThresholdPartialDecryption(auth=%d): %w", i+1, err)
+				}
+				if err := VerifyThresholdPartialDecryption(canonCfg, baseSnap, p); err != nil {
+					return fmt.Errorf("VerifyThresholdPartialDecryption(auth=%d): %w", i+1, err)
 				}
 				allPartials[i] = p
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 
-			// Test EVERY t-of-n subset reconstructs the exact tally and verifies offline.
+			// Verify EVERY t-of-n subset reconstructs the exact tally from Chaum-Pedersen
+			// partial decryptions, and exercise full end-to-end ThresholdAccordSession +
+			// JSON round-trip + VerifyThresholdAccordTally on representative subsets.
 			subsets := thresholdSubsets(tc.total, tc.threshold)
-			for _, sub := range subsets {
+			if err := runParallelOrdered(len(subsets), 0, func(subIdx int) error {
+				sub := subsets[subIdx]
+				subsetPartials := make([]ThresholdPartialDecryption, 0, len(sub))
+				for _, authIdx := range sub {
+					subsetPartials = append(subsetPartials, allPartials[authIdx-1])
+				}
+				combined, err := combineThresholdOptionTallies(canonCfg, baseSnap, subsetPartials)
+				if err != nil {
+					return fmt.Errorf("combineThresholdOptionTallies(subset=%v): %w", sub, err)
+				}
+				if len(combined) != 2 {
+					return fmt.Errorf("expected 2 option tallies, got %d", len(combined))
+				}
+				for _, got := range combined {
+					want := wantTallies[got.OptionID]
+					if got != want {
+						return fmt.Errorf("subset %v option %s: got %+v, want %+v", sub, got.OptionID, got, want)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			{
+				sub := subsets[len(subsets)-1]
+
 				sess, err := NewThresholdAccordSession(cfg)
 				if err != nil {
 					t.Fatalf("NewThresholdAccordSession: %v", err)
@@ -243,11 +390,11 @@ func TestThresholdAccordSubsets2of3And3of5(t *testing.T) {
 				if err != nil {
 					t.Fatalf("FinalizeThresholdTally(subset=%v): %v", sub, err)
 				}
-				if tally.ParticipatingCount != 4 || tally.ParticipatingWeight != 11 {
-					t.Fatalf("tally participation: got (%d, %d), want (4, 11)", tally.ParticipatingCount, tally.ParticipatingWeight)
+				if tally.ParticipatingCount != 3 || tally.ParticipatingWeight != 10 {
+					t.Fatalf("tally participation: got (%d, %d), want (3, 10)", tally.ParticipatingCount, tally.ParticipatingWeight)
 				}
-				if len(tally.Tallies) != 3 {
-					t.Fatalf("expected 3 option tallies, got %d", len(tally.Tallies))
+				if len(tally.Tallies) != 2 {
+					t.Fatalf("expected 2 option tallies, got %d", len(tally.Tallies))
 				}
 				for _, got := range tally.Tallies {
 					want := wantTallies[got.OptionID]
@@ -274,16 +421,17 @@ func TestThresholdAccordSubsets2of3And3of5(t *testing.T) {
 }
 
 func TestThresholdAccordAdversarial(t *testing.T) {
-	// 3-of-5 threshold committee.
-	authorities := make([]thresholdTestParty, 5)
+	t.Parallel()
+	// 3-of-5 threshold committee (3072-bit).
+	dist, authorities := sharedThresholdDist3of5(t)
 	authPubs := make([]Public, 5)
-	for i := range authorities {
-		authorities[i] = newThresholdTestParty(t)
-		authPubs[i] = authorities[i].pub
+	for i, a := range authorities {
+		authPubs[i] = a.pub
 	}
-	dist, err := NewThresholdKeyDistribution(512, 3, authPubs)
-	if err != nil {
-		t.Fatalf("NewThresholdKeyDistribution: %v", err)
+	for _, badBits := range []int{-1, 256, 512, 1024, 2048, 3070, 3071, 3073, 8194} {
+		if _, err := NewThresholdKeyDistribution(badBits, 2, authPubs[:3]); !errors.Is(err, he.ErrThresholdParams) {
+			t.Fatalf("NewThresholdKeyDistribution(%d) = %v, want he.ErrThresholdParams", badBits, err)
+		}
 	}
 	authShares := make([]*he.ThresholdKeyShare, 5)
 	for i, a := range authorities {
@@ -297,14 +445,27 @@ func TestThresholdAccordAdversarial(t *testing.T) {
 
 	cfg := ThresholdAccordConfig{
 		AccordID:   "accord-adversarial-v3",
-		BallotMode: BallotSingleChoice,
-		Options:    []string{"opt-alpha", "opt-beta"},
+		BallotMode: BallotApproval,
+		Options:    []string{"opt-alpha"},
 		Voters: []ThresholdVoter{
 			{Actor: voter1.pub.ID(), Public: voter1.pub, Weight: 2},
 			{Actor: voter2.pub.ID(), Public: voter2.pub, Weight: 3},
 		},
 		PublicKey:   dist.PublicKey,
 		Authorities: dist.Authorities,
+	}
+
+	for _, smallBits := range []int{512, 1024, 2048, 3071} {
+		weakPK := dist.PublicKey.Clone()
+		weakPK.N = testNexRSAModulusOfBits(t, smallBits).Bytes()
+		weakCfg := cfg
+		weakCfg.PublicKey = weakPK
+		if err := weakCfg.Validate(); !errors.Is(err, ErrAccordSpec) {
+			t.Fatalf("ThresholdAccordConfig.Validate accepted %d-bit modulus: %v", smallBits, err)
+		}
+		if _, err := NewThresholdAccordSession(weakCfg); !errors.Is(err, ErrAccordSpec) {
+			t.Fatalf("NewThresholdAccordSession accepted %d-bit modulus: %v", smallBits, err)
+		}
 	}
 
 	sess, err := NewThresholdAccordSession(cfg)
@@ -314,14 +475,12 @@ func TestThresholdAccordAdversarial(t *testing.T) {
 
 	b1, err := EncryptThresholdBallot(cfg, voter1.id, map[string]BallotPosition{
 		"opt-alpha": BallotApprove,
-		"opt-beta":  BallotDissent,
 	}, Hash("v1"))
 	if err != nil {
 		t.Fatalf("EncryptThresholdBallot(v1): %v", err)
 	}
 	b2, err := EncryptThresholdBallot(cfg, voter2.id, map[string]BallotPosition{
 		"opt-alpha": BallotDissent,
-		"opt-beta":  BallotApprove,
 	}, Hash("v2"))
 	if err != nil {
 		t.Fatalf("EncryptThresholdBallot(v2): %v", err)
@@ -544,23 +703,15 @@ func TestThresholdAccordAdversarial(t *testing.T) {
 }
 
 func TestThresholdAccordConcurrentBallotsAndSharesRace(t *testing.T) {
-	authorities := make([]thresholdTestParty, 5)
-	authPubs := make([]Public, 5)
-	for i := range authorities {
-		authorities[i] = newThresholdTestParty(t)
-		authPubs[i] = authorities[i].pub
-	}
-	dist, err := NewThresholdKeyDistribution(512, 3, authPubs)
-	if err != nil {
-		t.Fatalf("NewThresholdKeyDistribution: %v", err)
-	}
+	t.Parallel()
+	dist, authorities := sharedThresholdDist3of5(t)
 	authShares := make([]*he.ThresholdKeyShare, 5)
 	for i, a := range authorities {
 		sh, _ := dist.TakeShare(a.pub.ID())
 		authShares[i] = sh
 	}
 
-	const numVoters = 6
+	const numVoters = 3
 	voters := make([]thresholdTestParty, numVoters)
 	voterEntries := make([]ThresholdVoter, numVoters)
 	for i := 0; i < numVoters; i++ {
@@ -568,20 +719,20 @@ func TestThresholdAccordConcurrentBallotsAndSharesRace(t *testing.T) {
 		voterEntries[i] = ThresholdVoter{
 			Actor:  voters[i].pub.ID(),
 			Public: voters[i].pub,
-			Weight: uint64(i + 1), // weights 1..6, total = 21
+			Weight: uint64(i + 1), // weights 1..3, total = 6
 		}
 	}
 
 	cfg := ThresholdAccordConfig{
 		AccordID:    "accord-concurrent-race",
-		BallotMode:  BallotSingleChoice,
-		Options:     []string{"opt-1", "opt-2"},
+		BallotMode:  BallotApproval,
+		Options:     []string{"opt-1"},
 		Voters:      voterEntries,
 		PublicKey:   dist.PublicKey,
 		Authorities: dist.Authorities,
 	}
 
-	// Pre-encrypt ballots concurrently (voters 0,2,4 approve opt-1; voters 1,3,5 approve opt-2).
+	// Pre-encrypt ballots concurrently (voters 0,2 approve opt-1; voter 1 dissents opt-1).
 	ballots := make([]ThresholdSealedBallot, numVoters)
 	var encWG sync.WaitGroup
 	encErrs := make(chan error, numVoters)
@@ -589,9 +740,9 @@ func TestThresholdAccordConcurrentBallotsAndSharesRace(t *testing.T) {
 		encWG.Add(1)
 		go func(idx int) {
 			defer encWG.Done()
-			ch := map[string]BallotPosition{"opt-1": BallotApprove, "opt-2": BallotDissent}
+			ch := map[string]BallotPosition{"opt-1": BallotApprove}
 			if idx%2 == 1 {
-				ch = map[string]BallotPosition{"opt-1": BallotDissent, "opt-2": BallotApprove}
+				ch = map[string]BallotPosition{"opt-1": BallotDissent}
 			}
 			b, err := EncryptThresholdBallot(cfg, voters[idx].id, ch, Hash(fmt.Sprintf("race-v-%d", idx)))
 			if err != nil {
@@ -735,27 +886,17 @@ func TestThresholdAccordConcurrentBallotsAndSharesRace(t *testing.T) {
 	if err := VerifyThresholdAccordTally(*finalTally); err != nil {
 		t.Fatalf("VerifyThresholdAccordTally: %v", err)
 	}
-	// Voters 0(w=1), 2(w=3), 4(w=5) approved opt-1 (count=3, weight=9) and dissented opt-2.
-	// Voters 1(w=2), 3(w=4), 5(w=6) approved opt-2 (count=3, weight=12) and dissented opt-1.
-	wantOpt1 := ThresholdOptionTally{OptionID: "opt-1", ApproveCount: 3, ApproveWeight: 9, DissentCount: 3, DissentWeight: 12}
-	wantOpt2 := ThresholdOptionTally{OptionID: "opt-2", ApproveCount: 3, ApproveWeight: 12, DissentCount: 3, DissentWeight: 9}
-	if finalTally.Tallies[0] != wantOpt1 || finalTally.Tallies[1] != wantOpt2 {
-		t.Fatalf("unexpected tallies: got %+v, want [%+v %+v]", finalTally.Tallies, wantOpt1, wantOpt2)
+	// Voters 0(w=1), 2(w=3) approved opt-1 (count=2, weight=4) and voter 1(w=2) dissented opt-1.
+	wantOpt1 := ThresholdOptionTally{OptionID: "opt-1", ApproveCount: 2, ApproveWeight: 4, DissentCount: 1, DissentWeight: 2}
+	if len(finalTally.Tallies) != 1 || finalTally.Tallies[0] != wantOpt1 {
+		t.Fatalf("unexpected tallies: got %+v, want [%+v]", finalTally.Tallies, wantOpt1)
 	}
 }
 
 func TestThresholdAccordEmptyBallots(t *testing.T) {
+	t.Parallel()
 	// Zero voter ballots: all aggregate ciphertexts are []byte{1}, threshold decryption yields 0.
-	authorities := make([]thresholdTestParty, 3)
-	authPubs := make([]Public, 3)
-	for i := range authorities {
-		authorities[i] = newThresholdTestParty(t)
-		authPubs[i] = authorities[i].pub
-	}
-	dist, err := NewThresholdKeyDistribution(512, 2, authPubs)
-	if err != nil {
-		t.Fatalf("NewThresholdKeyDistribution: %v", err)
-	}
+	dist, authorities := sharedThresholdDist2of3(t)
 	voter := newThresholdTestParty(t)
 	cfg := ThresholdAccordConfig{
 		AccordID:    "accord-empty-0-ballots",

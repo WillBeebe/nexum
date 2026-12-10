@@ -207,8 +207,7 @@ Run `go run ./examples/accord` for a local end-to-end Accord demonstration, or
   activating a replacement owner. Restoring an isolated offline full-VM or
   full-directory snapshot that rolls back both local `Store`/`Vault` files and a
   co-located local `DurableCoordinator` together still requires an external SQL
-  witness (`SQLCoordinator` on an independent PostgreSQL host) or an L2 receipt
-  anchor to detect rollback.
+  witness (`SQLCoordinator` on an independent PostgreSQL host) to detect rollback.
 - Currency transfers, tool calls, message delivery and other external effects
   are not executed or made transactional by `Store.Apply`. The optional effect
   adapter is a separate operation. It writes a durable `dispatching` record,
@@ -218,7 +217,7 @@ Run `go run ./examples/accord` for a local end-to-end Accord demonstration, or
   before another attempt. Automatic re-execution requires a destination that
   guarantees durable idempotency for the full intent key, and it does not apply
   to a legacy migrated row. Do not equate an accepted agreement with funds moved.
-- Council, delegation, workflow and encrypted message records do not acquire
+- Encrypted message (`internal/message`) records do not acquire
   durable storage through this bilateral-contract API.
 - Bilateral `Store.Apply` still trusts the time its caller passes. The service
   path does not: `StoreAuthority.Apply` uses the receiver clock, so a signed

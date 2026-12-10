@@ -12,21 +12,9 @@ import (
 	"github.com/WillBeebe/nexum/v3/internal/he"
 )
 
-var (
-	tpSharedKeyOnce sync.Once
-	tpSharedKey     *SealedTallyKey
-	tpSharedKeyErr  error
-)
-
 func tpGetTestPaillierKey(t *testing.T) *SealedTallyKey {
 	t.Helper()
-	tpSharedKeyOnce.Do(func() {
-		tpSharedKey, tpSharedKeyErr = NewSealedTallyKey(1024)
-	})
-	if tpSharedKeyErr != nil {
-		t.Fatalf("NewSealedTallyKey(1024): %v", tpSharedKeyErr)
-	}
-	return tpSharedKey
+	return sharedTestSealedTallyKey(t)
 }
 
 type tpTestActor struct {
@@ -114,8 +102,11 @@ func tpNewFixture(t *testing.T, mode BallotMode) tpFixture {
 }
 
 func TestTwoPhaseSealedAccordEndToEndSingleChoiceAndApproval(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []BallotMode{BallotSingleChoice, BallotApproval} {
+		mode := mode
 		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
 			fx := tpNewFixture(t, mode)
 			acc, err := NewTwoPhaseSealedAccord(fx.spec)
 			if err != nil {
@@ -173,18 +164,29 @@ func TestTwoPhaseSealedAccordEndToEndSingleChoiceAndApproval(t *testing.T) {
 				v3Choices["opt-a"] = BallotApprove // approval mode allows approving >1 option
 			}
 
-			b1, err := EncryptTwoPhaseSealedBallot(fx.spec, freeze, fx.voter1.id, v1Choices, Hash("r1"), 210)
-			if err != nil {
-				t.Fatalf("EncryptTwoPhaseSealedBallot v1: %v", err)
+			ballotSpecs := []struct {
+				id      Identity
+				choices map[string]BallotPosition
+				hash    string
+				ts      int64
+			}{
+				{fx.voter1.id, v1Choices, "r1", 210},
+				{fx.voter2.id, v2Choices, "r2", 211},
+				{fx.voter3.id, v3Choices, "r3", 212},
 			}
-			b2, err := EncryptTwoPhaseSealedBallot(fx.spec, freeze, fx.voter2.id, v2Choices, Hash("r2"), 211)
-			if err != nil {
-				t.Fatalf("EncryptTwoPhaseSealedBallot v2: %v", err)
+			castBallots := make([]TwoPhaseSealedBallot, len(ballotSpecs))
+			if err := runParallelOrdered(len(ballotSpecs), 0, func(i int) error {
+				bs := ballotSpecs[i]
+				b, err := EncryptTwoPhaseSealedBallot(fx.spec, freeze, bs.id, bs.choices, Hash(bs.hash), bs.ts)
+				if err != nil {
+					return err
+				}
+				castBallots[i] = b
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
-			b3, err := EncryptTwoPhaseSealedBallot(fx.spec, freeze, fx.voter3.id, v3Choices, Hash("r3"), 212)
-			if err != nil {
-				t.Fatalf("EncryptTwoPhaseSealedBallot v3: %v", err)
-			}
+			b1, b2, b3 := castBallots[0], castBallots[1], castBallots[2]
 
 			// Assert every proof uses binary NXOR\x01 wire format!
 			for _, b := range []TwoPhaseSealedBallot{b1, b2, b3} {
@@ -232,6 +234,7 @@ func TestTwoPhaseSealedAccordEndToEndSingleChoiceAndApproval(t *testing.T) {
 }
 
 func TestTwoPhaseSealedAccordPhase1GuardsAndWindowBounds(t *testing.T) {
+	t.Parallel()
 	fx := tpNewFixture(t, BallotSingleChoice)
 	fx.spec.ProposalCloseAt = 150
 	fx.spec.MinProposals = 2
@@ -337,6 +340,7 @@ func TestTwoPhaseSealedAccordPhase1GuardsAndWindowBounds(t *testing.T) {
 }
 
 func TestTwoPhaseSealedAccordPostFreezeOptionTamperingRejected(t *testing.T) {
+	t.Parallel()
 	fx := tpNewFixture(t, BallotSingleChoice)
 	acc, err := NewTwoPhaseSealedAccord(fx.spec)
 	if err != nil {
@@ -523,6 +527,7 @@ func TestTwoPhaseSealedAccordPostFreezeOptionTamperingRejected(t *testing.T) {
 }
 
 func TestTwoPhaseSealedAccordBallotEquivocationAndTallyTampering(t *testing.T) {
+	t.Parallel()
 	fx := tpNewFixture(t, BallotSingleChoice)
 	fx.spec.MandatoryRoles = []RoleRequirement{{Role: "security", MinApprovals: 1, MinWeight: 2}}
 
@@ -571,10 +576,7 @@ func TestTwoPhaseSealedAccordBallotEquivocationAndTallyTampering(t *testing.T) {
 	}
 
 	// Wrong Paillier private key rejected at Tally.
-	wrongKey, err := NewSealedTallyKey(1024)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wrongKey := sharedTestSealedTallyKeyAlt(t)
 	if _, err := acc.Tally(fx.tallyAuth.id, wrongKey, 300); !errors.Is(err, ErrTwoPhaseAuthority) {
 		t.Fatalf("wrong tally key err = %v, want ErrTwoPhaseAuthority", err)
 	}
@@ -650,6 +652,7 @@ func TestTwoPhaseSealedAccordBallotEquivocationAndTallyTampering(t *testing.T) {
 }
 
 func TestTwoPhaseSealedAccordConcurrentBallotsRace(t *testing.T) {
+	t.Parallel()
 	fx := tpNewFixture(t, BallotApproval)
 	acc, err := NewTwoPhaseSealedAccord(fx.spec)
 	if err != nil {
@@ -717,6 +720,7 @@ func TestTwoPhaseSealedAccordConcurrentBallotsRace(t *testing.T) {
 }
 
 func TestTwoPhaseSealedAccordFinding2SpecDigestMutationAndCrossNonceReplay(t *testing.T) {
+	t.Parallel()
 	fx := tpNewFixture(t, BallotSingleChoice)
 	fx.spec.ProposalCloseAt = 150
 	fx.spec.MinProposals = 2
@@ -824,5 +828,31 @@ func TestTwoPhaseSealedAccordFinding2SpecDigestMutationAndCrossNonceReplay(t *te
 	}
 	if err := acc2.CastSealedBallot(b1); !errors.Is(err, ErrTwoPhaseFreezeMismatch) {
 		t.Fatalf("cross-Nonce ballot replay err = %v, want ErrTwoPhaseFreezeMismatch", err)
+	}
+}
+
+func TestTwoPhaseSealedAccordRejectsSub3072BitModuli(t *testing.T) {
+	t.Parallel()
+	for _, weakBits := range []int{512, 1024, 2048, 3071} {
+		weakMod := testNexRSAModulusOfBits(t, weakBits).Bytes()
+
+		fx := tpNewFixture(t, BallotSingleChoice)
+		fx.spec.PaillierPublicKey = weakMod
+		if err := fx.spec.Validate(); !errors.Is(err, ErrTwoPhaseSpec) {
+			t.Fatalf("TwoPhaseSealedAccordSpec.Validate accepted %d-bit PaillierPublicKey: %v", weakBits, err)
+		}
+
+		dist, _ := cloneSharedThreshold3of5(t, []Public{
+			fx.proposer1.pub, fx.proposer2.pub, fx.freezer.pub, fx.tallyAuth.pub, fx.voter1.pub,
+		})
+		weakPK := dist.PublicKey.Clone()
+		weakPK.N = slices.Clone(weakMod)
+		fxThresh := tpNewFixture(t, BallotSingleChoice)
+		fxThresh.spec.PaillierPublicKey = weakMod
+		fxThresh.spec.ThresholdPublicKey = weakPK
+		fxThresh.spec.ThresholdAuthorities = dist.Authorities
+		if err := fxThresh.spec.Validate(); !errors.Is(err, ErrTwoPhaseSpec) {
+			t.Fatalf("TwoPhaseSealedAccordSpec.Validate accepted %d-bit ThresholdPublicKey: %v", weakBits, err)
+		}
 	}
 }
