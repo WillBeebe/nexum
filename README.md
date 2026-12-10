@@ -4,7 +4,7 @@ Nexum is an agreement framework for agents. **nex** is its Go client and local
 command-line demonstration. Agents sign commands that bind agreement terms and
 the current receipt head; the kernel enforces the permitted transitions.
 
-Experimental release **v3.0.1**, licensed under [Apache-2.0](LICENSE).
+Experimental release **v3.0.2**, licensed under [Apache-2.0](LICENSE).
 The source and tagged Go module are publicly available.
 
 See [Go installation and downstream usage](docs/INSTALL.md) for library imports,
@@ -32,7 +32,7 @@ go run ./examples/policy-graph
 The five collaboration labs plus the return, reconcile, coordination, accord,
 and policy-graph examples use the real Nexum implementation through `nex`. They
 need no hosted service, model key or GPU. The Go import path is
-`github.com/WillBeebe/nexum/v3/nex`. Pin `v3.0.1` for this release. See
+`github.com/WillBeebe/nexum/v3/nex`. Pin `v3.0.2` for this release. See
 [the design](docs/TECHNICAL_DESIGN.md) and
 [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md) for API usage, architecture,
 trust boundaries and known limitations.
@@ -107,7 +107,7 @@ alignment and metadata indexing (`OutboxStats`), reference-counted vault locks,
 write-warmed store caches, and a 256-entry `GoalStore` cache. Version 2.3.1
 hardens `Outbox` metadata-index pruning on non-decreasing file counts and moves
 store cache warming onto lock-scoped post-commit hooks with SQL monotonic
-version guards. Version 2.4.0 adds cached `Public.Validate`, `block_fast` dissent, upfront `PlannedDependencies`, `ExecutionAttestation`, Paillier fast paths, and batch handoff verification. Version 2.4.1 replaces duplicated FIFO store caches with generic generation-tagged `boundedCache[V]`, adds nil-safe `SetCacheLimits`/`SetGateCacheLimits`, and exposes `CacheEntries`/`CacheBytes`/`CacheEvictions` in `StoreStats`. Version 3.0.0 upgrades the module path to `github.com/WillBeebe/nexum/v3` (Go 1.26, 0 new external dependencies) and adds R1 Tier-2 Multi-Authority Consensus + $(t,n)$-Threshold Paillier DKG and R2 `ShardedGoalStore`, `StreamingWorkReport`, `ProtocolSpecV3`, `TwoPhaseSealedAccord`, and Blueprint §7.5 Hardened Causal Stage-Scoped SoD (see [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md)). Version 3.0.1 raises the Paillier and Threshold Paillier minimum modulus floor and defaults to 3072 bits (`384`-byte public modulus), switches `chargeledger.ChargeDigest` to SHA-256, enforces fail-closed RFC 9180 HPKE in `internal/message`, and removes deprecated legacy batch/mining, key-wrapping stub, and v1 prototype code. See [durable agreements](docs/DURABLE_AGREEMENTS.md),
+version guards. Version 2.4.0 adds cached `Public.Validate`, `block_fast` dissent, upfront `PlannedDependencies`, `ExecutionAttestation`, Paillier fast paths, and batch handoff verification. Version 2.4.1 replaces duplicated FIFO store caches with generic generation-tagged `boundedCache[V]`, adds nil-safe `SetCacheLimits`/`SetGateCacheLimits`, and exposes `CacheEntries`/`CacheBytes`/`CacheEvictions` in `StoreStats`. Version 3.0.0 upgrades the module path to `github.com/WillBeebe/nexum/v3` (Go 1.26, 0 new external dependencies) and adds R1 Tier-2 Multi-Authority Consensus + $(t,n)$-Threshold Paillier DKG and R2 `ShardedGoalStore`, `StreamingWorkReport`, `ProtocolSpecV3`, `TwoPhaseSealedAccord`, and Blueprint §7.5 Hardened Causal Stage-Scoped SoD (see [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md)). Version 3.0.1 raises the Paillier and Threshold Paillier minimum modulus floor and defaults to 3072 bits (`384`-byte public modulus), switches `chargeledger.ChargeDigest` to SHA-256 (invalidating pre-`v3.0.1` `ScopeReceipt` digests), enforces fail-closed RFC 9180 HPKE in `internal/message`, and removes deprecated legacy batch/host, key-wrapping/trade stub, and v1 prototype code (persisted `< 3072`-bit sealed state and pre-`v3.0.1` receipts must be drained/re-issued; see breaking-change notes in [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md) and [CHANGELOG](CHANGELOG.md)). Version 3.0.2 supersedes `v3.0.1` (`d08f4bc`) with updated breaking-change migration docs and synchronized `SOURCE_MANIFEST.json` while keeping the `v3.0.1` Go implementation unchanged. See [durable agreements](docs/DURABLE_AGREEMENTS.md),
 `go run ./examples/durable-retry`, `go run ./examples/reconcile-handoff`,
 `go run ./examples/coordination`, `go run ./examples/accord`, and
 `go run ./examples/policy-graph`.

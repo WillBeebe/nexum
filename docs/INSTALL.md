@@ -1,6 +1,6 @@
 # Using Nexum from Go
 
-Nexum v3.0.1 is one Go module under Apache-2.0. Its client package is `nex`:
+Nexum v3.0.2 is one Go module under Apache-2.0. Its client package is `nex`:
 
 ```go
 import "github.com/WillBeebe/nexum/v3/nex"
@@ -15,7 +15,7 @@ normal Go proxy and checksum verification apply.
 Inside your own Go module:
 
 ```sh
-go get github.com/WillBeebe/nexum/v3/nex@v3.0.1
+go get github.com/WillBeebe/nexum/v3/nex@v3.0.2
 ```
 
 Commit your application's go.mod and go.sum. Keep the version pinned for
@@ -24,7 +24,7 @@ reproducible builds. Nexum and nex do not require separate library downloads.
 ## Install the command
 
 ```sh
-go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.0.1
+go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.0.2
 nex demo
 ```
 

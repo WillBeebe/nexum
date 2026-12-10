@@ -128,15 +128,30 @@ Every v3 subsystem exposes a **pure public-key offline verifier** that replays c
 
 ---
 
-## Migration Notes: Nexum v2 $\rightarrow$ v3
+## Migration Notes: Nexum v2 $\rightarrow$ v3 (`v3.0.1` / `v3.0.2`)
 
 1. **Module Path & Go Version:**
    - Update imports from `github.com/WillBeebe/nexum/v2/...` to `github.com/WillBeebe/nexum/v3/...` (Go 1.26.0 required).
    - No new third-party dependencies are introduced (`golang.org/x/sys v0.47.0` remains the only entry in `go.mod`).
-2. **Backward-Compatible Existing Surfaces:**
-   - All v2.6.0 primitives (`ProtocolSpec` v2, `Accord` / `AccordStore`, binary `NXOR\x01` + legacy JSON CDS94, `GoalStore`, `CoordinationStore`, `SubLease`, `SteerDirective`, `chargeledger`, `circuit`, `identity`, and `adapter`) remain intact and wire-compatible.
-3. **Opt-In v3 Upgrades:**
+   - Downstream Go modules should pin **`v3.0.2`** (`v3.0.1` commit `d08f4bc` carries the initial Go code changes and is immutable in `proxy.golang.org`; `v3.0.2` updates documentation, breaking-change notices, and `SOURCE_MANIFEST.json` with identical Go code).
+2. **Compatible Existing Surfaces:**
+   - Unsealed v2.6.0/v3.0.0 primitives (`ProtocolSpec` v2, plaintext `Accord` / `AccordStore`, `GoalStore`, `CoordinationStore`, `SubLease`, `SteerDirective`, `circuit`, `identity`, and `adapter`) remain intact and wire-compatible.
+   - Sealed Accords, `TwoPhaseSealedAccord`s, `Agreement`s, and `EncryptedLedger`s generated with **$\ge 3072$-bit (`>= 384`-byte)** Paillier moduli and `HPKESuite` envelopes remain compatible, including mixed compact binary `NXOR\x01` and legacy JSON CDS94 bit proofs over $\ge 3072$-bit keys.
+3. **Breaking Changes & Compatibility Boundaries (`v3.0.1`+):**
+   - **3072-Bit (`384`-Byte) Paillier & Threshold Paillier Floor (`internal/he`, `internal/settle`, `internal/nexum`, `nex`):**
+     - `NewPaillier`, `FromPublic`, `he.RestorePrivate`, `settle.NewEncryptedLedger`, `settle.RestorePrivate`, `settle.VerifyPublic`, `GenerateThresholdKey`, `ThresholdPublicKey.Validate`, `RestoreThresholdKeyShare`, `nex.New`, `nex.NewSealedTallyKey`, `nex.RestoreSealedTallyKey`, `nex.NewThresholdKeyDistribution`, and `nexum.VerifySealedProofBundle` now enforce a strict minimum modulus of **3072 bits** (`384` canonical bytes) and default to **3072 bits** (rejecting `512`/`1024`/`2048`-bit keys fail-closed).
+     - **Impact:** Persisted sealed `Accord`s, `TwoPhaseSealedAccord`s, `TwoPhaseThresholdAccord`s, `SealedProofBundle`s, `EncryptedLedger` checkpoints, `PrivateCheckpoint`s, and threshold keys/shares created with `1024`-bit or `2048`-bit moduli under `v2.x` or `v3.0.0` fail validation, checkpoint recovery, decryption, and offline replay under `v3.0.1+`. Drain in-flight `< 3072`-bit agreements and mint fresh `>= 3072`-bit keys before upgrading.
+   - **`chargeledger.ChargeDigest` Digest Switch & Exported Surface Removal (`chargeledger`, `internal/nexum`):**
+     - `chargeledger.ChargeDigest` (`internal/nexum.ChargeDigest`) switched from `v3.0.0`'s legacy non-NIST 256-bit hash (legacy Ethereum SHA3) to Go standard-library SHA-256 (`crypto/sha256`), while keeping the domain separation strings `"nexum/charge/scope-receipt/v1"` and `"nexum/charge/scope-state/v1"` unchanged (`chargeledger/transfer.go`, `internal/nexum/charge_codec.go`).
+     - **Impact:** Every `v2.6.0`/`v3.0.0` `ScopeReceipt.Hash()`, `SignedScopeReceipt` signature, `ReceiptHead`, and `StateRoot` is cryptographically incompatible and fails `VerifySignedScopeReceipt` and `VerifyReceiptChain` under `v3.0.1+`. Re-issue/re-anchor serialized `ScopeReceipt` histories across the upgrade boundary.
+     - **Removed `chargeledger` Symbols:** Removed the unused plaintext charge state/batch/SQL host API (`State`, `NewState`, `Genesis`, `Resource`, `BudgetAccount`, `Request`, `Receipt`, `Batch`, `History`, `Result`, `ChargeHeader`, `SealHeader`, `Host`, `OpenSQLHost`, `OpenMemoryHost`, `RunHeightClock`, `SQLDialect`, `DialectSQLite`, `DialectPostgres`, `HostOption`, `WithDialect`, `WithCloseDB`, `WithSkipPragmas`, `VerifyHistory`, re-exported `Charge*` / `ErrChargeTerms` / `ErrResource` / `ErrRequest` / `ErrCapacity` / etc.). The deterministic conservation ledger (`ScopeLedger`, `NewScopeLedger`, `BudgetGrant`, `ChargeDigest`, `ChargeParty`, `SignedScopeReceipt`, `ScopeReceipt`, `ScopeAccount`, `ScopeAction`, `ScopeSnapshot`, `SignScopeReceipt`, `VerifySignedScopeReceipt`, `VerifyBudgetGrantConservation`) remains intact.
+   - **`internal/message` Fail-Closed HPKE & Trade Wrapper Removal:**
+     - `supportedKeySuite` now accepts only `HPKESuite` (`"HPKE-X25519-HKDF-SHA256-AES256GCM"`). Persisted empty-`KeySuite` or non-HPKE offers and records fail `Offer.Verify`, `WrapKey`, and `Open` with `ErrInvalid`.
+     - Removed exported `TradeLink`, `TradePayload`, `Obligation`, `ValidateTradeSuccessor`, `SendOptions.Trade`, `Terms.Trade`, `Decision.Rekey`, `Release.KEMCiphertext`, and deprecated rekey stub types/constants from `internal/message` (`nex` never re-exported those symbols).
+   - **Removed Unused Prototype & Vendored Code (`internal/nexum`, deleted mining/batch packages):**
+     - Deleted unused legacy prototype sibling ledgers (`internal/nexum`) along with deprecated external 256-bit hash, PoW, and L2 batch-seal packages and unused `internal/nexum` charge state-machine helpers.
+4. **Opt-In v3 Upgrades:**
    - **Single-authority checkpoint log $\rightarrow$ Multi-authority consensus:** Wrap store heads with `NewAuthorityCluster` (`QuorumMajority` or `QuorumBFT`) and `OpenReplicatedAuthorityLog` to emit hash-chained `EpochCommit` QCs and slashing `EquivocationEvidence`.
-   - **Single-host Paillier tally key $\rightarrow$ $(t,n)$-Threshold DKG:** Replace `NewSealedTallyKey` with `NewThresholdKeyDistribution` + `ThresholdAccordSession` (or `TwoPhaseSealedAccord` + `FinalizeTwoPhaseThresholdTally`) so no single host holds decryption capability; as of v3.0.1, both single-host Paillier and $(t,n)$-Threshold Paillier enforce a 3072-bit (`384`-byte) minimum modulus and default.
+   - **Single-host Paillier tally key $\rightarrow$ $(t,n)$-Threshold DKG:** Replace `NewSealedTallyKey` with `NewThresholdKeyDistribution` + `ThresholdAccordSession` (or `TwoPhaseSealedAccord` + `FinalizeTwoPhaseThresholdTally`) so no single host holds decryption capability; as of `v3.0.1+`, both single-host Paillier and $(t,n)$-Threshold Paillier enforce a 3072-bit (`384`-byte) minimum modulus and default.
    - **Monolithic `GoalStore` $\rightarrow$ `ShardedGoalStore`:** Adopt `OpenLocalShardedGoalStore` / `OpenSQLShardedGoalStoreWithReadDB` (adapting existing `TaskSpec` via `ShardedTaskFromSpec`) for 100k+ task DAGs, paired with `StreamingWorkReport` (`SealSigned` + `VerifyStreamingWorkReportStrict`).
    - **Static v2 protocols $\rightarrow$ `ProtocolSpecV3` + `CausalSoDGraph`:** Define multi-stage DAGs with `WitnessQuorum`, `GradedReviewPolicy`, and `SpeculativeAttemptSet`, and attach `NewCausalSoDValidator(graph)` to `ProtocolSpecV3.SoDValidator` for Blueprint §7.5 fork-taint and anti-dissent-to-seize enforcement.

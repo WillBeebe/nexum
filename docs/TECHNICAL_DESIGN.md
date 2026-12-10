@@ -567,9 +567,15 @@ objects into telemetry. Any agreement identifiers in logs need an explicit
 access and retention policy.
 
 Pin the deployed version and dependencies. Preserve protocol and storage version
-compatibility for in-flight agreements. Before an upgrade, drain new work or
-migrate ownership explicitly; test recovery on representative encrypted state.
-A rollback of binaries is not permission to roll back agreement history.
+compatibility for in-flight agreements when performing non-breaking upgrades.
+Upgrades crossing `v3.0.1+` security hardening floors (the 3072-bit /
+384-byte Paillier modulus floor, SHA-256 `chargeledger.ChargeDigest` transition,
+and fail-closed `HPKESuite` enforcement) reject prior sub-3072-bit encrypted
+checkpoints/keys, pre-`v3.0.1` `ScopeReceipt` digests, and legacy non-HPKE
+envelopes; drain in-flight work or re-anchor state before upgrading (see
+[NEXUM_V3_ARCHITECTURE.md](NEXUM_V3_ARCHITECTURE.md)). Test recovery on
+representative encrypted state. A rollback of binaries is not permission to roll
+back agreement history.
 
 ## 9. Deployment readiness and acceptance
 

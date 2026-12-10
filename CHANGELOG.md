@@ -1,18 +1,30 @@
 # Changelog
 
+## v3.0.2
+
+- Documentation, breaking-change migration notes, and `SOURCE_MANIFEST.json` alignment release superseding `v3.0.1` (`d08f4bc`, which is already cached in the Go module proxy / checksum database with the final `v3.0.1` Go source code and tests).
+- Replaces stale v2 compatibility statements in `docs/NEXUM_V3_ARCHITECTURE.md`, expands `CHANGELOG.md`, `README.md`, and `docs/TECHNICAL_DESIGN.md` with explicit `v3.0.1+` breaking-change and upgrade guidance, updates version pins in `README.md` / `docs/INSTALL.md` to `v3.0.2`, and regenerates `SOURCE_MANIFEST.json` (zero Go code changes relative to `v3.0.1`).
+
 ## v3.0.1
+
+### Breaking Changes & Migration Impact
+
+- **Sub-3072-bit persisted Paillier & threshold state rejected fail-closed:** Because `he.FromPublic`, `he.RestorePrivate`, `settle.RestorePrivate`, `settle.VerifyPublic`, `he.ValidateThresholdPublicKey` (`ThresholdPublicKey.Validate`), `nex.RestoreSealedTallyKey`, `nexum.VerifySealedProofBundle`, and Accord / two-phase verification now require `len(N) >= 384` bytes and `N.BitLen() >= 3072`, any persisted sealed `Accord`, `TwoPhaseSealedAccord`, `TwoPhaseThresholdAccord`, `SealedProofBundle`, `EncryptedLedger` checkpoint, `PrivateCheckpoint`, or threshold key/share generated with a `512`/`1024`/`2048`-bit modulus under `v2.x` or `v3.0.0` fails validation, recovery, decryption, and replay. Drain pre-`v3.0.1` sub-3072-bit state and regenerate `>= 3072`-bit keys before upgrading.
+- **`chargeledger.ChargeDigest` hash algorithm break (unchanged domains):** `internal/nexum.ChargeDigest` (`chargeledger.ChargeDigest`) switched from `v3.0.0`'s legacy non-NIST 256-bit hash (legacy Ethereum SHA3) to Go standard-library SHA-256 (`crypto/sha256`) while keeping the domains `"nexum/charge/scope-receipt/v1"` and `"nexum/charge/scope-state/v1"` unchanged. Every `v2.6.0` / `v3.0.0` `ScopeReceipt.Hash()`, `SignedScopeReceipt`, `ReceiptHead`, and `StateRoot` is wire-incompatible and fails `VerifySignedScopeReceipt` and `VerifyReceiptChain` under `v3.0.1+`.
+- **Exported `chargeledger` host/batch/state symbols removed:** Removed `State`, `NewState`, `Genesis`, `Resource`, `BudgetAccount`, `Request`, `Receipt`, `Batch`, `History`, `Result`, `ChargeHeader`, `SealHeader`, `Host`, `OpenSQLHost`, `OpenMemoryHost`, `RunHeightClock`, `SQLDialect`, `DialectSQLite`, `DialectPostgres`, `HostOption`, `WithDialect`, `WithCloseDB`, `WithSkipPragmas`, `VerifyHistory`, `ErrResource`, `ErrRequest`, `ErrCapacity`, and re-exported charge-command/constant/error aliases from `chargeledger` (alongside unused charge state-machine code in `internal/nexum`). Retained 100% of the conservation-preserving `ScopeLedger` API (`NewScopeLedger`, `BudgetGrant`, `ChargeDigest`, `ChargeParty`, `Hash`, `Party`, `MaxChargeAmount`, `ScopeAccount`, `ScopeAction`, `ScopeReserve`, `ScopeCommit`, `ScopeRelease`, `ScopeTransfer`, `ScopeReclaim`, `ScopeReservation`, `ScopeReceipt`, `SignedScopeReceipt`, `ScopeSnapshot`, `SignScopeReceipt`, `VerifySignedScopeReceipt`, `VerifyBudgetGrantConservation`, `ErrBudgetCapacity`, `ErrChargeAmount`, `ErrChargeSignature`, `ErrHistory`, `ErrScopeUnknown`, `ErrScopeInvalid`, `ErrReservationExists`, `ErrReservationNotFnd`, `ErrConservation`).
+- **`internal/message` fail-closed HPKE & exported wrapper removals:** `Offer.Verify`, `WrapKey`, and `Open` now enforce `HPKESuite` (`"HPKE-X25519-HKDF-SHA256-AES256GCM"`) fail-closed and reject persisted empty-`KeySuite` or non-HPKE envelopes with `ErrInvalid`; removed exported `TradeLink`, `TradePayload`, `Obligation`, `ValidateTradeSuccessor`, `SendOptions.Trade`, `Terms.Trade`, `Decision.Rekey`, `Release.KEMCiphertext`, and deprecated rekey stub symbols from `internal/message` (not exported by `nex`).
+- **Deleted unused prototype & mining/batch subsystems:** Removed unused legacy prototype sibling ledgers (`internal/nexum`), deleted the vendored legacy 256-bit hash directory and removed its entries from `THIRD_PARTY.md`, and deleted unused PoW/L2 batch-sealing packages.
 
 ### 3072-Bit Paillier & Threshold Paillier Hardening (`internal/he`, `internal/settle`, `internal/nexum`, `nex`, `adapter`, `examples`)
 
-- Raised minimum accepted modulus floor and default bit sizes to **3072 bits** (`384`-byte public modulus) across both single-host Paillier (`MinPaillierBits = 3072`, `DefaultPaillierBits = 3072`) and $(t,n)$-Threshold Paillier DKG (`MinThresholdPaillierBits = 3072`, `DefaultThresholdPaillierBits = 3072`), enforcing `len(N) >= 384` and `N.BitLen() >= 3072` in `he.FromPublic`, `he.ValidateThresholdPublicKey`, and `nexum.VerifySealedProofBundle`.
-- Fails closed on any sub-3072-bit key generation or public modulus (`512`, `1024`, `2048` bits rejected with `ErrKeyGen` / `ErrThresholdParams` / `ErrInvalid`).
-- Upgraded `nex` (`NewSealedTallyKey`, `NewThresholdKeyDistribution`, `NewEncryptedLedger`, `Contract` default), `adapter`, `examples` (`collective-fund`, `policy-graph`), `internal/settle`, fuzz seeds, and regression suites to `>= 3072`-bit keys with shared `sync.Once` test fixtures and explicit sub-3072 rejection checks.
+- Raised minimum accepted modulus floor and default bit sizes to **3072 bits** (`384`-byte public modulus) across both single-host Paillier (`MinPaillierBits = 3072`, `DefaultPaillierBits = 3072`) and $(t,n)$-Threshold Paillier DKG (`MinThresholdPaillierBits = 3072`, `DefaultThresholdPaillierBits = 3072`), enforcing `len(N) >= 384` and `N.BitLen() >= 3072` in `he.FromPublic`, `he.RestorePrivate`, `he.ValidateThresholdPublicKey`, and `nexum.VerifySealedProofBundle`.
+- Fails closed on any sub-3072-bit key generation or public modulus (`512`, `1024`, `2048` bits rejected with `ErrKeyGen` / `ErrThresholdParams` / `ErrThresholdPublicKey` / `ErrInvalid`).
+- Upgraded `nex` (`New`, `NewSealedTallyKey`, `NewThresholdKeyDistribution`, `NewEncryptedLedger`), `adapter`, `examples` (`collective-fund`, `policy-graph`), `internal/settle`, fuzz seeds, and regression suites to `>= 3072`-bit keys with shared `sync.Once` test fixtures and explicit sub-3072 rejection checks.
 
 ### Legacy Cleanup & SHA-256 ChargeLedger Hardening (`chargeledger`, `internal/message`, `internal/nexum`, `THIRD_PARTY.md`)
 
-- Switched `internal/nexum.ChargeDigest` (`chargeledger.ChargeDigest`) to Go standard-library `crypto/sha256` with domain-separated length-prefixed framing while preserving 100% of the conservation-preserving `chargeledger.ScopeLedger` and `SignedScopeReceipt` API; removed deprecated external hash/mining/batch packages and unused SQL host files from `chargeledger`, and cleaned vendored hash attributions from `THIRD_PARTY.md`.
-- Removed deprecated fallback key-wrapping paths, stub files, and unused trade wrapper types from `internal/message`, enforcing RFC 9180 HPKE (`HPKESuite`) fail-closed.
-- Removed unused v1 prototype ledgers from `internal/nexum`.
+- Switched `internal/nexum.ChargeDigest` (`chargeledger.ChargeDigest`) to Go standard-library `crypto/sha256` with domain-separated length-prefixed framing while preserving the full `chargeledger.ScopeLedger` and `SignedScopeReceipt` API; cleaned removed vendored hash attributions from `THIRD_PARTY.md`.
+- Consolidated `internal/message` strictly onto RFC 9180 HPKE (`HPKESuite`) and removed unused prototype files across `internal/nexum`.
 - Synchronized `README.md`, `docs/`, and `SOURCE_MANIFEST.json` for `v3.0.1`.
 
 ## v3.0.0
@@ -205,7 +217,7 @@
   in a single vault pass (`enforceBounds`).
 - **Cryptography (`internal/he`):**
   `he.NewPaillier` fails closed (`ErrKeyGen`) on invalid, odd, or out-of-range
-  bit lengths (raised to minimum `3072` bits, max `8192` in `v3.0.1`), and
+  bit lengths (raised to minimum `3072` bits, max `8192` in `v3.0.1+`), and
   `Paillier` methods guard against nil receivers (`Encrypt`, `EncryptWithR`,
   `KeySize`, `N`).
 - **Site & CI:** Updated the static documentation site (`site/`) to the v2
@@ -297,7 +309,7 @@
 - **Paillier modulus & equality proof soundness (`internal/he`, `internal/settle`):**
   `NewPaillier` enforces `gcd(N, lambda) == 1`. `FromPublic` rejects empty or
   leading-zero moduli, enforces valid modulus bounds (raised to `384..1024`
-  bytes / `BitLen >= 3072` in `v3.0.1`), oddness, trial division through
+  bytes / `BitLen >= 3072` in `v3.0.1+`), oddness, trial division through
   `65537`, compositeness, and non-square checks.
   `ProveEqual` and `VerifyEqual` embed and verify a Gennaro-Micciancio-Rabin
   coprimality NIZK (`k = 8` deterministic `Z_N^*` roots over domain-separated

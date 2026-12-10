@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "beb14051a7f41f34cdc4abe0e16aafc796141ad0610721ba72d0863c34c75939"
+    "sha256": "146f8f7c964e16978405ada8880275138d41012fe66fcce136d7376aaba5d8e6"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "e71133b07fe3c3a284bfca868c31458df8aa471692694f59dee3b0bea67eb30b"
+    "sha256": "382dd65c07b595e1e43443b1acd224516b086716fddf747e7b479ead24e8773f"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -169,15 +169,15 @@
   },
   {
     "path": "docs/INSTALL.md",
-    "sha256": "cd918295d7fb15403a93ecb7c25ff286c3c84b7a682a856638f810b9340a76c2"
+    "sha256": "85567d9edef525f1112b7dc695625bdf7572bd98d3db334eada8de4ec9aaf1cc"
   },
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
-    "sha256": "53afbc39db40a6796ae8278343b157df4cd32e204d4be1d10dc2a68428d658ef"
+    "sha256": "23e776e54f686ef2fde5f698b1effd6700eda94af6fa3a3573a99d85ffd2545d"
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
-    "sha256": "017418473a10718e50febc51209125e51ca65d7c6eb93c64388946e78dff769a"
+    "sha256": "2866ca71344709172544c99d068e71c6e87135b70ab950a9a9186ca231b20a96"
   },
   {
     "path": "examples/README.md",
