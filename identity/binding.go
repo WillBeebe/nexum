@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -119,8 +120,15 @@ type BindingDraft struct {
 
 func (b Binding) unsigned() Binding { b.Signatures = nil; return b }
 func wire(domain string, v any) []byte {
-	raw, _ := json.Marshal(v)
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Sprintf("identity: cannot encode protocol value: %v", err))
+	}
 	return append([]byte("nex/identity/v1/"+domain+"\x00"), raw...)
+}
+func validJSONTime(t time.Time) bool {
+	_, err := t.MarshalJSON()
+	return err == nil
 }
 func digest(domain string, v any) string {
 	h := sha256.Sum256(wire(domain, v))
@@ -150,7 +158,7 @@ func (b Binding) allowedSigners() map[string]Public {
 	return out
 }
 func (b Binding) validateBody() error {
-	if b.Version != 1 || !hashPattern.MatchString(b.ID) || b.Revision < 1 || b.Revision > 1024 || b.Issuer.Validate() != nil || !b.Subject.valid() || b.Subject.Authority != b.Issuer.ID() || len(b.Audience) == 0 || len(b.Audience) > 256 || strings.ContainsAny(b.Audience, "\x00\r\n") || b.At.IsZero() || b.ExpiresAt.IsZero() || len(b.Endpoints) < 1 || len(b.Endpoints) > 8 {
+	if b.Version != 1 || !hashPattern.MatchString(b.ID) || b.Revision < 1 || b.Revision > 1024 || b.Issuer.Validate() != nil || !b.Subject.valid() || b.Subject.Authority != b.Issuer.ID() || len(b.Audience) == 0 || len(b.Audience) > 256 || strings.ContainsAny(b.Audience, "\x00\r\n") || b.At.IsZero() || b.ExpiresAt.IsZero() || !validJSONTime(b.At) || !validJSONTime(b.ExpiresAt) || len(b.Endpoints) < 1 || len(b.Endpoints) > 8 {
 		return ErrInvalid
 	}
 	last := ""
@@ -366,6 +374,9 @@ func Revoke(previous Binding, signer Identity, now time.Time) (Binding, error) {
 	b.Status = "revoked"
 	b.At = now.UTC()
 	b.Signatures = nil
+	if e := b.validateBody(); e != nil {
+		return Binding{}, e
+	}
 	if e := b.sign(signer); e != nil {
 		return Binding{}, e
 	}

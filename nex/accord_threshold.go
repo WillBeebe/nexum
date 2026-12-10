@@ -65,8 +65,8 @@ type ThresholdVoter struct {
 }
 
 // ThresholdAccordConfig fixes the immutable Accord identity, ballot rules,
-// candidate options, admitted voters, threshold Paillier public key (with zero
-// private key custody), and n Ed25519 tally authorities.
+// candidate options, admitted voters, threshold Paillier public key (holding
+// zero private key material), and n Ed25519 tally authorities.
 type ThresholdAccordConfig struct {
 	AccordID    string                 `json:"accord_id"`
 	BallotMode  BallotMode             `json:"ballot_mode"`
@@ -76,22 +76,28 @@ type ThresholdAccordConfig struct {
 	Authorities []ThresholdAuthority   `json:"authorities"`
 }
 
-// ThresholdKeyDistribution holds the output of distributed (t,n)-Threshold
-// Paillier key setup: the shared public key, authority roster, and per-authority
-// shares keyed by authority Actor ID. Callers should transfer each share to its
-// respective authority via TakeShare and wipe any remaining local references.
+// ThresholdKeyDistribution holds the output of setup-time trusted-dealer
+// (t,n)-Threshold Paillier key generation: the shared public key, authority
+// roster, and per-authority shares keyed by authority Actor ID. Callers should
+// transfer each share to its respective authority via TakeShare and best-effort
+// wipe any remaining local references via WipeShares (subject to Go math/big
+// GC semantics) to achieve post-distribution zero single-host custody.
 type ThresholdKeyDistribution struct {
 	PublicKey   *he.ThresholdPublicKey
 	Authorities []ThresholdAuthority
 	Shares      map[string]*he.ThresholdKeyShare
 }
 
-// NewThresholdKeyDistribution runs (threshold, len(authorities))-Threshold
-// Paillier DKG over a safe-prime modulus of length bits (0 defaults to
-// he.DefaultThresholdPaillierBits = 3072; explicit values below
-// he.MinThresholdPaillierBits = 3072 fail closed), binds each share to a
-// distinct Ed25519 authority Public identity, and verifies every share against
-// Feldman commitments before returning.
+// NewThresholdKeyDistribution runs trusted-dealer (threshold, len(authorities))-Threshold
+// Paillier key generation (not interactive multi-party DKG) over a safe-prime
+// modulus of length bits (0 defaults to he.DefaultThresholdPaillierBits = 3072;
+// explicit values below he.MinThresholdPaillierBits = 3072 fail closed). The
+// setup-time dealer generates and best-effort wipes master secret intermediates
+// under Go math/big GC semantics, binds each share to a distinct Ed25519
+// authority Public identity, and verifies every share against Feldman
+// commitments before returning. Post-distribution, once shares are transferred
+// via TakeShare and any remaining copies are wiped via WipeShares, no single
+// host retains decryption custody.
 func NewThresholdKeyDistribution(bits, threshold int, authorities []Public) (*ThresholdKeyDistribution, error) {
 	n := len(authorities)
 	if threshold < 2 || n < threshold || n > he.MaxThresholdParties {
@@ -157,7 +163,8 @@ func (d *ThresholdKeyDistribution) TakeShare(actor string) (*he.ThresholdKeyShar
 	return sh, ok
 }
 
-// WipeShares zeroes and removes all shares still present in d.Shares.
+// WipeShares performs a best-effort zeroing and removal of all shares still
+// present in d.Shares (subject to Go math/big GC semantics).
 func (d *ThresholdKeyDistribution) WipeShares() {
 	if d == nil || d.Shares == nil {
 		return
@@ -245,7 +252,8 @@ type ThresholdAccordTally struct {
 }
 
 // Validate checks every structural, identity, weight, option, and threshold
-// Paillier public key invariant on cfg.
+// Paillier public key invariant on cfg (ThresholdPublicKey.Validate relies on
+// the keygen dealer for safe-prime and gcd(N, phi(N)) == 1 validity).
 func (cfg ThresholdAccordConfig) Validate() error {
 	if !validAccordID(cfg.AccordID) {
 		return ErrAccordSpec
@@ -1480,7 +1488,8 @@ func (s *ThresholdAccordSession) FinalizeThresholdTally() (*ThresholdAccordTally
 
 // VerifyThresholdAccordTally performs complete, pure offline verification of a
 // finalized ThresholdAccordTally using only public keys:
-//  1. Validates ThresholdAccordConfig & Feldman commitments on ThresholdPublicKey.
+//  1. Validates ThresholdAccordConfig & Feldman commitments on ThresholdPublicKey
+//     (relying on the keygen dealer for safe-prime and gcd(N, phi(N)) == 1 validity).
 //  2. Verifies every voter's Ed25519 signature and binary NXOR01 CDS94 bit proofs.
 //  3. Recomputes every homomorphic option aggregate and AggregateDigest from scratch.
 //  4. Verifies >= t distinct Ed25519-signed authority partial decryptions and

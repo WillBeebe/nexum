@@ -4,8 +4,13 @@ package he
 // moduli with Feldman verifiable share commitments and Fiat-Shamir
 // Chaum-Pedersen verifiable partial decryption proofs.
 //
-// Zero single-host private key custody: once GenerateThresholdKey distributes
-// shares and wipes all master secret intermediates (p, q, p', q', m, d, a_k),
+// Trusted-dealer threshold keygen & post-distribution custody: GenerateThresholdKey
+// implements setup-time trusted-dealer key generation (not interactive multi-party
+// DKG). At setup time, the dealer generates the safe-prime RSA factors and Shamir
+// shares in process memory and performs best-effort wiping of master secret
+// intermediates (p, q, p', q', m, d, a_k) under Go math/big GC semantics (not a
+// guarantee against prior GC copies or a compromised setup host). Once shares are
+// distributed and dealer state is discarded/wiped, no single host retains custody:
 // neither ThresholdPublicKey nor any single ThresholdKeyShare holds the full
 // decryption key or can decrypt ciphertexts on its own (t >= 2).
 
@@ -54,7 +59,7 @@ var (
 	ErrThresholdDecrypt    = errors.New("he: threshold paillier decryption combination failed")
 )
 
-// ThresholdParams configures (Threshold, Total)-Threshold Paillier DKG.
+// ThresholdParams configures trusted-dealer (Threshold, Total)-Threshold Paillier key generation.
 type ThresholdParams struct {
 	Bits      int // modulus bit length (even, [3072, 8192]; 0 defaults to DefaultThresholdPaillierBits)
 	Threshold int // t: minimum shares required to decrypt (2 <= t <= Total)
@@ -144,6 +149,8 @@ func getSafePrimeBatches() []safePrimeBatch {
 	return safePrimeBatches
 }
 
+// wipeBigInt performs a best-effort zeroing of x's backing word slice and value
+// (subject to Go math/big GC allocation and prior copy semantics).
 func wipeBigInt(x *big.Int) {
 	if x == nil {
 		return
@@ -368,12 +375,15 @@ func findSafePrime(pBits int, batches []safePrimeBatch, stop *atomic.Bool) (*big
 	return nil, nil, nil
 }
 
-// GenerateThresholdKey performs (t,n)-Threshold Paillier DKG over a safe-prime
-// modulus N = p*q (p = 2p'+1, q = 2q'+1, m = p'q'), constructs a degree-(t-1)
-// Shamir polynomial f(X) = d + sum_{k=1}^{t-1} a_k X^k mod (N*m) with d == 0 (mod m)
+// GenerateThresholdKey performs trusted-dealer (t,n)-Threshold Paillier key
+// generation (not interactive multi-party DKG) over a safe-prime modulus
+// N = p*q (p = 2p'+1, q = 2q'+1, m = p'q'), constructs a degree-(t-1) Shamir
+// polynomial f(X) = d + sum_{k=1}^{t-1} a_k X^k mod (N*m) with d == 0 (mod m)
 // and d == 1 (mod N), commits Feldman verification keys v_i = v^(Delta*s_i) mod N^2
 // and polynomial commitments C_k = v^(Delta*a_k) mod N^2, verifies every share,
-// and explicitly zeroes all master secret material before returning.
+// and best-effort zeroes master secret intermediates (p, q, p', q', m, d, a_k)
+// under Go math/big GC semantics before returning. Post-distribution, neither
+// ThresholdPublicKey nor any single ThresholdKeyShare holds decryption custody.
 func GenerateThresholdKey(params ThresholdParams) (*ThresholdPublicKey, []*ThresholdKeyShare, error) {
 	params, err := validateThresholdParams(params)
 	if err != nil {
@@ -462,13 +472,15 @@ func GenerateThresholdKey(params ThresholdParams) (*ThresholdPublicKey, []*Thres
 			wipeBigInt(c)
 		}
 	}()
+	// Constant term a_0 = d is invariant across retries; set once and wipe via defer.
+	coeffs[0] = new(big.Int).Set(d)
 
 	var rawShares []*big.Int
 	for polyAttempt := 0; polyAttempt < 32; polyAttempt++ {
 		for k := 1; k < params.Threshold; k++ {
 			wipeBigInt(coeffs[k])
+			coeffs[k] = nil
 		}
-		coeffs[0] = new(big.Int).Set(d)
 		for k := 1; k < params.Threshold; k++ {
 			ak, akErr := rand.Int(rand.Reader, nm)
 			if akErr != nil {
@@ -728,8 +740,14 @@ func parseAndValidateThresholdPublic(pk *ThresholdPublicKey) (*parsedThresholdPu
 	return parsed, nil
 }
 
-// Validate verifies structural bounds, modulus safety, unit membership, and
-// Feldman polynomial commitment consistency across all n verification keys.
+// Validate verifies structural bounds, basic modulus sanity (bit length in
+// [3072, 8192], odd, non-square, composite, no small odd factors), generator
+// non-degeneracy, gcd(4*Delta^2, N) == 1, unit membership, and Feldman
+// polynomial commitment consistency across all n verification keys.
+//
+// Because ThresholdPublicKey carries no safe-prime or GMR coprimality proof,
+// Validate relies on the trusted keygen dealer for safe-prime structure
+// (N = p*q with p = 2p'+1, q = 2q'+1) and gcd(N, phi(N)) == 1 validity.
 func (pk *ThresholdPublicKey) Validate() error {
 	_, err := parseAndValidateThresholdPublic(pk)
 	return err
@@ -841,7 +859,8 @@ func (pk *ThresholdPublicKey) Scale(ct []byte, scalar uint64) ([]byte, error) {
 	return p.Scale(ct, scalar)
 }
 
-// Wipe zeroes the authority's secret share in memory.
+// Wipe performs a best-effort zeroing of the authority's secret share in memory
+// (subject to Go math/big GC allocation and copying semantics).
 func (s *ThresholdKeyShare) Wipe() {
 	if s == nil {
 		return

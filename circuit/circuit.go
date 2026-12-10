@@ -53,7 +53,10 @@ type Credential struct {
 }
 
 func wire(domain string, v any) []byte {
-	b, _ := json.Marshal(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Sprintf("circuit: cannot encode protocol value: %v", err))
+	}
 	return append([]byte("nex/comlink/v1/"+domain+"\x00"), b...)
 }
 func digest(domain string, v any) string {

@@ -322,3 +322,97 @@ func TestStatusBoundsConcurrentWorkAndCancelsProvider(t *testing.T) {
 		t.Fatal("client failed to cancel")
 	}
 }
+
+func TestStatusOutOfRangeAndInvalidTimesFailClosed(t *testing.T) {
+	b, _, source, signer, scopes := statusFixture(t)
+	pub, err := signer.Public()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	badPlus24 := time.FixedZone("bad-plus24", 24*3600)
+	badMinus24 := time.FixedZone("bad-minus24", -24*3600)
+
+	baseBindingResp := func(at, checkedAt time.Time) statusResponse {
+		head := source.head
+		head.CheckedAt = checkedAt
+		return statusResponse{
+			Request: statusRequest{Version: 1, Nonce: strings.Repeat("a", 64), Kind: "binding", Reference: b.Reference()},
+			At:      at,
+			Head:    &head,
+		}
+	}
+	baseEndpointResp := func(at, checkedAt time.Time) statusResponse {
+		obs := source.endpoints[b.Endpoints[0].Reference]
+		obs.CheckedAt = checkedAt
+		return statusResponse{
+			Request:     statusRequest{Version: 1, Nonce: strings.Repeat("b", 64), Kind: "endpoint", Reference: b.Endpoints[0].Reference},
+			At:          at,
+			Observation: &obs,
+		}
+	}
+
+	// Verify year -1, year 10000, and invalid timezone offsets fail statusResponse.valid()
+	// even when `now` matches the out-of-range timestamp (so `fresh()` alone would accept).
+	badTimes := []struct {
+		name string
+		t    time.Time
+		now  time.Time
+	}{
+		{"year -1", time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{"year 10000", time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{"invalid tz +24h", now.In(badPlus24), now},
+		{"invalid tz -24h", now.In(badMinus24), now},
+	}
+	for _, tc := range badTimes {
+		t.Run(tc.name, func(t *testing.T) {
+			cases := []struct {
+				label string
+				resp  statusResponse
+			}{
+				{"r.At binding", baseBindingResp(tc.t, tc.now)},
+				{"Head.CheckedAt", baseBindingResp(tc.now, tc.t)},
+				{"r.At endpoint", baseEndpointResp(tc.t, tc.now)},
+				{"Observation.CheckedAt", baseEndpointResp(tc.now, tc.t)},
+			}
+			for _, c := range cases {
+				if c.resp.valid(tc.now) {
+					t.Fatalf("%s: statusResponse.valid() accepted %s", c.label, tc.name)
+				}
+				assertPanics(t, c.label+"/"+tc.name, func() { _ = c.resp.signingBytes() })
+			}
+		})
+	}
+
+	// Handler rejects invalid-timezone CheckedAt with 503 rather than signing or panicking.
+	badSource := &authority{
+		head: Head{
+			Reference: source.head.Reference,
+			Revision:  source.head.Revision,
+			Hash:      source.head.Hash,
+			CheckedAt: time.Now().In(badPlus24),
+		},
+		endpoints: map[Reference]Observation{
+			b.Endpoints[0].Reference: {
+				Endpoint:  b.Endpoints[0],
+				CheckedAt: time.Now().In(badMinus24),
+			},
+		},
+	}
+	handler, err := NewStatusHandler(badSource, signer, statusTestToken, scopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(handler)
+	defer server.Close()
+	remote, err := NewRemoteResolver(server.URL, pub, statusTestToken, scopes, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.CurrentBinding(context.Background(), b.Reference()); !errors.Is(err, ErrStale) {
+		t.Fatalf("CurrentBinding with invalid CheckedAt tz = %v, want ErrStale", err)
+	}
+	if _, err := remote.CurrentEndpoint(context.Background(), b.Endpoints[0].Reference); !errors.Is(err, ErrStale) {
+		t.Fatalf("CurrentEndpoint with invalid CheckedAt tz = %v, want ErrStale", err)
+	}
+}

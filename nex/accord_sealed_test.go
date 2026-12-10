@@ -974,10 +974,14 @@ func TestSealedAccordAdversarialProofAttacksAndReplay(t *testing.T) {
 			t.Fatalf("NewAccord with N=65539^193: %v", err)
 		}
 		fakeProof, _ := json.Marshal(struct {
-			A []byte   `json:"a"`
-			Z []byte   `json:"z"`
-			R [][]byte `json:"r"`
-		}{A: []byte{1}, Z: []byte{1}, R: [][]byte{{2}, {2}, {2}, {2}, {2}, {2}, {2}, {2}}})
+			As [][]byte `json:"as"`
+			Zs [][]byte `json:"zs"`
+			R  [][]byte `json:"r"`
+		}{
+			As: [][]byte{{1}, {1}, {1}, {1}, {1}, {1}, {1}, {1}},
+			Zs: [][]byte{{1}, {1}, {1}, {1}, {1}, {1}, {1}, {1}},
+			R:  [][]byte{{2}, {2}, {2}, {2}, {2}, {2}, {2}, {2}},
+		})
 		fakeTally := &SealedTallyProof{Options: make([]SealedOptionTallyProof, len(sfGMR.fx.spec.Options))}
 		sortedOpts := slices.Clone(sfGMR.fx.spec.Options)
 		slices.SortFunc(sortedOpts, func(x, y AccordOption) int { return strings.Compare(x.ID, y.ID) })

@@ -28,7 +28,7 @@ type SealedProofBundle struct {
 const (
 	maxSealedLocks     = 128
 	maxCiphertextBytes = 8192
-	maxProofBytes      = 8192
+	maxProofBytes      = 65536
 	minPublicKeyBytes  = 384
 	maxPublicKeyBytes  = 1024
 )

@@ -1,5 +1,22 @@
 # Changelog
 
+## v3.0.3
+
+### Security & Cryptographic Hardening (`internal/he`, `internal/settle`, `internal/nexum`, `nex`)
+
+- **8-round parallel Schnorr `ProveEqual` / `VerifyEqual` (`internal/he/paillier.go`, `nex/accord_sealed.go`, `nex/accord_twophase_sealed.go`):** Upgraded Paillier equality proofs from a single round to `eqRounds = 8` parallel Fiat-Shamir Schnorr rounds (`zkProof` with `As`, `Zs`, `R` slices) bound jointly under `zkChallengeDomain = "nex/zk-equal-v3\x00"` with strict `decodeZKProof` length, canonical encoding, `DisallowUnknownFields()`, and zero-trailing-byte checks, reducing square-free small-factor forgery probability (e.g., `N = 65539 * q`) to `<= (1/65539)^8 < 2^-128`. Added `VerifyEqualSeq` alongside `verifyEqual` for outer worker-pool verification. **Wire compatibility:** legacy single-round `{"a","z","r"}` equality proofs are rejected fail-closed.
+- **Raised equality proof size cap to `65536` bytes (`internal/he/paillier.go`, `internal/settle/encsum.go`, `internal/nexum/sealed_proof.go`):** Raised `maxEqualProofBytes` / `maxProofBytes` from `8192` to `65536` bytes so 8-round `ProveEqual` proofs remain accepted up through `MaxPaillierBits = 8192` (`43837` bytes verified in `TestV303_EightRoundEqualityProofRejects65539xQForgeryAnd8192BitSize`, plus `4480`-bit `settle.VerifyPublic` and `nexum.VerifySealedProofBundle` tests rejecting `65537`-byte oversized proofs fail-closed).
+
+### Fail-Closed Protocol Serialization & Time Validation (`identity`, `circuit`, `nex`)
+
+- **Fail-closed `identity.wire` & `time.Time.MarshalJSON()` bounds (`identity/binding.go`, `identity/status.go`):** Updated `wire(domain, v)` to panic fail-closed on `json.Marshal` errors (preventing silent fallback to an empty-JSON digest), added `validJSONTime` checking `t.MarshalJSON()` across `Binding.validateBody`, `Revoke`, and `statusResponse.valid` to reject years `< 0` / `>= 10000` and invalid timezone offsets (`>= +24:00` / `<= -24:00`), and checked `json.Marshal` errors in `RemoteResolver.read` (`ErrStale`).
+- **Defense-in-depth fail-closed `json.Marshal` checks (`circuit/circuit.go`, `nex/streaming_report.go`):** Hardened `circuit.wire`, `checkpointHashBytes`, `genesisCheckpointHash`, and `computeStreamingSealedRoot` to panic fail-closed on encoding failures rather than hashing empty or partial payloads.
+
+### Threshold Paillier Hygiene & Documentation (`internal/he`, `nex`, `docs`)
+
+- **`coeffs[0]` wipe-before-overwrite fix (`internal/he/threshold_paillier.go`):** Moved `coeffs[0] = new(big.Int).Set(d)` once outside the `polyAttempt` retry loop under the existing `defer` `wipeBigInt` cleanup and cleared `coeffs[k] = nil` after wiping `k = 1..Threshold-1` on retries; added `TestThresholdWipeBigInt` (`internal/he/threshold_paillier_test.go`).
+- **Trusted-dealer keygen & `math/big` GC wiping accuracy (`internal/he/threshold_paillier.go`, `nex/accord_threshold.go`, `docs/NEXUM_V3_ARCHITECTURE.md`, `docs/TECHNICAL_DESIGN.md`):** Clarified that `(t,n)`-Threshold Paillier (`GenerateThresholdKey`, `NewThresholdKeyDistribution`) implements setup-time **trusted-dealer** threshold keygen (not interactive multi-party DKG) with **best-effort** wiping of master intermediates under Go `math/big` GC semantics, yielding **post-distribution** zero single-host custody after share handoff (`TakeShare` / `WipeShares`), and documented that `ThresholdPublicKey.Validate` relies on the keygen dealer for safe-prime and `gcd(N, phi(N)) == 1` validity.
+
 ## v3.0.2
 
 - Documentation, breaking-change migration notes, and `SOURCE_MANIFEST.json` alignment release superseding `v3.0.1` (`d08f4bc`, which is already cached in the Go module proxy / checksum database with the final `v3.0.1` Go source code and tests).

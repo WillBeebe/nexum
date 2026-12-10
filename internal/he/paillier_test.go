@@ -70,7 +70,12 @@ func TestEqualityProofRejectsPublicModulusForgery(t *testing.T) {
 	// made both sides zero modulo n² for every positive challenge, so it
 	// passed for any claimed message despite c not being a ciphertext.
 	n := p.N().Bytes()
-	proof, err := json.Marshal(zkProof{A: n, Z: nil})
+	badAs := make([][]byte, eqRounds)
+	badZs := make([][]byte, eqRounds)
+	for i := range badAs {
+		badAs[i] = n
+	}
+	proof, err := json.Marshal(zkProof{As: badAs, Zs: badZs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +83,18 @@ func TestEqualityProofRejectsPublicModulusForgery(t *testing.T) {
 		if ok, err := p.VerifyEqual(n, big.NewInt(claimed), proof); err != nil || ok {
 			t.Fatalf("nonunit forgery for %d: accepted=%v err=%v", claimed, ok, err)
 		}
+	}
+	// Legacy single-round JSON schema must also be rejected fail-closed.
+	legacy, err := json.Marshal(struct {
+		A []byte   `json:"a"`
+		Z []byte   `json:"z"`
+		R [][]byte `json:"r"`
+	}{A: n, Z: []byte{1}, R: badAs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := p.VerifyEqual(n, big.NewInt(1), legacy); err != nil || ok {
+		t.Fatalf("legacy single-round forgery accepted=%v err=%v", ok, err)
 	}
 }
 
@@ -121,7 +138,11 @@ func TestPaillierRejectsNonUnits(t *testing.T) {
 		if err := json.Unmarshal(proof, &original); err != nil {
 			t.Fatal(err)
 		}
-		for _, malformed := range []zkProof{{A: bad, Z: original.Z, R: original.R}, {A: original.A, Z: bad, R: original.R}} {
+		badAs := append([][]byte(nil), original.As...)
+		badAs[0] = bad
+		badZs := append([][]byte(nil), original.Zs...)
+		badZs[0] = bad
+		for _, malformed := range []zkProof{{As: badAs, Zs: original.Zs, R: original.R}, {As: original.As, Zs: badZs, R: original.R}} {
 			encoded, err := json.Marshal(malformed)
 			if err != nil {
 				t.Fatal(err)

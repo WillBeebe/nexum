@@ -2156,9 +2156,16 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 		}
 	}
 
+	seqInner := resolveSealedWorkers(len(eqJobs), 0) >= 4
 	if err := runParallelOrdered(len(eqJobs), 0, func(idx int) error {
 		job := eqJobs[idx]
-		ok, err := pub.VerifyEqual(job.ct, new(big.Int).SetUint64(job.val), job.proof)
+		var ok bool
+		var err error
+		if seqInner {
+			ok, err = pub.VerifyEqualSeq(job.ct, new(big.Int).SetUint64(job.val), job.proof)
+		} else {
+			ok, err = pub.VerifyEqual(job.ct, new(big.Int).SetUint64(job.val), job.proof)
+		}
 		if err != nil || !ok {
 			return ErrTwoPhaseTally
 		}

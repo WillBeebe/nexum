@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -60,7 +61,10 @@ func (cp WorkCheckpoint) CheckpointHash() string {
 }
 
 func checkpointHashBytes(cp WorkCheckpoint) [32]byte {
-	body, _ := streamingCheckpointBodyBytes(cp)
+	body, err := streamingCheckpointBodyBytes(cp)
+	if err != nil {
+		panic(fmt.Sprintf("nex: cannot encode checkpoint body: %v", err))
+	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(StreamingReportCheckpointDomain))
 	_, _ = h.Write(body)
@@ -463,7 +467,10 @@ func genesisCheckpointHash(taskID string, generation uint64, workerID string) st
 		Generation: generation,
 		WorkerID:   workerID,
 	}
-	encoded, _ := json.Marshal(payload)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		panic(fmt.Sprintf("nex: cannot encode streaming genesis payload: %v", err))
+	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(StreamingReportGenesisDomain))
 	_, _ = h.Write(encoded)
@@ -581,7 +588,10 @@ func computeStreamingSealedRoot(taskID string, generation uint64, workerID strin
 		ChainTipHash:    chainTip,
 		FinalSummary:    finalSummary,
 	}
-	encoded, _ := json.Marshal(payload)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		panic(fmt.Sprintf("nex: cannot encode streaming sealed root payload: %v", err))
+	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(StreamingReportSealRootDomain))
 	_, _ = h.Write(encoded)

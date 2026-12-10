@@ -41,7 +41,7 @@ func testSettleRSAModulusOfBits(t *testing.T, bits int) *big.Int {
 // N=65539^193 (>=3072 bits, all prime factors > 65537, blocked by GMR coprimality NIZK).
 func TestV202_VerifyPublicRejectsMaliciousPrimePowerModuli(t *testing.T) {
 	ct := []byte{1}
-	dummyProof := []byte(`{"a":"AQ==","z":"AQ==","r":["Ag==","Ag==","Ag==","Ag==","Ag==","Ag==","Ag==","Ag=="]}`)
+	dummyProof := []byte(`{"as":["AQ==","AQ==","AQ==","AQ==","AQ==","AQ==","AQ==","AQ=="],"zs":["AQ==","AQ==","AQ==","AQ==","AQ==","AQ==","AQ==","AQ=="],"r":["Ag==","Ag==","Ag==","Ag==","Ag==","Ag==","Ag==","Ag=="]}`)
 
 	// Case 0: sub-3072-bit well-formed RSA moduli are rejected by FromPublic floor.
 	for _, weakBits := range []int{512, 1024, 2048, 3071} {
@@ -109,23 +109,23 @@ func TestV202_VerifyPublicRejectsNonCanonicalCiphertextAndMalleatedProof(t *test
 		t.Fatal("VerifyPublic accepted leading-zero padded aggregate")
 	}
 
-	// Malleated proof JSON with leading zeros in A/Z and unknown field.
+	// Malleated proof JSON with leading zeros in As/Zs and unknown field.
 	var pf struct {
-		A []byte   `json:"a"`
-		Z []byte   `json:"z"`
-		R [][]byte `json:"r"`
+		As [][]byte `json:"as"`
+		Zs [][]byte `json:"zs"`
+		R  [][]byte `json:"r"`
 	}
 	if err := json.Unmarshal(proof, &pf); err != nil {
 		t.Fatal(err)
 	}
 	malleatedProof, err := json.Marshal(struct {
-		A     []byte   `json:"a"`
-		Z     []byte   `json:"z"`
+		As    [][]byte `json:"as"`
+		Zs    [][]byte `json:"zs"`
 		R     [][]byte `json:"r"`
 		Extra string   `json:"extra"`
 	}{
-		A:     pf.A,
-		Z:     pf.Z,
+		As:    pf.As,
+		Zs:    pf.Zs,
 		R:     pf.R,
 		Extra: "tamper",
 	})
@@ -136,20 +136,24 @@ func TestV202_VerifyPublicRejectsNonCanonicalCiphertextAndMalleatedProof(t *test
 		t.Fatal("VerifyPublic accepted proof JSON with unknown field")
 	}
 
+	padAs := append([][]byte(nil), pf.As...)
+	padAs[0] = append([]byte{0x00}, pf.As[0]...)
+	padZs := append([][]byte(nil), pf.Zs...)
+	padZs[0] = append([]byte{0x00}, pf.Zs[0]...)
 	paddedAZProof, err := json.Marshal(struct {
-		A []byte   `json:"a"`
-		Z []byte   `json:"z"`
-		R [][]byte `json:"r"`
+		As [][]byte `json:"as"`
+		Zs [][]byte `json:"zs"`
+		R  [][]byte `json:"r"`
 	}{
-		A: append([]byte{0x00}, pf.A...),
-		Z: append([]byte{0x00}, pf.Z...),
-		R: pf.R,
+		As: padAs,
+		Zs: padZs,
+		R:  pf.R,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := VerifyPublic(l.PublicModulus(), [][]byte{c1, c2}, agg, 350, paddedAZProof); err == nil {
-		t.Fatal("VerifyPublic accepted proof JSON with leading-zero A/Z")
+		t.Fatal("VerifyPublic accepted proof JSON with leading-zero As/Zs")
 	}
 
 	if err := VerifyPublic(l.PublicModulus(), [][]byte{c1, c2}, agg, 350, append(bytes.Clone(proof), []byte("{}")...)); err == nil {

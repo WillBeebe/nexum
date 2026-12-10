@@ -152,6 +152,8 @@ func (l *EncryptedLedger) PublicModulus() []byte {
 	return l.p.N().Bytes()
 }
 
+const maxProofBytes = 65536
+
 // VerifyPublic checks group membership, the homomorphic aggregate and the
 // public equality proof. It does not require Paillier private factors or
 // encryption randomness.
@@ -159,7 +161,7 @@ func VerifyPublic(public []byte, ciphertexts [][]byte, aggregate []byte, amount 
 	if amount <= 0 {
 		return ErrBadLock
 	}
-	if len(ciphertexts) == 0 || len(ciphertexts) > 128 || len(aggregate) == 0 || len(aggregate) > 8192 || aggregate[0] == 0 || len(proof) == 0 || len(proof) > 8192 {
+	if len(ciphertexts) == 0 || len(ciphertexts) > 128 || len(aggregate) == 0 || len(aggregate) > 8192 || aggregate[0] == 0 || len(proof) == 0 || len(proof) > maxProofBytes {
 		return ErrSumMismatch
 	}
 	p, err := he.FromPublic(public)

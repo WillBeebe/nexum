@@ -1253,9 +1253,16 @@ func (a *Accord) applySealedResolveWithWorkers(view AccordView, cmd AccordComman
 		}
 	}
 
+	seqInner := resolveSealedWorkers(len(verifyTasks), workers) >= 4
 	if err := runParallelOrdered(len(verifyTasks), workers, func(idx int) error {
 		task := verifyTasks[idx]
-		ok, err := pub.VerifyEqual(task.ct, new(big.Int).SetUint64(task.val), task.proof)
+		var ok bool
+		var err error
+		if seqInner {
+			ok, err = pub.VerifyEqualSeq(task.ct, new(big.Int).SetUint64(task.val), task.proof)
+		} else {
+			ok, err = pub.VerifyEqual(task.ct, new(big.Int).SetUint64(task.val), task.proof)
+		}
 		if err != nil || !ok {
 			return ErrAccordEvidence
 		}

@@ -1,6 +1,7 @@
 package nexum
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -160,5 +161,49 @@ func TestRoomSealedWrongPartySeal(t *testing.T) {
 	err := a.Apply(Move{Actor: "seller", Action: "seal", Partial: 350_000}, now)
 	if !errors.Is(err, ErrWrongParty) {
 		t.Fatalf("want ErrWrongParty, got %v", err)
+	}
+}
+
+// TestV303_VerifySealedProofBundleLargeModulus4480AndCap verifies Catch Bug #4:
+// 4480-bit 8-round equality proofs exceed the legacy 8192-byte cap and pass
+// PublicSealedProof, VerifySealedProofBundle, and VerifySealedSettlement under
+// the raised maxProofBytes = 65536 cap, while proofs > 65536 bytes fail closed.
+func TestV303_VerifySealedProofBundleLargeModulus4480AndCap(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	a4480, err := OpenAgreementV2("room-4480", KindHouseEscrow, "buyer", "seller", 350_000, Meter{}, now, ModeSealed, 4480)
+	if err != nil {
+		t.Fatalf("OpenAgreementV2(4480): %v", err)
+	}
+	if err := a4480.Apply(Move{Actor: "buyer", Action: "seal", Partial: 200_000}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a4480.Apply(Move{Actor: "buyer", Action: "seal", Partial: 150_000}, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a4480.Accept("seller", now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("Accept(4480): %v", err)
+	}
+	bundle4480, err := a4480.PublicSealedProof()
+	if err != nil {
+		t.Fatalf("PublicSealedProof(4480): %v", err)
+	}
+	t.Logf("nexum 4480-bit EqualityProof size: %d bytes (cap=%d)", len(bundle4480.EqualityProof), maxProofBytes)
+	if len(bundle4480.EqualityProof) <= 8192 || len(bundle4480.EqualityProof) > maxProofBytes {
+		t.Fatalf("4480-bit EqualityProof size %d outside (8192, %d]", len(bundle4480.EqualityProof), maxProofBytes)
+	}
+	if err := VerifySealedProofBundle(bundle4480); err != nil {
+		t.Fatalf("VerifySealedProofBundle(4480): %v", err)
+	}
+	pubOnly4480 := *a4480
+	pubOnly4480.Sealed = nil
+	if err := pubOnly4480.VerifySealedSettlement(bundle4480); err != nil {
+		t.Fatalf("VerifySealedSettlement(4480): %v", err)
+	}
+
+	oversized := bundle4480
+	oversized.EqualityProof = bytes.Repeat([]byte{' '}, maxProofBytes+1)
+	if err := VerifySealedProofBundle(oversized); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("VerifySealedProofBundle accepted oversized proof (%d bytes): %v", len(oversized.EqualityProof), err)
 	}
 }

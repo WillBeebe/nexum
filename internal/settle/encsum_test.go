@@ -1,6 +1,7 @@
 package settle
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"testing"
@@ -144,5 +145,44 @@ func TestProveEqualBranchesWithoutDecrypt(t *testing.T) {
 	// A forged proof must not verify.
 	if ok, _ := l.VerifyEqual(sum, 350_000, []byte("garbage")); ok {
 		t.Fatal("garbage proof accepted")
+	}
+}
+
+// TestV303_VerifyPublicLargeModulus4480AndCap verifies Catch Bug #4:
+// 8-round equality proofs at 4480 bits exceed the legacy 8192-byte cap and
+// pass settle.VerifyPublic under the raised 65536-byte cap, while >65536 fails.
+func TestV303_VerifyPublicLargeModulus4480AndCap(t *testing.T) {
+	l4480, err := NewEncryptedLedger(4480)
+	if err != nil {
+		t.Fatalf("NewEncryptedLedger(4480): %v", err)
+	}
+	c1, err := l4480.SealLock(200_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := l4480.SealLock(150_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks4480 := [][]byte{c1, c2}
+	sum4480, err := l4480.Aggregate(locks4480)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf4480, err := l4480.ProveEqual(sum4480, 350_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("settle 4480-bit 8-round proof size: %d bytes (cap=%d)", len(pf4480), maxProofBytes)
+	if len(pf4480) <= 8192 || len(pf4480) > maxProofBytes {
+		t.Fatalf("4480-bit proof size %d outside (8192, %d]", len(pf4480), maxProofBytes)
+	}
+	if err := VerifyPublic(l4480.PublicModulus(), locks4480, sum4480, 350_000, pf4480); err != nil {
+		t.Fatalf("VerifyPublic rejected 4480-bit 8-round proof: %v", err)
+	}
+
+	oversized := append(bytes.Repeat([]byte{' '}, maxProofBytes+1-len(pf4480)), pf4480...)
+	if err := VerifyPublic(l4480.PublicModulus(), locks4480, sum4480, 350_000, oversized); !errors.Is(err, ErrSumMismatch) {
+		t.Fatalf("VerifyPublic accepted oversized proof (%d bytes): %v", len(oversized), err)
 	}
 }

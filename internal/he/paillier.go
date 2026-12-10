@@ -16,6 +16,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"sync"
 )
 
 const (
@@ -26,10 +27,12 @@ const (
 	// MaxPaillierBits bounds Paillier modulus size against resource exhaustion.
 	MaxPaillierBits = 8192
 
+	eqRounds              = 8
+	maxEqualProofBytes    = 65536
 	maxTrialPrime         = 65537
 	coprimeChallengeCount = 8
 	coprimeDomain         = "github.com/WillBeebe/nexum/v2/he/coprime-v1\x00"
-	zkChallengeDomain     = "nex/zk-equal-v2\x00"
+	zkChallengeDomain     = "nex/zk-equal-v3\x00"
 )
 
 var smallPrimeProducts []uint64
@@ -423,22 +426,26 @@ func (p *Paillier) EncryptWithR(m, r *big.Int) ([]byte, error) {
 	return c.Bytes(), nil
 }
 
-// zkProof is a non-interactive (Fiat-Shamir) proof that a ciphertext
-// encrypts a claimed message, without revealing the message or the
-// randomness, paired with a Gennaro-Micciancio-Rabin coprimality NIZK
-// proving gcd(N, phi(N)) == 1.
-// Wire: commit a = s^n mod n^2; challenge e = H(N,ct,m,a);
-// response z = s * r^e mod n; roots r[i] = y_i^(N^-1 mod lambda) mod N.
-// Verifier checks r[i]^N == y_i mod N and z^n == a*(ct/g^m)^e mod n^2.
+// zkProof is an eqRounds-parallel non-interactive (Fiat-Shamir) Schnorr equality
+// proof that a ciphertext encrypts a claimed message, without revealing the
+// message or the randomness, paired with a Gennaro-Micciancio-Rabin
+// coprimality NIZK proving gcd(N, phi(N)) == 1.
+//
+// Wire: 8 commitments As[i] = s_i^N mod N^2; joint round-indexed challenges
+// e_0..e_7 = eqChallenges(ct, m, As[0..7], N); responses Zs[i] = s_i * r^{e_i} mod N;
+// GMR roots R[j] = y_j^(N^-1 mod lambda) mod N.
+// Binding all 8 commitments under one joint Fiat-Shamir root bounds soundness
+// against any square-free modulus N = p*q passing trial division (p > 65537)
+// to <= (1/65539)^8 < 2^-128.
 // Public-key-only: VerifyEqual never touches lambda/mu.
 type zkProof struct {
-	A []byte   `json:"a"` // commitment
-	Z []byte   `json:"z"` // response
-	R [][]byte `json:"r"` // GMR coprimality NIZK N-th roots mod N
+	As [][]byte `json:"as"` // commitments (eqRounds)
+	Zs [][]byte `json:"zs"` // responses (eqRounds)
+	R  [][]byte `json:"r"`  // GMR coprimality NIZK N-th roots mod N (coprimeChallengeCount)
 }
 
 func decodeZKProof(proof []byte) (zkProof, error) {
-	if len(proof) == 0 || proof[0] != '{' || proof[len(proof)-1] != '}' {
+	if len(proof) < 2 || len(proof) > maxEqualProofBytes || proof[0] != '{' || proof[len(proof)-1] != '}' {
 		return zkProof{}, errors.New("he: malformed proof")
 	}
 	var pf zkProof
@@ -451,17 +458,22 @@ func decodeZKProof(proof []byte) (zkProof, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return zkProof{}, errors.New("he: trailing bytes in proof")
 	}
+	if len(pf.As) != eqRounds || len(pf.Zs) != eqRounds || len(pf.R) != coprimeChallengeCount {
+		return zkProof{}, errors.New("he: invalid proof round count")
+	}
 	return pf, nil
 }
 
-// ProveEqual proves ct encrypts m and proves gcd(N, phi(N)) == 1 via a
+// ProveEqual proves ct encrypts m with eqRounds parallel Fiat-Shamir Schnorr
+// rounds bound jointly, and proves gcd(N, phi(N)) == 1 via a
 // Gennaro-Micciancio-Rabin coprimality NIZK. The prover must hold both the
 // private key (lambda) and the randomness r that created ct (EncryptWithR).
 func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error) {
-	if p == nil || p.n == nil || p.n2 == nil || p.g == nil || p.lambda == nil {
+	if p == nil || p.n == nil || p.n2 == nil || p.g == nil || p.lambda == nil || p.n.Sign() <= 0 {
 		return nil, ErrEnc
 	}
-	if !isCanonicalPositive(ct) {
+	_, n2Len := p.modulusByteLens()
+	if !isCanonicalPositive(ct) || len(ct) > n2Len {
 		return nil, ErrEnc
 	}
 	c := new(big.Int).SetBytes(ct)
@@ -482,43 +494,94 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	if err != nil {
 		return nil, ErrEnc
 	}
+	ss := make([]*big.Int, eqRounds)
+	for i := 0; i < eqRounds; i++ {
+		s, err := randomUnit(p.n)
+		if err != nil {
+			return nil, ErrEnc
+		}
+		ss[i] = s
+	}
+
 	roots := make([][]byte, coprimeChallengeCount)
-	for i, y := range ys {
-		x := new(big.Int).Exp(y, dN, p.n)
-		roots[i] = x.Bytes()
+	as := make([][]byte, eqRounds)
+	var wg sync.WaitGroup
+	wg.Add(coprimeChallengeCount + eqRounds)
+	for i := 0; i < coprimeChallengeCount; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			x := new(big.Int).Exp(ys[idx], dN, p.n)
+			roots[idx] = x.Bytes()
+		}(i)
 	}
-	s, err := randomUnit(p.n)
-	if err != nil {
-		return nil, ErrEnc
+	for i := 0; i < eqRounds; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			a := new(big.Int).Exp(ss[idx], p.n, p.n2)
+			as[idx] = a.Bytes()
+		}(i)
 	}
-	a := new(big.Int).Exp(s, p.n, p.n2)
-	e := zkChallenge(c.Bytes(), m.Bytes(), a.Bytes(), p.n)
-	// z = s * r^e mod n
-	z := new(big.Int).Exp(r, e, p.n)
-	z.Mul(z, s)
-	z.Mod(z, p.n)
-	out, err := json.Marshal(zkProof{A: a.Bytes(), Z: z.Bytes(), R: roots})
+	wg.Wait()
+
+	for i := 0; i < coprimeChallengeCount; i++ {
+		if !isCanonicalPositive(roots[i]) {
+			return nil, ErrEnc
+		}
+	}
+	for i := 0; i < eqRounds; i++ {
+		if !isCanonicalPositive(as[i]) {
+			return nil, ErrEnc
+		}
+	}
+
+	es := eqChallenges(c.Bytes(), m.Bytes(), as, p.n)
+	zs := make([][]byte, eqRounds)
+	for i := 0; i < eqRounds; i++ {
+		// z_i = s_i * r^(e_i) mod n
+		z := new(big.Int).Exp(r, es[i], p.n)
+		z.Mul(z, ss[i])
+		z.Mod(z, p.n)
+		if !unit(z, p.n) {
+			return nil, ErrEnc
+		}
+		zb := z.Bytes()
+		if !isCanonicalPositive(zb) {
+			return nil, ErrEnc
+		}
+		zs[i] = zb
+	}
+	out, err := json.Marshal(zkProof{As: as, Zs: zs, R: roots})
 	if err != nil {
 		return nil, ErrEnc
 	}
 	return out, nil
 }
 
-// VerifyEqual checks a ProveEqual transcript (including the GMR coprimality NIZK)
-// with the PUBLIC key only — lambda and mu are never touched.
+// VerifyEqual checks an eqRounds-parallel ProveEqual transcript (including the
+// GMR coprimality NIZK) with the PUBLIC key only — lambda and mu are never touched.
+// Legacy single-round and malformed proofs are rejected fail-closed.
 func (p *Paillier) VerifyEqual(ct []byte, m *big.Int, proof []byte) (bool, error) {
-	if p == nil || p.n == nil || p.n2 == nil || p.g == nil {
+	return p.verifyEqual(ct, m, proof, true)
+}
+
+// VerifyEqualSeq checks the exact same eqRounds-parallel ProveEqual transcript
+// sequentially without spawning nested goroutines. Callers inside an outer
+// parallel worker pool should use VerifyEqualSeq to avoid oversubscription.
+func (p *Paillier) VerifyEqualSeq(ct []byte, m *big.Int, proof []byte) (bool, error) {
+	return p.verifyEqual(ct, m, proof, false)
+}
+
+func (p *Paillier) verifyEqual(ct []byte, m *big.Int, proof []byte, parallel bool) (bool, error) {
+	if p == nil || p.n == nil || p.n2 == nil || p.g == nil || p.n.Sign() <= 0 {
+		return false, nil
+	}
+	nLen, n2Len := p.modulusByteLens()
+	if !isCanonicalPositive(ct) || len(ct) > n2Len {
 		return false, nil
 	}
 	pf, err := decodeZKProof(proof)
 	if err != nil {
 		return false, nil // malformed proof: not an error, just no branch
-	}
-	if !isCanonicalPositive(ct) || !isCanonicalPositive(pf.A) || !isCanonicalPositive(pf.Z) {
-		return false, nil
-	}
-	if len(pf.R) != coprimeChallengeCount {
-		return false, nil
 	}
 	c := new(big.Int).SetBytes(ct)
 	if !unit(c, p.n2) {
@@ -527,18 +590,29 @@ func (p *Paillier) VerifyEqual(ct []byte, m *big.Int, proof []byte) (bool, error
 	if m == nil || m.Sign() < 0 || m.Cmp(p.n) >= 0 {
 		return false, nil
 	}
-	a := new(big.Int).SetBytes(pf.A)
-	z := new(big.Int).SetBytes(pf.Z)
-	if !unit(a, p.n2) || !unit(z, p.n) {
-		return false, nil
+	as := make([]*big.Int, eqRounds)
+	zs := make([]*big.Int, eqRounds)
+	for i := 0; i < eqRounds; i++ {
+		if !isCanonicalPositive(pf.As[i]) || len(pf.As[i]) > n2Len ||
+			!isCanonicalPositive(pf.Zs[i]) || len(pf.Zs[i]) > nLen {
+			return false, nil
+		}
+		a := new(big.Int).SetBytes(pf.As[i])
+		z := new(big.Int).SetBytes(pf.Zs[i])
+		if !unit(a, p.n2) || !unit(z, p.n) {
+			return false, nil
+		}
+		as[i] = a
+		zs[i] = z
 	}
 	ys, err := coprimeChallenges(p.n)
 	if err != nil {
 		return false, nil
 	}
 	one := big.NewInt(1)
+	xis := make([]*big.Int, coprimeChallengeCount)
 	for i := 0; i < coprimeChallengeCount; i++ {
-		if !isCanonicalPositive(pf.R[i]) {
+		if !isCanonicalPositive(pf.R[i]) || len(pf.R[i]) > nLen {
 			return false, nil
 		}
 		xi := new(big.Int).SetBytes(pf.R[i])
@@ -548,37 +622,100 @@ func (p *Paillier) VerifyEqual(ct []byte, m *big.Int, proof []byte) (bool, error
 		if new(big.Int).GCD(nil, nil, xi, p.n).Cmp(one) != 0 {
 			return false, nil
 		}
-		if new(big.Int).Exp(xi, p.n, p.n).Cmp(ys[i]) != 0 {
-			return false, nil
-		}
+		xis[i] = xi
 	}
-	e := zkChallenge(c.Bytes(), m.Bytes(), a.Bytes(), p.n)
-	// z^n mod n^2
-	lhs := new(big.Int).Exp(z, p.n, p.n2)
-	// (ct * g^-m)^e mod n^2  — ct/g^m is r^n iff ct encrypts m
+
+	es := eqChallenges(c.Bytes(), m.Bytes(), pf.As, p.n)
+	// (ct * g^-m) mod n^2  — ct/g^m is r^n iff ct encrypts m
 	gminv := p.powGInv(m)
 	rn := new(big.Int).Mul(c, gminv)
 	rn.Mod(rn, p.n2)
-	rhs := new(big.Int).Exp(rn, e, p.n2)
-	rhs.Mul(rhs, a)
-	rhs.Mod(rhs, p.n2)
-	return lhs.Cmp(rhs) == 0, nil
+
+	checkRound := func(idx int) bool {
+		lhs := new(big.Int).Exp(zs[idx], p.n, p.n2)
+		rhs := new(big.Int).Exp(rn, es[idx], p.n2)
+		rhs.Mul(rhs, as[idx])
+		rhs.Mod(rhs, p.n2)
+		return lhs.Cmp(rhs) == 0
+	}
+
+	if !parallel {
+		for i := 0; i < coprimeChallengeCount; i++ {
+			if new(big.Int).Exp(xis[i], p.n, p.n).Cmp(ys[i]) != 0 {
+				return false, nil
+			}
+		}
+		for i := 0; i < eqRounds; i++ {
+			if !checkRound(i) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+
+	var gmrOK [coprimeChallengeCount]bool
+	var roundOK [eqRounds]bool
+	var wg sync.WaitGroup
+	wg.Add(coprimeChallengeCount + eqRounds)
+	for i := 0; i < coprimeChallengeCount; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			if new(big.Int).Exp(xis[idx], p.n, p.n).Cmp(ys[idx]) == 0 {
+				gmrOK[idx] = true
+			}
+		}(i)
+	}
+	for i := 0; i < eqRounds; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			if checkRound(idx) {
+				roundOK[idx] = true
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for _, ok := range gmrOK {
+		if !ok {
+			return false, nil
+		}
+	}
+	for _, ok := range roundOK {
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
-// zkChallenge is the domain-separated, length-framed Fiat-Shamir hash:
-// binds the modulus, ciphertext, claimed message, and commitment so the
-// transcript is collision-free and non-malleable.
-func zkChallenge(ct, m, commit []byte, mod *big.Int) *big.Int {
+// eqChallenges derives eqRounds domain-separated, length-framed Fiat-Shamir
+// challenges from a single joint root binding the modulus, ciphertext, claimed
+// message, and all eqRounds commitments As[0..eqRounds-1] simultaneously.
+func eqChallenges(ct, m []byte, commits [][]byte, mod *big.Int) [eqRounds]*big.Int {
 	h := sha256.New()
 	h.Write([]byte(zkChallengeDomain))
 	writeLenFramed(h, mod.Bytes())
 	writeLenFramed(h, ct)
 	writeLenFramed(h, m)
-	writeLenFramed(h, commit)
-	e := new(big.Int).SetBytes(h.Sum(nil))
-	e.Mod(e, mod)
-	if e.Sign() == 0 {
-		e.SetInt64(1) // degenerate 256-bit collision; soundness unaffected
+	for i := 0; i < eqRounds; i++ {
+		writeLenFramed(h, commits[i])
 	}
-	return e
+	root := h.Sum(nil)
+
+	var out [eqRounds]*big.Int
+	var idxBuf [4]byte
+	for i := 0; i < eqRounds; i++ {
+		binary.BigEndian.PutUint32(idxBuf[:], uint32(i))
+		rh := sha256.New()
+		rh.Write([]byte(zkChallengeDomain))
+		rh.Write(root)
+		rh.Write(idxBuf[:])
+		e := new(big.Int).SetBytes(rh.Sum(nil))
+		e.Mod(e, mod)
+		if e.Sign() == 0 {
+			e.SetInt64(1) // degenerate collision; soundness unaffected
+		}
+		out[i] = e
+	}
+	return out
 }

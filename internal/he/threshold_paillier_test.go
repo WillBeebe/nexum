@@ -249,7 +249,7 @@ func TestThresholdPaillierProductionKeySizeAndInterop(t *testing.T) {
 
 	// Verify 3072-bit DefaultThresholdPaillierBits keygen, FromPublic interop, binary NXOR01 bit proofs, and decrypt soundness.
 	pk, shares := sharedThreshold2of3(t)
-	t.Logf("3072-bit safe-prime threshold DKG completed in %s", sharedThresh2of3Duration)
+	t.Logf("3072-bit safe-prime trusted-dealer threshold keygen completed in %s", sharedThresh2of3Duration)
 	if pk.KeySize() != DefaultThresholdPaillierBits {
 		t.Fatalf("expected %d-bit default key, got %d", DefaultThresholdPaillierBits, pk.KeySize())
 	}
@@ -378,7 +378,7 @@ func TestThresholdPaillierAdversarial(t *testing.T) {
 
 	pk, shares := sharedThreshold3of5(t)
 
-	// Zero single-host custody: JSON encoding of ThresholdPublicKey has only public fields.
+	// Post-distribution zero single-host custody: JSON encoding of ThresholdPublicKey has only public fields.
 	pubJSON, err := json.Marshal(pk)
 	if err != nil {
 		t.Fatalf("json.Marshal(pk): %v", err)
@@ -568,5 +568,24 @@ func TestThresholdPaillierConcurrentRace(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent threshold paillier failure: %v", err)
+	}
+}
+
+func TestThresholdWipeBigInt(t *testing.T) {
+	wipeBigInt(nil) // nil-safe
+
+	x := new(big.Int).Lsh(big.NewInt(0x12345), 128)
+	words := x.Bits()
+	if len(words) == 0 {
+		t.Fatalf("expected non-empty backing words before wipe")
+	}
+	wipeBigInt(x)
+	if x.Sign() != 0 {
+		t.Fatalf("expected zeroed value after wipeBigInt, got %s", x)
+	}
+	for i, w := range words {
+		if w != 0 {
+			t.Fatalf("backing word[%d] not zeroed: %#x", i, w)
+		}
 	}
 }

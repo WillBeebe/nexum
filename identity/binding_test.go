@@ -363,3 +363,113 @@ func TestBodyRevisionPreviousAndRevocationRules(t *testing.T) {
 		t.Fatal("expired revocation hidden", err)
 	}
 }
+
+func assertPanics(t *testing.T, label string, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatalf("%s: expected panic fail-closed, did not panic", label)
+		}
+	}()
+	fn()
+}
+
+func TestBindingOutOfRangeAndInvalidTimesFailClosed(t *testing.T) {
+	issuer, owner, _, endpoint, policy, now := fixture(t)
+	pub, err := issuer.Public()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := Issue(issuer, policy.Subject, policy.Audience, []Endpoint{endpoint}, []Identity{owner}, now, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := Issue(issuer, policy.Subject, "comlink:secondary-policy", []Endpoint{endpoint}, []Identity{owner}, now, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b1.Hash() == b2.Hash() {
+		t.Fatal("distinct valid bindings collided")
+	}
+
+	badPlus24 := time.FixedZone("bad-plus24", 24*3600)
+	badMinus24 := time.FixedZone("bad-minus24", -24*3600)
+	cases := []struct {
+		name      string
+		at        time.Time
+		expiresAt time.Time
+	}{
+		{"at year -1", time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(-1, 1, 1, 1, 0, 0, 0, time.UTC)},
+		{"at year 10000", time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(10000, 1, 1, 1, 0, 0, 0, time.UTC)},
+		{"expires_at wraps to year 10000", time.Date(9999, 12, 31, 23, 30, 0, 0, time.UTC), time.Date(10000, 1, 1, 0, 30, 0, 0, time.UTC)},
+		{"at invalid timezone offset", now.In(badPlus24), now.Add(time.Hour)},
+		{"expires_at invalid timezone offset", now, now.Add(time.Hour).In(badMinus24)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i, base := range []Binding{b1, b2} {
+				cand := base
+				cand.At = tc.at
+				cand.ExpiresAt = tc.expiresAt
+				if err := cand.validateBody(); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cand[%d].validateBody() = %v, want ErrInvalid", i, err)
+				}
+				if raw, err := cand.SigningBytes(); !errors.Is(err, ErrInvalid) || raw != nil {
+					t.Fatalf("cand[%d].SigningBytes() = (%v, %v), want (nil, ErrInvalid)", i, raw, err)
+				}
+				if _, err := cand.Countersign(issuer); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cand[%d].Countersign() = %v, want ErrInvalid", i, err)
+				}
+				if _, err := cand.WithSignature(pub.ID(), make([]byte, ed25519.SignatureSize)); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cand[%d].WithSignature() = %v, want ErrInvalid", i, err)
+				}
+				if _, err := cand.VerifiedActive(); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cand[%d].VerifiedActive() = %v, want ErrInvalid", i, err)
+				}
+				if err := VerifyChain([]Binding{cand}); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cand[%d].VerifyChain() = %v, want ErrInvalid", i, err)
+				}
+				assertPanics(t, tc.name+"/Hash", func() { _ = cand.Hash() })
+			}
+		})
+	}
+
+	for _, at := range []time.Time{
+		time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(9999, 12, 31, 23, 30, 0, 0, time.UTC),
+	} {
+		if _, err := Draft(pub, policy.Subject, policy.Audience, []Endpoint{endpoint}, at, time.Hour); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Draft(%v) = %v, want ErrInvalid", at, err)
+		}
+		if _, err := Issue(issuer, policy.Subject, policy.Audience, []Endpoint{endpoint}, []Identity{owner}, at, time.Hour); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Issue(%v) = %v, want ErrInvalid", at, err)
+		}
+	}
+	for _, at := range []time.Time{
+		time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		if _, err := Revoke(b1, issuer, at); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Revoke(%v) = %v, want ErrInvalid", at, err)
+		}
+	}
+
+	// Valid RFC 3339 boundary years (0 and 9999) still succeed.
+	for _, at := range []time.Time{
+		time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(9999, 12, 31, 22, 0, 0, 0, time.UTC),
+	} {
+		validB, err := Issue(issuer, policy.Subject, policy.Audience, []Endpoint{endpoint}, []Identity{owner}, at, time.Hour)
+		if err != nil {
+			t.Fatalf("Issue boundary %v failed: %v", at, err)
+		}
+		if _, err := validB.SigningBytes(); err != nil {
+			t.Fatalf("SigningBytes boundary %v failed: %v", at, err)
+		}
+	}
+
+	assertPanics(t, "wire unmarshalable value", func() {
+		_ = wire("binding", struct{ Bad func() }{Bad: func() {}})
+	})
+}

@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "146f8f7c964e16978405ada8880275138d41012fe66fcce136d7376aaba5d8e6"
+    "sha256": "b3a01a8d80bb0827b0156b996a159376581993f65bf15efc45ee4acf5e75abff"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -153,7 +153,7 @@
   },
   {
     "path": "circuit/circuit.go",
-    "sha256": "26e709d72b61bf5b06f9cd00bec5e59e0f7134d022a7b4a4fcdc8effc93ee7d3"
+    "sha256": "2c6cd5a66f1bc7ab8b921dd03442b1eabf227e2ac232ad84518cba519737edc8"
   },
   {
     "path": "circuit/circuit_test.go",
@@ -173,11 +173,11 @@
   },
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
-    "sha256": "23e776e54f686ef2fde5f698b1effd6700eda94af6fa3a3573a99d85ffd2545d"
+    "sha256": "71a87dd3cf48a6d845434e54818c3ea18dee1af8c2f203bc88bf0bcaf1b0d307"
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
-    "sha256": "2866ca71344709172544c99d068e71c6e87135b70ab950a9a9186ca231b20a96"
+    "sha256": "598671aaff1b2907fef79886cedd8336f9361c32aaec0c27aaf1e8988ed1d41c"
   },
   {
     "path": "examples/README.md",
@@ -293,19 +293,19 @@
   },
   {
     "path": "identity/binding.go",
-    "sha256": "384fae75522ac1764633693bdc02ff254ce27de3d627ef628df56dd7ea5ae9bc"
+    "sha256": "218cdcaf928c0ae72e2f66e6528ce8b9fce30803d75ff2821682554b4b8c180f"
   },
   {
     "path": "identity/binding_test.go",
-    "sha256": "612f699db2b36d1e8ef3901e633347849dc7e9838c3190acd59c6a6750e2b8e0"
+    "sha256": "3a04b8b1d82af9538d12fc003802cd286251e5e8ed9ba60ce4a4c04eab7b6373"
   },
   {
     "path": "identity/status.go",
-    "sha256": "43047e4ec5511bd5cfc2d6a9704ffd538118555896a72a1c6f33f467478f0f01"
+    "sha256": "db7a812eadc497dc0e3fb44d0b32f207d204fe5222646143edf909ac96129e0e"
   },
   {
     "path": "identity/status_test.go",
-    "sha256": "d61c07003a85002ae6fed2d0ea0750316fd8ee8d2b98c7d3cb1b95d02dc86504"
+    "sha256": "517617875a759937ccc088f0f21b1544c8d09269c0c286b9d2bd417eacde335d"
   },
   {
     "path": "identity/storage.go",
@@ -345,23 +345,23 @@
   },
   {
     "path": "internal/he/paillier.go",
-    "sha256": "9cf22cf19a6ebf62c71cc1e585ac1b18a09d42912563e5cd9c203335e983330b"
+    "sha256": "f631dd7ba19210183d6426c2f2f2eb6637fe5eb2ac83363fec241cfcbf7fe431"
   },
   {
     "path": "internal/he/paillier_test.go",
-    "sha256": "07926bffde2d1ef0610a6a36b69e7b9f9d7addae2a415dc9d7c85e1d2620f57d"
+    "sha256": "ad705f8d211f2f8d2d190f49f3b2bfae55f215876e428d276767f064e971228f"
   },
   {
     "path": "internal/he/paillier_v202_regression_test.go",
-    "sha256": "8edabae0719879a39e3b65a77808569f5591aa0bb3cfd117a322e6480c65ce31"
+    "sha256": "ecb957833ab72e019f9f465d7fba03a2b351827a448996d1583416f779ca209c"
   },
   {
     "path": "internal/he/threshold_paillier.go",
-    "sha256": "1d807ce6d74b7c826c73c8ac3f02a24bcdf23bdcf1161a5e6a6ad4ca951fdc82"
+    "sha256": "060f50c1c315754b70c93dadd1d7b2605e0eadef32bb187605bc625de3738f9f"
   },
   {
     "path": "internal/he/threshold_paillier_test.go",
-    "sha256": "45eb3713dbafe09d9153a94845b18d3fc60d075f624193ceb3a0019d991ea93f"
+    "sha256": "e463349a618e1ebaaa15461d0104df4bd71b1fe35198a87a7444686af7664bd8"
   },
   {
     "path": "internal/message/contract.go",
@@ -425,7 +425,7 @@
   },
   {
     "path": "internal/nexum/room_sealed_test.go",
-    "sha256": "3bf2d4ee910b177c42866a7925e70cbea5fa512e1fb4e0714fc2c7dcaac779cb"
+    "sha256": "1dbe06d25d45f026f4b8835b3b62055f14dfe61d357c9a362cca01f8fc709f7d"
   },
   {
     "path": "internal/nexum/room_test.go",
@@ -437,7 +437,7 @@
   },
   {
     "path": "internal/nexum/sealed_proof.go",
-    "sha256": "cef78884d2051ece2bdfe8297e4d7a9cfb2ca099f6191702183f8dc7348927e2"
+    "sha256": "6bb8f107190ba42e66f6c4e0feb8cc6bc4e8dc0f2489c4a14d0558a69e2e4991"
   },
   {
     "path": "internal/nexum/token.go",
@@ -461,15 +461,15 @@
   },
   {
     "path": "internal/settle/encsum.go",
-    "sha256": "d52a273463dc0b205118cdfe139cd2a5829e29d62ecca493b72946b5c033465d"
+    "sha256": "5bcaba446a2695a97d315b9cd5330d2b3f236c42eb3cf71cae095441be92d8fe"
   },
   {
     "path": "internal/settle/encsum_test.go",
-    "sha256": "7b435ee19f5e108bb93ebea8d7129f30206327ec08a4fb09f60b5d44c5c47d28"
+    "sha256": "a0d16337b53bda23141142cc7c2c5e03ff3194f8f2434a39bce87963aeba124f"
   },
   {
     "path": "internal/settle/settle_v202_regression_test.go",
-    "sha256": "1024c0f86929ac24022f0f234360b99f5a29c7125a20ed95f4f6c23b9b437ee6"
+    "sha256": "60c97cf5b4826771f009543434003b37539d353270e41ad31786bf9cfe409c85"
   },
   {
     "path": "nex/accord.go",
@@ -501,11 +501,11 @@
   },
   {
     "path": "nex/accord_sealed.go",
-    "sha256": "97f4c83815b563128b81bc8bdbf4268b2418db6007787af6f4f559ff78a158bb"
+    "sha256": "d9f3cbc62d7abcce2f57811e81f0149bf77758b7dffe4bab7c2965e7b42bfe81"
   },
   {
     "path": "nex/accord_sealed_test.go",
-    "sha256": "622490f4f2c07506f5d3570300966e6e82abb4215aa6fe05a8f1a733baa0e66f"
+    "sha256": "8bdad330dbebf24aba7a9fa8ab0b3219ead9e9ad1acc5a7588e33b919ffd25ce"
   },
   {
     "path": "nex/accord_snapshot.go",
@@ -529,7 +529,7 @@
   },
   {
     "path": "nex/accord_threshold.go",
-    "sha256": "7983554e7f786afae09f08e2b4b59798412bef05abc07470cca54804b9f7aa4f"
+    "sha256": "dfc785676a886abb2d7d89845527248ae05873db29da09e4cf0b3e45741fefbb"
   },
   {
     "path": "nex/accord_threshold_test.go",
@@ -537,7 +537,7 @@
   },
   {
     "path": "nex/accord_twophase_sealed.go",
-    "sha256": "11a6b4d299c4237308be8a9b549bf13ac72abf9a99e3fd5a17e20edee2e88e6b"
+    "sha256": "c0994a8486e80b59e71db190aef0dfcddf7ea4adf6b97b5a8e93a934970893c2"
   },
   {
     "path": "nex/accord_twophase_sealed_test.go",
@@ -733,7 +733,7 @@
   },
   {
     "path": "nex/streaming_report.go",
-    "sha256": "43d65e40f20feb248153642960660b3afe94a8d64523d678ada976b86259e28c"
+    "sha256": "9a0d126dfef45e100ee2b8f18100fce2ddb99346e5b4b9681c0fd84b30d9f69f"
   },
   {
     "path": "nex/streaming_report_test.go",

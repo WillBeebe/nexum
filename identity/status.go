@@ -76,14 +76,14 @@ func decodeStatus(reader io.Reader, out any) error {
 	return nil
 }
 func (r statusResponse) valid(now time.Time) bool {
-	if r.Request.Version != 1 || !hashPattern.MatchString(r.Request.Nonce) || !r.Request.Reference.valid() || !fresh(r.At, now) {
+	if r.Request.Version != 1 || !hashPattern.MatchString(r.Request.Nonce) || !r.Request.Reference.valid() || !validJSONTime(r.At) || !fresh(r.At, now) {
 		return false
 	}
 	switch r.Request.Kind {
 	case "binding":
-		return r.Head != nil && r.Observation == nil && r.Head.Reference == r.Request.Reference && r.Head.Revision >= 1 && r.Head.Revision <= 1024 && hashPattern.MatchString(r.Head.Hash) && fresh(r.Head.CheckedAt, now)
+		return r.Head != nil && r.Observation == nil && r.Head.Reference == r.Request.Reference && r.Head.Revision >= 1 && r.Head.Revision <= 1024 && hashPattern.MatchString(r.Head.Hash) && validJSONTime(r.Head.CheckedAt) && fresh(r.Head.CheckedAt, now)
 	case "endpoint":
-		return r.Observation != nil && r.Head == nil && r.Observation.Endpoint.Reference == r.Request.Reference && r.Observation.Endpoint.valid() && fresh(r.Observation.CheckedAt, now)
+		return r.Observation != nil && r.Head == nil && r.Observation.Endpoint.Reference == r.Request.Reference && r.Observation.Endpoint.valid() && validJSONTime(r.Observation.CheckedAt) && fresh(r.Observation.CheckedAt, now)
 	}
 	return false
 }
@@ -206,7 +206,10 @@ func (r *RemoteResolver) read(ctx context.Context, kind string, ref Reference) (
 		return statusResponse{}, ErrStale
 	}
 	request := statusRequest{1, hex.EncodeToString(nonce), kind, ref}
-	raw, _ := json.Marshal(request)
+	raw, err := json.Marshal(request)
+	if err != nil {
+		return statusResponse{}, ErrStale
+	}
 	ctx, cancel := context.WithTimeout(ctx, StatusTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpoint, bytes.NewReader(raw))
