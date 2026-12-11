@@ -6,6 +6,7 @@ package he
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -165,6 +166,124 @@ var (
 	ErrAdd    = errors.New("he: paillier add failed")
 )
 
+type parsedPaillierPublic struct {
+	nBytes []byte
+	n      *big.Int
+	n2     *big.Int
+	g      *big.Int
+	gInv   *big.Int
+	nLen   int
+	n2Len  int
+
+	ysOnce sync.Once
+	ys     []*big.Int
+	ysErr  error
+}
+
+func newParsedPaillierPublic(n *big.Int, nBytes []byte) *parsedPaillierPublic {
+	one := big.NewInt(1)
+	n2 := new(big.Int).Mul(n, n)
+	g := new(big.Int).Add(n, one)
+	// Because g = n + 1, (n + 1)(n^2 - n + 1) = n^3 + 1 == 1 (mod n^2).
+	gInv := new(big.Int).Sub(n2, n)
+	gInv.Add(gInv, one)
+	nLen := len(nBytes)
+	if nLen == 0 {
+		nBytes = n.Bytes()
+		nLen = len(nBytes)
+	}
+	return &parsedPaillierPublic{
+		nBytes: bytes.Clone(nBytes),
+		n:      n,
+		n2:     n2,
+		g:      g,
+		gInv:   gInv,
+		nLen:   nLen,
+		n2Len:  len(n2.Bytes()),
+	}
+}
+
+func (pp *parsedPaillierPublic) coprimeYs() ([]*big.Int, error) {
+	pp.ysOnce.Do(func() {
+		pp.ys, pp.ysErr = coprimeChallenges(pp.n)
+	})
+	return pp.ys, pp.ysErr
+}
+
+func (pp *parsedPaillierPublic) toPaillier() *Paillier {
+	return &Paillier{
+		n:            pp.n,
+		n2:           pp.n2,
+		g:            pp.g,
+		gInv:         pp.gInv,
+		nLen:         pp.nLen,
+		n2Len:        pp.n2Len,
+		cachedPublic: pp,
+	}
+}
+
+const maxValidatedPaillierPKCache = 256
+
+type paillierPKLRUEntry struct {
+	key    [sha256.Size]byte
+	parsed *parsedPaillierPublic
+}
+
+var (
+	validatedPaillierPKMu    sync.Mutex
+	validatedPaillierPKCache = make(map[[sha256.Size]byte]*list.Element, 64)
+	validatedPaillierPKLRU   = list.New()
+)
+
+func parseAndCachePaillierPublic(modulus []byte) (*parsedPaillierPublic, error) {
+	if !isCanonicalPositive(modulus) || len(modulus) < MinPaillierBits/8 || len(modulus) > MaxPaillierBits/8 {
+		return nil, ErrKeyGen
+	}
+	key := sha256.Sum256(modulus)
+	validatedPaillierPKMu.Lock()
+	if elem, ok := validatedPaillierPKCache[key]; ok {
+		entry := elem.Value.(*paillierPKLRUEntry)
+		if bytes.Equal(entry.parsed.nBytes, modulus) {
+			validatedPaillierPKLRU.MoveToFront(elem)
+			validatedPaillierPKMu.Unlock()
+			return entry.parsed, nil
+		}
+	}
+	validatedPaillierPKMu.Unlock()
+
+	n, err := validatePublicModulus(modulus)
+	if err != nil {
+		return nil, err
+	}
+	parsed := newParsedPaillierPublic(n, modulus)
+
+	validatedPaillierPKMu.Lock()
+	if elem, ok := validatedPaillierPKCache[key]; ok {
+		entry := elem.Value.(*paillierPKLRUEntry)
+		if bytes.Equal(entry.parsed.nBytes, modulus) {
+			validatedPaillierPKLRU.MoveToFront(elem)
+			validatedPaillierPKMu.Unlock()
+			return entry.parsed, nil
+		}
+		// Unreachable barring SHA-256 collision; replace stale collision slot.
+		entry.parsed = parsed
+		validatedPaillierPKLRU.MoveToFront(elem)
+		validatedPaillierPKMu.Unlock()
+		return parsed, nil
+	}
+	if validatedPaillierPKLRU.Len() >= maxValidatedPaillierPKCache {
+		if back := validatedPaillierPKLRU.Back(); back != nil {
+			old := back.Value.(*paillierPKLRUEntry)
+			delete(validatedPaillierPKCache, old.key)
+			validatedPaillierPKLRU.Remove(back)
+		}
+	}
+	elem := validatedPaillierPKLRU.PushFront(&paillierPKLRUEntry{key: key, parsed: parsed})
+	validatedPaillierPKCache[key] = elem
+	validatedPaillierPKMu.Unlock()
+	return parsed, nil
+}
+
 // Paillier is a concrete additive-PHE scheme.
 type Paillier struct {
 	n     *big.Int // public modulus
@@ -176,6 +295,66 @@ type Paillier struct {
 	// private
 	lambda *big.Int // Carmichael lambda(n)
 	mu     *big.Int // L(g^lambda mod n^2)^-1 mod n
+
+	cachedPublic *parsedPaillierPublic
+
+	gmrPubOnce sync.Once
+	gmrPubYs   []*big.Int
+	gmrPubErr  error
+
+	gmrPrivOnce  sync.Once
+	gmrPrivDN    *big.Int
+	gmrPrivYs    []*big.Int
+	gmrPrivRoots [][]byte
+	gmrPrivErr   error
+}
+
+func (p *Paillier) getPublicCoprimeChallenges() ([]*big.Int, error) {
+	if p.cachedPublic != nil {
+		return p.cachedPublic.coprimeYs()
+	}
+	p.gmrPubOnce.Do(func() {
+		p.gmrPubYs, p.gmrPubErr = coprimeChallenges(p.n)
+	})
+	return p.gmrPubYs, p.gmrPubErr
+}
+
+func (p *Paillier) getPrivateGMR() ([]*big.Int, [][]byte, error) {
+	p.gmrPrivOnce.Do(func() {
+		ys, err := p.getPublicCoprimeChallenges()
+		if err != nil {
+			p.gmrPrivErr = ErrEnc
+			return
+		}
+		dN := new(big.Int).ModInverse(p.n, p.lambda)
+		if dN == nil {
+			p.gmrPrivErr = ErrEnc
+			return
+		}
+		roots := make([][]byte, coprimeChallengeCount)
+		var wg sync.WaitGroup
+		wg.Add(coprimeChallengeCount)
+		for i := 0; i < coprimeChallengeCount; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				roots[idx] = new(big.Int).Exp(ys[idx], dN, p.n).Bytes()
+			}(i)
+		}
+		wg.Wait()
+		for i := 0; i < coprimeChallengeCount; i++ {
+			if !isCanonicalPositive(roots[i]) {
+				p.gmrPrivErr = ErrEnc
+				return
+			}
+		}
+		p.gmrPrivDN = dN
+		p.gmrPrivYs = ys
+		p.gmrPrivRoots = roots
+	})
+	if p.gmrPrivErr != nil {
+		return nil, nil, p.gmrPrivErr
+	}
+	return p.gmrPrivYs, p.gmrPrivRoots, nil
 }
 
 func newPaillierPublic(n *big.Int) *Paillier {
@@ -244,14 +423,24 @@ func NewPaillier(bits int) (*Paillier, error) {
 	pBits := bits / 2
 	qBits := bits - pBits
 	one := big.NewInt(1)
-	// p, q distinct primes (big.Int.ProbablyPrime via rand.Prime)
+	// p, q distinct primes generated concurrently (big.Int.ProbablyPrime via rand.Prime)
 	for {
-		p, err := rand.Prime(rand.Reader, pBits)
-		if err != nil {
-			return nil, ErrKeyGen
-		}
-		q, err := rand.Prime(rand.Reader, qBits)
-		if err != nil {
+		var (
+			p, q       *big.Int
+			pErr, qErr error
+			wg         sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			p, pErr = rand.Prime(rand.Reader, pBits)
+		}()
+		go func() {
+			defer wg.Done()
+			q, qErr = rand.Prime(rand.Reader, qBits)
+		}()
+		wg.Wait()
+		if pErr != nil || qErr != nil {
 			return nil, ErrKeyGen
 		}
 		if p.Cmp(q) == 0 {
@@ -368,11 +557,11 @@ func (p *Paillier) Decrypt(c []byte) (*big.Int, error) {
 
 // FromPublic builds a verification-only key. Decrypt and proving are unavailable.
 func FromPublic(modulus []byte) (*Paillier, error) {
-	n, err := validatePublicModulus(modulus)
+	parsed, err := parseAndCachePaillierPublic(modulus)
 	if err != nil {
 		return nil, err
 	}
-	return newPaillierPublic(n), nil
+	return parsed.toPaillier(), nil
 }
 
 // Scheme implements Eval.
@@ -486,14 +675,11 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	if !unit(r, p.n) {
 		return nil, ErrEnc
 	}
-	dN := new(big.Int).ModInverse(p.n, p.lambda)
-	if dN == nil {
-		return nil, ErrEnc
-	}
-	ys, err := coprimeChallenges(p.n)
+	ys, cachedRoots, err := p.getPrivateGMR()
 	if err != nil {
 		return nil, ErrEnc
 	}
+	_ = ys
 	ss := make([]*big.Int, eqRounds)
 	for i := 0; i < eqRounds; i++ {
 		s, err := randomUnit(p.n)
@@ -504,16 +690,12 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	}
 
 	roots := make([][]byte, coprimeChallengeCount)
+	for i := 0; i < coprimeChallengeCount; i++ {
+		roots[i] = bytes.Clone(cachedRoots[i])
+	}
 	as := make([][]byte, eqRounds)
 	var wg sync.WaitGroup
-	wg.Add(coprimeChallengeCount + eqRounds)
-	for i := 0; i < coprimeChallengeCount; i++ {
-		go func(idx int) {
-			defer wg.Done()
-			x := new(big.Int).Exp(ys[idx], dN, p.n)
-			roots[idx] = x.Bytes()
-		}(i)
-	}
+	wg.Add(eqRounds)
 	for i := 0; i < eqRounds; i++ {
 		go func(idx int) {
 			defer wg.Done()
@@ -523,11 +705,6 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	}
 	wg.Wait()
 
-	for i := 0; i < coprimeChallengeCount; i++ {
-		if !isCanonicalPositive(roots[i]) {
-			return nil, ErrEnc
-		}
-	}
 	for i := 0; i < eqRounds; i++ {
 		if !isCanonicalPositive(as[i]) {
 			return nil, ErrEnc
@@ -605,7 +782,7 @@ func (p *Paillier) verifyEqual(ct []byte, m *big.Int, proof []byte, parallel boo
 		as[i] = a
 		zs[i] = z
 	}
-	ys, err := coprimeChallenges(p.n)
+	ys, err := p.getPublicCoprimeChallenges()
 	if err != nil {
 		return false, nil
 	}

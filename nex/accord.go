@@ -3,7 +3,11 @@ package nex
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"hash"
 	"slices"
 	"strings"
 	"sync"
@@ -309,6 +313,99 @@ func (v AccordView) StageAt(height uint64) string {
 }
 
 // Accord is a local, deterministic, authenticated collective deliberation engine.
+type accordActorReqKey struct {
+	actor     string
+	requestID string
+}
+
+type accordSeenCommand struct {
+	cmdHash     string
+	receiptHash string
+	signature   []byte
+}
+
+type accordEventsHasher struct {
+	accordID    string
+	hasher      hash.Hash // SHA-256 prefix state up to right before trailing "]}" when count > 0
+	count       int
+	digestCache string
+}
+
+func newAccordEventsHasher(accordID string) accordEventsHasher {
+	return accordEventsHasher{
+		accordID:    accordID,
+		count:       0,
+		digestCache: accordEventsDigest(accordID, nil),
+	}
+}
+
+func (h accordEventsHasher) clone() accordEventsHasher {
+	out := accordEventsHasher{
+		accordID:    h.accordID,
+		count:       h.count,
+		digestCache: h.digestCache,
+	}
+	if h.hasher != nil {
+		if cloner, ok := h.hasher.(hash.Cloner); ok {
+			if cloned, err := cloner.Clone(); err == nil {
+				out.hasher = cloned
+			}
+		}
+	}
+	return out
+}
+
+func (h *accordEventsHasher) appendEvent(ev AccordEvent, allEvents []AccordEvent) {
+	if h.count == 0 {
+		raw, err := json.Marshal(struct {
+			Domain   string        `json:"domain"`
+			AccordID string        `json:"accord_id"`
+			Events   []AccordEvent `json:"events,omitempty"`
+		}{
+			Domain:   AccordEventsHashDomain,
+			AccordID: h.accordID,
+			Events:   []AccordEvent{ev},
+		})
+		if err != nil || !bytes.HasSuffix(raw, []byte("]}")) {
+			h.hasher = nil
+			h.count = len(allEvents)
+			h.digestCache = accordEventsDigest(h.accordID, allEvents)
+			return
+		}
+		s := sha256.New()
+		_, _ = s.Write(raw[:len(raw)-2])
+		h.hasher = s
+		h.count = 1
+		sum := sha256.Sum256(raw)
+		h.digestCache = hex.EncodeToString(sum[:])
+		return
+	}
+	if h.hasher == nil {
+		h.count = len(allEvents)
+		h.digestCache = accordEventsDigest(h.accordID, allEvents)
+		return
+	}
+	evRaw, err := json.Marshal(ev)
+	if err != nil {
+		h.hasher = nil
+		h.count = len(allEvents)
+		h.digestCache = accordEventsDigest(h.accordID, allEvents)
+		return
+	}
+	_, _ = h.hasher.Write([]byte{','})
+	_, _ = h.hasher.Write(evRaw)
+	h.count++
+	if cloner, ok := h.hasher.(hash.Cloner); ok {
+		if cloned, err := cloner.Clone(); err == nil {
+			_, _ = cloned.Write([]byte("]}"))
+			h.digestCache = hex.EncodeToString(cloned.Sum(nil))
+			return
+		}
+	}
+	h.hasher = nil
+	h.digestCache = accordEventsDigest(h.accordID, allEvents)
+}
+
 // Hosts supply authoritative monotone heights; Accord is not a distributed consensus engine.
 type Accord struct {
 	mu              sync.Mutex
@@ -319,6 +416,8 @@ type Accord struct {
 	roleVoterCount  map[string]uint64
 	roleVoterWeight map[string]uint64
 	sealedPub       *he.Paillier
+	seenCmds        map[accordActorReqKey]accordSeenCommand
+	eventsHasher    accordEventsHasher
 }
 
 // NewAccord validates and initializes a new Accord from spec.
@@ -369,6 +468,8 @@ func NewAccord(spec AccordSpec) (*Accord, error) {
 		evidenceByID:    evidenceByID,
 		roleVoterCount:  roleVoterCount,
 		roleVoterWeight: roleVoterWeight,
+		seenCmds:        make(map[accordActorReqKey]accordSeenCommand),
+		eventsHasher:    newAccordEventsHasher(id),
 	}, nil
 }
 
@@ -412,6 +513,39 @@ func (a *Accord) restoreSnapshotState(events []AccordEvent, view AccordView) {
 	defer a.mu.Unlock()
 	a.events = events
 	a.view = view
+	a.seenCmds = nil
+	a.eventsHasher = accordEventsHasher{}
+}
+
+func (a *Accord) ensureSeenCmdsLocked() {
+	if a.seenCmds != nil {
+		return
+	}
+	m := make(map[accordActorReqKey]accordSeenCommand, len(a.events))
+	for _, e := range a.events {
+		m[accordActorReqKey{actor: e.Command.Actor, requestID: e.Command.RequestID}] = accordSeenCommand{
+			cmdHash:     Hash(e.Command),
+			receiptHash: e.ReceiptHash,
+			signature:   e.Signature,
+		}
+	}
+	a.seenCmds = m
+}
+
+func (a *Accord) ensureEventsHasherSyncedLocked() {
+	if a.eventsHasher.accordID == a.view.ID && a.eventsHasher.count == len(a.events) && a.eventsHasher.digestCache != "" {
+		return
+	}
+	h := newAccordEventsHasher(a.view.ID)
+	for i := range a.events {
+		h.appendEvent(a.events[i], a.events[:i+1])
+	}
+	a.eventsHasher = h
+}
+
+func (a *Accord) eventsDigestLocked() string {
+	a.ensureEventsHasherSyncedLocked()
+	return a.eventsHasher.digestCache
 }
 
 // EvaluateGuards evaluates every registered option's evidence guard against
@@ -490,13 +624,13 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 
 	// 6. Exact signed (Actor, RequestID) retry lookup before stale/terminal checks.
 	cmdHash := Hash(cmd)
-	for _, e := range a.events {
-		if e.Command.Actor == cmd.Actor && e.Command.RequestID == cmd.RequestID {
-			if Hash(e.Command) == cmdHash && bytes.Equal(e.Signature, sig) {
-				return e.ReceiptHash, nil
-			}
-			return "", ErrOperationConflict
+	a.ensureSeenCmdsLocked()
+	key := accordActorReqKey{actor: cmd.Actor, requestID: cmd.RequestID}
+	if prev, ok := a.seenCmds[key]; ok {
+		if prev.cmdHash == cmdHash && bytes.Equal(prev.signature, sig) {
+			return prev.receiptHash, nil
 		}
+		return "", ErrOperationConflict
 	}
 
 	// 7. Stale head or non-monotone / mismatched height.
@@ -735,11 +869,19 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 
 	v.Head = receipt
 	v.Height = height
-	a.events = append(a.events, AccordEvent{
+	a.ensureEventsHasherSyncedLocked()
+	ev := AccordEvent{
 		Command:     cmd,
 		Signature:   sig,
 		ReceiptHash: receipt,
-	})
+	}
+	a.events = append(a.events, ev)
+	a.seenCmds[key] = accordSeenCommand{
+		cmdHash:     cmdHash,
+		receiptHash: receipt,
+		signature:   sig,
+	}
+	a.eventsHasher.appendEvent(ev, a.events)
 	a.view = v
 	return receipt, nil
 }

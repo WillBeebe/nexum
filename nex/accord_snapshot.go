@@ -66,14 +66,13 @@ func accordSnapshotDigest(snap accordSnapshot) string {
 func buildAccordSnapshot(a *Accord) *accordSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	events := cloneAccordEvents(a.events)
 	view := cloneAccordView(a.view)
 	snap := &accordSnapshot{
 		Version:      accordSnapshotVersion,
 		AccordID:     view.ID,
-		EventCount:   len(events),
+		EventCount:   len(a.events),
 		Head:         view.Head,
-		EventsDigest: accordEventsDigest(view.ID, events),
+		EventsDigest: a.eventsDigestLocked(),
 		View:         view,
 	}
 	snap.IntegrityDigest = accordSnapshotDigest(*snap)

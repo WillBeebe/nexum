@@ -3,11 +3,16 @@ package nex
 import (
 	"cmp"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -558,6 +563,10 @@ type stateRootKey struct {
 	objectID string
 }
 
+const authorityLogWALMagic = "NXWL"
+
+const authorityLogWALExt = ".wal"
+
 type storedAuthorityLog struct {
 	Version          int                   `json:"version"`
 	ClusterID        string                `json:"cluster_id"`
@@ -660,8 +669,11 @@ type ReplicatedAuthorityLog struct {
 	stateRoots       map[stateRootKey]string
 	entries          []CertifiedCheckpoint
 
-	store   *Store
-	storeID string
+	store         *Store
+	storeID       string
+	basePersisted bool
+	baseCount     int
+	walCreated    bool
 }
 
 // NewReplicatedAuthorityLog creates an in-memory ReplicatedAuthorityLog bound to a fresh
@@ -714,7 +726,13 @@ func OpenReplicatedAuthorityLog(dir string, key []byte, cfg AuthorityClusterConf
 		if err != nil {
 			return err
 		}
+		walPath := authorityLogWALPath(store, storeID)
 		if !exists {
+			if walPath != "" {
+				if _, statErr := os.Lstat(walPath); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
+					return ErrCorruptStore
+				}
+			}
 			return nil
 		}
 		plain, _, err := store.readEncryptedWithMeta(tx, storeID)
@@ -729,11 +747,29 @@ func OpenReplicatedAuthorityLog(dir string, key []byte, cfg AuthorityClusterConf
 			rec.AuthoritySetHash != setHash {
 			return ErrCorruptStore
 		}
-		if len(rec.Checkpoints) > 0 {
-			if err := VerifyReplicatedCheckpoints(cfg.Authorities, rec.Checkpoints); err != nil {
+		log.basePersisted = true
+		log.baseCount = len(rec.Checkpoints)
+
+		checkpoints := make([]CertifiedCheckpoint, len(rec.Checkpoints))
+		for i, cp := range rec.Checkpoints {
+			checkpoints[i] = cp.Clone()
+		}
+		if walPath != "" {
+			walEntries, hasWAL, err := readAuthorityWALFrames(store, storeID, walPath, uint64(len(checkpoints)))
+			if err != nil {
+				return err
+			}
+			log.walCreated = hasWAL
+			if len(walEntries) > 0 {
+				checkpoints = append(checkpoints, walEntries...)
+			}
+		}
+
+		if len(checkpoints) > 0 {
+			if err := VerifyReplicatedCheckpoints(cfg.Authorities, checkpoints); err != nil {
 				return fmt.Errorf("%w: %v", ErrCorruptStore, err)
 			}
-			for _, cp := range rec.Checkpoints {
+			for _, cp := range checkpoints {
 				if err := log.cluster.ApplyEpochCommit(cp.Commit); err != nil {
 					return fmt.Errorf("%w: %v", ErrCorruptStore, err)
 				}
@@ -1012,24 +1048,161 @@ func (l *ReplicatedAuthorityLog) CommitGoalStoreHead(gs *GoalStore, goalID strin
 	return l.CommitGoalPlan(plan, signers, ts)
 }
 
+func authorityLogWALPath(store *Store, storeID string) string {
+	if store == nil || store.dir == "" {
+		return ""
+	}
+	return filepath.Join(store.dir, storeID+authorityLogWALExt)
+}
+
+func authorityLogWALFrameAAD(store *Store, storeID string, seq uint64) []byte {
+	base := store.backend.aad(storeID)
+	aad := make([]byte, len(base)+5+8)
+	copy(aad, base)
+	copy(aad[len(base):], ":wal:")
+	binary.BigEndian.PutUint64(aad[len(base)+5:], seq)
+	return aad
+}
+
+func readAuthorityWALFrames(store *Store, storeID, walPath string, startSeq uint64) ([]CertifiedCheckpoint, bool, error) {
+	info, err := os.Lstat(walPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, ErrCorruptStore
+	}
+	f, err := os.Open(walPath)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+
+	nonceSize := store.aead.NonceSize()
+	minPayload := nonceSize + store.aead.Overhead()
+	var hdr [8]byte
+	seq := startSeq
+	var out []CertifiedCheckpoint
+
+	for {
+		n, err := io.ReadFull(f, hdr[:])
+		if err == io.EOF && n == 0 {
+			break
+		}
+		if err != nil {
+			return nil, true, ErrCorruptStore
+		}
+		if string(hdr[:4]) != authorityLogWALMagic {
+			return nil, true, ErrCorruptStore
+		}
+		frameLen := binary.BigEndian.Uint32(hdr[4:8])
+		if int(frameLen) < minPayload || int(frameLen) > maxCheckpoint {
+			return nil, true, ErrCorruptStore
+		}
+		frame := make([]byte, int(frameLen))
+		if _, err := io.ReadFull(f, frame); err != nil {
+			return nil, true, ErrCorruptStore
+		}
+		store.checkpointReads.Add(1)
+		store.authDecryptOps.Add(1)
+		plain, err := store.aead.Open(nil, frame[:nonceSize], frame[nonceSize:], authorityLogWALFrameAAD(store, storeID, seq))
+		if err != nil {
+			return nil, true, ErrCorruptStore
+		}
+		var cp CertifiedCheckpoint
+		if json.Unmarshal(plain, &cp) != nil {
+			return nil, true, ErrCorruptStore
+		}
+		out = append(out, cp)
+		seq++
+	}
+	return out, true, nil
+}
+
 func (l *ReplicatedAuthorityLog) persistAppendLocked(cp CertifiedCheckpoint) error {
 	if l.store == nil {
 		return nil
 	}
-	nextEntries := make([]CertifiedCheckpoint, len(l.entries)+1)
-	for i, existing := range l.entries {
-		nextEntries[i] = existing.Clone()
+	walPath := authorityLogWALPath(l.store, l.storeID)
+	if walPath == "" || !l.basePersisted {
+		nextEntries := make([]CertifiedCheckpoint, len(l.entries)+1)
+		for i, existing := range l.entries {
+			nextEntries[i] = existing.Clone()
+		}
+		nextEntries[len(l.entries)] = cp.Clone()
+		rec := storedAuthorityLog{
+			Version:          authorityLogStoreVersion,
+			ClusterID:        l.cluster.ClusterID(),
+			Mode:             l.cluster.Mode(),
+			AuthoritySetHash: l.authoritySetHash,
+			Checkpoints:      nextEntries,
+		}
+		err := l.store.withLocked(l.storeID, func(tx checkpointTx) error {
+			return l.store.writeWith(tx, l.storeID, rec)
+		})
+		if err == nil && walPath != "" {
+			l.basePersisted = true
+			l.baseCount = len(nextEntries)
+		}
+		return err
 	}
-	nextEntries[len(l.entries)] = cp.Clone()
-	rec := storedAuthorityLog{
-		Version:          authorityLogStoreVersion,
-		ClusterID:        l.cluster.ClusterID(),
-		Mode:             l.cluster.Mode(),
-		AuthoritySetHash: l.authoritySetHash,
-		Checkpoints:      nextEntries,
+
+	plain, err := json.Marshal(cp)
+	if err != nil {
+		return err
 	}
+	nonceSize := l.store.aead.NonceSize()
+	payloadLen := nonceSize + len(plain) + l.store.aead.Overhead()
+	if payloadLen > maxCheckpoint {
+		return errors.New("nex: checkpoint size limit exceeded")
+	}
+	seq := uint64(len(l.entries))
+	frame := make([]byte, 8+nonceSize, 8+payloadLen)
+	copy(frame[:4], authorityLogWALMagic)
+	binary.BigEndian.PutUint32(frame[4:8], uint32(payloadLen))
+	if _, err := rand.Read(frame[8 : 8+nonceSize]); err != nil {
+		return err
+	}
+	frame = l.store.aead.Seal(frame, frame[8:8+nonceSize], plain, authorityLogWALFrameAAD(l.store, l.storeID, seq))
+
 	return l.store.withLocked(l.storeID, func(tx checkpointTx) error {
-		return l.store.writeWith(tx, l.storeID, rec)
+		created := false
+		if !l.walCreated {
+			if _, statErr := os.Lstat(walPath); errors.Is(statErr, os.ErrNotExist) {
+				created = true
+			}
+		}
+		f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+		if err != nil {
+			return err
+		}
+		var prevSize int64
+		if info, statErr := f.Stat(); statErr == nil {
+			prevSize = info.Size()
+		}
+		if _, err := f.Write(frame); err != nil {
+			_ = f.Truncate(prevSize)
+			_ = f.Close()
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
+		}
+		l.store.checkpointWrites.Add(1)
+		if created {
+			if err := l.store.syncDir(); err != nil {
+				return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
+			}
+		}
+		l.walCreated = true
+		return nil
 	})
 }
 

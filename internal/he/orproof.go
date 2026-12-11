@@ -516,11 +516,25 @@ func (p *Paillier) verifyCompressedBit(c *big.Int, ct []byte, pf bitORProof, dom
 	gInv := p.gInverse()
 	u0 := c
 	u1 := new(big.Int).Mod(new(big.Int).Mul(c, gInv), p.n2)
-	u0Inv := new(big.Int).ModInverse(u0, p.n2)
-	u1Inv := new(big.Int).ModInverse(u1, p.n2)
-	if u0Inv == nil || u1Inv == nil {
+	if u0.Sign() <= 0 || u1.Sign() <= 0 {
 		return ErrBitProof
 	}
+	// Montgomery simultaneous inversion: compute (u0 * u1)^-1 mod N^2 once
+	// instead of two independent 6144-bit ModInverse calls. Since Z/N^2Z is
+	// commutative, gcd(u0*u1 mod N^2, N^2) == 1 iff both u0 and u1 are units.
+	prod := new(big.Int).Mul(u0, u1)
+	prod.Mod(prod, p.n2)
+	if prod.Sign() <= 0 {
+		return ErrBitProof
+	}
+	inv := new(big.Int).ModInverse(prod, p.n2)
+	if inv == nil {
+		return ErrBitProof
+	}
+	u0Inv := new(big.Int).Mul(inv, u1)
+	u0Inv.Mod(u0Inv, p.n2)
+	u1Inv := new(big.Int).Mul(inv, u0)
+	u1Inv.Mod(u1Inv, p.n2)
 
 	a0Bytes := make([][]byte, bitORRounds)
 	a1Bytes := make([][]byte, bitORRounds)

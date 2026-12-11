@@ -567,13 +567,15 @@ func GenerateThresholdKey(params ThresholdParams) (*ThresholdPublicKey, []*Thres
 }
 
 type parsedThresholdPublic struct {
-	n     *big.Int
-	n2    *big.Int
-	v     *big.Int
-	delta *big.Int
-	vKeys []*big.Int
-	comms []*big.Int
-	n2Len int
+	n           *big.Int
+	n2          *big.Int
+	v           *big.Int
+	delta       *big.Int
+	thetaInv    *big.Int
+	paillierPub *parsedPaillierPublic
+	vKeys       []*big.Int
+	comms       []*big.Int
+	n2Len       int
 }
 
 const maxValidatedThresholdPKCache = 128
@@ -678,6 +680,12 @@ func parseAndValidateThresholdPublic(pk *ThresholdPublicKey) (*parsedThresholdPu
 	if new(big.Int).GCD(nil, nil, fourDelta2, n).Cmp(one) != 0 {
 		return nil, ErrThresholdPublicKey
 	}
+	fourDelta2ModN := new(big.Int).Mod(fourDelta2, n)
+	thetaInv := new(big.Int).ModInverse(fourDelta2ModN, n)
+	if thetaInv == nil {
+		return nil, ErrThresholdPublicKey
+	}
+	paillierPub := newParsedPaillierPublic(n, pk.N)
 
 	comms := make([]*big.Int, pk.Threshold)
 	for k, raw := range pk.Commitments {
@@ -716,13 +724,15 @@ func parseAndValidateThresholdPublic(pk *ThresholdPublicKey) (*parsedThresholdPu
 	}
 
 	parsed := &parsedThresholdPublic{
-		n:     n,
-		n2:    n2,
-		v:     v,
-		delta: delta,
-		vKeys: vKeys,
-		comms: comms,
-		n2Len: n2Len,
+		n:           n,
+		n2:          n2,
+		v:           v,
+		delta:       delta,
+		thetaInv:    thetaInv,
+		paillierPub: paillierPub,
+		vKeys:       vKeys,
+		comms:       comms,
+		n2Len:       n2Len,
 	}
 
 	validatedThresholdPKMu.Lock()
@@ -828,6 +838,9 @@ func (pk *ThresholdPublicKey) Paillier() (*Paillier, error) {
 	parsed, err := parseAndValidateThresholdPublic(pk)
 	if err != nil {
 		return nil, err
+	}
+	if parsed.paillierPub != nil {
+		return parsed.paillierPub.toPaillier(), nil
 	}
 	return newPaillierPublic(new(big.Int).Set(parsed.n)), nil
 }
@@ -951,6 +964,13 @@ func thresholdShareChallenge(index int, nBytes, vBytes, viBytes, cBytes, ciBytes
 	return e
 }
 
+// ThresholdPartialRequest binds a ciphertext and domain-separated context
+// digest for batched PartialDecryptBatch execution.
+type ThresholdPartialRequest struct {
+	Ciphertext    []byte
+	ContextDigest []byte
+}
+
 // PartialDecrypt computes this authority's partial decryption c_i = c^(2*Delta*s_i) mod N^2
 // together with a non-interactive Fiat-Shamir Chaum-Pedersen zero-knowledge proof
 // of discrete-log equality log_{c^4}(c_i^2) == log_v(v_i) (mod N^2) bound to contextDigest.
@@ -973,30 +993,153 @@ func (s *ThresholdKeyShare) PartialDecrypt(ct []byte, contextDigest []byte) (*Th
 		return nil, ErrDec
 	}
 
-	// Verify own share consistency before emitting a proof.
 	deltaS := new(big.Int).Mul(parsed.delta, s.share)
 	defer wipeBigInt(deltaS)
-	if new(big.Int).Exp(parsed.v, deltaS, parsed.n2).Cmp(parsed.vKeys[s.Index-1]) != 0 {
+	twoDeltaS := new(big.Int).Lsh(deltaS, 1)
+	defer wipeBigInt(twoDeltaS)
+
+	// Run key-share consistency check and c_i/c^4 preparation concurrently on single calls.
+	var (
+		keyOK bool
+		ci    *big.Int
+		wg    sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		keyOK = new(big.Int).Exp(parsed.v, deltaS, parsed.n2).Cmp(parsed.vKeys[s.Index-1]) == 0
+	}()
+	go func() {
+		defer wg.Done()
+		ci = new(big.Int).Exp(c, twoDeltaS, parsed.n2)
+	}()
+	rBits := 2*parsed.n.BitLen() + parsed.delta.BitLen() + 256 + thresholdZKStatSecBits
+	rLimit := new(big.Int).Lsh(big.NewInt(1), uint(rBits))
+	var r *big.Int
+	for {
+		rCand, rErr := rand.Int(rand.Reader, rLimit)
+		if rErr != nil {
+			wg.Wait()
+			return nil, ErrDec
+		}
+		if rCand.Sign() > 0 {
+			r = rCand
+			break
+		}
+	}
+	defer wipeBigInt(r)
+	wg.Wait()
+	if !keyOK {
 		return nil, ErrThresholdKeyShare
 	}
 
-	// c_i = c^(2*Delta*s_i) mod N^2.
-	twoDeltaS := new(big.Int).Lsh(deltaS, 1)
-	defer wipeBigInt(twoDeltaS)
-	ci := new(big.Int).Exp(c, twoDeltaS, parsed.n2)
-	ciBytes := ci.Bytes()
-
-	// Base c^4 mod N^2 in Q_{N^2}; witness x = Delta*s_i satisfies:
-	//   (c^4)^x == c^(4*Delta*s_i) == c_i^2 (mod N^2)
-	//   v^x     == v^(Delta*s_i)   == v_i   (mod N^2)
 	c2 := new(big.Int).Mul(c, c)
 	c2.Mod(c2, parsed.n2)
 	c4 := new(big.Int).Mul(c2, c2)
 	c4.Mod(c4, parsed.n2)
 
-	// Statistical zero-knowledge blinding r in [1, 2^rBits).
+	var a, b *big.Int
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		a = new(big.Int).Exp(c4, r, parsed.n2)
+	}()
+	go func() {
+		defer wg.Done()
+		b = new(big.Int).Exp(parsed.v, r, parsed.n2)
+	}()
+	wg.Wait()
+
+	return s.finalizePartialShare(parsed, deltaS, ct, ci, a, b, r, contextDigest), nil
+}
+
+// PartialDecryptBatch verifies this authority's key share ONCE against s.Public
+// and computes partial decryptions + Chaum-Pedersen ZK proofs for every slot in reqs.
+func (s *ThresholdKeyShare) PartialDecryptBatch(reqs []ThresholdPartialRequest) ([]*ThresholdPartialShare, error) {
+	if s == nil || s.Public == nil || s.share == nil || s.share.Sign() <= 0 {
+		return nil, ErrThresholdKeyShare
+	}
+	parsed, err := parseAndValidateThresholdPublic(s.Public)
+	if err != nil {
+		return nil, err
+	}
+	if s.Index < 1 || s.Index > s.Public.Total || s.share.Cmp(parsed.n2) >= 0 {
+		return nil, ErrThresholdKeyShare
+	}
+
+	deltaS := new(big.Int).Mul(parsed.delta, s.share)
+	defer wipeBigInt(deltaS)
+	if new(big.Int).Exp(parsed.v, deltaS, parsed.n2).Cmp(parsed.vKeys[s.Index-1]) != 0 {
+		return nil, ErrThresholdKeyShare
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+
+	cVals := make([]*big.Int, len(reqs))
+	for i, req := range reqs {
+		if !isCanonicalPositive(req.Ciphertext) || len(req.Ciphertext) > parsed.n2Len {
+			return nil, ErrDec
+		}
+		c := new(big.Int).SetBytes(req.Ciphertext)
+		if !unit(c, parsed.n2) {
+			return nil, ErrDec
+		}
+		cVals[i] = c
+	}
+
+	twoDeltaS := new(big.Int).Lsh(deltaS, 1)
+	defer wipeBigInt(twoDeltaS)
 	rBits := 2*parsed.n.BitLen() + parsed.delta.BitLen() + 256 + thresholdZKStatSecBits
 	rLimit := new(big.Int).Lsh(big.NewInt(1), uint(rBits))
+
+	out := make([]*ThresholdPartialShare, len(reqs))
+	if len(reqs) == 1 {
+		sh, err := s.partialDecryptVerifiedSlot(parsed, deltaS, twoDeltaS, rLimit, cVals[0], reqs[0].Ciphertext, reqs[0].ContextDigest, true)
+		if err != nil {
+			return nil, err
+		}
+		out[0] = sh
+		return out, nil
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(reqs) {
+		workers = len(reqs)
+	}
+	var next atomic.Int64
+	var failErr error
+	var failOnce sync.Once
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(reqs) {
+					return
+				}
+				sh, err := s.partialDecryptVerifiedSlot(parsed, deltaS, twoDeltaS, rLimit, cVals[idx], reqs[idx].Ciphertext, reqs[idx].ContextDigest, false)
+				if err != nil {
+					failOnce.Do(func() { failErr = err })
+					return
+				}
+				out[idx] = sh
+			}
+		}()
+	}
+	wg.Wait()
+	if failErr != nil {
+		return nil, failErr
+	}
+	return out, nil
+}
+
+func (s *ThresholdKeyShare) partialDecryptVerifiedSlot(parsed *parsedThresholdPublic, deltaS, twoDeltaS, rLimit, c *big.Int, ct, contextDigest []byte, parallelExp bool) (*ThresholdPartialShare, error) {
 	var r *big.Int
 	for {
 		rCand, rErr := rand.Int(rand.Reader, rLimit)
@@ -1010,8 +1153,38 @@ func (s *ThresholdKeyShare) PartialDecrypt(ct []byte, contextDigest []byte) (*Th
 	}
 	defer wipeBigInt(r)
 
-	a := new(big.Int).Exp(c4, r, parsed.n2)
-	b := new(big.Int).Exp(parsed.v, r, parsed.n2)
+	c2 := new(big.Int).Mul(c, c)
+	c2.Mod(c2, parsed.n2)
+	c4 := new(big.Int).Mul(c2, c2)
+	c4.Mod(c4, parsed.n2)
+
+	var ci, a, b *big.Int
+	if parallelExp {
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			ci = new(big.Int).Exp(c, twoDeltaS, parsed.n2)
+		}()
+		go func() {
+			defer wg.Done()
+			a = new(big.Int).Exp(c4, r, parsed.n2)
+		}()
+		go func() {
+			defer wg.Done()
+			b = new(big.Int).Exp(parsed.v, r, parsed.n2)
+		}()
+		wg.Wait()
+	} else {
+		ci = new(big.Int).Exp(c, twoDeltaS, parsed.n2)
+		a = new(big.Int).Exp(c4, r, parsed.n2)
+		b = new(big.Int).Exp(parsed.v, r, parsed.n2)
+	}
+	return s.finalizePartialShare(parsed, deltaS, ct, ci, a, b, r, contextDigest), nil
+}
+
+func (s *ThresholdKeyShare) finalizePartialShare(parsed *parsedThresholdPublic, deltaS *big.Int, ct []byte, ci, a, b, r *big.Int, contextDigest []byte) *ThresholdPartialShare {
+	ciBytes := ci.Bytes()
 	aBytes := a.Bytes()
 	bBytes := b.Bytes()
 
@@ -1041,7 +1214,7 @@ func (s *ThresholdKeyShare) PartialDecrypt(ct []byte, contextDigest []byte) (*Th
 			B: bBytes,
 			Z: zBytes,
 		},
-	}, nil
+	}
 }
 
 // PartialDecrypt is a convenience function delegating to share.PartialDecrypt.
@@ -1170,42 +1343,29 @@ func lagrangeCoeff(delta *big.Int, indices []int, target int) (*big.Int, error) 
 //
 //	c_comb = prod_{i in S} (c_i^2)^{lambda_{0,i}^S} mod N^2
 //	M      = L(c_comb) * (4*Delta^2)^(-1) mod N
-func CombinePartialDecryptions(pk *ThresholdPublicKey, ct []byte, partials []ThresholdPartialShare, contextDigest []byte) (*big.Int, error) {
-	parsed, err := parseAndValidateThresholdPublic(pk)
-	if err != nil {
-		return nil, err
-	}
-	if !isCanonicalPositive(ct) || len(ct) > parsed.n2Len {
-		return nil, ErrThresholdDecrypt
-	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, parsed.n2) {
-		return nil, ErrThresholdDecrypt
-	}
+//
+// ThresholdCombineRequest binds one ciphertext and its partial decryption shares
+// for batched Lagrange combination under CombinePartialDecryptionsBatch.
+type ThresholdCombineRequest struct {
+	Ciphertext    []byte
+	ContextDigest []byte
+	Partials      []ThresholdPartialShare
+}
 
-	// Reject duplicate authority indices across the entire input slice first.
+func validateCombineSubset(parsed *parsedThresholdPublic, pk *ThresholdPublicKey, partials []ThresholdPartialShare) ([]ThresholdPartialShare, []int, error) {
 	seen := make(map[int]struct{}, len(partials))
 	for _, p := range partials {
 		if p.Index < 1 || p.Index > pk.Total {
-			return nil, ErrThresholdProof
+			return nil, nil, ErrThresholdProof
 		}
 		if _, dup := seen[p.Index]; dup {
-			return nil, ErrDuplicateShareIndex
+			return nil, nil, ErrDuplicateShareIndex
 		}
 		seen[p.Index] = struct{}{}
 	}
 	if len(partials) < pk.Threshold {
-		return nil, ErrInsufficientShares
+		return nil, nil, ErrInsufficientShares
 	}
-
-	// Verify EVERY supplied partial decryption offline before combining.
-	for _, p := range partials {
-		if err := verifyPartialDecryptionParsed(pk, parsed, ct, p, contextDigest); err != nil {
-			return nil, err
-		}
-	}
-
-	// Select canonical t-subset sorted by Index ascending.
 	sorted := make([]ThresholdPartialShare, len(partials))
 	copy(sorted, partials)
 	slices.SortFunc(sorted, func(a, b ThresholdPartialShare) int {
@@ -1222,12 +1382,26 @@ func CombinePartialDecryptions(pk *ThresholdPublicKey, ct []byte, partials []Thr
 	for i, p := range subset {
 		indices[i] = p.Index
 	}
+	return subset, indices, nil
+}
 
-	comb := big.NewInt(1)
-	for _, p := range subset {
-		lambda, err := lagrangeCoeff(parsed.delta, indices, p.Index)
+func computeLagrangeCoeffs(delta *big.Int, indices []int) ([]*big.Int, error) {
+	lambdas := make([]*big.Int, len(indices))
+	for i, idx := range indices {
+		lambda, err := lagrangeCoeff(delta, indices, idx)
 		if err != nil {
 			return nil, err
+		}
+		lambdas[i] = lambda
+	}
+	return lambdas, nil
+}
+
+func combinePartialSlotWithLambdas(parsed *parsedThresholdPublic, subset []ThresholdPartialShare, lambdas []*big.Int) (*big.Int, error) {
+	comb := big.NewInt(1)
+	for i, p := range subset {
+		if !isCanonicalPositive(p.PartialCiphertext) || len(p.PartialCiphertext) > parsed.n2Len {
+			return nil, ErrThresholdDecrypt
 		}
 		ci := new(big.Int).SetBytes(p.PartialCiphertext)
 		// Squaring c_i here eliminates any order-2 sign factor u (u^2 == 1 mod N^2)
@@ -1235,6 +1409,7 @@ func CombinePartialDecryptions(pk *ThresholdPublicKey, ct []byte, partials []Thr
 		ci2 := new(big.Int).Mul(ci, ci)
 		ci2.Mod(ci2, parsed.n2)
 
+		lambda := lambdas[i]
 		var term *big.Int
 		switch lambda.Sign() {
 		case 1:
@@ -1263,16 +1438,188 @@ func CombinePartialDecryptions(pk *ThresholdPublicKey, ct []byte, partials []Thr
 		return nil, ErrThresholdDecrypt
 	}
 
-	// theta = L((1+N)^(4*Delta^2*d) mod N^2) = 4*Delta^2 mod N.
-	fourDelta2 := new(big.Int).Mul(parsed.delta, parsed.delta)
-	fourDelta2.Lsh(fourDelta2, 2)
-	fourDelta2.Mod(fourDelta2, parsed.n)
-	thetaInv := new(big.Int).ModInverse(fourDelta2, parsed.n)
+	thetaInv := parsed.thetaInv
 	if thetaInv == nil {
-		return nil, ErrThresholdDecrypt
+		// theta = L((1+N)^(4*Delta^2*d) mod N^2) = 4*Delta^2 mod N.
+		fourDelta2 := new(big.Int).Mul(parsed.delta, parsed.delta)
+		fourDelta2.Lsh(fourDelta2, 2)
+		fourDelta2.Mod(fourDelta2, parsed.n)
+		thetaInv = new(big.Int).ModInverse(fourDelta2, parsed.n)
+		if thetaInv == nil {
+			return nil, ErrThresholdDecrypt
+		}
 	}
 
 	m := new(big.Int).Mul(lVal, thetaInv)
 	m.Mod(m, parsed.n)
 	return m, nil
+}
+
+func CombinePartialDecryptions(pk *ThresholdPublicKey, ct []byte, partials []ThresholdPartialShare, contextDigest []byte) (*big.Int, error) {
+	parsed, err := parseAndValidateThresholdPublic(pk)
+	if err != nil {
+		return nil, err
+	}
+	if !isCanonicalPositive(ct) || len(ct) > parsed.n2Len {
+		return nil, ErrThresholdDecrypt
+	}
+	c := new(big.Int).SetBytes(ct)
+	if !unit(c, parsed.n2) {
+		return nil, ErrThresholdDecrypt
+	}
+
+	subset, indices, err := validateCombineSubset(parsed, pk, partials)
+	if err != nil {
+		return nil, err
+	}
+
+	// Verify EVERY supplied partial decryption offline before combining.
+	for _, p := range partials {
+		if err := verifyPartialDecryptionParsed(pk, parsed, ct, p, contextDigest); err != nil {
+			return nil, err
+		}
+	}
+
+	lambdas, err := computeLagrangeCoeffs(parsed.delta, indices)
+	if err != nil {
+		return nil, err
+	}
+	return combinePartialSlotWithLambdas(parsed, subset, lambdas)
+}
+
+// CombinePartialDecryptionsBatch combines multiple ciphertext slots under pk,
+// parsing pk once and hoisting canonical Lagrange coefficients and thetaInv
+// once across slots sharing the same authority subset. When alreadyVerified is
+// true, callers MUST have already verified every partial decryption in reqs
+// against pk via VerifyPartialDecryption.
+func CombinePartialDecryptionsBatch(pk *ThresholdPublicKey, reqs []ThresholdCombineRequest, alreadyVerified bool) ([]*big.Int, error) {
+	parsed, err := parseAndValidateThresholdPublic(pk)
+	if err != nil {
+		return nil, err
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+
+	type preparedSlot struct {
+		subset  []ThresholdPartialShare
+		lambdas []*big.Int
+	}
+	prepared := make([]preparedSlot, len(reqs))
+	var baseIndices []int
+	var baseLambdas []*big.Int
+
+	for i, req := range reqs {
+		if !isCanonicalPositive(req.Ciphertext) || len(req.Ciphertext) > parsed.n2Len {
+			return nil, ErrThresholdDecrypt
+		}
+		c := new(big.Int).SetBytes(req.Ciphertext)
+		if !unit(c, parsed.n2) {
+			return nil, ErrThresholdDecrypt
+		}
+		subset, indices, err := validateCombineSubset(parsed, pk, req.Partials)
+		if err != nil {
+			return nil, err
+		}
+		var lambdas []*big.Int
+		if baseIndices != nil && slices.Equal(indices, baseIndices) {
+			lambdas = baseLambdas
+		} else {
+			lambdas, err = computeLagrangeCoeffs(parsed.delta, indices)
+			if err != nil {
+				return nil, err
+			}
+			if baseIndices == nil {
+				baseIndices = indices
+				baseLambdas = lambdas
+			}
+		}
+		prepared[i] = preparedSlot{subset: subset, lambdas: lambdas}
+	}
+
+	if !alreadyVerified {
+		type verifyItem struct {
+			slotIdx int
+			partial ThresholdPartialShare
+		}
+		totalChecks := 0
+		for _, req := range reqs {
+			totalChecks += len(req.Partials)
+		}
+		items := make([]verifyItem, 0, totalChecks)
+		for i, req := range reqs {
+			for _, p := range req.Partials {
+				items = append(items, verifyItem{slotIdx: i, partial: p})
+			}
+		}
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(items) {
+			workers = len(items)
+		}
+		var next atomic.Int64
+		var verifyErr error
+		var errOnce sync.Once
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(next.Add(1) - 1)
+					if idx >= len(items) {
+						return
+					}
+					it := items[idx]
+					req := reqs[it.slotIdx]
+					if err := verifyPartialDecryptionParsed(pk, parsed, req.Ciphertext, it.partial, req.ContextDigest); err != nil {
+						errOnce.Do(func() { verifyErr = err })
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if verifyErr != nil {
+			return nil, verifyErr
+		}
+	}
+
+	results := make([]*big.Int, len(reqs))
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(reqs) {
+		workers = len(reqs)
+	}
+	var next atomic.Int64
+	var combErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(reqs) {
+					return
+				}
+				m, err := combinePartialSlotWithLambdas(parsed, prepared[idx].subset, prepared[idx].lambdas)
+				if err != nil {
+					errOnce.Do(func() { combErr = err })
+					return
+				}
+				results[idx] = m
+			}
+		}()
+	}
+	wg.Wait()
+	if combErr != nil {
+		return nil, combErr
+	}
+	return results, nil
 }

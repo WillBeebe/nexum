@@ -95,18 +95,31 @@ type TwoPhaseSealedAccordSpec struct {
 // Validate checks all structural, cryptographic-key, voter, evidence, and
 // proposal-bound invariants of s.
 func (s TwoPhaseSealedAccordSpec) Validate() error {
+	_, err := s.validateWithPublic()
+	return err
+}
+
+func (s TwoPhaseSealedAccordSpec) validateWithPublic() (*he.Paillier, error) {
 	if !validAccordID(s.AccordID) || !validAccordText(s.Purpose) || !validAccordID(s.Scope) {
-		return ErrTwoPhaseSpec
+		return nil, ErrTwoPhaseSpec
 	}
 	if s.Nonce != "" && !validAccordID(s.Nonce) {
-		return ErrTwoPhaseSpec
+		return nil, ErrTwoPhaseSpec
 	}
 	if len(s.Participants) < 2 || len(s.Participants) > maxAccordParticipants {
-		return ErrTwoPhaseSpec
+		return nil, ErrTwoPhaseSpec
 	}
-	if _, err := he.FromPublic(s.PaillierPublicKey); err != nil {
-		return ErrTwoPhaseSpec
+	pub, err := he.FromPublic(s.PaillierPublicKey)
+	if err != nil {
+		return nil, ErrTwoPhaseSpec
 	}
+	if err := s.validatePostPublic(); err != nil {
+		return nil, err
+	}
+	return pub, nil
+}
+
+func (s TwoPhaseSealedAccordSpec) validatePostPublic() error {
 	if (s.ThresholdPublicKey == nil) != (len(s.ThresholdAuthorities) == 0) {
 		return ErrTwoPhaseSpec
 	}
@@ -262,8 +275,14 @@ func writeTwoPhaseUint64(h interface{ Write([]byte) (int, error) }, v uint64) {
 // Evidence, GenesisOptions, MandatoryRoles, and optional pinned
 // ThresholdPublicKey + ThresholdAuthorities).
 func (s TwoPhaseSealedAccordSpec) SpecDigest() ([32]byte, error) {
-	if err := s.Validate(); err != nil {
-		return [32]byte{}, err
+	d, _, err := s.specDigestWithPublic()
+	return d, err
+}
+
+func (s TwoPhaseSealedAccordSpec) specDigestWithPublic() ([32]byte, *he.Paillier, error) {
+	pub, err := s.validateWithPublic()
+	if err != nil {
+		return [32]byte{}, nil, err
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(TwoPhaseAccordSpecDomain))
@@ -331,7 +350,7 @@ func (s TwoPhaseSealedAccordSpec) SpecDigest() ([32]byte, error) {
 	for _, slot := range evidence {
 		raw, err := json.Marshal(slot)
 		if err != nil {
-			return [32]byte{}, err
+			return [32]byte{}, nil, err
 		}
 		writeTwoPhaseLenField(h, raw)
 	}
@@ -347,7 +366,7 @@ func (s TwoPhaseSealedAccordSpec) SpecDigest() ([32]byte, error) {
 	for _, opt := range genesis {
 		raw, err := json.Marshal(opt)
 		if err != nil {
-			return [32]byte{}, err
+			return [32]byte{}, nil, err
 		}
 		writeTwoPhaseLenField(h, raw)
 	}
@@ -390,7 +409,7 @@ func (s TwoPhaseSealedAccordSpec) SpecDigest() ([32]byte, error) {
 		}
 		roster, err := validateThresholdAuthorityRoster(pk, s.ThresholdAuthorities)
 		if err != nil {
-			return [32]byte{}, err
+			return [32]byte{}, nil, err
 		}
 		writeTwoPhaseUint64(h, uint64(len(roster)))
 		for _, a := range roster {
@@ -403,7 +422,7 @@ func (s TwoPhaseSealedAccordSpec) SpecDigest() ([32]byte, error) {
 
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
-	return out, nil
+	return out, pub, nil
 }
 
 func (s TwoPhaseSealedAccordSpec) specDigestHex() (string, error) {
@@ -1060,7 +1079,7 @@ func EncryptTwoPhaseSealedBallot(
 	rationaleHash string,
 	castAt int64,
 ) (TwoPhaseSealedBallot, error) {
-	specDigest, err := spec.SpecDigest()
+	specDigest, pub, err := spec.specDigestWithPublic()
 	if err != nil {
 		return TwoPhaseSealedBallot{}, err
 	}
@@ -1075,10 +1094,6 @@ func EncryptTwoPhaseSealedBallot(
 	vPub, err := voter.Public()
 	if err != nil {
 		return TwoPhaseSealedBallot{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, err)
-	}
-	pub, err := he.FromPublic(spec.PaillierPublicKey)
-	if err != nil {
-		return TwoPhaseSealedBallot{}, ErrTwoPhaseSpec
 	}
 
 	declared := make(map[string]bool, len(freeze.Options))

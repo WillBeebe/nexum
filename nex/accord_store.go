@@ -32,6 +32,8 @@ type cachedAccord struct {
 	roleVoterCount  map[string]uint64
 	roleVoterWeight map[string]uint64
 	sealedPub       *he.Paillier
+	seenCmds        map[accordActorReqKey]accordSeenCommand
+	eventsHasher    accordEventsHasher
 }
 
 // AccordStore persists Accord histories through AES-256-GCM authenticated
@@ -158,7 +160,20 @@ func snapshotCachedAccord(meta checkpointMeta, plainDigest [32]byte, a *Accord) 
 		roleVoterCount:  rcMap,
 		roleVoterWeight: rwMap,
 		sealedPub:       a.sealedPub,
+		seenCmds:        cloneSeenCmds(a.seenCmds),
+		eventsHasher:    a.eventsHasher.clone(),
 	}
+}
+
+func cloneSeenCmds(in map[accordActorReqKey]accordSeenCommand) map[accordActorReqKey]accordSeenCommand {
+	if in == nil {
+		return nil
+	}
+	out := make(map[accordActorReqKey]accordSeenCommand, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func restoreCachedAccord(entry cachedAccord) *Accord {
@@ -182,6 +197,8 @@ func restoreCachedAccord(entry cachedAccord) *Accord {
 		roleVoterCount:  rcMap,
 		roleVoterWeight: rwMap,
 		sealedPub:       entry.sealedPub,
+		seenCmds:        cloneSeenCmds(entry.seenCmds),
+		eventsHasher:    entry.eventsHasher.clone(),
 	}
 }
 

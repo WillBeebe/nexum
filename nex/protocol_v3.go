@@ -68,6 +68,11 @@ type SoDValidator interface {
 	ValidateSoD(spec ProtocolSpecV3, action SoDAction) error
 }
 
+type preparedSoDValidator interface {
+	SoDValidator
+	PrepareSoD(spec ProtocolSpecV3) SoDValidator
+}
+
 // ReviewSeverity classifies witness findings in a GradedReview.
 type ReviewSeverity string
 
@@ -832,23 +837,27 @@ func (s ProtocolSpecV3) Validate() error {
 
 	// External Layer-2 SoDValidator hook check over declared stage role assignments.
 	if s.SoDValidator != nil {
+		validator := s.SoDValidator
+		if prep, ok := validator.(preparedSoDValidator); ok {
+			validator = prep.PrepareSoD(s)
+		}
 		for _, st := range s.Stages {
 			for _, w := range st.AllowedWorkers {
-				if err := s.SoDValidator.ValidateSoD(s, SoDAction{
+				if err := validator.ValidateSoD(s, SoDAction{
 					ProtocolID: s.ProtocolID, StageID: st.ID, ActorID: w, Role: "worker",
 				}); err != nil {
 					return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
 				}
 			}
 			for _, wit := range st.AllowedWitnesses {
-				if err := s.SoDValidator.ValidateSoD(s, SoDAction{
+				if err := validator.ValidateSoD(s, SoDAction{
 					ProtocolID: s.ProtocolID, StageID: st.ID, ActorID: wit, Role: "witness",
 				}); err != nil {
 					return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
 				}
 			}
 			for _, dec := range st.AllowedDeciders {
-				if err := s.SoDValidator.ValidateSoD(s, SoDAction{
+				if err := validator.ValidateSoD(s, SoDAction{
 					ProtocolID: s.ProtocolID, StageID: st.ID, ActorID: dec, Role: "decider",
 				}); err != nil {
 					return fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
@@ -1822,6 +1831,9 @@ type ProtocolV3Transcript struct {
 // outcomes, SoD invariants (self-review + optional SoDValidator hook), and
 // causal DAG transitions without mutating inputs or holding private keys.
 func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) error {
+	if prep, ok := spec.SoDValidator.(preparedSoDValidator); ok {
+		spec.SoDValidator = prep.PrepareSoD(spec)
+	}
 	if err := spec.Validate(); err != nil {
 		return err
 	}
