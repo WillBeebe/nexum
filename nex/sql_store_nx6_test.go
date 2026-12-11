@@ -340,6 +340,27 @@ func (c *nx6PGStrictConn) QueryContext(ctx context.Context, query string, args [
 	c.db.queriesSeen = append(c.db.queriesSeen, norm)
 	c.db.mu.Unlock()
 
+	if strings.HasPrefix(norm, "SELECT id, version, payload FROM nex_checkpoints WHERE ") {
+		if !c.tx.readOnly {
+			return nil, fmt.Errorf("nx6_pg_strict: batch Query %q requires READ ONLY transaction", norm)
+		}
+		c.db.readOnlySels.Add(1)
+		if !c.tx.snapSchema {
+			return nil, errors.New("nx6_pg_strict: nex_checkpoints does not exist")
+		}
+		ns, ids, err := parseSQLBatchReadQuery(SQLDialectPostgres, norm, args)
+		if err != nil {
+			return nil, err
+		}
+		return buildBatchReadRows(ns, ids, func(k memRowKey) (memCheckpointRow, bool) {
+			r, ok := c.tx.snapRows[k]
+			return r, ok
+		}), nil
+	}
+
+	if len(args) != 2 {
+		return nil, fmt.Errorf("nx6_pg_strict: expected 2 query args for %q", norm)
+	}
 	ns, ok1 := args[0].Value.(string)
 	id, ok2 := args[1].Value.(string)
 	if !ok1 || !ok2 {
@@ -1039,5 +1060,317 @@ func TestNX6AllConstructorsFallbackAndSecurity(t *testing.T) {
 
 		// Suppress unused warning on io import if needed.
 		_ = io.EOF
+	})
+}
+
+func TestSQLBatchReadSnapshotAndLocalSharedLock(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	key := randomTestKey(t)
+
+	t.Run("LocalSharedLockAndReadOnlyTx", func(t *testing.T) {
+		t.Parallel()
+		st, err := OpenStore(filepath.Join(t.TempDir(), "local-ro"), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _, _, _ := makeNX6TestContract(t, "local-ro-1")
+		id := c.ID()
+		if err := st.Create(c); err != nil {
+			t.Fatal(err)
+		}
+
+		// Local store withReadOnlySnapshot returns (false, nil) and validates IDs.
+		if used, err := st.withReadOnlySnapshot([]string{"not-a-hex-id"}, func(map[string]rawCheckpoint) error { return nil }); used || err == nil {
+			t.Fatalf("expected invalid id error on local withReadOnlySnapshot, got used=%v err=%v", used, err)
+		}
+		if used, err := st.withReadOnlySnapshot([]string{id}, func(map[string]rawCheckpoint) error { return errors.New("unexpected") }); used || err != nil {
+			t.Fatalf("local withReadOnlySnapshot got used=%v err=%v, want (false, nil)", used, err)
+		}
+
+		// Read-only local tx rejects writeRaw fail-closed, runs afterCommit only on nil err, updates lock metrics.
+		before := st.Stats()
+		cbRan := false
+		if err := st.withReadOnly(id, func(tx checkpointTx) error {
+			tx.onCommit(func() { cbRan = true })
+			if err := tx.writeRaw(id, []byte("forbidden")); !errors.Is(err, errReadOnlyLocalTx) {
+				return fmt.Errorf("writeRaw got %v, want errReadOnlyLocalTx", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		after := st.Stats()
+		if !cbRan {
+			t.Fatal("expected afterCommit callback to run on successful local withReadOnly")
+		}
+		if after.CheckpointWrites != before.CheckpointWrites {
+			t.Fatalf("read-only tx incremented CheckpointWrites: before=%d after=%d", before.CheckpointWrites, after.CheckpointWrites)
+		}
+		if after.LockAcquisitions != before.LockAcquisitions+1 {
+			t.Fatalf("expected +1 LockAcquisitions on local withReadOnly, before=%d after=%d", before.LockAcquisitions, after.LockAcquisitions)
+		}
+
+		// Failed withReadOnly callback must NOT run afterCommit.
+		cbOnErr := false
+		sentinel := errors.New("ro fail")
+		if err := st.withReadOnly(id, func(tx checkpointTx) error {
+			tx.onCommit(func() { cbOnErr = true })
+			return sentinel
+		}); !errors.Is(err, sentinel) {
+			t.Fatalf("got %v, want %v", err, sentinel)
+		}
+		if cbOnErr {
+			t.Fatal("afterCommit ran despite failed local withReadOnly")
+		}
+
+		// Two separate Store handles concurrently acquire LOCK_SH without blocking each other.
+		st2, err := OpenStore(st.dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1Entered := make(chan struct{})
+		r2Entered := make(chan struct{})
+		releaseReaders := make(chan struct{})
+		errCh := make(chan error, 2)
+		go func() {
+			errCh <- st.withReadOnly(id, func(tx checkpointTx) error {
+				close(r1Entered)
+				<-releaseReaders
+				return nil
+			})
+		}()
+		<-r1Entered
+		go func() {
+			errCh <- st2.withReadOnly(id, func(tx checkpointTx) error {
+				close(r2Entered)
+				<-releaseReaders
+				return nil
+			})
+		}()
+		select {
+		case <-r2Entered:
+		case <-time.After(5 * time.Second):
+			close(releaseReaders)
+			t.Fatal("concurrent LOCK_SH readers blocked each other across local Store handles")
+		}
+		close(releaseReaders)
+		for i := 0; i < 2; i++ {
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Active LOCK_EX (withLocked) blocks LOCK_SH (withReadOnly) until released.
+		exHeld := make(chan struct{})
+		releaseEx := make(chan struct{})
+		shEntered := make(chan struct{})
+		exErr := make(chan error, 1)
+		shErr := make(chan error, 1)
+		go func() {
+			exErr <- st.withLocked(id, func(tx checkpointTx) error {
+				close(exHeld)
+				<-releaseEx
+				return nil
+			})
+		}()
+		<-exHeld
+		go func() {
+			shErr <- st2.withReadOnly(id, func(tx checkpointTx) error {
+				close(shEntered)
+				return nil
+			})
+		}()
+		select {
+		case <-shEntered:
+			close(releaseEx)
+			t.Fatal("LOCK_SH bypassed active LOCK_EX")
+		case <-time.After(40 * time.Millisecond):
+		}
+		close(releaseEx)
+		select {
+		case <-shEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("LOCK_SH did not resume after LOCK_EX release")
+		}
+		if err := <-exErr; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-shErr; err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
+		t.Parallel()
+		writeDB, backing := newTestSQLDB(t, dialect)
+		if dialect == SQLDialectSQLite {
+			writeDB.SetMaxOpenConns(1)
+		}
+		readDB := openPeerSQLDB(t, backing)
+		readDB.SetMaxOpenConns(8)
+
+		st, err := OpenSQLStoreWithReadDB(ctx, writeDB, nil, dialect, "batch-ns", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Populate 505 encrypted checkpoints directly so we span 2 chunks (>500) without 505 3072-bit Paillier keygens.
+		const totalExisting = 505
+		ids := make([]string, 0, totalExisting+15)
+		for i := 0; i < totalExisting; i++ {
+			id := Hash(fmt.Sprintf("batch-%s-%d", dialect, i))
+			if err := st.withLocked(id, func(tx checkpointTx) error {
+				return st.writeWith(tx, id, map[string]int{"idx": i})
+			}); err != nil {
+				t.Fatalf("writeWith %d: %v", i, err)
+			}
+			ids = append(ids, id)
+		}
+		// Add missing IDs and duplicates to verify dedup and missing-row handling.
+		missingID := Hash("missing-batch-id")
+		ids = append(ids, missingID, ids[0], ids[10], ids[500])
+
+		// With readDB == nil, withReadOnlySnapshot must return (false, nil).
+		if used, err := st.withReadOnlySnapshot(ids, func(map[string]rawCheckpoint) error { return errors.New("unexpected") }); used || err != nil {
+			t.Fatalf("readDB==nil withReadOnlySnapshot got used=%v err=%v, want (false, nil)", used, err)
+		}
+
+		// Enable readDB.
+		st.SetReadDB(readDB)
+
+		// Empty ids returns (true, nil) with nil map and zero readOnlyTxs.
+		m0 := backing.metrics()
+		usedEmpty, err := st.withReadOnlySnapshot(nil, func(rows map[string]rawCheckpoint) error {
+			if rows != nil {
+				return fmt.Errorf("expected nil rows for empty ids, got %v", rows)
+			}
+			return nil
+		})
+		if !usedEmpty || err != nil {
+			t.Fatalf("empty withReadOnlySnapshot got used=%v err=%v", usedEmpty, err)
+		}
+		if backing.metrics().readOnlyTxs != m0.readOnlyTxs {
+			t.Fatal("empty withReadOnlySnapshot opened readOnlyTx")
+		}
+
+		// Batch snapshot across 506 unique IDs -> 1 BeginTx(ReadOnly:true) and 2 chunk queries (500 + 6).
+		mBefore := backing.metrics()
+		statsBefore := st.Stats()
+		used, err := st.withReadOnlySnapshot(ids, func(rows map[string]rawCheckpoint) error {
+			if len(rows) != totalExisting {
+				return fmt.Errorf("got %d rows, want %d", len(rows), totalExisting)
+			}
+			if _, ok := rows[missingID]; ok {
+				return errors.New("unexpected missingID in batch rows")
+			}
+			for i := 0; i < totalExisting; i++ {
+				id := ids[i]
+				raw, ok := rows[id]
+				if !ok {
+					return fmt.Errorf("missing row %d (%s)", i, id)
+				}
+				plain, meta, err := st.decryptRawCheckpoint(id, raw)
+				if err != nil {
+					return fmt.Errorf("decryptRawCheckpoint %d: %w", i, err)
+				}
+				if !meta.exists || meta.version != 1 || len(plain) == 0 {
+					return fmt.Errorf("bad decrypted meta=%+v plainLen=%d", meta, len(plain))
+				}
+			}
+			return nil
+		})
+		if !used || err != nil {
+			t.Fatalf("withReadOnlySnapshot failed: used=%v err=%v", used, err)
+		}
+		mAfter := backing.metrics()
+		statsAfter := st.Stats()
+
+		if mAfter.readOnlyTxs != mBefore.readOnlyTxs+1 {
+			t.Fatalf("expected exactly 1 readOnlyTx, delta=%d", mAfter.readOnlyTxs-mBefore.readOnlyTxs)
+		}
+		if mAfter.readOnlyQueries != mBefore.readOnlyQueries+2 {
+			t.Fatalf("expected 2 chunked readOnlyQueries (500+6), delta=%d", mAfter.readOnlyQueries-mBefore.readOnlyQueries)
+		}
+		if mAfter.sqliteWriteLocks != mBefore.sqliteWriteLocks || mAfter.advisoryLocks != mBefore.advisoryLocks {
+			t.Fatalf("batch read acquired write/advisory locks: before=%+v after=%+v", mBefore, mAfter)
+		}
+		if statsAfter.LockAcquisitions != statsBefore.LockAcquisitions {
+			t.Fatalf("batch read incremented LockAcquisitions: before=%d after=%d", statsBefore.LockAcquisitions, statsAfter.LockAcquisitions)
+		}
+		if statsAfter.CheckpointReads != statsBefore.CheckpointReads+totalExisting || statsAfter.AuthDecryptOps != statsBefore.AuthDecryptOps+totalExisting {
+			t.Fatalf("decryptRawCheckpoint counters mismatch: before=%+v after=%+v", statsBefore, statsAfter)
+		}
+		if mAfter.nonTxQueries != 0 {
+			t.Fatalf("non-tx queries=%d want 0", mAfter.nonTxQueries)
+		}
+
+		// Fail-closed checks: bad header -> ErrStoreVersion, tamper -> ErrCorruptStore, version <= 0 -> ErrCorruptStore.
+		origVer, origPayload, ok := backing.rawRow("batch-ns", ids[0])
+		if !ok {
+			t.Fatal("missing row 0")
+		}
+		badHdr := bytes.Clone(origPayload)
+		badHdr[0] ^= 0xff
+		if _, _, err := st.decryptRawCheckpoint(ids[0], rawCheckpoint{data: badHdr, meta: checkpointMeta{exists: true, version: origVer}}); !errors.Is(err, ErrStoreVersion) {
+			t.Fatalf("bad header got %v, want ErrStoreVersion", err)
+		}
+		tampered := bytes.Clone(origPayload)
+		tampered[len(tampered)-1] ^= 0xff
+		if _, _, err := st.decryptRawCheckpoint(ids[0], rawCheckpoint{data: tampered, meta: checkpointMeta{exists: true, version: origVer}}); !errors.Is(err, ErrCorruptStore) {
+			t.Fatalf("tamper got %v, want ErrCorruptStore", err)
+		}
+		backing.setRawRow("batch-ns", ids[0], 0, origPayload)
+		if used, err := st.withReadOnlySnapshot([]string{ids[0]}, func(map[string]rawCheckpoint) error { return nil }); !used || !errors.Is(err, ErrCorruptStore) {
+			t.Fatalf("zero version batch read got used=%v err=%v, want (true, ErrCorruptStore)", used, err)
+		}
+	})
+
+	// Also verify nx6PGStrictConn strictly serves and validates batch IN(...) queries over >500 items.
+	t.Run("StrictPostgresBatch", func(t *testing.T) {
+		t.Parallel()
+		strict, writePG, readPG := newNX6PGStrictDB(t)
+		stPG, err := OpenSQLStoreWithReadDB(ctx, writePG, readPG, SQLDialectPostgres, "strict-batch", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pgIDs := make([]string, 0, 503)
+		for i := 0; i < 502; i++ {
+			id := Hash(fmt.Sprintf("strict-batch-%d", i))
+			if err := stPG.withLocked(id, func(tx checkpointTx) error {
+				return stPG.writeWith(tx, id, map[string]int{"idx": i})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			pgIDs = append(pgIDs, id)
+		}
+		pgMissing := Hash("strict-batch-missing")
+		pgIDs = append(pgIDs, pgMissing, pgIDs[0])
+
+		sBefore := strict.readOnlyTxs.Load()
+		selBefore := strict.readOnlySels.Load()
+		lockBefore := strict.rowLocks.Load()
+		usedPG, err := stPG.withReadOnlySnapshot(pgIDs, func(rows map[string]rawCheckpoint) error {
+			if len(rows) != 502 {
+				return fmt.Errorf("strict pg batch got %d rows, want 502", len(rows))
+			}
+			for i := 0; i < 502; i++ {
+				if _, _, err := stPG.decryptRawCheckpoint(pgIDs[i], rows[pgIDs[i]]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if !usedPG || err != nil {
+			t.Fatalf("strict PG batch failed: used=%v err=%v", usedPG, err)
+		}
+		if strict.readOnlyTxs.Load() != sBefore+1 || strict.readOnlySels.Load() != selBefore+2 {
+			t.Fatalf("strict PG batch metrics: txs delta=%d sels delta=%d, want 1 and 2",
+				strict.readOnlyTxs.Load()-sBefore, strict.readOnlySels.Load()-selBefore)
+		}
+		if strict.rowLocks.Load() != lockBefore || strict.nonTxOps.Load() != 0 {
+			t.Fatalf("strict PG batch acquired locks or non-tx ops: locks=%d->%d nonTx=%d",
+				lockBefore, strict.rowLocks.Load(), strict.nonTxOps.Load())
+		}
 	})
 }

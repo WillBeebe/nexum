@@ -433,8 +433,71 @@ func (b *sqlCheckpointBackend) withReadOnly(id string, fn func(checkpointTx) err
 	return nil
 }
 
+const sqlBatchReadChunkSize = 500
+
+// withReadOnlyBatch reads all existing checkpoints in ids inside a single
+// ReadOnly snapshot transaction on readDB in chunks of at most 500 IDs.
+// When readDB is nil, it returns (false, nil) so callers fall back cleanly.
+func (b *sqlCheckpointBackend) withReadOnlyBatch(ids []string, fn func(map[string]rawCheckpoint) error) (bool, error) {
+	rdb := b.readDB.Load()
+	if rdb == nil {
+		return false, nil
+	}
+	if err := validateSQLDialect(b.dialect); err != nil {
+		return true, err
+	}
+	if fn == nil {
+		return true, errors.New("nex: snapshot callback is required")
+	}
+	if len(ids) == 0 {
+		return true, fn(nil)
+	}
+
+	uniqueIDs := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+
+	ctx := context.Background()
+	sqlTx, err := rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return true, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = sqlTx.Rollback()
+		}
+	}()
+
+	rows := make(map[string]rawCheckpoint, len(uniqueIDs))
+	for start := 0; start < len(uniqueIDs); start += sqlBatchReadChunkSize {
+		end := start + sqlBatchReadChunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		if err := sqlReadRawBatch(ctx, b, sqlTx, uniqueIDs[start:end], rows); err != nil {
+			return true, err
+		}
+	}
+	if err := fn(rows); err != nil {
+		return true, err
+	}
+	if err := sqlTx.Commit(); err != nil {
+		return true, err
+	}
+	committed = true
+	return true, nil
+}
+
 type sqlQueryExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
@@ -578,6 +641,68 @@ func sqlReadRaw(b *sqlCheckpointBackend, exec sqlQueryExecutor, id string) ([]by
 		return nil, checkpointMeta{}, ErrCorruptStore
 	}
 	return bytes.Clone(payload), checkpointMeta{exists: true, version: version}, nil
+}
+
+func sqlReadRawBatch(ctx context.Context, b *sqlCheckpointBackend, exec sqlQueryExecutor, ids []string, out map[string]rawCheckpoint) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := validateSQLDialect(b.dialect); err != nil {
+		return err
+	}
+	args := make([]any, 0, 1+len(ids))
+	args = append(args, b.namespace)
+	var placeholders strings.Builder
+	for i, id := range ids {
+		if i > 0 {
+			placeholders.WriteString(", ")
+		}
+		if b.dialect == SQLDialectPostgres {
+			fmt.Fprintf(&placeholders, "$%d", i+2)
+		} else {
+			placeholders.WriteByte('?')
+		}
+		args = append(args, id)
+	}
+	var query string
+	switch b.dialect {
+	case SQLDialectPostgres:
+		query = "SELECT id, version, payload FROM nex_checkpoints WHERE namespace = $1 AND id IN (" + placeholders.String() + ")"
+	case SQLDialectSQLite:
+		query = "SELECT id, version, payload FROM nex_checkpoints WHERE namespace = ? AND id IN (" + placeholders.String() + ")"
+	default:
+		return validateSQLDialect(b.dialect)
+	}
+	rows, err := exec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	chunkSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		chunkSet[id] = true
+	}
+	seenInRows := make(map[string]bool, len(ids))
+	for rows.Next() {
+		var (
+			id      string
+			version int64
+			payload []byte
+		)
+		if err := rows.Scan(&id, &version, &payload); err != nil {
+			return err
+		}
+		if version <= 0 || !chunkSet[id] || seenInRows[id] {
+			return ErrCorruptStore
+		}
+		seenInRows[id] = true
+		out[id] = rawCheckpoint{
+			data: bytes.Clone(payload),
+			meta: checkpointMeta{exists: true, version: version},
+		}
+	}
+	return rows.Err()
 }
 
 func sqlWriteRaw(b *sqlCheckpointBackend, exec sqlQueryExecutor, id string, data []byte) error {

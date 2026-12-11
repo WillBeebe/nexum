@@ -27,6 +27,7 @@ var (
 	ErrOperationConflict = errors.New("nex: operation ID already committed with different content")
 	ErrCorruptStore      = errors.New("nex: invalid or unauthenticated contract checkpoint")
 	ErrStoreVersion      = errors.New("nex: unsupported store version")
+	errReadOnlyLocalTx   = errors.New("nex: write attempted inside read-only transaction")
 	// ErrCommitUncertain means replacement occurred but durability confirmation
 	// failed. Retry the EXACT signed operation; do not invent a new operation ID.
 	ErrCommitUncertain = errors.New("nex: commit outcome uncertain; retry the same signed operation")
@@ -116,6 +117,15 @@ func (m checkpointMeta) same(other checkpointMeta) bool {
 
 func (m checkpointMeta) isNewerSQLThan(other checkpointMeta) bool {
 	return m.exists && other.exists && m.fileInfo == nil && other.fileInfo == nil && m.version > other.version
+}
+
+type rawCheckpoint struct {
+	data []byte
+	meta checkpointMeta
+}
+
+type batchReadBackend interface {
+	withReadOnlyBatch(ids []string, fn func(map[string]rawCheckpoint) error) (bool, error)
 }
 
 type checkpointTx interface {
@@ -355,15 +365,28 @@ func (s *Store) withReadOnly(id string, fn func(checkpointTx) error) error {
 	return s.backend.withReadOnly(id, fn)
 }
 
+func (s *Store) withReadOnlySnapshot(ids []string, fn func(rows map[string]rawCheckpoint) error) (bool, error) {
+	for _, id := range ids {
+		if err := validateStoreID(id); err != nil {
+			return false, err
+		}
+	}
+	if s == nil {
+		return false, nil
+	}
+	bb, ok := s.backend.(batchReadBackend)
+	if !ok {
+		return false, nil
+	}
+	return bb.withReadOnlyBatch(ids, fn)
+}
+
 func (s *Store) withLock(id string, fn func() error) error {
 	return s.withLocked(id, func(checkpointTx) error { return fn() })
 }
 
-func (s *Store) readEncryptedWithMeta(tx checkpointTx, id string) ([]byte, checkpointMeta, error) {
-	data, meta, err := tx.readRaw(id)
-	if err != nil {
-		return nil, checkpointMeta{}, err
-	}
+func (s *Store) decryptRawCheckpoint(id string, raw rawCheckpoint) ([]byte, checkpointMeta, error) {
+	data := raw.data
 	s.checkpointReads.Add(1)
 	n := s.aead.NonceSize()
 	if len(data) > maxCheckpoint || len(data) < len(storeHeader)+n+s.aead.Overhead() {
@@ -378,7 +401,15 @@ func (s *Store) readEncryptedWithMeta(tx checkpointTx, id string) ([]byte, check
 	if err != nil {
 		return nil, checkpointMeta{}, ErrCorruptStore
 	}
-	return plain, meta, nil
+	return plain, raw.meta, nil
+}
+
+func (s *Store) readEncryptedWithMeta(tx checkpointTx, id string) ([]byte, checkpointMeta, error) {
+	data, meta, err := tx.readRaw(id)
+	if err != nil {
+		return nil, checkpointMeta{}, err
+	}
+	return s.decryptRawCheckpoint(id, rawCheckpoint{data: data, meta: meta})
 }
 
 func (s *Store) readEncrypted(id string) ([]byte, error) {
@@ -567,6 +598,14 @@ func (b *localCheckpointBackend) aad(id string) []byte {
 }
 
 func (b *localCheckpointBackend) withLock(id string, fn func(checkpointTx) error) error {
+	return b.withFileLock(id, false, fn)
+}
+
+func (b *localCheckpointBackend) withReadOnly(id string, fn func(checkpointTx) error) error {
+	return b.withFileLock(id, true, fn)
+}
+
+func (b *localCheckpointBackend) withFileLock(id string, readOnly bool, fn func(checkpointTx) error) error {
 	s := b.store
 	f, err := os.OpenFile(filepath.Join(s.dir, id+".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -574,12 +613,17 @@ func (b *localCheckpointBackend) withLock(id string, fn func(checkpointTx) error
 	}
 	defer f.Close() // OS releases the lock on close and process death.
 	waitStart := time.Now()
-	if err = lockStoreFile(f); err != nil {
+	if readOnly {
+		err = lockStoreFileShared(f)
+	} else {
+		err = lockStoreFile(f)
+	}
+	if err != nil {
 		return err
 	}
 	s.lockWaitNanos.Add(time.Since(waitStart).Nanoseconds())
 	s.lockAcquisitions.Add(1)
-	tx := &localCheckpointTx{store: s}
+	tx := &localCheckpointTx{store: s, readOnly: readOnly}
 	if err := fn(tx); err != nil {
 		return err
 	}
@@ -587,10 +631,6 @@ func (b *localCheckpointBackend) withLock(id string, fn func(checkpointTx) error
 		cb()
 	}
 	return nil
-}
-
-func (b *localCheckpointBackend) withReadOnly(id string, fn func(checkpointTx) error) error {
-	return b.withLock(id, fn)
 }
 
 func (b *localCheckpointBackend) directTx() checkpointTx {
@@ -612,6 +652,7 @@ func (b *localCheckpointBackend) syncDir() error {
 type localCheckpointTx struct {
 	store       *Store
 	direct      bool
+	readOnly    bool
 	afterCommit []func()
 }
 
@@ -671,6 +712,9 @@ func (tx *localCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) 
 }
 
 func (tx *localCheckpointTx) writeRaw(id string, data []byte) error {
+	if tx.readOnly {
+		return errReadOnlyLocalTx
+	}
 	s := tx.store
 	f, err := os.CreateTemp(s.dir, ".pending-")
 	if err != nil {

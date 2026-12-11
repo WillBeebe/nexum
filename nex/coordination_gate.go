@@ -229,7 +229,7 @@ func (s *GoalStore) Gate(goalID, gateID string) (AccordGate, error) {
 		return AccordGate{}, ErrPlan
 	}
 	var gate AccordGate
-	err := s.store.withLocked(goalID, func(tx checkpointTx) error {
+	err := s.store.withReadOnly(goalID, func(tx checkpointTx) error {
 		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
 		if err != nil {
 			return err
@@ -293,26 +293,7 @@ func validateGateCheckpoint(cp gateCheckpoint, goalID, gateID, expectedAccordID 
 	return validateGateResolution(cp.Resolution, goalID, gateID, expectedAccordID, allowedOptions)
 }
 
-func (s *CoordinationStore) loadGateWith(tx checkpointTx, goalID, gateID, expectedAccordID string, allowedOptions []string) (GateResolution, error) {
-	key := gateRecordKey(goalID, gateID)
-	raw, _, err := s.store.readEncryptedWithMeta(tx, key)
-	if err != nil {
-		return GateResolution{}, err
-	}
-	s.store.replayValidationOps.Add(1)
-	var cp gateCheckpoint
-	if json.Unmarshal(raw, &cp) != nil || validateGateCheckpoint(cp, goalID, gateID, expectedAccordID, allowedOptions) != nil {
-		return GateResolution{}, ErrCorruptStore
-	}
-	return cp.Resolution, nil
-}
-
-func (s *CoordinationStore) loadGateAuthenticatedCached(tx checkpointTx, goalID, gateID, expectedAccordID string, allowedOptions []string) (res GateResolution, fromCache bool, err error) {
-	key := gateRecordKey(goalID, gateID)
-	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, key)
-	if err != nil {
-		return GateResolution{}, false, err
-	}
+func (s *CoordinationStore) parseAuthenticatedGateCheckpoint(key, goalID, gateID, expectedAccordID string, allowedOptions []string, plainJSON []byte, meta checkpointMeta) (res GateResolution, fromCache bool, err error) {
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
 	entry, hit := s.gateCache.get(key)
@@ -336,6 +317,24 @@ func (s *CoordinationStore) loadGateAuthenticatedCached(tx checkpointTx, goalID,
 		resolution:  cp.Resolution,
 	}, len(plainJSON))
 	return cp.Resolution, false, nil
+}
+
+func (s *CoordinationStore) loadGateAuthenticatedCached(tx checkpointTx, goalID, gateID, expectedAccordID string, allowedOptions []string) (res GateResolution, fromCache bool, err error) {
+	key := gateRecordKey(goalID, gateID)
+	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, key)
+	if err != nil {
+		return GateResolution{}, false, err
+	}
+	return s.parseAuthenticatedGateCheckpoint(key, goalID, gateID, expectedAccordID, allowedOptions, plainJSON, meta)
+}
+
+func (s *CoordinationStore) loadGateAuthenticatedCachedRaw(goalID, gateID, expectedAccordID string, allowedOptions []string, raw rawCheckpoint) (res GateResolution, fromCache bool, err error) {
+	key := gateRecordKey(goalID, gateID)
+	plainJSON, meta, err := s.store.decryptRawCheckpoint(key, raw)
+	if err != nil {
+		return GateResolution{}, false, err
+	}
+	return s.parseAuthenticatedGateCheckpoint(key, goalID, gateID, expectedAccordID, allowedOptions, plainJSON, meta)
 }
 
 func (s *CoordinationStore) putGateCacheLocked(key string, entry cachedGateCheckpoint, plainLen int) {
@@ -390,7 +389,7 @@ func (s *CoordinationStore) RecordAccord(goalID, gateID string, bundle AccordBun
 	key := gateRecordKey(goalID, gateID)
 	var out GateResolution
 	err = s.store.withLocked(key, func(tx checkpointTx) error {
-		existing, loadErr := s.loadGateWith(tx, goalID, gateID, gate.AccordID, gate.AllowedOptions)
+		existing, _, loadErr := s.loadGateAuthenticatedCached(tx, goalID, gateID, gate.AccordID, gate.AllowedOptions)
 		if loadErr == nil {
 			if existing.AccordID == candidate.AccordID && existing.Head == candidate.Head {
 				if existing != candidate {
@@ -409,9 +408,18 @@ func (s *CoordinationStore) RecordAccord(goalID, gateID string, bundle AccordBun
 		}
 		s.invalidateGateCacheLocked(key)
 		cp := gateCheckpoint{Version: gateCheckpointVersion, Resolution: candidate}
-		if err := s.store.writeWith(tx, key, cp); err != nil {
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, key, cp)
+		if err != nil {
 			return err
 		}
+		entry := cachedGateCheckpoint{
+			meta:        meta,
+			plainDigest: plainDigest,
+			resolution:  candidate,
+		}
+		tx.onCommit(func() {
+			s.putGateCacheLocked(key, entry, plainLen)
+		})
 		out = candidate
 		return nil
 	})
@@ -424,12 +432,12 @@ func (s *CoordinationStore) RecordAccord(goalID, gateID string, bundle AccordBun
 func (s *CoordinationStore) gateStatusForGate(goalID string, gate AccordGate) (GateResolution, error) {
 	key := gateRecordKey(goalID, gate.ID)
 	var out GateResolution
-	err := s.store.withLocked(key, func(tx checkpointTx) error {
-		res, err := s.loadGateWith(tx, goalID, gate.ID, gate.AccordID, gate.AllowedOptions)
+	err := s.store.withReadOnly(key, func(tx checkpointTx) error {
+		res, fromCache, err := s.loadGateAuthenticatedCached(tx, goalID, gate.ID, gate.AccordID, gate.AllowedOptions)
 		if err != nil {
 			return err
 		}
-		if err := s.confirm(); err != nil {
+		if err := s.confirmRead(fromCache); err != nil {
 			return err
 		}
 		out = res

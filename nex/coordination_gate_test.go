@@ -743,10 +743,16 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 				t.Fatalf("GateStatus mismatch: %+v err=%v", statusRes, err)
 			}
 
-			// DiscoverGoal after RecordAccord: canary ready, full/hold/deadlock mismatched!
+			// DiscoverGoal after RecordAccord + GateStatus hits warm gate & task caches (misses == 0):
+			// canary ready, full/hold/deadlock mismatched!
+			beforeAfter := tasks.Stats()
 			discAfter, missesAfter, err := tasks.DiscoverGoal(goalID, 3)
-			if err != nil || missesAfter == 0 || len(discAfter) != 7 {
+			afterAfter := tasks.Stats()
+			if err != nil || missesAfter != 0 || len(discAfter) != 7 {
 				t.Fatalf("DiscoverGoal after RecordAccord: misses=%d len=%d err=%v", missesAfter, len(discAfter), err)
+			}
+			if afterAfter.CacheHits <= beforeAfter.CacheHits || afterAfter.ReplayValidationOps != beforeAfter.ReplayValidationOps {
+				t.Fatalf("expected warm gate+task cache hit after RecordAccord+GateStatus: before=%+v after=%+v", beforeAfter, afterAfter)
 			}
 			byNonce := make(map[string]TaskDiscovery, len(discAfter))
 			for _, d := range discAfter {
@@ -1288,27 +1294,42 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Pod A records the Accord and warms DiscoverGoal gate cache.
+		// Pod A records the Accord and warms gateCache on commit.
 		resA, err := tasksA.RecordAccord(goalID, "sql-release-gate", bundle, finalHead)
 		if err != nil {
 			t.Fatalf("Pod A RecordAccord: %v", err)
 		}
+		beforeA1 := tasksA.Stats()
 		discA1, missesA1, err := tasksA.DiscoverGoal(goalID, 11)
-		if err != nil || missesA1 != 1 || !discA1[0].GatesReady || discA1[0].GatesMismatch {
+		afterA1 := tasksA.Stats()
+		if err != nil || missesA1 != 0 || !discA1[0].GatesReady || discA1[0].GatesMismatch {
 			t.Fatalf("Pod A DiscoverGoal after RecordAccord: misses=%d disc=%+v err=%v", missesA1, discA1, err)
+		}
+		if afterA1.CacheHits <= beforeA1.CacheHits || afterA1.ReplayValidationOps != beforeA1.ReplayValidationOps {
+			t.Fatalf("Pod A expected warm gateCache hit after RecordAccord: before=%+v after=%+v", beforeA1, afterA1)
 		}
 		if _, missesA2, err := tasksA.DiscoverGoal(goalID, 11); err != nil || missesA2 != 0 {
 			t.Fatalf("Pod A warm DiscoverGoal: misses=%d err=%v", missesA2, err)
 		}
 
-		// Fail over to Pod B: GateStatus, DiscoverGoal, Claim & Finalize winning branch!
+		// Fail over to Pod B: cold GateStatus populates Pod B gateCache, so DiscoverGoal hits warm cache!
+		beforeGateB := tasksB.Stats()
 		resB, err := tasksB.GateStatus(goalID, "sql-release-gate")
+		afterGateB := tasksB.Stats()
 		if err != nil || resB != resA {
 			t.Fatalf("Pod B GateStatus mismatch: %+v vs %+v err=%v", resB, resA, err)
 		}
+		if afterGateB.CacheMisses <= beforeGateB.CacheMisses {
+			t.Fatalf("Pod B cold GateStatus expected cache miss: before=%+v after=%+v", beforeGateB, afterGateB)
+		}
+		beforeB1 := tasksB.Stats()
 		discB1, missesB1, err := tasksB.DiscoverGoal(goalID, 11)
-		if err != nil || missesB1 != 1 {
-			t.Fatalf("Pod B DiscoverGoal after Pod A RecordAccord: misses=%d err=%v", missesB1, err)
+		afterB1 := tasksB.Stats()
+		if err != nil || missesB1 != 0 {
+			t.Fatalf("Pod B DiscoverGoal after GateStatus: misses=%d err=%v", missesB1, err)
+		}
+		if afterB1.CacheHits <= beforeB1.CacheHits || afterB1.ReplayValidationOps != beforeB1.ReplayValidationOps {
+			t.Fatalf("Pod B expected warm gateCache hit after GateStatus: before=%+v after=%+v", beforeB1, afterB1)
 		}
 		if !discB1[0].GatesReady || discB1[0].GatesMismatch ||
 			discB1[1].GatesReady || !discB1[1].GatesMismatch ||

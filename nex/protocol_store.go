@@ -21,7 +21,7 @@ type ProtocolStore struct {
 
 type cachedProtocol struct {
 	meta        checkpointMeta
-	plainDigest [32]byte // SHA-256 of AES-256-GCM-authenticated storedProtocol JSON plaintext read under s.store.withLocked(id)
+	plainDigest [32]byte // SHA-256 of AES-256-GCM-authenticated storedProtocol JSON plaintext read under s.store.withLocked(id) or s.store.withReadOnly(id)
 	spec        ProtocolSpec
 	events      []ProtocolEvent
 	view        ProtocolView
@@ -71,7 +71,7 @@ func (s *ProtocolStore) Stats() StoreStats {
 	return st
 }
 
-// loadLocked authenticates and loads protocol id; callers MUST hold s.store.withLocked(id, ...) across the entire call.
+// loadLocked authenticates and loads protocol id; callers MUST hold s.store.withLocked(id, ...) or s.store.withReadOnly(id, ...) across the entire call.
 func (s *ProtocolStore) loadLocked(tx checkpointTx, id string) (*Protocol, bool, error) {
 	return s.loadLockedOpts(tx, id, true)
 }
@@ -195,7 +195,7 @@ func (s *ProtocolStore) Create(spec ProtocolSpec) (string, error) {
 }
 func (s *ProtocolStore) View(id string) (ProtocolView, error) {
 	var v ProtocolView
-	err := s.store.withLocked(id, func(tx checkpointTx) error {
+	err := s.store.withReadOnly(id, func(tx checkpointTx) error {
 		p, fromCache, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
@@ -278,7 +278,7 @@ func (s *ProtocolStore) apply(id string, c ProtocolCommand, signature []byte, he
 }
 func (s *ProtocolStore) Export(id string) (ProtocolBundle, error) {
 	var b ProtocolBundle
-	err := s.store.withLocked(id, func(tx checkpointTx) error {
+	err := s.store.withReadOnly(id, func(tx checkpointTx) error {
 		p, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err

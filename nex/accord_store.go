@@ -83,7 +83,7 @@ func (s *AccordStore) Stats() StoreStats {
 	return st
 }
 
-// loadLocked authenticates and loads accord id; callers MUST hold s.store.withLocked(id, ...).
+// loadLocked authenticates and loads accord id; callers MUST hold s.store.withLocked(id, ...) or s.store.withReadOnly(id, ...).
 func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, error) {
 	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, id)
 	if err != nil {
@@ -246,7 +246,7 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 // View returns a durable, detached AccordView after confirming durability.
 func (s *AccordStore) View(id string) (AccordView, error) {
 	var v AccordView
-	err := s.store.withLocked(id, func(tx checkpointTx) error {
+	err := s.store.withReadOnly(id, func(tx checkpointTx) error {
 		a, fromCache, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err
@@ -322,7 +322,7 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 // Export confirms durability and returns a detached offline-verifiable AccordBundle.
 func (s *AccordStore) Export(id string) (AccordBundle, error) {
 	var b AccordBundle
-	err := s.store.withLocked(id, func(tx checkpointTx) error {
+	err := s.store.withReadOnly(id, func(tx checkpointTx) error {
 		a, _, err := s.loadLocked(tx, id)
 		if err != nil {
 			return err

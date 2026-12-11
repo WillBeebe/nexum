@@ -134,12 +134,17 @@ func TestStatusAtReclaimableBeforeLeaseExpiryAndDiscoverGoal(t *testing.T) {
 		t.Fatalf("StatusAt=%q want reclaimable before lease expiry", status)
 	}
 
+	beforeFirst := f.store.Stats()
 	first, lockReads, err := f.store.DiscoverGoal(f.request.GoalID, closeoutHeight)
+	afterFirst := f.store.Stats()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lockReads == 0 {
-		t.Fatal("first DiscoverGoal expected lockReads > 0")
+	if lockReads != 0 {
+		t.Fatalf("first DiscoverGoal after Finalize+StatusAt lockReads=%d want 0", lockReads)
+	}
+	if afterFirst.CacheHits <= beforeFirst.CacheHits || afterFirst.ReplayValidationOps != beforeFirst.ReplayValidationOps {
+		t.Fatalf("expected warm DiscoverGoal hit after Finalize+StatusAt: before=%+v after=%+v", beforeFirst, afterFirst)
 	}
 	if len(first) != 1 || first[0].Status != "reclaimable" || first[0].TaskID != f.request.TaskID {
 		t.Fatalf("first discovery=%+v", first)
@@ -199,15 +204,22 @@ func TestDiscoverGoalAuthenticatesCiphertextOnInPlaceTamper(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Warm the DiscoverGoal cache and verify second call hits cache while still authenticating ciphertext.
+	// 1. Finalize warms the DiscoverGoal cache; verify immediate and subsequent calls hit cache while still authenticating ciphertext.
+	stats0 := f.store.Stats()
 	first, misses1, err := f.store.DiscoverGoal(f.request.GoalID, closeoutHeight)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if misses1 != 1 || len(first) != 1 || first[0].Status != "reclaimable" {
+	if misses1 != 0 || len(first) != 1 || first[0].Status != "reclaimable" {
 		t.Fatalf("first warm discovery misses=%d res=%+v", misses1, first)
 	}
 	stats1 := f.store.Stats()
+	if stats1.AuthDecryptOps <= stats0.AuthDecryptOps || stats1.CacheHits <= stats0.CacheHits {
+		t.Fatalf("expected post-Finalize DiscoverGoal to authenticate ciphertext and hit warm cache: before=%+v after=%+v", stats0, stats1)
+	}
+	if stats1.ReplayValidationOps != stats0.ReplayValidationOps {
+		t.Fatalf("expected post-Finalize DiscoverGoal to skip checkpoint replay/validation: before=%+v after=%+v", stats0, stats1)
+	}
 
 	second, misses2, err := f.store.DiscoverGoal(f.request.GoalID, closeoutHeight)
 	if err != nil {
@@ -419,9 +431,14 @@ func TestLoadAuthenticatedCachedRejectsWrongGoalID(t *testing.T) {
 	if _, err := f.store.Finalize(f.lease, v.Head, v.Height); err != nil {
 		t.Fatal(err)
 	}
-	// Warm the cache under the real goal ID.
-	if _, misses, err := f.store.DiscoverGoal(f.request.GoalID, v.Height); err != nil || misses != 1 {
+	// Finalize warms the cache under the real goal ID; DiscoverGoal hits the warm cache.
+	before := f.store.Stats()
+	if _, misses, err := f.store.DiscoverGoal(f.request.GoalID, v.Height); err != nil || misses != 0 {
 		t.Fatalf("warm DiscoverGoal: misses=%d err=%v", misses, err)
+	}
+	after := f.store.Stats()
+	if after.CacheHits <= before.CacheHits || after.ReplayValidationOps != before.ReplayValidationOps {
+		t.Fatalf("expected warm DiscoverGoal hit after Finalize: before=%+v after=%+v", before, after)
 	}
 	// Querying the same task checkpoint under a different goal ID must still fail
 	// with ErrCorruptStore instead of returning the warm cached state.

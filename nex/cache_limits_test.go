@@ -433,18 +433,27 @@ func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 	}
 	coord.SetGateCacheLimits(0, 0)
 
-	// Finalize must invalidate task cache via invalidateTaskCacheLocked and drop CacheBytes to 0.
+	// Finalize invalidates the pre-write entry and warms the committed finalized entry on commit.
 	completeTaskAttempt(t, pf, protos, coord, lease, t1Spec, "done", 4)
-	if stAfterFin := coord.Stats(); stAfterFin.CacheEntries != 0 || stAfterFin.CacheBytes != 0 {
-		t.Fatalf("Finalize did not invalidate task cache cleanly: %+v", stAfterFin)
+	stAfterFin := coord.Stats()
+	if stAfterFin.CacheEntries != 1 || stAfterFin.CacheBytes <= stTaskOnly.CacheBytes {
+		t.Fatalf("Finalize did not warm finalized task entry cleanly: before=%+v after=%+v", stTaskOnly, stAfterFin)
+	}
+	statusAfterFin, err := coord.StatusAt(gid, t1.ID(), 5)
+	if err != nil || statusAfterFin != "accepted" {
+		t.Fatalf("StatusAt after Finalize: status=%q err=%v", statusAfterFin, err)
+	}
+	stAfterFinStatus := coord.Stats()
+	if stAfterFinStatus.CacheHits <= stAfterFin.CacheHits || stAfterFinStatus.ReplayValidationOps != stAfterFin.ReplayValidationOps {
+		t.Fatalf("expected warm cache hit on StatusAt after Finalize: before=%+v after=%+v", stAfterFin, stAfterFinStatus)
 	}
 
-	// Re-warm task cache, then verify Claim (reclaim after failed/incomplete attempt) also invalidates.
+	// DiscoverGoal re-warms gateCache while hitting the warm finalized task cache.
 	if _, _, err := coord.DiscoverGoal(gid, 5); err != nil {
 		t.Fatal(err)
 	}
-	if coord.Stats().CacheEntries < 1 {
-		t.Fatalf("expected DiscoverGoal to re-warm cache: %+v", coord.Stats())
+	if coord.Stats().CacheEntries != 2 {
+		t.Fatalf("expected DiscoverGoal to hold task + gate caches (2 entries): %+v", coord.Stats())
 	}
 	t2 := makeBranchTask(gid, "t2", pf, owner, nil)
 	plan, err := goals.View(gid)
@@ -491,7 +500,20 @@ func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	afterReclaim := coord.Stats()
-	if afterReclaim.CacheEntries != beforeReclaim.CacheEntries-1 || afterReclaim.CacheBytes >= beforeReclaim.CacheBytes {
-		t.Fatalf("Claim did not invalidate t2 from task cache: before=%+v after=%+v", beforeReclaim, afterReclaim)
+	if afterReclaim.CacheEntries != beforeReclaim.CacheEntries || afterReclaim.CacheBytes <= 2*cacheEntryOverheadBytes {
+		t.Fatalf("Claim did not warm reclaimed t2 entry in task cache: before=%+v after=%+v", beforeReclaim, afterReclaim)
+	}
+	curT2, err := coord.Current(gid, t2.ID())
+	if err != nil || curT2.Generation != 2 {
+		t.Fatalf("Current(t2) after reclaim: lease=%+v err=%v", curT2, err)
+	}
+	afterCurT2 := coord.Stats()
+	if afterCurT2.CacheHits <= afterReclaim.CacheHits || afterCurT2.ReplayValidationOps != afterReclaim.ReplayValidationOps {
+		t.Fatalf("expected warm cache hit on Current(t2) after reclaim: before=%+v after=%+v", afterReclaim, afterCurT2)
+	}
+	// Disabling task cache clears all remaining task entries cleanly.
+	coord.SetCacheLimits(-1, 0)
+	if stCleared := coord.Stats(); stCleared.CacheEntries != 0 || stCleared.CacheBytes != 0 || stCleared.CacheEvictions <= afterCurT2.CacheEvictions {
+		t.Fatalf("SetCacheLimits(-1, 0) did not evict task cache cleanly: before=%+v after=%+v", afterCurT2, stCleared)
 	}
 }

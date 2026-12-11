@@ -837,7 +837,7 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 
 func (s *GoalStore) Task(goalID, taskID string) (TaskSpec, error) {
 	var task TaskSpec
-	err := s.store.withLocked(goalID, func(tx checkpointTx) error {
+	err := s.store.withReadOnly(goalID, func(tx checkpointTx) error {
 		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
 		if err != nil {
 			return err
@@ -871,7 +871,7 @@ func detachedTask(task TaskSpec, goalID, taskID string) (TaskSpec, error) {
 
 func (s *GoalStore) View(goalID string) (GoalPlan, error) {
 	var plan GoalPlan
-	err := s.store.withLocked(goalID, func(tx checkpointTx) error {
+	err := s.store.withReadOnly(goalID, func(tx checkpointTx) error {
 		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
 		if err != nil {
 			return err

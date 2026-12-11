@@ -598,6 +598,67 @@ func (c *memSQLConn) ExecContext(ctx context.Context, query string, args []drive
 	return nil, fmt.Errorf("nex_test_sql: unsupported Exec query %q", norm)
 }
 
+func parseSQLBatchReadQuery(dialect SQLDialect, norm string, args []driver.NamedValue) (string, []string, error) {
+	var prefix string
+	switch dialect {
+	case SQLDialectPostgres:
+		prefix = "SELECT id, version, payload FROM nex_checkpoints WHERE namespace = $1 AND id IN ("
+	case SQLDialectSQLite:
+		prefix = "SELECT id, version, payload FROM nex_checkpoints WHERE namespace = ? AND id IN ("
+	default:
+		return "", nil, fmt.Errorf("nex_test_sql: unsupported dialect %q", dialect)
+	}
+	if !strings.HasPrefix(norm, prefix) || !strings.HasSuffix(norm, ")") {
+		return "", nil, fmt.Errorf("nex_test_sql(%s): invalid batch query %q", dialect, norm)
+	}
+	inClause := strings.TrimSpace(norm[len(prefix) : len(norm)-1])
+	if inClause == "" {
+		return "", nil, fmt.Errorf("nex_test_sql(%s): empty IN clause in %q", dialect, norm)
+	}
+	parts := strings.Split(inClause, ",")
+	if len(args) != 1+len(parts) {
+		return "", nil, fmt.Errorf("nex_test_sql(%s): placeholder count %d != arg count %d in %q", dialect, 1+len(parts), len(args), norm)
+	}
+	for i, part := range parts {
+		got := strings.TrimSpace(part)
+		want := "?"
+		if dialect == SQLDialectPostgres {
+			want = fmt.Sprintf("$%d", i+2)
+		}
+		if got != want {
+			return "", nil, fmt.Errorf("nex_test_sql(%s): batch placeholder %d got %q want %q in %q", dialect, i, got, want, norm)
+		}
+	}
+	ns, ok := args[0].Value.(string)
+	if !ok {
+		return "", nil, errors.New("nex_test_sql: batch query namespace arg must be string")
+	}
+	ids := make([]string, len(parts))
+	for i := range parts {
+		id, ok := args[1+i].Value.(string)
+		if !ok {
+			return "", nil, fmt.Errorf("nex_test_sql: batch query id arg %d must be string", i)
+		}
+		ids[i] = id
+	}
+	return ns, ids, nil
+}
+
+func buildBatchReadRows(ns string, ids []string, lookup func(memRowKey) (memCheckpointRow, bool)) driver.Rows {
+	seen := make(map[string]bool, len(ids))
+	var data [][]driver.Value
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if row, ok := lookup(memRowKey{namespace: ns, id: id}); ok {
+			data = append(data, []driver.Value{id, row.version, bytes.Clone(row.payload)})
+		}
+	}
+	return &memSQLRows{cols: []string{"id", "version", "payload"}, data: data}
+}
+
 func (c *memSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -605,6 +666,28 @@ func (c *memSQLConn) QueryContext(ctx context.Context, query string, args []driv
 	norm := normalizeSQL(query)
 	if err := c.assertDialectPlaceholders(norm); err != nil {
 		return nil, err
+	}
+	db := c.db
+	if strings.HasPrefix(norm, "SELECT id, version, payload FROM nex_checkpoints WHERE ") {
+		if c.tx == nil {
+			db.nonTxQueries.Add(1)
+			return nil, fmt.Errorf("nex_test_sql(%s): checkpoint query executed outside active transaction", db.dialect)
+		}
+		if !c.tx.readOnly {
+			return nil, fmt.Errorf("nex_test_sql(%s): batch query requires read-only transaction", db.dialect)
+		}
+		db.readOnlyQueries.Add(1)
+		if !c.tx.snapshotSchema {
+			return nil, errors.New("nex_test_sql: nex_checkpoints table does not exist")
+		}
+		ns, ids, err := parseSQLBatchReadQuery(db.dialect, norm, args)
+		if err != nil {
+			return nil, err
+		}
+		return buildBatchReadRows(ns, ids, func(k memRowKey) (memCheckpointRow, bool) {
+			r, ok := c.tx.snapshotRows[k]
+			return r, ok
+		}), nil
 	}
 	if len(args) != 2 {
 		return nil, fmt.Errorf("nex_test_sql: expected 2 query args for %q", norm)
@@ -614,7 +697,6 @@ func (c *memSQLConn) QueryContext(ctx context.Context, query string, args []driv
 	if !ok1 || !ok2 {
 		return nil, errors.New("nex_test_sql: query args must be strings")
 	}
-	db := c.db
 	key := memRowKey{namespace: ns, id: id}
 	var (
 		row    memCheckpointRow
@@ -1129,14 +1211,28 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 			t.Fatalf("Pod A Claim: %v", err)
 		}
 
-		// Pod A warms DiscoverGoal cache (sees task1 active).
+		// Pod A Claim warms DiscoverGoal cache on commit (sees task1 active without replay).
+		beforeA1 := tasksA.Stats()
 		discA1, missesA1, err := tasksA.DiscoverGoal(goalID, 2)
-		if err != nil || missesA1 != 1 || len(discA1) != 1 || discA1[0].Status != "active" {
-			t.Fatalf("Pod A DiscoverGoal 1: misses=%d disc=%+v err=%v", missesA1, discA1, err)
+		afterA1 := tasksA.Stats()
+		if err != nil || missesA1 != 0 || len(discA1) != 1 || discA1[0].Status != "active" {
+			t.Fatalf("Pod A DiscoverGoal 1 (warmed by Claim): misses=%d disc=%+v err=%v", missesA1, discA1, err)
+		}
+		if afterA1.CacheHits <= beforeA1.CacheHits || afterA1.ReplayValidationOps != beforeA1.ReplayValidationOps {
+			t.Fatalf("Pod A DiscoverGoal 1 expected warm cache hit after Claim: before=%+v after=%+v", beforeA1, afterA1)
 		}
 		discA2, missesA2, err := tasksA.DiscoverGoal(goalID, 2)
 		if err != nil || missesA2 != 0 || len(discA2) != 1 || discA2[0].Status != "active" {
 			t.Fatalf("Pod A DiscoverGoal 2 (cached): misses=%d disc=%+v err=%v", missesA2, discA2, err)
+		}
+
+		// Pod B cold read still misses once, then hits warm cache.
+		discB1, missesB1, err := tasksB.DiscoverGoal(goalID, 2)
+		if err != nil || missesB1 != 1 || len(discB1) != 1 || discB1[0].Status != "active" {
+			t.Fatalf("Pod B cold DiscoverGoal 1: misses=%d disc=%+v err=%v", missesB1, discB1, err)
+		}
+		if discB2, missesB2, err := tasksB.DiscoverGoal(goalID, 2); err != nil || missesB2 != 0 || len(discB2) != 1 || discB2[0].Status != "active" {
+			t.Fatalf("Pod B warm DiscoverGoal 2: misses=%d disc=%+v err=%v", missesB2, discB2, err)
 		}
 
 		// Fail over to Pod B: drive protocol attempt1 to accepted completion & finalize task1!

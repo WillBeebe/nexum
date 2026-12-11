@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.1.0
+
+### Zero-Lock Reads, Batch `DiscoverGoal`, & SQLite Read Pool (`nex`)
+
+- **Lock-free file-store reads & single-transaction SQLite WAL `readDB` (`nex/store.go`, `nex/store_lock_unix.go`, `nex/store_lock_other.go`, `nex/sql_store.go`):** Eliminated per-read `flock` overhead on file-backed stores (`257 -> 0` lock acquisitions per `DiscoverGoal` sweep) via immutable CAS/snapshot reads, and added a dedicated read-only SQLite WAL pool (`readDB`) with `SQLStore.ListRecordsBatch` / single-`ro_tx` reads so concurrent readers never serialize behind writers.
+- **Batch `DiscoverGoal`, warm-cache hydration, & upfront gate-state evaluation (`nex/coordination.go`, `nex/coordination_gate.go`, `nex/coordination_plan.go`, `nex/accord_store.go`, `nex/protocol_store.go`):** Batched `DiscoverGoal` record loading (`1 ro_tx/op`, up to `2.46x` faster), warmed bounded caches cleanly on hydrate, and eliminated redundant per-task gate/plan reloads (`nex/v31_phase0_test.go`, `nex/sql_store_nx6_test.go`).
+- **Structured `ValidationError` diagnostics (`nex/validation_error.go`, `nex/protocol_v3.go`):** Added `ValidationError` (wrapping canonical sentinels via `Unwrap()` so `errors.Is` remains 100% compatible) with exact `Field`, `Actual`/`Limit` bounds, `Reason`, and remediation `Hint` across Protocol v3 validation paths (`nex/validation_error_test.go`).
+
+### 3072-Bit Paillier/Threshold Crypto & WAL Acceleration (`internal/he`, `nex`)
+
+- **Paillier & Threshold Paillier fast paths (`internal/he/paillier.go`, `internal/he/orproof.go`, `internal/he/threshold_paillier.go`, `nex/accord_threshold.go`):** Added bounded 256-entry SHA-256-keyed LRU cache for validated `parsedPaillierPublic`, lazy once-per-key GMR roots/`dN` caching, concurrent `p`/`q` prime generation, Montgomery simultaneous inversion in `verifyCompressedBit`, hoisted `thetaInv`/Lagrange coefficients, and `PartialDecryptBatch` / `CombinePartialDecryptionsBatch` while keeping 3072-bit floors and 8-round `ProveEqual` intact.
+- **Incremental Accord hashing, single-compile CausalSoD, & NXWL AuthorityLog WAL (`nex/accord.go`, `nex/accord_store.go`, `nex/accord_twophase_sealed.go`, `nex/protocol_v3.go`, `nex/authority_cluster.go`):** Added `O(1)` incremental SHA-256 `accordEventsHasher` + `seenCmds` index, `CausalSoDValidator.PrepareSoD(spec)`, and incremental NXWL framed AES-256-GCM `.wal` append persistence bound to `(storeID, seq)` AAD.
+
 ## v3.0.3
 
 ### Security & Cryptographic Hardening (`internal/he`, `internal/settle`, `internal/nexum`, `nex`)

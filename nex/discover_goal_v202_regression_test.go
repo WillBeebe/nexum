@@ -388,12 +388,18 @@ func TestV202_DiscoverGoalConsistentSnapshotUnderConcurrentFinalize(t *testing.T
 	}
 
 	// Next DiscoverGoal sees taskA accepted and taskB ready — also internally consistent.
+	// Finalize warmed taskA on commit, so this read hits the task cache without replay.
+	beforeAfter := tasks.Stats()
 	afterDisc, misses, err := tasks.DiscoverGoal(goalID, 2)
+	afterAfter := tasks.Stats()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if misses != 1 || len(afterDisc) != 2 {
+	if misses != 0 || len(afterDisc) != 2 {
 		t.Fatalf("after finalize: misses=%d len=%d", misses, len(afterDisc))
+	}
+	if afterAfter.CacheHits <= beforeAfter.CacheHits || afterAfter.ReplayValidationOps != beforeAfter.ReplayValidationOps {
+		t.Fatalf("expected warm DiscoverGoal hit after Finalize: before=%+v after=%+v", beforeAfter, afterAfter)
 	}
 	if afterDisc[0].Status != "accepted" || afterDisc[0].Generation != 1 || !afterDisc[1].DependenciesReady || afterDisc[1].DependenciesMismatch {
 		t.Fatalf("expected accepted taskA and ready taskB, got %+v", afterDisc)
