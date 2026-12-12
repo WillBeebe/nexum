@@ -4,6 +4,10 @@
   "buildCommand": "",
   "installCommand": "",
   "outputDirectory": ".",
+  "redirects": [
+    {"source": "/nectere", "destination": "https://nectere.fyi/", "permanent": true},
+    {"source": "/nectere/:path*", "destination": "https://nectere.fyi/:path*", "permanent": true}
+  ],
   "headers": [
     {"source": "/(.*)", "headers": [
       {"key": "X-Content-Type-Options", "value": "nosniff"},

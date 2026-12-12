@@ -789,7 +789,7 @@
   },
   {
     "path": "site/build.py",
-    "sha256": "5f299b98c248ccaf4aefbad14ae0a875b72b4c18f1c14c0c96dcb622e612b5bf"
+    "sha256": "b95303732b1363ff232bee47d531e2a0481c25a07c276ef64f537dff8268475d"
   },
   {
     "path": "site/favicon.ico",
@@ -802,26 +802,6 @@
   {
     "path": "site/index.html",
     "sha256": "6d9f246fa788c6afef8d9c98666599488d2841d7d324ccdc4962d4c87ef88ff6"
-  },
-  {
-    "path": "site/nectere/index.html",
-    "sha256": "e0b9914cd4d66b466a9db867c1e60d187ccaaed5ee6654d43687a422042eb61c"
-  },
-  {
-    "path": "site/nectere/logo-accord-hex.svg",
-    "sha256": "d4839a41fb0a675f6214877c3a14b7e2cc423a7a3893e80283ea5f72c69915e6"
-  },
-  {
-    "path": "site/nectere/logo.svg",
-    "sha256": "94ecceb70c6ff922b8d80dca380bbdf61bac6fd4e35ee883695de68058b15809"
-  },
-  {
-    "path": "site/nectere/nectere.js",
-    "sha256": "f4efa61875c33da2881f437ebe53258210147d89896e4358a9e2f33244597308"
-  },
-  {
-    "path": "site/nectere/style.css",
-    "sha256": "fdf43eaa11b712e8c1aecf4f9557f43d2c5f0190b39a68037ce7eb9f8fc48dd6"
   },
   {
     "path": "site/site.js",
@@ -841,7 +821,7 @@
   },
   {
     "path": "site/vercel.json",
-    "sha256": "6e5ffd787de5e64d5ace26cc628b2c58906731515d5cca14e8c1047d87b8be9f"
+    "sha256": "16474ce25c9c1233750e7667c0bcd5b9e49dc5a831ff491a451bda198185bd95"
   },
   {
     "path": "third_party/golang.org/x/sys@v0.47.0/LICENSE",
