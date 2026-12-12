@@ -805,15 +805,23 @@
   },
   {
     "path": "site/nectere/index.html",
-    "sha256": "58f97f91b00b175e0a0372ca9dfaf92ac05aa381aca5018542e09be86c9be767"
+    "sha256": "e0b9914cd4d66b466a9db867c1e60d187ccaaed5ee6654d43687a422042eb61c"
+  },
+  {
+    "path": "site/nectere/logo-accord-hex.svg",
+    "sha256": "d4839a41fb0a675f6214877c3a14b7e2cc423a7a3893e80283ea5f72c69915e6"
+  },
+  {
+    "path": "site/nectere/logo.svg",
+    "sha256": "94ecceb70c6ff922b8d80dca380bbdf61bac6fd4e35ee883695de68058b15809"
   },
   {
     "path": "site/nectere/nectere.js",
-    "sha256": "6ab90e210dfd3329cf9d846da3a6fc26b04559cdf4c1ddb96a4d321f44fcacf4"
+    "sha256": "f4efa61875c33da2881f437ebe53258210147d89896e4358a9e2f33244597308"
   },
   {
     "path": "site/nectere/style.css",
-    "sha256": "65751327979923a94a4c05e72923675f89f30cc84f44a57d678d015f9f20c070"
+    "sha256": "fdf43eaa11b712e8c1aecf4f9557f43d2c5f0190b39a68037ce7eb9f8fc48dd6"
   },
   {
     "path": "site/site.js",

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <radialGradient id="nx-bg-glow" cx="50%" cy="50%" r="54%">
+      <stop offset="0%" stop-color="#ff6b35" stop-opacity="0.28"/>
+      <stop offset="58%" stop-color="#60a5fa" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#080b13" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="nx-border" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff6b35" stop-opacity="0.88"/>
+      <stop offset="52%" stop-color="#fb923c" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.82"/>
+    </linearGradient>
+    <radialGradient id="nx-core-halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fff3c4" stop-opacity="0.92"/>
+      <stop offset="40%" stop-color="#ff6b35" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#ff6b35" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="nx-glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="1.4" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Obsidian Chamber Tile -->
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="#080b13"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#nx-bg-glow)"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" stroke="url(#nx-border)" stroke-width="1.9"/>
+
+  <!-- Centered 3D Bohr Orbital System (Neon-10: 2 inner verifiers + 8 outer workers) -->
+  <g transform="translate(32 32)">
+    <!-- Outer Worker Plane A (cobalt-blue, 4 spectral electrons clockwise) -->
+    <g transform="rotate(-38)">
+      <animateTransform attributeName="transform" type="rotate" values="-38;-30;-38;-46;-38" dur="18s" repeatCount="indefinite"/>
+      <ellipse cx="0" cy="0" rx="23.5" ry="11.2" stroke="#60a5fa" stroke-opacity="0.52" stroke-width="1.15"/>
+      <g filter="url(#nx-glow)">
+        <circle cx="23.5" cy="0" r="2.2" fill="#f8fafc" stroke="#60a5fa" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,1 -47,0 A 23.5,11.2 0 1,1 0,0"/>
+        </circle>
+        <circle cx="0" cy="11.2" r="2.2" fill="#f8fafc" stroke="#38bdf8" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,1 0,-22.4 A 23.5,11.2 0 1,1 0,0"/>
+        </circle>
+        <circle cx="-23.5" cy="0" r="2.2" fill="#f8fafc" stroke="#34d399" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,1 47,0 A 23.5,11.2 0 1,1 0,0"/>
+        </circle>
+        <circle cx="0" cy="-11.2" r="2.2" fill="#f8fafc" stroke="#a855f7" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,1 0,22.4 A 23.5,11.2 0 1,1 0,0"/>
+        </circle>
+      </g>
+    </g>
+
+    <!-- Outer Worker Plane B (neon-orange, 4 spectral electrons counter-clockwise) -->
+    <g transform="rotate(52)">
+      <animateTransform attributeName="transform" type="rotate" values="52;60;52;44;52" dur="18s" repeatCount="indefinite"/>
+      <ellipse cx="0" cy="0" rx="23.5" ry="11.2" stroke="#ff6b35" stroke-opacity="0.50" stroke-width="1.15"/>
+      <g filter="url(#nx-glow)">
+        <circle cx="23.5" cy="0" r="2.2" fill="#fff3c4" stroke="#ff6b35" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,0 -47,0 A 23.5,11.2 0 1,0 0,0"/>
+        </circle>
+        <circle cx="0" cy="-11.2" r="2.2" fill="#ffe4e6" stroke="#f43f5e" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,0 0,22.4 A 23.5,11.2 0 1,0 0,0"/>
+        </circle>
+        <circle cx="-23.5" cy="0" r="2.2" fill="#fef3c7" stroke="#fbbf24" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,0 47,0 A 23.5,11.2 0 1,0 0,0"/>
+        </circle>
+        <circle cx="0" cy="11.2" r="2.2" fill="#eef2ff" stroke="#818cf8" stroke-width="1.1">
+          <animateMotion dur="4.4s" repeatCount="indefinite" path="M 0,0 A 23.5,11.2 0 1,0 0,-22.4 A 23.5,11.2 0 1,0 0,0"/>
+        </circle>
+      </g>
+    </g>
+
+    <!-- Inner Verifier Shell (warm amber, 2 fast cross-family verifiers) -->
+    <g transform="rotate(12)">
+      <animateTransform attributeName="transform" type="rotate" values="12;4;12;20;12" dur="14s" repeatCount="indefinite"/>
+      <ellipse cx="0" cy="0" rx="13.2" ry="6.4" stroke="#fbbf24" stroke-opacity="0.44" stroke-width="0.95"/>
+      <g filter="url(#nx-glow)">
+        <circle cx="13.2" cy="0" r="1.8" fill="#fef3c7" stroke="#fbbf24" stroke-width="0.95">
+          <animateMotion dur="2.4s" repeatCount="indefinite" path="M 0,0 A 13.2,6.4 0 1,1 -26.4,0 A 13.2,6.4 0 1,1 0,0"/>
+        </circle>
+        <circle cx="-13.2" cy="0" r="1.8" fill="#fff3c4" stroke="#ff6b35" stroke-width="0.95">
+          <animateMotion dur="2.4s" repeatCount="indefinite" path="M 0,0 A 13.2,6.4 0 1,1 26.4,0 A 13.2,6.4 0 1,1 0,0"/>
+        </circle>
+      </g>
+    </g>
+  </g>
+
+  <!-- Central Glowing 5-Node Nexum Constellation Core -->
+  <circle cx="32" cy="32" r="12" fill="url(#nx-core-halo)"/>
+  <g stroke="#60a5fa" stroke-opacity="0.72" stroke-width="1.4" stroke-linecap="round">
+    <path d="M25 25 L39 25 M25 25 L32 32 L39 39 M39 25 L39 39 M25 39 L39 39"/>
+  </g>
+  <g filter="url(#nx-glow)">
+    <circle cx="25" cy="25" r="2.3" fill="#f8fafc" stroke="#60a5fa" stroke-width="1.15"/>
+    <circle cx="39" cy="25" r="2.3" fill="#f0fdf4" stroke="#34d399" stroke-width="1.15"/>
+    <circle cx="32" cy="32" r="2.8" fill="#fff3c4" stroke="#ff6b35" stroke-width="1.3"/>
+    <circle cx="25" cy="39" r="2.3" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.15"/>
+    <circle cx="39" cy="39" r="2.3" fill="#f0fdf4" stroke="#34d399" stroke-width="1.15"/>
+  </g>
+</svg>
