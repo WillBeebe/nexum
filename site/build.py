@@ -13,4 +13,7 @@ brief = (root / "agents.md").read_text()
 (out / "index.html").write_text(source.replace(marker, html.escape(brief)))
 for name in ("v2-kit.css", "v2-kit.js", "style.css", "site.js", "agents.md", "favicon.png", "favicon.ico"):
     shutil.copyfile(root / name, out / name)
+nectere_src = root / "nectere"
+if nectere_src.is_dir():
+    shutil.copytree(nectere_src, out / "nectere", dirs_exist_ok=True)
 print(f"Built {out}")

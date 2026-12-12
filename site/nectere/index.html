@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nectere v1.2.0 — Dynamic Multi-Agent Swarms on Antigravity</title>
+  <meta name="description" content="Coordinate dozens of agents on graphs that rewrite themselves mid-flight, collaborate in one shared codebase with surgical worktree fallback, and stretch across machines with Mode A Comlink mesh." />
+  <link rel="icon" href="../favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="../favicon.png" sizes="128x128" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="page-vignette">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand-wrap">
+          <a class="brand-mark" href="#main">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <span>nectere</span>
+          </a>
+          <span class="version-pill">v1.2.0 · Runs on Antigravity</span>
+          <nav class="aux-tabs" aria-label="Page sections">
+            <a class="aux-tab active" href="#graphs">Graphs</a>
+            <a class="aux-tab" href="#workspace">Workspace</a>
+            <a class="aux-tab" href="#mesh">Mode A Mesh</a>
+            <a class="aux-tab" href="#coordination">Two-Plane</a>
+            <a class="aux-tab" href="#install">Install</a>
+          </nav>
+        </div>
+
+        <nav class="triad-nav" aria-label="ContainerLabs products">
+          <a href="/">Nexum</a>
+          <span class="triad-sep">|</span>
+          <span class="triad-current" aria-current="page">Nectere</span>
+          <span class="triad-sep">|</span>
+          <a href="https://comlink.fyi" target="_blank" rel="noopener noreferrer">Comlink ↗</a>
+          <span class="triad-sep">|</span>
+          <a href="https://github.com/WillBeebe/nectere" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main" class="container">
+      <!-- =============================================================== -->
+      <!-- 01 · LIVE DYNAMIC GRAPHS & DAG SURGERY                          -->
+      <!-- =============================================================== -->
+      <section id="graphs" class="section hero-section" aria-labelledby="hero-title">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <div class="kicker">
+              <span>01 · LIVE DYNAMIC GRAPHS &amp; DAG SURGERY</span>
+              <span class="kicker-sep">/</span>
+              <span class="kicker-sub">SPLIT · REWIRE · HOLD · CANCEL MID-FLIGHT (nex_task_mutate)</span>
+            </div>
+            <h1 id="hero-title">Coordinate dozens of agents on graphs that rewrite themselves mid-flight.</h1>
+            <p class="lead">
+              Real engineering breaks upfront plans. Launch parallel work at <code>t=0</code>, perform full mid-flight
+              <strong>DAG surgery</strong> (<code>split</code>, <code>rewire</code>, <code>hold</code>, <code>cancel</code>)
+              right from the coordinator or AuxPane, race nested child swarms, and route cleanly around snags.
+            </p>
+          </div>
+          <div class="hero-actions">
+            <a class="cta-primary" href="#install">Type /nectere in Antigravity ↓</a>
+            <a class="cta-secondary" href="https://github.com/WillBeebe/nectere/releases" target="_blank" rel="noopener noreferrer">
+              Nexum v3.1.0 · 29 MCP Tools ↗
+            </a>
+          </div>
+        </div>
+
+        <div class="progress-row">
+          <div class="breakout-bar" id="breakout-bar" aria-label="Live swarm progress breakdown">
+            <div class="breakout-seg" id="seg-settled" style="width:36%;background:#22c55e" title="Settled"></div>
+            <div class="breakout-seg" id="seg-active" style="width:32%;background:#4f8cff" title="Running"></div>
+            <div class="breakout-seg" id="seg-review" style="width:18%;background:#f59e0b" title="Reviewing / Gate"></div>
+            <div class="breakout-seg" id="seg-sup" style="width:14%;background:#4b8a8e" title="Superseded (omitted from EffectiveTotal)"></div>
+          </div>
+          <span id="progress-label" style="color:var(--fg);flex-shrink:0">Breakout Progress</span>
+        </div>
+
+        <div class="toolbar-row">
+          <div class="btn-group" role="group" aria-label="Graph Mutation Scenarios">
+            <button type="button" data-hero-mode="live" class="btn active">Live Swarm</button>
+            <button type="button" data-hero-mode="split" class="btn">✂ Split &amp; Rewire</button>
+            <button type="button" data-hero-mode="gate" class="btn">Accord Gate</button>
+            <button type="button" data-hero-mode="tournament" class="btn">Sprout &amp; Prune</button>
+            <button type="button" data-hero-mode="hold" class="btn">⏸ Hold / Cancel</button>
+            <button type="button" data-hero-mode="recover" class="btn">Recover &amp; Bypass</button>
+          </div>
+
+          <div class="legend" aria-label="Node status legend">
+            <span class="legend-item"><span class="dot" style="background:#22c55e"></span>Settled</span>
+            <span class="legend-item"><span class="dot" style="background:#4f8cff"></span>Running</span>
+            <span class="legend-item"><span class="dot" style="background:#f59e0b"></span>Review</span>
+            <span class="legend-item"><span class="dot" style="background:#a855f7"></span>Accord</span>
+            <span class="legend-item"><span class="dot" style="background:#4b8a8e"></span>Superseded</span>
+          </div>
+        </div>
+
+        <div class="graph-wrap">
+          <svg id="hero-dag-svg" class="graph-svg" role="img" aria-label="Interactive Nectere Dynamic Swarm Graph"></svg>
+        </div>
+
+        <div class="graph-footer">
+          <div id="hero-dag-inspector" class="gc-pill" aria-live="polite"></div>
+          <div class="gc-pill gc-orient" role="group" aria-label="Graph Layout Orientation">
+            <span style="padding:0 8px;color:var(--fg-muted)">Layout</span>
+            <button type="button" id="btn-orient-td" class="gc-seg active" aria-pressed="true" title="Top-Down Graph (Default)">TD ↓</button>
+            <button type="button" id="btn-orient-lr" class="gc-seg" aria-pressed="false" title="Left-to-Right Graph">LR →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- 02 · HYBRID WORKSPACE ENGINE                                    -->
+      <!-- =============================================================== -->
+      <section id="workspace" class="section" aria-labelledby="ws-title">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <div class="kicker">
+              <span>02 · MULTIPLE SWARMS · ONE CODEBASE</span>
+              <span class="kicker-sep">/</span>
+              <span class="kicker-sub">HYBRID WORKSPACE ENGINE + SINGLE-FLIGHT BUILD BROKER</span>
+            </div>
+            <h2 id="ws-title">Shared codebase by default. Surgical worktrees only when files actually collide.</h2>
+            <p class="lead">
+              Blanket worktree-per-agent setups clone cold build caches and hide sibling edits. Nectere runs parallel swarms
+              &amp; solo chats inside <strong>one live tree</strong> with exclusive <code>owned_paths</code> leases and a
+              <strong>Single-Flight Build Broker</strong> (<code>nex_verify_run</code>) — and cleanly falls back to
+              <strong>scoped worktrees</strong> (<code>include_dirty_paths</code> + <code>merge_child</code>) strictly for
+              true same-file collisions or competing tournaments.
+            </p>
+          </div>
+          <div class="btn-group">
+            <button type="button" id="nc3-mode-shared" class="btn active">Hybrid Engine (Nectere)</button>
+            <button type="button" id="nc3-mode-wt" class="btn">Blanket Worktrees (Old Way)</button>
+          </div>
+        </div>
+
+        <div id="nc3-controls" class="btn-group" style="margin-bottom:16px">
+          <button type="button" data-nc3-step="1" class="btn mono active-ok">1. Shared Tree · Disjoint Leases</button>
+          <button type="button" data-nc3-step="2" class="btn mono">2. Instant Read-Downgrade</button>
+          <button type="button" data-nc3-step="3" class="btn mono">3. Single-Flight Build Broker</button>
+          <button type="button" data-nc3-step="4" class="btn mono">4. Same-File Collision → Surgical Worktree</button>
+        </div>
+
+        <div id="nc3-stage" class="grid-12"></div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- 03 · MODE A MESH-FIRST MULTI-MACHINE ROUTING                    -->
+      <!-- =============================================================== -->
+      <section id="mesh" class="section" aria-labelledby="mesh-title">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <div class="kicker">
+              <span>03 · MULTI-MACHINE MESH</span>
+              <span class="kicker-sep">/</span>
+              <span class="kicker-sub">MODE A MESH-FIRST ROUTING &amp; SCOREHOST</span>
+            </div>
+            <h2 id="mesh-title">Zero network egress by default. Stretch one codebase across every machine you own when you opt in.</h2>
+            <p class="lead">
+              Don’t bottleneck a 20-agent swarm on one hot laptop. Flip on <strong>Mode A Mesh-First Routing</strong> over
+              Comlink v3: Nectere auto-infers <code>heavy_compute</code> tasks (builds, race tests, fuzzing), scores
+              <strong>16 live OS telemetry signals</strong> via zero-token <code>nectere-mesh-broker</code>, offloads heavy
+              work onto your beefiest warm machine, and propagates instant remote cancels over E2EE circuits.
+            </p>
+          </div>
+          <div class="btn-group">
+            <button type="button" id="nc4-toggle" class="btn mono">
+              Mesh: <span id="nc4-toggle-lbl" style="color:var(--ok)">MODE A · AUTO_RESOURCE</span> — Flip
+            </button>
+            <a class="comlink-link" href="https://comlink.fyi" target="_blank" rel="noopener noreferrer">Comlink v3 ↗</a>
+          </div>
+        </div>
+
+        <div class="toolbar-row" style="margin-bottom:14px">
+          <div class="btn-group" role="group" aria-label="Mode A Placement Policy">
+            <span class="mono" style="font-size:12px;color:var(--fg-muted);margin-right:4px">Policy:</span>
+            <button type="button" data-nc4-policy="auto_resource" class="btn mono active">auto_resource</button>
+            <button type="button" data-nc4-policy="prefer_mesh" class="btn mono">prefer_mesh</button>
+            <button type="button" data-nc4-policy="mesh_only" class="btn mono">mesh_only</button>
+            <button type="button" data-nc4-policy="local_only" class="btn mono">local_only</button>
+          </div>
+          <button type="button" id="nc4-heavy-btn" class="btn mono">⚡ Simulate heavy_compute Race Test</button>
+        </div>
+
+        <div id="nc4-rack" class="grid-3" style="margin-bottom:14px"></div>
+        <div id="nc4-bar" class="surface space-between mono" style="font-size:12px;padding:13px 16px"></div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- 04 · TWO-PLANE CONVERGENCE COCKPIT                              -->
+      <!-- =============================================================== -->
+      <section id="coordination" class="section" aria-labelledby="coord-title">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <div class="kicker">
+              <span>04 · MULTI-AGENT COORDINATION</span>
+              <span class="kicker-sep">/</span>
+              <span class="kicker-sub">THE TWO-PLANE CONVERGENCE COCKPIT</span>
+            </div>
+            <h2 id="coord-title">Agents that argue, verify, and ship—without drifting into loops.</h2>
+            <p class="lead">
+              Nectere splits rapid <code>@mention</code> chatter from cryptographically signed deliverables and requires an
+              independent second model family to sign off before work settles.
+            </p>
+          </div>
+          <div class="btn-group">
+            <button type="button" data-nc1="clean" class="btn active-ok">Clean Handoff</button>
+            <button type="button" data-nc1="dissent" class="btn">Blocking Dissent → Gen-2</button>
+            <button type="button" data-nc1="spec" class="btn">Spec Defect Escape</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="surface">
+            <div class="surface-head">
+              <span style="color:var(--primary-soft);font-weight:600">UPPER BUS · DISCUSSION PLANE (board.jsonl)</span>
+              <span style="color:var(--fg-muted)">200ms wake router</span>
+            </div>
+            <div id="nc1-discussion" class="stack-sm mono" style="font-size:12px"></div>
+          </div>
+
+          <div class="surface stack-md" style="justify-content:space-between">
+            <div>
+              <div class="surface-head">
+                <span style="color:var(--ok);font-weight:600">LOWER BUS · COMMITMENT PLANE</span>
+                <span id="nc1-status" class="pill" style="background:#22c55e;color:#0b1116">SETTLED &lt;5ms</span>
+              </div>
+              <div id="nc1-commitment" class="stack-sm mono" style="font-size:12px"></div>
+            </div>
+            <div class="space-between mono" style="padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--fg-muted)">
+              <span>workers ∩ witnesses = ∅ · cross_family · Phase 0C WaitingExplicit</span>
+              <span style="color:var(--ok)">Verified by Nexum v3.1.0</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- 05 · ANTIGRAVITY DROP-IN BAY                                    -->
+      <!-- =============================================================== -->
+      <section id="install" class="section" aria-labelledby="install-title">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <div class="kicker">
+              <span>05 · ANTIGRAVITY-NATIVE CRAFT</span>
+              <span class="kicker-sep">/</span>
+              <span class="kicker-sub">THE ANTIGRAVITY DROP-IN BAY</span>
+            </div>
+            <h2 id="install-title">Runs on Antigravity. One install, zero boilerplate, native in every pane.</h2>
+            <p class="lead">
+              Type <code>/nectere</code> and watch live swarm, mesh, and proof cards render inline in chat while the AuxPane
+              tracks your graph, Elements badges, and 3D Gyro Elemental orbitals.
+            </p>
+          </div>
+          <div class="btn-group" role="group" aria-label="Model Icon Pack">
+            <button type="button" data-nc5-pack="elements" class="btn active">Elements</button>
+            <button type="button" data-nc5-pack="nerd" class="btn">Elemental Orbitals</button>
+            <button type="button" data-nc5-pack="text" class="btn">Text</button>
+          </div>
+        </div>
+
+        <div class="grid-12">
+          <div class="surface col-5 stack-md">
+            <div class="mono" style="font-size:12px;color:var(--fg-muted)">LIVE MODEL BADGE TRAY (EL_PLASMA)</div>
+            <div id="nc5-badges" class="grid-badges"></div>
+
+            <div class="install-box">
+              <code id="install-cmd">tar -xzf nectere-linux-amd64.tar.gz -C ~/.gemini/config/plugins</code>
+              <button type="button" id="copy-install-btn" class="btn mono" style="padding:5px 10px;font-size:11.5px;flex-shrink:0">Copy</button>
+            </div>
+            <div id="copy-install-status" class="mono" role="status" style="font-size:11.5px;color:var(--fg-muted);margin-top:-6px">
+              Zero-CGo Go binaries · 29 MCP tools · multi-call nectere-exec
+            </div>
+
+            <div class="grid-metrics">
+              <div class="metric-box"><div class="metric-val" style="color:var(--primary-soft)">100×</div><div class="metric-lbl">v1.2 Engine</div></div>
+              <div class="metric-box"><div class="metric-val" style="color:var(--ok)">182+</div><div class="metric-lbl">Swarms/Host</div></div>
+              <div class="metric-box"><div class="metric-val" style="color:var(--fg)">0 CGo</div><div class="metric-lbl">ProofCache LRU</div></div>
+            </div>
+          </div>
+
+          <div class="surface col-7 stack-md">
+            <div class="surface-head" style="margin-bottom:0">
+              <span style="color:var(--fg-muted)">INLINE CHAT SEP-1865 CARDS (ui://nectere/*)</span>
+              <div class="btn-group">
+                <button type="button" data-nc5-card="swarm" class="btn mono active" style="padding:4px 9px;font-size:11.5px">swarm-card</button>
+                <button type="button" data-nc5-card="mesh" class="btn mono" style="padding:4px 9px;font-size:11.5px">mesh-card</button>
+                <button type="button" data-nc5-card="proof" class="btn mono" style="padding:4px 9px;font-size:11.5px">proof-card</button>
+              </div>
+            </div>
+            <div id="nc5-card-preview" class="tray stack-sm mono" style="font-size:12px"></div>
+            <div class="tray mono" style="font-size:12px;color:var(--fg-muted)">
+              <strong style="color:var(--fg)">Build from source:</strong>
+              <code>git clone https://github.com/WillBeebe/nectere &amp;&amp; cd nectere &amp;&amp; make install</code>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <div>
+          <strong style="color:var(--fg)">Nectere v1.2.0</strong> · Runs on Antigravity · Powered by
+          <a href="/" style="color:var(--primary-soft)">Nexum v3.1.0</a> &amp;
+          <a href="https://comlink.fyi" target="_blank" rel="noopener noreferrer" style="color:#2cf0ff">Comlink v3</a>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/WillBeebe/nectere" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          <a href="https://github.com/WillBeebe/nectere/releases" target="_blank" rel="noopener noreferrer">Releases ↗</a>
+          <a href="/">Nexum Core</a>
+          <a href="https://comlink.fyi" target="_blank" rel="noopener noreferrer">Comlink ↗</a>
+          <a href="#main">Top ↑</a>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="./nectere.js" defer></script>
+</body>
+</html>

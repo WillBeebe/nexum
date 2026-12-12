@@ -789,7 +789,7 @@
   },
   {
     "path": "site/build.py",
-    "sha256": "b95303732b1363ff232bee47d531e2a0481c25a07c276ef64f537dff8268475d"
+    "sha256": "5f299b98c248ccaf4aefbad14ae0a875b72b4c18f1c14c0c96dcb622e612b5bf"
   },
   {
     "path": "site/favicon.ico",
@@ -802,6 +802,18 @@
   {
     "path": "site/index.html",
     "sha256": "6d9f246fa788c6afef8d9c98666599488d2841d7d324ccdc4962d4c87ef88ff6"
+  },
+  {
+    "path": "site/nectere/index.html",
+    "sha256": "58f97f91b00b175e0a0372ca9dfaf92ac05aa381aca5018542e09be86c9be767"
+  },
+  {
+    "path": "site/nectere/nectere.js",
+    "sha256": "6ab90e210dfd3329cf9d846da3a6fc26b04559cdf4c1ddb96a4d321f44fcacf4"
+  },
+  {
+    "path": "site/nectere/style.css",
+    "sha256": "65751327979923a94a4c05e72923675f89f30cc84f44a57d678d015f9f20c070"
   },
   {
     "path": "site/site.js",
