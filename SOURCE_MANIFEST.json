@@ -633,11 +633,11 @@
   },
   {
     "path": "nex/custody_claim.go",
-    "sha256": "72b076ab8bedcad4b649f002eac26e4226e89e2af65a0478a0863c22ac9d9762"
+    "sha256": "6525c9daeef16ceff040bead3185f425e0873aaf1ed392f2e1fb8c3beb5c1c36"
   },
   {
     "path": "nex/custody_claim_test.go",
-    "sha256": "c0b10505007f9cf04e43aa7c95eafe0fd5e7a8e55c27b875b237bce0e7d0f94c"
+    "sha256": "d9b6609ae772cd8ce9f377cec14460eb5b3729949730b63e0bc2368659d8b7fe"
   },
   {
     "path": "nex/discover_goal_v202_regression_test.go",

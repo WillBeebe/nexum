@@ -81,9 +81,11 @@ func makeCustodyFixture(t *testing.T, namespace string, selective bool) custodyF
 	}
 	payloadDigest := hex.EncodeToString(h.Sum(nil))
 
+	receiptDigest := Hash("exec-receipt-1")
+	reviewBind := ComputeCustodyReviewBinding("swm-custody-test", namespace, "stream-custody-1", payloadDigest, receiptDigest)
 	rev1, err := SignGradedReview(w1ID, GradedReview{
-		ProtocolID:      "proto-custody-1",
-		StageID:         "stage-release",
+		ProtocolID:      "swm-custody-test",
+		StageID:         namespace,
 		TargetDigest:    payloadDigest,
 		ReviewerID:      w1Pub.ID(),
 		ModelFamily:     "google",
@@ -91,14 +93,14 @@ func makeCustodyFixture(t *testing.T, namespace string, selective bool) custodyF
 		Approve:         true,
 		Score:           0.95,
 		Assessment:      "verified bundle slice",
-		ChallengeDigest: Hash("challenge-1"),
+		ChallengeDigest: reviewBind,
 	})
 	if err != nil {
 		t.Fatalf("SignGradedReview(w1): %v", err)
 	}
 	rev2, err := SignGradedReview(w2ID, GradedReview{
-		ProtocolID:      "proto-custody-1",
-		StageID:         "stage-release",
+		ProtocolID:      "swm-custody-test",
+		StageID:         namespace,
 		TargetDigest:    payloadDigest,
 		ReviewerID:      w2Pub.ID(),
 		ModelFamily:     "anthropic",
@@ -106,7 +108,7 @@ func makeCustodyFixture(t *testing.T, namespace string, selective bool) custodyF
 		Approve:         true,
 		Score:           0.92,
 		Assessment:      "independently verified",
-		ChallengeDigest: Hash("challenge-2"),
+		ChallengeDigest: reviewBind,
 	})
 	if err != nil {
 		t.Fatalf("SignGradedReview(w2): %v", err)
@@ -119,15 +121,16 @@ func makeCustodyFixture(t *testing.T, namespace string, selective bool) custodyF
 	policy := DefaultCustodyPolicy(namespace, pinned, 2)
 	sod := CausalSoDProofBundle{
 		Actors: []ActorIdentity{
-			makeCausalActor(t, authorPub.ID(), "google", "conv-author", "", ""),
-			makeCausalActor(t, w1Pub.ID(), "google", "conv-w1", "", ""),
-			makeCausalActor(t, w2Pub.ID(), "anthropic", "conv-w2", "", ""),
+			{ID: authorPub.ID(), PubKey: append([]byte(nil), authorPub.Signing...), ModelFamily: "google", ConvID: "conv-author"},
+			{ID: w1Pub.ID(), PubKey: append([]byte(nil), w1Pub.Signing...), ModelFamily: "google", ConvID: "conv-w1"},
+			{ID: w2Pub.ID(), PubKey: append([]byte(nil), w2Pub.Signing...), ModelFamily: "anthropic", ConvID: "conv-w2"},
 		},
 		Stages: []StageArtifactEvent{{
-			StageID:    "stage-release",
-			Generation: 1,
-			WorkerID:   authorPub.ID(),
-			Reviewers:  []string{w1Pub.ID(), w2Pub.ID()},
+			StageID:           "stage-release",
+			Generation:        1,
+			WorkerID:          authorPub.ID(),
+			Reviewers:         []string{w1Pub.ID(), w2Pub.ID()},
+			ArtifactLineageID: payloadDigest,
 		}},
 	}
 	var actionReply []byte
@@ -148,7 +151,7 @@ func makeCustodyFixture(t *testing.T, namespace string, selective bool) custodyF
 		Seal:                   seal,
 		SelectedPackets:        selected,
 		Proofs:                 proofs,
-		ExecutionReceiptDigest: Hash("exec-receipt-1"),
+		ExecutionReceiptDigest: receiptDigest,
 		Reviews:                []GradedReview{rev1, rev2},
 		SoDBundle:              sod,
 		ActionReply:            actionReply,
@@ -216,7 +219,7 @@ func TestVerifyBoundaryProofClaimActionCardEnforcement(t *testing.T) {
 }
 
 func TestVerifyBoundaryProofClaimRejectsDarkKinds(t *testing.T) {
-	for _, dark := range []PacketKind{PacketKindTranscript, PacketKindReplLog} {
+	for _, dark := range []PacketKind{PacketKindTranscript, PacketKindREPLLog} {
 		if !IsDarkPacketKind(dark) {
 			t.Fatalf("expected %q to be dark", dark)
 		}
@@ -316,8 +319,8 @@ func TestVerifyBoundaryProofClaimAdversarialRejections(t *testing.T) {
 	t.Run("non_approval_review", func(t *testing.T) {
 		fx := makeCustodyFixture(t, CustodyNamespaceGitPush, true)
 		rej, err := SignGradedReview(fx.w2ID, GradedReview{
-			ProtocolID:      "proto-custody-1",
-			StageID:         "stage-release",
+			ProtocolID:      fx.claim.SwarmID,
+			StageID:         fx.claim.Namespace,
 			TargetDigest:    fx.claim.PayloadSHA256,
 			ReviewerID:      fx.w2Pub.ID(),
 			ModelFamily:     "anthropic",
@@ -325,7 +328,7 @@ func TestVerifyBoundaryProofClaimAdversarialRejections(t *testing.T) {
 			Approve:         false,
 			Score:           0.1,
 			Assessment:      "reject",
-			ChallengeDigest: Hash("rej"),
+			ChallengeDigest: ComputeCustodyReviewBinding(fx.claim.SwarmID, fx.claim.Namespace, fx.claim.Manifest.StreamID, fx.claim.PayloadSHA256, fx.claim.ExecutionReceiptDigest),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -339,8 +342,8 @@ func TestVerifyBoundaryProofClaimAdversarialRejections(t *testing.T) {
 	t.Run("mismatched_target_digest", func(t *testing.T) {
 		fx := makeCustodyFixture(t, CustodyNamespaceGitPush, true)
 		badRev, err := SignGradedReview(fx.w2ID, GradedReview{
-			ProtocolID:      "proto-custody-1",
-			StageID:         "stage-release",
+			ProtocolID:      fx.claim.SwarmID,
+			StageID:         fx.claim.Namespace,
 			TargetDigest:    Hash("other-payload"),
 			ReviewerID:      fx.w2Pub.ID(),
 			ModelFamily:     "anthropic",
@@ -348,7 +351,7 @@ func TestVerifyBoundaryProofClaimAdversarialRejections(t *testing.T) {
 			Approve:         true,
 			Score:           0.9,
 			Assessment:      "wrong target",
-			ChallengeDigest: Hash("wrong"),
+			ChallengeDigest: ComputeCustodyReviewBinding(fx.claim.SwarmID, fx.claim.Namespace, fx.claim.Manifest.StreamID, fx.claim.PayloadSHA256, fx.claim.ExecutionReceiptDigest),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -356,6 +359,20 @@ func TestVerifyBoundaryProofClaimAdversarialRejections(t *testing.T) {
 		fx.claim.Reviews[1] = badRev
 		if err := VerifyBoundaryProofClaim(fx.claim, fx.policy, fx.now); !errors.Is(err, ErrCustodyPayloadMismatch) {
 			t.Fatalf("expected ErrCustodyPayloadMismatch, got %v", err)
+		}
+	})
+
+	t.Run("cross_namespace_and_receipt_replay", func(t *testing.T) {
+		ciFx := makeCustodyFixture(t, CustodyNamespaceCI, true)
+		ciFx.claim.Namespace = CustodyNamespaceGitPush
+		ciFx.policy.Namespace = CustodyNamespaceGitPush
+		if err := VerifyBoundaryProofClaim(ciFx.claim, ciFx.policy, ciFx.now); !errors.Is(err, ErrCustodyClaim) {
+			t.Fatalf("expected ErrCustodyClaim on cross-namespace replay, got %v", err)
+		}
+		fx := makeCustodyFixture(t, CustodyNamespaceGitPush, true)
+		fx.claim.ExecutionReceiptDigest = Hash("different-receipt")
+		if err := VerifyBoundaryProofClaim(fx.claim, fx.policy, fx.now); !errors.Is(err, ErrCustodyClaim) {
+			t.Fatalf("expected ErrCustodyClaim on receipt digest mismatch, got %v", err)
 		}
 	})
 
@@ -419,6 +436,16 @@ func TestVerifyBoundaryProofClaimAdversarialRejections(t *testing.T) {
 		})
 		if err := VerifyBoundaryProofClaim(fx2.claim, fx2.policy, fx2.now); !errors.Is(err, ErrCustodySoDViolation) {
 			t.Fatalf("expected ErrCustodySoDViolation for witness authoring prior stage, got %v", err)
+		}
+		fx3 := makeCustodyFixture(t, CustodyNamespaceGitPush, true)
+		fx3.claim.SoDBundle.Stages[0].ArtifactLineageID = Hash("unrelated-artifact")
+		if err := VerifyBoundaryProofClaim(fx3.claim, fx3.policy, fx3.now); !errors.Is(err, ErrCustodySoDViolation) {
+			t.Fatalf("expected ErrCustodySoDViolation for unbound artifact_lineage_id, got %v", err)
+		}
+		fx4 := makeCustodyFixture(t, CustodyNamespaceGitPush, true)
+		fx4.claim.SoDBundle.Actors[1].PubKey[0] ^= 0xff
+		if err := VerifyBoundaryProofClaim(fx4.claim, fx4.policy, fx4.now); !errors.Is(err, ErrCustodySoDViolation) {
+			t.Fatalf("expected ErrCustodySoDViolation for witness pub_key mismatch, got %v", err)
 		}
 	})
 }

@@ -19,6 +19,11 @@ const (
 	// BoundaryClaimDigestDomain domain-separates canonical BoundaryProofClaim digests.
 	BoundaryClaimDigestDomain = "nexum/boundary-claim/v1\x00"
 
+	// CustodyReviewBindDomain domain-separates witness GradedReview.ChallengeDigest
+	// bindings so approvals cannot be replayed across swarms, namespaces, streams,
+	// payloads, or execution receipts.
+	CustodyReviewBindDomain = "nexum/custody-review-bind/v1\x00"
+
 	// Standard external effect namespaces guarded by Blind Effect Custody.
 	CustodyNamespaceRelease = "release"
 	CustodyNamespaceGitPush = "git_push"
@@ -46,7 +51,19 @@ var (
 // IsDarkPacketKind reports whether k carries private internal execution trace
 // payloads that must never cross a witness or custody disclosure boundary.
 func IsDarkPacketKind(k PacketKind) bool {
-	return k == PacketKindTranscript || k == PacketKindReplLog
+	return k == PacketKindTranscript || k == PacketKindREPLLog
+}
+
+// ComputeCustodyReviewBinding computes the canonical domain-separated SHA-256
+// digest bound into GradedReview.ChallengeDigest to prevent cross-swarm,
+// cross-namespace, cross-stream, and cross-receipt approval replay.
+func ComputeCustodyReviewBinding(swarmID, namespace, streamID, payloadSHA256, executionReceiptDigest string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(CustodyReviewBindDomain))
+	for _, part := range []string{swarmID, namespace, streamID, payloadSHA256, executionReceiptDigest} {
+		_, _ = fmt.Fprintf(h, "%d:%s|", len(part), part)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ValidCustodyNamespace reports whether ns is a supported custody namespace.
@@ -530,6 +547,13 @@ func VerifyBoundaryProofClaim(claim BoundaryProofClaim, policy CustodyPolicy, no
 		)
 	}
 
+	expectedReviewBind := ComputeCustodyReviewBinding(
+		claim.SwarmID,
+		claim.Namespace,
+		claim.Manifest.StreamID,
+		claim.PayloadSHA256,
+		claim.ExecutionReceiptDigest,
+	)
 	seenReviewers := make(map[string]struct{}, len(claim.Reviews))
 	seenOperators := make(map[string]struct{}, len(claim.Reviews))
 	for i, rev := range claim.Reviews {
@@ -587,12 +611,28 @@ func VerifyBoundaryProofClaim(claim BoundaryProofClaim, policy CustodyPolicy, no
 				"all custody reviews must have approve=true",
 			)
 		}
+		if rev.ProtocolID != claim.SwarmID || rev.StageID != claim.Namespace {
+			return newValidationError(
+				ErrCustodyClaim,
+				"reviews",
+				fmt.Sprintf("review[%d] scope (%q, %q) does not match claim (%q, %q)", i, rev.ProtocolID, rev.StageID, claim.SwarmID, claim.Namespace),
+				"bind GradedReview protocol_id to swarm_id and stage_id to namespace",
+			)
+		}
 		if subtle.ConstantTimeCompare([]byte(rev.TargetDigest), []byte(claim.PayloadSHA256)) != 1 {
 			return newValidationError(
 				ErrCustodyPayloadMismatch,
 				"reviews",
 				fmt.Sprintf("review[%d] target_digest does not match payload_sha256", i),
 				"bind every witness GradedReview target_digest to payload_sha256",
+			)
+		}
+		if subtle.ConstantTimeCompare([]byte(rev.ChallengeDigest), []byte(expectedReviewBind)) != 1 {
+			return newValidationError(
+				ErrCustodyClaim,
+				"reviews",
+				fmt.Sprintf("review[%d] challenge_digest does not match ComputeCustodyReviewBinding", i),
+				"bind GradedReview challenge_digest via ComputeCustodyReviewBinding",
 			)
 		}
 		seenReviewers[rev.ReviewerID] = struct{}{}
@@ -604,7 +644,7 @@ func VerifyBoundaryProofClaim(claim BoundaryProofClaim, policy CustodyPolicy, no
 	if err := VerifyCausalSoDProof(claim.SoDBundle); err != nil {
 		return fmt.Errorf("%w: %v", ErrCustodySoDViolation, err)
 	}
-	if err := verifyCustodySoDBinding(claim.SoDBundle, authorID, claim.BrokerID, seenReviewers); err != nil {
+	if err := verifyCustodySoDBinding(claim.SoDBundle, claim.AuthorPub, claim.BrokerID, policy.PinnedWitnesses, seenReviewers, claim.PayloadSHA256); err != nil {
 		return err
 	}
 
@@ -619,11 +659,53 @@ func VerifyBoundaryProofClaim(claim BoundaryProofClaim, policy CustodyPolicy, no
 	return nil
 }
 
-func verifyCustodySoDBinding(bundle CausalSoDProofBundle, authorID, brokerID string, reviewers map[string]struct{}) error {
-	authorFound := false
+func verifyCustodySoDBinding(
+	bundle CausalSoDProofBundle,
+	authorPub Public,
+	brokerID string,
+	pinned map[string]PinnedWitness,
+	reviewers map[string]struct{},
+	payloadSHA256 string,
+) error {
+	authorID := authorPub.ID()
+	actorsByID := make(map[string]ActorIdentity, len(bundle.Actors))
+	for _, a := range bundle.Actors {
+		actorsByID[a.ID] = a
+	}
+	authorActor, ok := actorsByID[authorID]
+	if !ok || len(authorActor.PubKey) == 0 || subtle.ConstantTimeCompare(authorActor.PubKey, authorPub.Signing) != 1 {
+		return newValidationError(
+			ErrCustodySoDViolation,
+			"sod_bundle",
+			fmt.Sprintf("author %q missing from sod_bundle actors or pub_key mismatch", authorID),
+			"include author ActorIdentity with matching signing pub_key in sod_bundle",
+		)
+	}
+	for revID := range reviewers {
+		ra, ok := actorsByID[revID]
+		if !ok || len(ra.PubKey) == 0 || subtle.ConstantTimeCompare(ra.PubKey, pinned[revID].Public.Signing) != 1 {
+			return newValidationError(
+				ErrCustodySoDViolation,
+				"sod_bundle",
+				fmt.Sprintf("witness %q missing from sod_bundle actors or pub_key mismatch", revID),
+				"include every pinned witness ActorIdentity with matching signing pub_key in sod_bundle",
+			)
+		}
+	}
+
+	boundStageFound := false
 	for _, st := range bundle.Stages {
-		if st.WorkerID == authorID {
-			authorFound = true
+		if st.WorkerID == authorID && subtle.ConstantTimeCompare([]byte(st.ArtifactLineageID), []byte(payloadSHA256)) == 1 {
+			allPresent := true
+			for revID := range reviewers {
+				if !slices.Contains(st.Reviewers, revID) {
+					allPresent = false
+					break
+				}
+			}
+			if allPresent {
+				boundStageFound = true
+			}
 		}
 		if _, isRev := reviewers[st.WorkerID]; isRev {
 			return newValidationError(
@@ -660,12 +742,12 @@ func verifyCustodySoDBinding(bundle CausalSoDProofBundle, authorID, brokerID str
 			}
 		}
 	}
-	if !authorFound {
+	if !boundStageFound {
 		return newValidationError(
 			ErrCustodySoDViolation,
 			"sod_bundle",
-			fmt.Sprintf("author %q is missing as worker from sod_bundle stages", authorID),
-			"include the payload author's stage inside sod_bundle",
+			fmt.Sprintf("no stage in sod_bundle binds author %q, artifact_lineage_id %s, and all witnesses", authorID, payloadSHA256),
+			"include the payload author stage with artifact_lineage_id=payload_sha256 and all reviewers in sod_bundle",
 		)
 	}
 	return nil
