@@ -13,6 +13,7 @@ go run ./examples/reconcile-handoff
 go run ./examples/coordination
 go run ./examples/accord
 go run ./examples/policy-graph
+go run ./examples/dag-orchestrator
 go test -race ./examples/...
 ```
 
@@ -42,6 +43,12 @@ combines all five v2.1.0 capabilities across two stateless pods sharing
 encrypted SQL checkpoint stores (`OpenSQL*Store`), submitting 8-round CDS94
 `BallotPrivacySealedPaillier` ballots through `adapter.Outbox` +
 `AccordAuthority`, resolving via `SealedTallyKey.TallyAccord`, and unlocking a
-conditional `AccordGate` DAG branch exclusively. Read
+conditional `AccordGate` DAG branch exclusively. `go run ./examples/dag-orchestrator`
+wraps encrypted local `GoalStore`, `ProtocolStore`, `CoordinationStore`, and
+`AccordStore` handles in a reusable `RunLedger` helper for a single-host
+multi-agent DAG spanning generation-fenced leases, honest `rejected` and
+`incomplete` closeouts, offline `VerifyTaskHandoff` + SHA-256 checks between
+waves, and parallel reviewer `AccordGate` consensus branching via
+`ReadyTasksWithGates`. Read
 [durable agreements](../docs/DURABLE_AGREEMENTS.md) for application key
 management and outbox requirements.

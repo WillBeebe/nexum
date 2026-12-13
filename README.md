@@ -27,10 +27,12 @@ go run ./examples/reconcile-handoff
 go run ./examples/coordination
 go run ./examples/accord
 go run ./examples/policy-graph
+go run ./examples/dag-orchestrator
 ```
 
 The five collaboration labs plus the return, reconcile, coordination, accord,
-and policy-graph examples use the real Nexum implementation through `nex`. They
+policy-graph, and dag-orchestrator examples use the real Nexum implementation
+through `nex`. They
 need no hosted service, model key or GPU. The Go import path is
 `github.com/WillBeebe/nexum/v3/nex`. Pin `v3.0.2` for this release. See
 [the design](docs/TECHNICAL_DESIGN.md) and
@@ -109,5 +111,5 @@ hardens `Outbox` metadata-index pruning on non-decreasing file counts and moves
 store cache warming onto lock-scoped post-commit hooks with SQL monotonic
 version guards. Version 2.4.0 adds cached `Public.Validate`, `block_fast` dissent, upfront `PlannedDependencies`, `ExecutionAttestation`, Paillier fast paths, and batch handoff verification. Version 2.4.1 replaces duplicated FIFO store caches with generic generation-tagged `boundedCache[V]`, adds nil-safe `SetCacheLimits`/`SetGateCacheLimits`, and exposes `CacheEntries`/`CacheBytes`/`CacheEvictions` in `StoreStats`. Version 3.0.0 upgrades the module path to `github.com/WillBeebe/nexum/v3` (Go 1.26, 0 new external dependencies) and adds R1 Tier-2 Multi-Authority Consensus + $(t,n)$-Threshold Paillier DKG and R2 `ShardedGoalStore`, `StreamingWorkReport`, `ProtocolSpecV3`, `TwoPhaseSealedAccord`, and Blueprint §7.5 Hardened Causal Stage-Scoped SoD (see [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md)). Version 3.0.1 raises the Paillier and Threshold Paillier minimum modulus floor and defaults to 3072 bits (`384`-byte public modulus), switches `chargeledger.ChargeDigest` to SHA-256 (invalidating pre-`v3.0.1` `ScopeReceipt` digests), enforces fail-closed RFC 9180 HPKE in `internal/message`, and removes deprecated legacy batch/host, key-wrapping/trade stub, and v1 prototype code (persisted `< 3072`-bit sealed state and pre-`v3.0.1` receipts must be drained/re-issued; see breaking-change notes in [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md) and [CHANGELOG](CHANGELOG.md)). Version 3.0.2 supersedes `v3.0.1` (`d08f4bc`) with updated breaking-change migration docs and synchronized `SOURCE_MANIFEST.json` while keeping the `v3.0.1` Go implementation unchanged. See [durable agreements](docs/DURABLE_AGREEMENTS.md),
 `go run ./examples/durable-retry`, `go run ./examples/reconcile-handoff`,
-`go run ./examples/coordination`, `go run ./examples/accord`, and
-`go run ./examples/policy-graph`.
+`go run ./examples/coordination`, `go run ./examples/accord`,
+`go run ./examples/policy-graph`, and `go run ./examples/dag-orchestrator`.

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"slices"
 	"strings"
@@ -113,6 +114,13 @@ const (
 
 // OptionBinding commits an option to an enforceable downstream ProtocolSpec,
 // TaskSpec, or policy disposition.
+//
+// When Kind is BindingDisposition, Disposition accepts all six named
+// disposition constants: DispositionContinue, DispositionRetry,
+// DispositionRenegotiate, DispositionRefuse, DispositionHold, and
+// DispositionRemediate (unlike ReturnRequirements.AllowedDisposition,
+// ReturnManifest.Disposition, and GuardDispositionIn, which accept only the
+// first four protocol dispositions).
 type OptionBinding struct {
 	Kind           BindingKind   `json:"kind"`
 	ProtocolSpec   *ProtocolSpec `json:"protocol_spec,omitempty"`
@@ -554,18 +562,21 @@ func SignAccordCommand(id Identity, cmd AccordCommand) ([]byte, error) {
 	if _, err := id.Public(); err != nil {
 		return nil, err
 	}
-	if !validAccordCommandStrings(cmd) || !accordCommandShape(cmd) {
-		return nil, ErrAccordSpec
+	if !validAccordCommandStrings(cmd) {
+		return nil, fmt.Errorf("%w: invalid UTF-8 or control character in AccordCommand", ErrAccordSpec)
+	}
+	if err := validateAccordCommandShape(cmd); err != nil {
+		return nil, err
 	}
 	s := getAccordDigestScratch()
 	defer putAccordDigestScratch(s)
 	raw, err := appendAccordCommandJSON(s.buf[:0], cmd)
 	if err != nil {
-		return nil, ErrAccordSpec
+		return nil, fmt.Errorf("%w: failed to encode AccordCommand: %v", ErrAccordSpec, err)
 	}
 	s.buf = raw
-	if len(raw) > accordCommandSizeLimit(cmd) {
-		return nil, ErrAccordSpec
+	if limit := accordCommandSizeLimit(cmd); len(raw) > limit {
+		return nil, fmt.Errorf("%w: encoded %q AccordCommand size (%d) exceeds limit %d bytes", ErrAccordSpec, cmd.Action, len(raw), limit)
 	}
 	cmdHash := sha256.Sum256(raw)
 	var signMsg [len(accordSignMsgPrefix) + sha256.Size*2]byte
@@ -784,23 +795,23 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 
 	// 1. Recursive UTF-8 + NUL/control validation BEFORE any JSON marshal/len/Hash.
 	if !validAccordCommandStrings(cmd) {
-		return "", ErrAccordSpec
+		return "", fmt.Errorf("%w: invalid UTF-8 or control character in AccordCommand", ErrAccordSpec)
 	}
 	// 2. Shape + RequestID + Height > 0.
-	if !accordCommandShape(cmd) {
-		return "", ErrAccordSpec
+	if err := validateAccordCommandShape(cmd); err != nil {
+		return "", err
 	}
 	// 3. Single-pass command serialization + serialized JSON byte bound.
 	cmdScratch := getAccordDigestScratch()
 	cmdRaw, err := appendAccordCommandJSON(cmdScratch.buf[:0], cmd)
 	if err != nil {
 		putAccordDigestScratch(cmdScratch)
-		return "", ErrAccordSpec
+		return "", fmt.Errorf("%w: failed to encode AccordCommand: %v", ErrAccordSpec, err)
 	}
 	cmdScratch.buf = cmdRaw
-	if len(cmdRaw) > accordCommandSizeLimit(cmd) {
+	if limit := accordCommandSizeLimit(cmd); len(cmdRaw) > limit {
 		putAccordDigestScratch(cmdScratch)
-		return "", ErrAccordSpec
+		return "", fmt.Errorf("%w: encoded %q AccordCommand size (%d) exceeds limit %d bytes", ErrAccordSpec, cmd.Action, len(cmdRaw), limit)
 	}
 	defer putAccordDigestScratch(cmdScratch)
 
@@ -872,7 +883,7 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			return strings.Compare(ro.Option.ID, id)
 		})
 		if exists {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: duplicate AccordOption.ID %q", ErrAccordSpec, opt.ID)
 		}
 		newOpt := RecordedOption{
 			Option:           cloneAccordOption(opt),
@@ -949,10 +960,16 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		}
 		vp := cmd.Vote
 		if vp.Sealed != nil {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: VotePayload.Sealed is not allowed when BallotPrivacy is not sealed_paillier", ErrAccordSpec)
 		}
-		if !validAccordID(vp.OptionID) || !allowedBallotPosition(vp.Position) || !protocolHash(vp.RationaleHash) {
-			return "", ErrAccordSpec
+		if !validAccordID(vp.OptionID) {
+			return "", fmt.Errorf("%w: VotePayload.OptionID must be 1..128 non-whitespace valid UTF-8 bytes", ErrAccordSpec)
+		}
+		if !allowedBallotPosition(vp.Position) {
+			return "", fmt.Errorf("%w: invalid VotePayload.Position %s (allowed: approve, dissent, abstain)", ErrAccordSpec, shortQuote(string(vp.Position)))
+		}
+		if !protocolHash(vp.RationaleHash) {
+			return "", fmt.Errorf("%w: VotePayload.RationaleHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
 		}
 		if !hasRecordedOption(a.view.Options, vp.OptionID) {
 			return "", ErrAccordPhase
@@ -1038,9 +1055,14 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			return "", ErrAccordAuthority
 		}
 		vp := cmd.Veto
-		if !validAccordID(vp.OptionID) || !protocolHash(vp.ReasonHash) ||
-			!uniqueStrings(vp.EvidenceIDs, maxAccordVetoEvidence, validAccordID) {
-			return "", ErrAccordSpec
+		if !validAccordID(vp.OptionID) {
+			return "", fmt.Errorf("%w: VetoPayload.OptionID must be 1..128 non-whitespace valid UTF-8 bytes", ErrAccordSpec)
+		}
+		if !protocolHash(vp.ReasonHash) {
+			return "", fmt.Errorf("%w: VetoPayload.ReasonHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
+		}
+		if !uniqueStrings(vp.EvidenceIDs, maxAccordVetoEvidence, validAccordID) {
+			return "", fmt.Errorf("%w: VetoPayload.EvidenceIDs must contain at most %d unique valid IDs", ErrAccordSpec, maxAccordVetoEvidence)
 		}
 		if !hasRecordedOption(a.view.Options, vp.OptionID) {
 			return "", ErrAccordPhase
@@ -1051,7 +1073,7 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		}
 		if a.spec.Rules.BallotPrivacy != BallotPrivacySealedPaillier {
 			if len(vp.DissentRandomness) != 0 {
-				return "", ErrAccordSpec
+				return "", fmt.Errorf("%w: VetoPayload.DissentRandomness is not allowed when BallotPrivacy is not sealed_paillier", ErrAccordSpec)
 			}
 			if idx, hasVote := slices.BinarySearchFunc(a.view.Votes, RecordedVote{OptionID: vp.OptionID, Actor: cmd.Actor}, compareRecordedVoteKey); hasVote {
 				if pos := a.view.Votes[idx].Position; pos == BallotApprove || pos == BallotAbstain {
@@ -1125,7 +1147,7 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			return "", ErrAccordPhase
 		}
 		if !protocolHash(cmd.Resolve.ReasonHash) {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: ResolvePayload.ReasonHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
 		}
 		if a.spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier {
 			outcome, err := a.applySealedResolveWithWorkers(a.view, cmd, height, workers)
@@ -1137,7 +1159,7 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			break
 		}
 		if cmd.Resolve.SealedTally != nil {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: ResolvePayload.SealedTally is not allowed when BallotPrivacy is not sealed_paillier", ErrAccordSpec)
 		}
 		outcome := evaluateAccordOutcome(a.spec, a.view, cmd.Actor, height, cmd.Resolve.ReasonHash)
 		a.view.Outcome = &outcome
@@ -1148,7 +1170,7 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			return "", ErrAccordPhase
 		}
 		if !protocolHash(cmd.Expire.ReasonHash) {
-			return "", ErrAccordSpec
+			return "", fmt.Errorf("%w: ExpirePayload.ReasonHash must be a 64-char lowercase hex SHA-256", ErrAccordSpec)
 		}
 		outcome := evaluateExpiredOutcome(a.spec, a.view, cmd.Actor, height, cmd.Expire.ReasonHash)
 		a.view.Outcome = &outcome

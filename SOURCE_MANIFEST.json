@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "382dd65c07b595e1e43443b1acd224516b086716fddf747e7b479ead24e8773f"
+    "sha256": "ce0a28b7ccb1620374abcb1339ac04f82a646638c225046b750d22655d2e27a5"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -165,7 +165,7 @@
   },
   {
     "path": "docs/DURABLE_AGREEMENTS.md",
-    "sha256": "10d27df0b1c49a9be978e99d40a424364b9c262b66a8722b5423a2941eb0ed97"
+    "sha256": "3e025c4b8c990c3a87fc99cc4b373a787d49bc7a33623c24b0d4afcca416f9e1"
   },
   {
     "path": "docs/INSTALL.md",
@@ -177,11 +177,11 @@
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
-    "sha256": "598671aaff1b2907fef79886cedd8336f9361c32aaec0c27aaf1e8988ed1d41c"
+    "sha256": "648f1679b3a8cfa09168acec855b7cd200b46588c4063d37ba2e10391521fcc6"
   },
   {
     "path": "examples/README.md",
-    "sha256": "af28106ef0cdb88aa52928fb5d2141e847866796e32c6132b67b138721d5ae32"
+    "sha256": "cc4ce85b2ae1cc2b9b08d1899d152d70240b46af2a0c48a2a523b2dbe973d484"
   },
   {
     "path": "examples/accord/README.md",
@@ -222,6 +222,22 @@
   {
     "path": "examples/coordination/main_test.go",
     "sha256": "03ab934bdb8bbd9d2f516d50221233d3b1d067821a693c6da5624d77cfd341cc"
+  },
+  {
+    "path": "examples/dag-orchestrator/README.md",
+    "sha256": "045805b1e1cd508b4a5409a70695a7fd136587c0370346b6a53d11e2a0faa802"
+  },
+  {
+    "path": "examples/dag-orchestrator/ledger.go",
+    "sha256": "69ad2af21c4e8b98f0aa93b88f9701a549ac186dbe55ef0ec19bffdba53b08a8"
+  },
+  {
+    "path": "examples/dag-orchestrator/main.go",
+    "sha256": "5dbb3cccc33f93ed37d2007b566c98b3776e58a277a6f20b411701532ab70987"
+  },
+  {
+    "path": "examples/dag-orchestrator/main_test.go",
+    "sha256": "3b920c0a1747278ecaf5ba1944b6f15d7608eddb9bd58408a816c53be20b8c6c"
   },
   {
     "path": "examples/delegation/main.go",
@@ -481,7 +497,7 @@
   },
   {
     "path": "nex/accord.go",
-    "sha256": "20d025a14cf981113e5a2b389b3855f96574b5b7596e9a6f92368241edfd0d73"
+    "sha256": "a70dc4e77354e273630423f593e5ca70f52e9dd779ed9d7c8dc2161446ac0949"
   },
   {
     "path": "nex/accord_adversarial_test.go",
@@ -501,7 +517,7 @@
   },
   {
     "path": "nex/accord_evidence.go",
-    "sha256": "fb8959f18e0458b2236478267d66ab86eca03bf47dcc2b330213d2653378bf65"
+    "sha256": "1a9c383fb597fd0d0f5f565e32d05be73b604bb7d60bf0f404e43e577d165c3b"
   },
   {
     "path": "nex/accord_rules.go",
@@ -553,7 +569,7 @@
   },
   {
     "path": "nex/accord_validate.go",
-    "sha256": "133d8014e3ad3276e62b8d7b446ce11bd8053de153e1b4953b27c2b56f5204cc"
+    "sha256": "6f91528448196ba862e3db106619964bbdbff58e36642d1d3c0d1329fe060145"
   },
   {
     "path": "nex/alloc_budget_test.go",
@@ -629,7 +645,7 @@
   },
   {
     "path": "nex/coordination_test.go",
-    "sha256": "e0c12d96811ff89cd0ead165d425829e3c4343f5e068f8a8e9cf9b1865bcc6ff"
+    "sha256": "5c952fa99ae4532a1a7a243e881574412a400fb44d061915a242bbab6b90a9d2"
   },
   {
     "path": "nex/custody_claim.go",
@@ -709,7 +725,7 @@
   },
   {
     "path": "nex/protocol.go",
-    "sha256": "33c67deff4f07bfeadd8966587f070c6e780b6d23001b6905e6bffd16d3983db"
+    "sha256": "3012475c6c8e47aa82c6e0f4d93603d468ec79b4ac292b088a062c495f2d46a4"
   },
   {
     "path": "nex/protocol_store.go",
@@ -721,7 +737,7 @@
   },
   {
     "path": "nex/protocol_v2.go",
-    "sha256": "837e3aee57377853b0d42bb0fcfcd13e4a892daf5e38045b66c7944de6db391f"
+    "sha256": "6b705a0d94bc94e0d8f1096cc69f827c124cb68edb5360c44805f2058af69378"
   },
   {
     "path": "nex/protocol_v202_regression_test.go",
@@ -729,7 +745,7 @@
   },
   {
     "path": "nex/protocol_v2_test.go",
-    "sha256": "ff33bcc59dd7562489f60dab792ff1f3a60ff1e6fa5e3eced8de38246630f064"
+    "sha256": "f798021d72b767f6e2cc2ddfa5b73091ca88f2b9c3c80b2e6f97ade398eea99d"
   },
   {
     "path": "nex/protocol_v3.go",
@@ -826,6 +842,10 @@
   {
     "path": "nex/validation_error_test.go",
     "sha256": "e5c54fd7420909ded4cbce049ebcfe6d3fc1e6b64915fc277f40a90f565e545e"
+  },
+  {
+    "path": "nex/validation_errors_test.go",
+    "sha256": "e62927b242d075e27003246fef6955266e825dfc9b6742b2069687ba294141ef"
   },
   {
     "path": "site/agents.md",

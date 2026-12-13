@@ -122,6 +122,21 @@ phase or work outcome onto the old command head. Current phase is a separate
 view. `WorkSucceeded` means a complete phase, an accepted resolution, a return,
 and no incomplete record. It does not authenticate caller-built JSON.
 
+In `ProtocolVersionV2`, `WorkCompleted` reports must declare all
+`SuccessArtifacts` in `WorkReport.Manifest.Outputs` before review. An `"accept"`
+resolution requires `ReturnManifest.Artifacts` to supply `SuccessArtifacts`
+matching those reviewed manifest digests, whereas a `"reject"` or `"breach"`
+resolution requires `ReturnManifest.Artifacts` to supply `FailureArtifacts`
+(without matching `WorkReport.Manifest.Outputs`, since non-completed reports may
+omit `Manifest` and rejected `WorkCompleted` reports committed success slots
+before rejection). `CoordinationStore.Finalize` records `"reject"` and `"breach"`
+as `TaskRejected` with `TaskResult.Artifacts` projected strictly to
+`TaskSpec.FailureOutputs`. Return manifests and `GuardDispositionIn` allow only
+the four protocol dispositions (`DispositionContinue`, `DispositionRetry`,
+`DispositionRenegotiate`, `DispositionRefuse`), while `Accord`
+`BindingDisposition` options also allow `DispositionHold` and
+`DispositionRemediate`.
+
 `Store.Apply` still takes the time its caller supplies. The service adapter
 ignores `ApplyAt` inside a signed payload and uses the receiver clock for a
 first application. Tests may inject that receiver clock. An exact committed
