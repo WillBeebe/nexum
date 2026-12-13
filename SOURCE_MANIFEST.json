@@ -1,7 +1,7 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "155050407325c02d9795e47e147fdfac917926725cadf0823958112823f83ff9"
+    "sha256": "d42a95bd00df7479e7bda696e481af6c3e2d01c1300babcd5f2433a65b022a1e"
   },
   {
     "path": "CHANGELOG.md",

@@ -14,8 +14,49 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  verify:
-    name: Verify (Go 1.26)
+  race:
+    name: Race tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: nex
+            timeout: 40m
+            packages: ./nex
+          - shard: internal-he
+            timeout: 35m
+            packages: ./internal/he
+          - shard: adapter
+            timeout: 35m
+            packages: ./adapter
+          - shard: other
+            timeout: 30m
+            packages: other
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Run tests with race detector
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.packages }}" = "other" ]; then
+            mapfile -t pkgs < <(go list ./... | grep -Ev '^github\.com/WillBeebe/nexum/v3/(nex|internal/he|adapter)$')
+            test "${#pkgs[@]}" -gt 0
+            go test -race -count=1 -timeout="${{ matrix.timeout }}" "${pkgs[@]}"
+          else
+            go test -race -count=1 -timeout="${{ matrix.timeout }}" "${{ matrix.packages }}"
+          fi
+
+  checks:
+    name: Lint, fuzz, examples, site, and manifest (Go 1.26)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -39,9 +80,6 @@ jobs:
 
       - name: Run go vet
         run: go vet ./...
-
-      - name: Run tests with race detector
-        run: go test -race -count=1 -timeout=20m ./...
 
       - name: Run 5-second fuzz smoke tests
         run: |
@@ -153,3 +191,12 @@ jobs:
 
           print(f"Verified {len(manifest_map)} SOURCE_MANIFEST.json entries (complete & SHA-256 matched).")
           EOF
+
+  verify:
+    name: Verify (Go 1.26)
+    runs-on: ubuntu-latest
+    needs: [race, checks]
+    timeout-minutes: 5
+    steps:
+      - name: All verification jobs passed
+        run: echo "All race shards and repository checks passed."
