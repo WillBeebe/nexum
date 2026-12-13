@@ -144,30 +144,34 @@ func (p GradedReviewPolicy) Validate() error {
 // GradedReview is an Ed25519-signed witness evaluation bound to
 // ProtocolV3ReviewSignDomain ("nexum/protocol-v3/review/v3\x00").
 type GradedReview struct {
-	ProtocolID      string         `json:"protocol_id"`
-	StageID         string         `json:"stage_id"`
-	TargetDigest    string         `json:"target_digest,omitempty"`
-	ReviewerID      string         `json:"reviewer_id"`
-	ModelFamily     string         `json:"model_family"`
-	Severity        ReviewSeverity `json:"severity"`
-	Approve         bool           `json:"approve"`
-	Score           float64        `json:"score"`
-	Assessment      string         `json:"assessment"`
-	ChallengeDigest string         `json:"challenge_digest"`
-	Signature       []byte         `json:"signature"`
+	ProtocolID         string         `json:"protocol_id"`
+	StageID            string         `json:"stage_id"`
+	TargetDigest       string         `json:"target_digest,omitempty"`
+	ReviewerID         string         `json:"reviewer_id"`
+	ModelFamily        string         `json:"model_family"`
+	Severity           ReviewSeverity `json:"severity"`
+	Approve            bool           `json:"approve"`
+	Score              float64        `json:"score"`
+	Assessment         string         `json:"assessment"`
+	AssessmentDigest   string         `json:"assessment_digest,omitempty"`
+	AssessmentStreamID string         `json:"assessment_stream_id,omitempty"`
+	ChallengeDigest    string         `json:"challenge_digest"`
+	Signature          []byte         `json:"signature"`
 }
 
 type gradedReviewSignPayload struct {
-	ProtocolID      string         `json:"protocol_id"`
-	StageID         string         `json:"stage_id"`
-	TargetDigest    string         `json:"target_digest,omitempty"`
-	ReviewerID      string         `json:"reviewer_id"`
-	ModelFamily     string         `json:"model_family"`
-	Severity        ReviewSeverity `json:"severity"`
-	Approve         bool           `json:"approve"`
-	Score           float64        `json:"score"`
-	Assessment      string         `json:"assessment"`
-	ChallengeDigest string         `json:"challenge_digest"`
+	ProtocolID         string         `json:"protocol_id"`
+	StageID            string         `json:"stage_id"`
+	TargetDigest       string         `json:"target_digest,omitempty"`
+	ReviewerID         string         `json:"reviewer_id"`
+	ModelFamily        string         `json:"model_family"`
+	Severity           ReviewSeverity `json:"severity"`
+	Approve            bool           `json:"approve"`
+	Score              float64        `json:"score"`
+	Assessment         string         `json:"assessment"`
+	AssessmentDigest   string         `json:"assessment_digest,omitempty"`
+	AssessmentStreamID string         `json:"assessment_stream_id,omitempty"`
+	ChallengeDigest    string         `json:"challenge_digest"`
 }
 
 func normalizeScore(v float64) float64 {
@@ -224,6 +228,16 @@ func validateGradedReviewShape(rev GradedReview) error {
 		"keep assessment <= 4096 bytes",
 	); err != nil {
 		return err
+	}
+	if rev.AssessmentDigest != "" {
+		if err := validateProtocolHashField(ErrProtocolV3Review, "assessment_digest", rev.AssessmentDigest, "set assessment_digest to a 64-char lowercase hex SHA-256 digest or leave empty"); err != nil {
+			return err
+		}
+	}
+	if rev.AssessmentStreamID != "" {
+		if err := validateAccordIDField(ErrProtocolV3Review, "assessment_stream_id", rev.AssessmentStreamID, "set assessment_stream_id to a valid stream ID (1..128 bytes, no spaces or control characters) or leave empty"); err != nil {
+			return err
+		}
 	}
 	if err := validateProtocolHashField(ErrProtocolV3Review, "challenge_digest", rev.ChallengeDigest, "compute challenge_digest via ComputeReviewChallengeDigest"); err != nil {
 		return err
@@ -308,6 +322,23 @@ func protocolV3Verify(pub Public, domain string, payload any, sig []byte) error 
 	return nil
 }
 
+func gradedReviewPayload(rev GradedReview) gradedReviewSignPayload {
+	return gradedReviewSignPayload{
+		ProtocolID:         rev.ProtocolID,
+		StageID:            rev.StageID,
+		TargetDigest:       rev.TargetDigest,
+		ReviewerID:         rev.ReviewerID,
+		ModelFamily:        rev.ModelFamily,
+		Severity:           rev.Severity,
+		Approve:            rev.Approve,
+		Score:              normalizeScore(rev.Score),
+		Assessment:         rev.Assessment,
+		AssessmentDigest:   rev.AssessmentDigest,
+		AssessmentStreamID: rev.AssessmentStreamID,
+		ChallengeDigest:    rev.ChallengeDigest,
+	}
+}
+
 // SignGradedReview validates rev, binds ReviewerID to id, and signs it with
 // Ed25519 under ProtocolV3ReviewSignDomain ("nexum/protocol-v3/review/v3\x00").
 func SignGradedReview(id Identity, rev GradedReview) (GradedReview, error) {
@@ -330,18 +361,7 @@ func SignGradedReview(id Identity, rev GradedReview) (GradedReview, error) {
 	if err := validateGradedReviewShape(out); err != nil {
 		return GradedReview{}, err
 	}
-	sig, err := protocolV3Sign(id, ProtocolV3ReviewSignDomain, gradedReviewSignPayload{
-		ProtocolID:      out.ProtocolID,
-		StageID:         out.StageID,
-		TargetDigest:    out.TargetDigest,
-		ReviewerID:      out.ReviewerID,
-		ModelFamily:     out.ModelFamily,
-		Severity:        out.Severity,
-		Approve:         out.Approve,
-		Score:           out.Score,
-		Assessment:      out.Assessment,
-		ChallengeDigest: out.ChallengeDigest,
-	})
+	sig, err := protocolV3Sign(id, ProtocolV3ReviewSignDomain, gradedReviewPayload(out))
 	if err != nil {
 		return GradedReview{}, err
 	}
@@ -366,18 +386,7 @@ func VerifyGradedReview(pub Public, rev GradedReview) error {
 	if err := validateGradedReviewShape(rev); err != nil {
 		return err
 	}
-	return protocolV3Verify(pub, ProtocolV3ReviewSignDomain, gradedReviewSignPayload{
-		ProtocolID:      rev.ProtocolID,
-		StageID:         rev.StageID,
-		TargetDigest:    rev.TargetDigest,
-		ReviewerID:      rev.ReviewerID,
-		ModelFamily:     rev.ModelFamily,
-		Severity:        rev.Severity,
-		Approve:         rev.Approve,
-		Score:           normalizeScore(rev.Score),
-		Assessment:      rev.Assessment,
-		ChallengeDigest: rev.ChallengeDigest,
-	}, rev.Signature)
+	return protocolV3Verify(pub, ProtocolV3ReviewSignDomain, gradedReviewPayload(rev), rev.Signature)
 }
 
 // QuorumStatus represents the settlement state of an M-of-N witness quorum.
