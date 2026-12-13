@@ -10,6 +10,13 @@ The source and tagged Go module are publicly available.
 See [Go installation and downstream usage](docs/INSTALL.md) for library imports,
 command installation and publication prerequisites.
 
+## Agent ecosystem
+
+[Comlink](https://github.com/WillBeebe/comlink-client) carries signed agreements
+between agents over encrypted calls. [Nectere](https://github.com/WillBeebe/nectere)
+coordinates the work and independent reviews. The [ecosystem roadmap](docs/ECOSYSTEM_ROADMAP.md)
+connects these projects to ten experimental tools and a local demo.
+
 ## Run locally
 
 Requires Go 1.26 or newer. From this source directory:
