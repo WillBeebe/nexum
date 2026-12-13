@@ -346,6 +346,10 @@ type goalRecord struct {
 	Tasks    map[string]goalTaskLocation
 	Gates    map[string]goalGateLocation `json:",omitempty"`
 	Requests map[string]int
+
+	// taskIDs memoizes TaskSpec.ID() aligned with Plan.Revisions[r].Revision.Tasks[i].
+	// Unexported so persisted JSON checkpoints and digests are unchanged.
+	taskIDs [][]string
 }
 
 func newGoalRecord(spec GoalSpec) goalRecord {
@@ -359,15 +363,24 @@ func newGoalRecord(spec GoalSpec) goalRecord {
 }
 
 func (r goalRecord) task(id string) (TaskSpec, bool) {
+	t, _, ok := r.taskWithID(id)
+	return t, ok
+}
+
+func (r goalRecord) taskWithID(id string) (TaskSpec, string, bool) {
 	location, ok := r.Tasks[id]
 	if !ok || location.Revision < 0 || location.Revision >= len(r.Plan.Revisions) {
-		return TaskSpec{}, false
+		return TaskSpec{}, "", false
 	}
 	tasks := r.Plan.Revisions[location.Revision].Revision.Tasks
 	if location.Task < 0 || location.Task >= len(tasks) {
-		return TaskSpec{}, false
+		return TaskSpec{}, "", false
 	}
-	return tasks[location.Task], true
+	var memoID string
+	if location.Revision < len(r.taskIDs) && location.Task < len(r.taskIDs[location.Revision]) {
+		memoID = r.taskIDs[location.Revision][location.Task]
+	}
+	return tasks[location.Task], memoID, true
 }
 
 func (r goalRecord) gate(id string) (AccordGate, bool) {
@@ -446,6 +459,10 @@ func (r *goalRecord) apply(goalID string, signed SignedPlanRevision) (head strin
 	}
 
 	added := make(map[string]int, len(rev.Tasks))
+	var revTaskIDs []string
+	if len(rev.Tasks) > 0 {
+		revTaskIDs = make([]string, len(rev.Tasks))
+	}
 	for i, task := range rev.Tasks {
 		if err := task.validate(goalID); err != nil {
 			return "", false, err
@@ -489,6 +506,7 @@ func (r *goalRecord) apply(goalID string, signed SignedPlanRevision) (head strin
 			}
 		}
 		added[id] = i
+		revTaskIDs[i] = id
 	}
 	index := len(r.Plan.Revisions)
 	for id, i := range added {
@@ -506,6 +524,11 @@ func (r *goalRecord) apply(goalID string, signed SignedPlanRevision) (head strin
 	r.Requests[request] = index
 	r.Plan.Head = head
 	r.Plan.Revisions = append(r.Plan.Revisions, signed)
+	if len(r.taskIDs) == index {
+		r.taskIDs = append(r.taskIDs, revTaskIDs)
+	} else {
+		r.populateTaskIDs()
+	}
 	return head, true, nil
 }
 
@@ -632,6 +655,25 @@ func cloneGoalPlan(plan GoalPlan) GoalPlan {
 	return out
 }
 
+func (r *goalRecord) populateTaskIDs() {
+	if len(r.Plan.Revisions) == 0 {
+		r.taskIDs = nil
+		return
+	}
+	out := make([][]string, len(r.Plan.Revisions))
+	for ri, signed := range r.Plan.Revisions {
+		if len(signed.Revision.Tasks) == 0 {
+			continue
+		}
+		ids := make([]string, len(signed.Revision.Tasks))
+		for ti, task := range signed.Revision.Tasks {
+			ids[ti] = task.ID()
+		}
+		out[ri] = ids
+	}
+	r.taskIDs = out
+}
+
 func cloneGoalRecord(r goalRecord) goalRecord {
 	out := goalRecord{
 		Version: r.Version,
@@ -655,6 +697,12 @@ func cloneGoalRecord(r goalRecord) goalRecord {
 			out.Requests[k] = v
 		}
 	}
+	if len(r.taskIDs) > 0 {
+		out.taskIDs = make([][]string, len(r.taskIDs))
+		for i, ids := range r.taskIDs {
+			out.taskIDs[i] = slices.Clone(ids)
+		}
+	}
 	return out
 }
 
@@ -675,43 +723,58 @@ func parseGoalRecord(raw []byte, id string) (goalRecord, error) {
 	if record.Gates == nil {
 		record.Gates = make(map[string]goalGateLocation)
 	}
+	record.populateTaskIDs()
 	return record, nil
 }
 
 func (s *GoalStore) loadWith(tx checkpointTx, id string) (goalRecord, error) {
-	raw, _, err := s.store.readEncryptedWithMeta(tx, id)
-	if err != nil {
-		return goalRecord{}, err
-	}
-	s.store.replayValidationOps.Add(1)
-	return parseGoalRecord(raw, id)
+	var record goalRecord
+	err := s.store.withDecryptedCheckpoint(tx, id, func(raw []byte, _ checkpointMeta) error {
+		s.store.replayValidationOps.Add(1)
+		parsed, perr := parseGoalRecord(raw, id)
+		if perr != nil {
+			return perr
+		}
+		record = parsed
+		return nil
+	})
+	return record, err
 }
 
 func (s *GoalStore) loadAuthenticatedCached(tx checkpointTx, id string) (goalRecord, bool, error) {
-	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, id)
+	var (
+		record    goalRecord
+		fromCache bool
+	)
+	err := s.store.withDecryptedCheckpoint(tx, id, func(plainJSON []byte, meta checkpointMeta) error {
+		plainDigest := sha256.Sum256(plainJSON)
+		s.mu.Lock()
+		entry, hit := s.cache.get(id)
+		s.mu.Unlock()
+		if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
+			s.store.cacheHits.Add(1)
+			record = entry.record
+			fromCache = true
+			return nil
+		}
+		s.store.cacheMisses.Add(1)
+		s.store.replayValidationOps.Add(1)
+		parsed, perr := parseGoalRecord(plainJSON, id)
+		if perr != nil {
+			return perr
+		}
+		s.putCacheLocked(id, cachedGoal{
+			meta:        meta,
+			plainDigest: plainDigest,
+			record:      parsed,
+		}, len(plainJSON))
+		record = parsed
+		return nil
+	})
 	if err != nil {
 		return goalRecord{}, false, err
 	}
-	plainDigest := sha256.Sum256(plainJSON)
-	s.mu.Lock()
-	entry, hit := s.cache.get(id)
-	s.mu.Unlock()
-	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
-		s.store.cacheHits.Add(1)
-		return entry.record, true, nil
-	}
-	s.store.cacheMisses.Add(1)
-	s.store.replayValidationOps.Add(1)
-	record, err := parseGoalRecord(plainJSON, id)
-	if err != nil {
-		return goalRecord{}, false, err
-	}
-	s.putCacheLocked(id, cachedGoal{
-		meta:        meta,
-		plainDigest: plainDigest,
-		record:      record,
-	}, len(plainJSON))
-	return record, false, nil
+	return record, fromCache, nil
 }
 
 func (s *GoalStore) Create(spec GoalSpec) (string, error) {
@@ -774,12 +837,55 @@ func clonePlanRevision(rev PlanRevision) PlanRevision {
 	out := rev
 	if rev.Tasks != nil {
 		out.Tasks = make([]TaskSpec, len(rev.Tasks))
+		totalBytes := 0
+		totalStrs := 0
+		for _, task := range rev.Tasks {
+			totalBytes += len(task.Authority.Signing) + len(task.Authority.Encryption)
+			totalStrs += len(task.Outputs) + len(task.FailureOutputs)
+		}
+		var byteSlab []byte
+		if totalBytes > 0 {
+			byteSlab = make([]byte, totalBytes)
+		}
+		var strSlab []string
+		if totalStrs > 0 {
+			strSlab = make([]string, totalStrs)
+		}
+		bOff, sOff := 0, 0
 		for i, task := range rev.Tasks {
 			t := task
-			t.Authority.Signing = slices.Clone(task.Authority.Signing)
-			t.Authority.Encryption = slices.Clone(task.Authority.Encryption)
-			t.Outputs = slices.Clone(task.Outputs)
-			t.FailureOutputs = slices.Clone(task.FailureOutputs)
+			if n := len(task.Authority.Signing); n > 0 {
+				dst := byteSlab[bOff : bOff+n : bOff+n]
+				copy(dst, task.Authority.Signing)
+				t.Authority.Signing = dst
+				bOff += n
+			} else if task.Authority.Signing != nil {
+				t.Authority.Signing = []byte{}
+			}
+			if n := len(task.Authority.Encryption); n > 0 {
+				dst := byteSlab[bOff : bOff+n : bOff+n]
+				copy(dst, task.Authority.Encryption)
+				t.Authority.Encryption = dst
+				bOff += n
+			} else if task.Authority.Encryption != nil {
+				t.Authority.Encryption = []byte{}
+			}
+			if n := len(task.Outputs); n > 0 {
+				dst := strSlab[sOff : sOff+n : sOff+n]
+				copy(dst, task.Outputs)
+				t.Outputs = dst
+				sOff += n
+			} else if task.Outputs != nil {
+				t.Outputs = []string{}
+			}
+			if n := len(task.FailureOutputs); n > 0 {
+				dst := strSlab[sOff : sOff+n : sOff+n]
+				copy(dst, task.FailureOutputs)
+				t.FailureOutputs = dst
+				sOff += n
+			} else if task.FailureOutputs != nil {
+				t.FailureOutputs = []string{}
+			}
 			t.Dependencies = slices.Clone(task.Dependencies)
 			t.PlannedDependencies = slices.Clone(task.PlannedDependencies)
 			t.GateDependencies = slices.Clone(task.GateDependencies)
@@ -836,14 +942,17 @@ func (s *GoalStore) Apply(rev PlanRevision, signature []byte) (string, error) {
 }
 
 func (s *GoalStore) Task(goalID, taskID string) (TaskSpec, error) {
-	var task TaskSpec
+	var (
+		task   TaskSpec
+		memoID string
+	)
 	err := s.store.withReadOnly(goalID, func(tx checkpointTx) error {
 		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
 		if err != nil {
 			return err
 		}
 		var ok bool
-		task, ok = record.task(taskID)
+		task, memoID, ok = record.taskWithID(taskID)
 		if !ok {
 			return ErrNotFound
 		}
@@ -852,21 +961,66 @@ func (s *GoalStore) Task(goalID, taskID string) (TaskSpec, error) {
 	if err != nil {
 		return TaskSpec{}, err
 	}
-	return detachedTask(task, goalID, taskID)
+	return detachedTaskWithID(task, memoID, goalID, taskID)
 }
 
 func detachedTask(task TaskSpec, goalID, taskID string) (TaskSpec, error) {
-	if task.ID() != taskID || task.GoalID != goalID {
+	return detachedTaskWithID(task, "", goalID, taskID)
+}
+
+func detachedTaskWithID(task TaskSpec, memoID, goalID, taskID string) (TaskSpec, error) {
+	if memoID == "" {
+		memoID = task.ID()
+	}
+	if memoID != taskID || task.GoalID != goalID {
 		return TaskSpec{}, ErrCorruptStore
 	}
-	task.Authority.Signing = slices.Clone(task.Authority.Signing)
-	task.Authority.Encryption = slices.Clone(task.Authority.Encryption)
+	if ns, ne := len(task.Authority.Signing), len(task.Authority.Encryption); ns > 0 && ne > 0 {
+		buf := make([]byte, ns+ne)
+		copy(buf[:ns], task.Authority.Signing)
+		copy(buf[ns:], task.Authority.Encryption)
+		task.Authority.Signing = buf[:ns:ns]
+		task.Authority.Encryption = buf[ns : ns+ne : ns+ne]
+	} else {
+		task.Authority.Signing = slices.Clone(task.Authority.Signing)
+		task.Authority.Encryption = slices.Clone(task.Authority.Encryption)
+	}
 	task.Outputs = slices.Clone(task.Outputs)
 	task.FailureOutputs = slices.Clone(task.FailureOutputs)
 	task.Dependencies = slices.Clone(task.Dependencies)
 	task.PlannedDependencies = slices.Clone(task.PlannedDependencies)
 	task.GateDependencies = slices.Clone(task.GateDependencies)
 	return task, nil
+}
+
+// discoverPlanSnapshot returns detached revisions and memoized per-task IDs
+// for CoordinationStore.DiscoverGoal without cloning Spec.Planners or revision
+// signatures or recomputing TaskSpec.ID() on cache hits.
+func (s *GoalStore) discoverPlanSnapshot(goalID string) ([]PlanRevision, [][]string, error) {
+	var (
+		revs    []PlanRevision
+		taskIDs [][]string
+	)
+	err := s.store.withReadOnly(goalID, func(tx checkpointTx) error {
+		record, fromCache, err := s.loadAuthenticatedCached(tx, goalID)
+		if err != nil {
+			return err
+		}
+		if len(record.Plan.Revisions) > 0 {
+			revs = make([]PlanRevision, len(record.Plan.Revisions))
+			for i, signed := range record.Plan.Revisions {
+				revs[i] = clonePlanRevision(signed.Revision)
+			}
+		}
+		if len(record.taskIDs) > 0 {
+			taskIDs = make([][]string, len(record.taskIDs))
+			for i, ids := range record.taskIDs {
+				taskIDs[i] = slices.Clone(ids)
+			}
+		}
+		return s.confirmPlanRead(fromCache)
+	})
+	return revs, taskIDs, err
 }
 
 func (s *GoalStore) View(goalID string) (GoalPlan, error) {

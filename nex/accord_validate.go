@@ -1,155 +1,212 @@
 package nex
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
+const (
+	accordPermBitPropose uint8 = 1 << iota
+	accordPermBitAttest
+	accordPermBitVote
+	accordPermBitVeto
+	accordPermBitResolve
+)
+
+func accordPermissionBit(p AccordPermission) uint8 {
+	switch p {
+	case AccordPermitPropose:
+		return accordPermBitPropose
+	case AccordPermitAttest:
+		return accordPermBitAttest
+	case AccordPermitVote:
+		return accordPermBitVote
+	case AccordPermitVeto:
+		return accordPermBitVeto
+	case AccordPermitResolve:
+		return accordPermBitResolve
+	default:
+		return 0
+	}
+}
+
+type accordSpecIndex struct {
+	specID           string
+	participantsByID map[string]int
+	rolesByID        map[string]int
+	evidenceByID     map[string]EvidenceSlot
+	roleVoterCount   map[string]uint64
+	roleVoterWeight  map[string]uint64
+}
+
 // Validate checks every structural, cryptographic-key, liveness, UTF-8, and
 // size invariant on s before canonicalization or hashing.
 func (s AccordSpec) Validate() error {
+	_, err := s.validateAndIndex(false)
+	return err
+}
+
+func (s AccordSpec) validateAndIndex(needIndex bool) (accordSpecIndex, error) {
 	if !validAccordSpecStrings(s) {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	raw, err := json.Marshal(s)
 	if err != nil || len(raw) > maxAccordSpecBytes {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	if s.Version != AccordVersion || !validAccordID(s.Nonce) || !validAccordText(s.Purpose) ||
 		!validAccordID(s.Scope) || !protocolHash(s.PolicyHash) {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	if s.AllowProposals {
 		if s.ProposalByHeight < 2 || s.VoteByHeight <= s.ProposalByHeight || s.ResolveByHeight <= s.VoteByHeight {
-			return ErrAccordSpec
+			return accordSpecIndex{}, ErrAccordSpec
 		}
 	} else {
 		if s.ProposalByHeight != 0 || s.VoteByHeight < 2 || s.ResolveByHeight <= s.VoteByHeight || len(s.Options) < 1 {
-			return ErrAccordSpec
+			return accordSpecIndex{}, ErrAccordSpec
 		}
 	}
 	if len(s.Participants) < 2 || len(s.Participants) > maxAccordParticipants ||
 		len(s.Roles) < 1 || len(s.Roles) > maxAccordRoles ||
 		len(s.Evidence) > maxAccordEvidence || len(s.Options) > maxAccordOptions {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	if s.MaxEvents < minAccordEvents || s.MaxEvents > maxAccordEvents || int(s.MaxEvents) < len(s.Evidence)+2 {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 
-	parties := make(map[string]bool, len(s.Participants))
-	signingKeys := make(map[string]bool, len(s.Participants))
-	for _, p := range s.Participants {
-		if p.Validate() != nil || parties[p.ID()] || signingKeys[string(p.Signing)] {
-			return ErrAccordSpec
+	parties := make(map[string]int, len(s.Participants))
+	signingKeys := make(map[[ed25519.PublicKeySize]byte]struct{}, len(s.Participants))
+	for i, p := range s.Participants {
+		if p.Validate() != nil {
+			return accordSpecIndex{}, ErrAccordSpec
 		}
-		parties[p.ID()] = true
-		signingKeys[string(p.Signing)] = true
+		pid := p.ID()
+		var sk [ed25519.PublicKeySize]byte
+		copy(sk[:], p.Signing)
+		if _, dup := parties[pid]; dup {
+			return accordSpecIndex{}, ErrAccordSpec
+		}
+		if _, dup := signingKeys[sk]; dup {
+			return accordSpecIndex{}, ErrAccordSpec
+		}
+		parties[pid] = i
+		signingKeys[sk] = struct{}{}
 	}
 
 	if err := validateVetoPolicyBasic(s.Rules.Veto, len(s.Evidence)); err != nil {
-		return err
+		return accordSpecIndex{}, err
 	}
 
-	grantIDs := make(map[string]bool, len(s.Roles))
-	actorPerms := make(map[string]map[AccordPermission]bool, len(s.Participants))
-	voters := make(map[string]uint64)
+	grantIDs := make(map[string]int, len(s.Roles))
+	actorPerms := make(map[string]uint8, len(s.Participants))
 	roleVoterCount := make(map[string]uint64)
 	roleVoterWeight := make(map[string]uint64)
-	attesterActors := make(map[string]bool)
-	resolverActors := make(map[string]bool)
+	var attesterActors map[string]bool
+	if len(s.Evidence) > 0 {
+		attesterActors = make(map[string]bool)
+	}
+	var voterCount uint64
 	proposerGrants := 0
 	eligibleVetoGrants := 0
 	canExpire := false
 	var totalWeight uint64
 
-	for _, g := range s.Roles {
-		if !validAccordID(g.ID) || grantIDs[g.ID] || !parties[g.Actor] || g.Scope != s.Scope ||
+	for i, g := range s.Roles {
+		if !validAccordID(g.ID) || g.Scope != s.Scope ||
 			!protocolHash(g.LimitsHash) || g.ExpiresAtHeight < 2 || g.ExpiresAtHeight > s.ResolveByHeight ||
 			!uniqueStrings(g.DomainRoles, maxAccordDomainRoles, validAccordID) ||
 			len(g.Permissions) == 0 || len(g.Permissions) > 5 {
-			return ErrAccordSpec
+			return accordSpecIndex{}, ErrAccordSpec
 		}
-		grantIDs[g.ID] = true
-		if actorPerms[g.Actor] == nil {
-			actorPerms[g.Actor] = make(map[AccordPermission]bool, 5)
+		if _, dup := grantIDs[g.ID]; dup {
+			return accordSpecIndex{}, ErrAccordSpec
 		}
-		seenPerm := make(map[AccordPermission]bool, len(g.Permissions))
-		for _, perm := range g.Permissions {
-			if !allowedAccordPermission(perm) || seenPerm[perm] || actorPerms[g.Actor][perm] {
-				return ErrAccordSpec
-			}
-			seenPerm[perm] = true
-			actorPerms[g.Actor][perm] = true
+		if _, ok := parties[g.Actor]; !ok {
+			return accordSpecIndex{}, ErrAccordSpec
 		}
+		grantIDs[g.ID] = i
 
-		if seenPerm[AccordPermitVote] {
+		var seenPerm uint8
+		ap := actorPerms[g.Actor]
+		for _, perm := range g.Permissions {
+			bit := accordPermissionBit(perm)
+			if bit == 0 || (seenPerm&bit) != 0 || (ap&bit) != 0 {
+				return accordSpecIndex{}, ErrAccordSpec
+			}
+			seenPerm |= bit
+			ap |= bit
+		}
+		actorPerms[g.Actor] = ap
+
+		if (seenPerm & accordPermBitVote) != 0 {
 			if g.Weight == 0 || g.ExpiresAtHeight <= s.ProposalByHeight {
-				return ErrAccordSpec
+				return accordSpecIndex{}, ErrAccordSpec
 			}
 			if g.Weight > maxAccordTotalWeight || totalWeight > maxAccordTotalWeight-g.Weight {
-				return ErrAccordSpec
+				return accordSpecIndex{}, ErrAccordSpec
 			}
 			totalWeight += g.Weight
-			voters[g.Actor] = g.Weight
+			voterCount++
 			for _, dr := range g.DomainRoles {
 				roleVoterCount[dr]++
 				roleVoterWeight[dr] += g.Weight
 			}
 		} else if g.Weight != 0 {
-			return ErrAccordSpec
+			return accordSpecIndex{}, ErrAccordSpec
 		}
 
-		if seenPerm[AccordPermitPropose] {
+		if (seenPerm & accordPermBitPropose) != 0 {
 			if !s.AllowProposals {
-				return ErrAccordSpec
+				return accordSpecIndex{}, ErrAccordSpec
 			}
 			proposerGrants++
 		}
-		if seenPerm[AccordPermitAttest] {
+		if (seenPerm & accordPermBitAttest) != 0 {
 			if len(s.Evidence) == 0 {
-				return ErrAccordSpec
+				return accordSpecIndex{}, ErrAccordSpec
 			}
 			attesterActors[g.Actor] = true
 		}
-		if seenPerm[AccordPermitVeto] {
+		if (seenPerm & accordPermBitVeto) != 0 {
 			if s.Rules.Veto.Mode == VetoDisabled || g.ExpiresAtHeight <= s.ProposalByHeight {
-				return ErrAccordSpec
+				return accordSpecIndex{}, ErrAccordSpec
 			}
 			if len(s.Rules.Veto.AllowedDomainRoles) == 0 || slicesIntersect(g.DomainRoles, s.Rules.Veto.AllowedDomainRoles) {
 				eligibleVetoGrants++
 			}
 		}
-		if seenPerm[AccordPermitResolve] {
+		if (seenPerm & accordPermBitResolve) != 0 {
 			if g.ExpiresAtHeight <= s.VoteByHeight {
-				return ErrAccordSpec
+				return accordSpecIndex{}, ErrAccordSpec
 			}
 			if g.ExpiresAtHeight == s.ResolveByHeight {
 				canExpire = true
 			}
-			resolverActors[g.Actor] = true
 		}
 	}
 
-	if len(voters) == 0 || !canExpire {
-		return ErrAccordSpec
+	if voterCount == 0 || !canExpire {
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	if s.AllowProposals && proposerGrants == 0 {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	if len(s.Evidence) > 0 && len(attesterActors) == 0 {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	if s.Rules.Veto.Mode != VetoDisabled && eligibleVetoGrants == 0 {
-		return ErrAccordSpec
+		return accordSpecIndex{}, ErrAccordSpec
 	}
 	if s.Rules.RequireIndependentResolver {
-		for actor := range resolverActors {
-			perms := actorPerms[actor]
-			if perms[AccordPermitPropose] || perms[AccordPermitVote] || perms[AccordPermitVeto] {
-				return ErrAccordSpec
+		const conflictMask = accordPermBitPropose | accordPermBitVote | accordPermBitVeto
+		for _, perms := range actorPerms {
+			if (perms&accordPermBitResolve) != 0 && (perms&conflictMask) != 0 {
+				return accordSpecIndex{}, ErrAccordSpec
 			}
 		}
 	}
@@ -157,35 +214,63 @@ func (s AccordSpec) Validate() error {
 	evidenceByID := make(map[string]EvidenceSlot, len(s.Evidence))
 	for _, slot := range s.Evidence {
 		if !validAccordID(slot.ID) {
-			return ErrAccordSpec
+			return accordSpecIndex{}, ErrAccordSpec
 		}
 		if _, dup := evidenceByID[slot.ID]; dup {
-			return ErrAccordSpec
+			return accordSpecIndex{}, ErrAccordSpec
 		}
 		if err := validateEvidenceSlot(slot, attesterActors); err != nil {
-			return err
+			return accordSpecIndex{}, err
 		}
 		evidenceByID[slot.ID] = slot
 	}
 
-	if err := validateDecisionRules(s.Rules, uint64(len(voters)), totalWeight, roleVoterCount, roleVoterWeight); err != nil {
-		return err
+	if err := validateDecisionRules(s.Rules, voterCount, totalWeight, roleVoterCount, roleVoterWeight); err != nil {
+		return accordSpecIndex{}, err
 	}
-	if err := validateSealedAccordSpec(s, parties, actorPerms); err != nil {
-		return err
+	if s.Rules.BallotPrivacy == BallotPrivacySealedPaillier {
+		var partiesBool map[string]bool
+		var actorPermsMap map[string]map[AccordPermission]bool
+		if s.SealedTally != nil {
+			ta := s.SealedTally.TallyAuthority
+			if _, ok := parties[ta]; ok {
+				partiesBool = map[string]bool{ta: true}
+			}
+			if (actorPerms[ta] & accordPermBitResolve) != 0 {
+				actorPermsMap = map[string]map[AccordPermission]bool{
+					ta: {AccordPermitResolve: true},
+				}
+			}
+		}
+		if err := validateSealedAccordSpec(s, partiesBool, actorPermsMap); err != nil {
+			return accordSpecIndex{}, err
+		}
+	} else if err := validateSealedAccordSpec(s, nil, nil); err != nil {
+		return accordSpecIndex{}, err
 	}
 
 	optionIDs := make(map[string]bool, len(s.Options))
 	for _, opt := range s.Options {
 		if !validAccordID(opt.ID) || optionIDs[opt.ID] {
-			return ErrAccordSpec
+			return accordSpecIndex{}, ErrAccordSpec
 		}
 		if err := validateAccordOption(opt, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
-			return err
+			return accordSpecIndex{}, err
 		}
 		optionIDs[opt.ID] = true
 	}
-	return nil
+
+	if !needIndex {
+		return accordSpecIndex{}, nil
+	}
+	return accordSpecIndex{
+		specID:           accordSpecIDFromRaw(raw),
+		participantsByID: parties,
+		rolesByID:        grantIDs,
+		evidenceByID:     evidenceByID,
+		roleVoterCount:   roleVoterCount,
+		roleVoterWeight:  roleVoterWeight,
+	}, nil
 }
 
 func accordCommandShape(cmd AccordCommand) bool {
@@ -193,17 +278,23 @@ func accordCommandShape(cmd AccordCommand) bool {
 		return false
 	}
 	n := 0
-	for _, set := range []bool{
-		cmd.Propose != nil,
-		cmd.Attest != nil,
-		cmd.Vote != nil,
-		cmd.Veto != nil,
-		cmd.Resolve != nil,
-		cmd.Expire != nil,
-	} {
-		if set {
-			n++
-		}
+	if cmd.Propose != nil {
+		n++
+	}
+	if cmd.Attest != nil {
+		n++
+	}
+	if cmd.Vote != nil {
+		n++
+	}
+	if cmd.Veto != nil {
+		n++
+	}
+	if cmd.Resolve != nil {
+		n++
+	}
+	if cmd.Expire != nil {
+		n++
 	}
 	if n != 1 {
 		return false
@@ -226,37 +317,55 @@ func accordCommandShape(cmd AccordCommand) bool {
 	}
 }
 
-func checkAccordCommandSize(cmd AccordCommand) error {
-	raw, err := json.Marshal(cmd)
-	if err != nil {
-		return ErrAccordSpec
-	}
-	limit := maxAccordCommandBytes
+func accordCommandSizeLimit(cmd AccordCommand) int {
 	switch cmd.Action {
 	case "attest":
-		limit = maxAttestCommandBytes
+		return maxAttestCommandBytes
 	case "vote":
 		if cmd.Vote != nil && cmd.Vote.Sealed != nil {
-			limit = maxSealedCommandBytes
+			return maxSealedCommandBytes
 		}
 	case "resolve":
 		if cmd.Resolve != nil && cmd.Resolve.SealedTally != nil {
-			limit = maxSealedCommandBytes
+			return maxSealedCommandBytes
 		}
 	}
-	if len(raw) > limit {
+	return maxAccordCommandBytes
+}
+
+func checkAccordCommandSize(cmd AccordCommand) error {
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+	raw, err := appendAccordCommandJSON(s.buf[:0], cmd)
+	if err != nil {
+		return ErrAccordSpec
+	}
+	s.buf = raw
+	if len(raw) > accordCommandSizeLimit(cmd) {
 		return ErrAccordSpec
 	}
 	return nil
 }
 
 func validAccordID(s string) bool {
-	if !utf8.ValidString(s) || len(s) < 1 || len(s) > 128 {
+	if len(s) < 1 || len(s) > 128 {
 		return false
 	}
-	for _, r := range s {
-		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
 			return false
+		}
+		if c >= 0x80 {
+			if !utf8.ValidString(s[i:]) {
+				return false
+			}
+			for _, r := range s[i:] {
+				if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	return true
@@ -287,12 +396,21 @@ func validAccordSlotName(s string) bool {
 }
 
 func validUTF8NoControl(s string) bool {
-	if !utf8.ValidString(s) {
-		return false
-	}
-	for _, r := range s {
-		if r == 0 || unicode.IsControl(r) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
 			return false
+		}
+		if c >= 0x80 {
+			if !utf8.ValidString(s[i:]) {
+				return false
+			}
+			for _, r := range s[i:] {
+				if r == 0 || unicode.IsControl(r) {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	return true

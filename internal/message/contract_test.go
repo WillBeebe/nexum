@@ -477,3 +477,42 @@ func TestNewTradeAuditValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicIDDigestParity(t *testing.T) {
+	p1 := public(t, identity(t))
+	p2 := public(t, identity(t))
+	cases := []struct {
+		name string
+		pub  Public
+	}{
+		{"both_nil", Public{}},
+		{"both_empty", Public{Signing: []byte{}, Encryption: []byte{}}},
+		{"nil_and_empty", Public{Signing: nil, Encryption: []byte{}}},
+		{"empty_and_nil", Public{Signing: []byte{}, Encryption: nil}},
+		{"short_1_3", Public{Signing: []byte{0x00}, Encryption: []byte{0xff, 0x01, 0xfe}}},
+		{"real_key_1", p1},
+		{"real_key_2", p2},
+		{"oversized_heap_fallback", Public{Signing: bytes.Repeat([]byte{0xab}, 200), Encryption: bytes.Repeat([]byte{0xcd}, 200)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.pub.ID()
+			want := digest("identity", tc.pub)
+			if got != want {
+				t.Fatalf("Public.ID() = %s, want %s", got, want)
+			}
+		})
+	}
+	for i := 0; i < 64; i++ {
+		p := public(t, identity(t))
+		if got, want := p.ID(), digest("identity", p); got != want {
+			t.Fatalf("random key %d: Public.ID() = %s, want %s", i, got, want)
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = p1.ID()
+	})
+	if allocs > 1 {
+		t.Fatalf("Public.ID() allocs/op = %.1f, want <= 1", allocs)
+	}
+}

@@ -903,3 +903,380 @@ func TestShardedGoalStore_100KTasks(t *testing.T) {
 		float64(memStats.HeapAlloc)/(1024*1024),
 	)
 }
+
+func TestShardedGoalStore_ColdArchivalAndCompactSlab(t *testing.T) {
+	t.Parallel()
+	runCase := func(t *testing.T, name string, openFn func(t *testing.T) *ShardedGoalStore) {
+		t.Run(name, func(t *testing.T) {
+			s := openFn(t)
+			t.Cleanup(func() { _ = s.Close() })
+
+			idOwner, err := NewIdentity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pubOwner, err := idOwner.Public()
+			if err != nil {
+				t.Fatal(err)
+			}
+			goalID := Hash("cold-archive-goal")
+			spec := TaskSpec{
+				GoalID:            goalID,
+				Nonce:             "cold-spec-1",
+				Purpose:           "cold archive spec task",
+				Scope:             "nex/sharded",
+				SpecificationHash: Hash("spec"),
+				AcceptanceHash:    Hash("acc"),
+				FailurePolicyHash: Hash("fail"),
+				Authority:         pubOwner,
+				Outputs:           []string{"out"},
+			}
+			specTask := ShardedTaskFromSpec(spec)
+			rootTask := ShardedTask{
+				ID:      "cold-root",
+				GoalID:  goalID,
+				Purpose: "shared-purpose",
+				Scope:   "shared-scope",
+			}
+			childTask := ShardedTask{
+				ID:           "cold-child",
+				GoalID:       goalID,
+				Purpose:      "shared-purpose",
+				Scope:        "shared-scope",
+				Dependencies: []string{"cold-root"},
+			}
+			if err := s.PutTasksBatch([]ShardedTask{rootTask, childTask, specTask}); err != nil {
+				t.Fatalf("PutTasksBatch: %v", err)
+			}
+
+			// Complete rootTask directly (while Ready, without dequeuing) with non-hex ResultDigest.
+			unlocked, err := s.CompleteTask("cold-root", TaskAccepted, "custom-digest-ok")
+			if err != nil {
+				t.Fatalf("CompleteTask(cold-root): %v", err)
+			}
+			if len(unlocked) != 1 || unlocked[0] != "cold-child" {
+				t.Fatalf("unlocked = %v, want [cold-child]", unlocked)
+			}
+
+			// Dequeue & complete both remaining tasks so active count drops to 0.
+			rem, err := s.ReadyBatch(10)
+			if err != nil || len(rem) != 2 {
+				t.Fatalf("ReadyBatch = %d err=%v, want 2", len(rem), err)
+			}
+			if _, err := s.CompleteTasksBatch([]ShardedTaskCompletion{
+				{TaskID: specTask.ID, Outcome: TaskRejected, ResultDigest: Hash("spec-rejected")},
+				{TaskID: "cold-child", Outcome: TaskAccepted, ResultDigest: Hash("child-ok")},
+			}); err != nil {
+				t.Fatalf("CompleteTasksBatch: %v", err)
+			}
+
+			// Verify active RAM slabs, ring, and interner were released completely at activeCount == 0.
+			s.mu.RLock()
+			if s.activeCount != 0 || s.activeSlots != nil || s.activeBuckets != nil ||
+				s.activeIDArena != nil || s.activeDepArena != nil || s.outEdges != nil ||
+				s.ring.buf != nil || s.strPool.handles != nil {
+				s.mu.RUnlock()
+				t.Fatalf("expected active arenas/ring/interner nil at activeCount=0")
+			}
+			s.mu.RUnlock()
+
+			// Verify O(1) metadata & duplicate/closed checks against archived completed tasks.
+			if deg, ok := s.InDegree("cold-root"); !ok || deg != 0 {
+				t.Fatalf("InDegree(cold-root) = %d,%v want 0,true", deg, ok)
+			}
+			if _, ok := s.InDegree("does-not-exist"); ok {
+				t.Fatal("InDegree(does-not-exist) = true, want false")
+			}
+			if err := s.PutTask(ShardedTask{ID: "cold-root"}); !errors.Is(err, ErrExists) {
+				t.Fatalf("duplicate PutTask against archived task got %v, want ErrExists", err)
+			}
+			if _, err := s.CompleteTask("cold-root", TaskAccepted, ""); !errors.Is(err, ErrTaskClosed) {
+				t.Fatalf("double CompleteTask against archived task got %v, want ErrTaskClosed", err)
+			}
+
+			// Verify GetTask cold-reads archived tasks with 100% field fidelity & detached copies.
+			gotRoot, err := s.GetTask("cold-root")
+			if err != nil {
+				t.Fatalf("GetTask(cold-root): %v", err)
+			}
+			if gotRoot.State != ShardedTaskCompleted || gotRoot.Outcome != TaskAccepted ||
+				gotRoot.ResultDigest != "custom-digest-ok" || gotRoot.GoalID != goalID ||
+				gotRoot.Purpose != "shared-purpose" || gotRoot.Scope != "shared-scope" {
+				t.Fatalf("archived cold-root mismatch: %+v", gotRoot)
+			}
+			gotChild, err := s.GetTask("cold-child")
+			if err != nil {
+				t.Fatalf("GetTask(cold-child): %v", err)
+			}
+			if len(gotChild.Dependencies) != 1 || gotChild.Dependencies[0] != "cold-root" ||
+				gotChild.Outcome != TaskAccepted || gotChild.ResultDigest != Hash("child-ok") {
+				t.Fatalf("archived cold-child mismatch: %+v", gotChild)
+			}
+			gotChild.Dependencies[0] = "mutated"
+			gotChild2, err := s.GetTask("cold-child")
+			if err != nil || len(gotChild2.Dependencies) != 1 || gotChild2.Dependencies[0] != "cold-root" {
+				t.Fatalf("GetTask returned aliased slice: %+v err=%v", gotChild2, err)
+			}
+			gotSpec, err := s.GetTask(specTask.ID)
+			if err != nil || gotSpec.Spec == nil || gotSpec.Spec.Nonce != "cold-spec-1" ||
+				gotSpec.Outcome != TaskRejected {
+				t.Fatalf("archived specTask mismatch: %+v err=%v", gotSpec, err)
+			}
+
+			// Insert new tasks depending on archived completed tasks (matching & mismatching outcomes)
+			// plus a cross-batch forward dependency.
+			if err := s.PutTasksBatch([]ShardedTask{
+				{ID: "after-accepted-ok", Dependencies: []string{"cold-root"}},
+				{ID: "after-rejected-ok", PlannedDeps: []ShardedTaskDep{{TaskID: specTask.ID, Outcome: TaskRejected}}},
+				{ID: "after-mismatch-blocked", Dependencies: []string{specTask.ID}}, // wants Accepted, specTask was Rejected
+				{ID: "fwd-child", Dependencies: []string{"fwd-parent"}},
+			}); err != nil {
+				t.Fatalf("PutTasksBatch post-archive: %v", err)
+			}
+			if got := s.ReadyCount(); got != 2 {
+				t.Fatalf("ReadyCount after archived-dep insert = %d, want 2", got)
+			}
+			if deg, ok := s.InDegree("after-mismatch-blocked"); !ok || deg != 1 {
+				t.Fatalf("InDegree(after-mismatch-blocked) = %d,%v want 1,true", deg, ok)
+			}
+			if _, err := s.CompleteTask("after-mismatch-blocked", TaskAccepted, ""); !errors.Is(err, ErrTaskDependency) {
+				t.Fatalf("CompleteTask mismatch-blocked got %v, want ErrTaskDependency", err)
+			}
+
+			// CompactAll with mixed archived + active tasks, then Reopen and verify all 7 tasks.
+			if err := s.CompactAll(); err != nil {
+				t.Fatalf("CompactAll mixed: %v", err)
+			}
+			reopened, err := s.Reopen()
+			if err != nil {
+				t.Fatalf("Reopen mixed: %v", err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			st := reopened.Stats()
+			if st.TotalTasks != 7 || st.CompletedTasks != 3 || st.ReadyTasks != 2 || st.PendingTasks != 2 {
+				t.Fatalf("unexpected mixed reopen stats: %+v", st)
+			}
+
+			// Now insert fwd-parent, complete it, and verify fwd-child unlocks.
+			if err := reopened.PutTask(ShardedTask{ID: "fwd-parent"}); err != nil {
+				t.Fatalf("PutTask(fwd-parent): %v", err)
+			}
+			unlockedFwd, err := reopened.CompleteTask("fwd-parent", TaskAccepted, "ok")
+			if err != nil || len(unlockedFwd) != 1 || unlockedFwd[0] != "fwd-child" {
+				t.Fatalf("CompleteTask(fwd-parent) unlocked=%v err=%v want [fwd-child]", unlockedFwd, err)
+			}
+		})
+	}
+
+	key := randomTestKey(t)
+	runCase(t, "Memory", func(t *testing.T) *ShardedGoalStore {
+		s, err := OpenMemoryShardedGoalStore(ShardedGoalStoreConfig{ShardCount: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	})
+	runCase(t, "LocalAEAD", func(t *testing.T) *ShardedGoalStore {
+		s, err := OpenLocalShardedGoalStore(filepath.Join(t.TempDir(), "cold-local"), key, ShardedGoalStoreConfig{ShardCount: 4, DisableSync: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	})
+	forEachSQLDialect(t, func(t *testing.T, dialect SQLDialect) {
+		runCase(t, "SQL_"+string(dialect), func(t *testing.T) *ShardedGoalStore {
+			db, backing := newTestSQLDB(t, dialect)
+			readDB := openPeerSQLDB(t, backing)
+			s, err := OpenSQLShardedGoalStoreWithReadDB(context.Background(), db, readDB, dialect, "cold-sql", key, ShardedGoalStoreConfig{ShardCount: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		})
+	})
+}
+
+func TestShardedGoalStore_ActiveSlabCompactionAndRingShrink(t *testing.T) {
+	t.Parallel()
+	// 1. Unit-test readyRingQueue shrink on partial and full drain.
+	var q readyRingQueue
+	for i := uint32(0); i < 10_000; i++ {
+		q.push(i)
+	}
+	peakCap := len(q.buf)
+	if peakCap < 10_000 {
+		t.Fatalf("expected ring cap >= 10000, got %d", peakCap)
+	}
+	picked, consumed := q.peekReady(8500, func(uint32) bool { return true })
+	if len(picked) != 8500 || consumed != 8500 {
+		t.Fatalf("peekReady = %d,%d want 8500,8500", len(picked), consumed)
+	}
+	q.discard(consumed)
+	if len(q.buf) >= peakCap {
+		t.Fatalf("readyRingQueue did not shrink after 85%% drain: len=%d peak=%d", len(q.buf), peakCap)
+	}
+	rem, consumed2 := q.peekReady(2000, func(uint32) bool { return true })
+	if len(rem) != 1500 || consumed2 != 1500 || rem[0] != 8500 || rem[1499] != 9999 {
+		t.Fatalf("remaining ring items corrupted after shrink: len=%d first=%d last=%d", len(rem), rem[0], rem[len(rem)-1])
+	}
+	q.discard(consumed2)
+	if q.buf != nil || q.head != 0 || q.count != 0 {
+		t.Fatalf("readyRingQueue did not release buf on empty drain: len=%d head=%d count=%d", len(q.buf), q.head, q.count)
+	}
+
+	// 2. Active slab compaction under mixed direct-complete, pending forward deps, and live ready queue.
+	s, err := OpenMemoryShardedGoalStore(ShardedGoalStoreConfig{ShardCount: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	const total = 1500
+	batch := make([]ShardedTask, 0, total+1)
+	goalID := Hash("compact-active-goal")
+	for i := 0; i < total; i++ {
+		batch = append(batch, ShardedTask{
+			ID:      fmt.Sprintf("c-%04d", i),
+			GoalID:  goalID,
+			Purpose: "compact-test",
+			Scope:   "nex/test",
+		})
+	}
+	// Cross-batch forward dependency that must survive active compaction remap.
+	batch = append(batch, ShardedTask{
+		ID:           "fwd-waiter",
+		GoalID:       goalID,
+		Dependencies: []string{"fwd-trigger"},
+	})
+	if err := s.PutTasksBatch(batch); err != nil {
+		t.Fatalf("PutTasksBatch: %v", err)
+	}
+
+	// Complete 1,300 ready tasks directly (without dequeue) to trigger compactActiveLocked().
+	comps := make([]ShardedTaskCompletion, 1300)
+	for i := 0; i < 1300; i++ {
+		comps[i] = ShardedTaskCompletion{
+			TaskID:       fmt.Sprintf("c-%04d", i),
+			Outcome:      TaskAccepted,
+			ResultDigest: Hash(fmt.Sprintf("res-%d", i)),
+		}
+	}
+	if _, err := s.CompleteTasksBatch(comps); err != nil {
+		t.Fatalf("CompleteTasksBatch: %v", err)
+	}
+
+	s.mu.RLock()
+	compactedSlots := len(s.activeSlots)
+	compactedBuckets := len(s.activeBuckets)
+	s.mu.RUnlock()
+	if compactedSlots != 201 {
+		t.Fatalf("activeSlots did not compact: len=%d want 201", compactedSlots)
+	}
+	if compactedBuckets > 512 {
+		t.Fatalf("activeBuckets did not shrink: len=%d", compactedBuckets)
+	}
+
+	// Remaining 200 ready tasks must still dequeue cleanly in order.
+	deq, err := s.ReadyBatch(500)
+	if err != nil || len(deq) != 200 {
+		t.Fatalf("ReadyBatch after active compaction = %d err=%v, want 200", len(deq), err)
+	}
+	if deq[0].ID != "c-1300" || deq[199].ID != "c-1499" {
+		t.Fatalf("unexpected FIFO order after compaction: first=%s last=%s", deq[0].ID, deq[199].ID)
+	}
+
+	// Insert & complete fwd-trigger -> must unlock remapped fwd-waiter!
+	if err := s.PutTask(ShardedTask{ID: "fwd-trigger", GoalID: goalID}); err != nil {
+		t.Fatalf("PutTask(fwd-trigger): %v", err)
+	}
+	unlocked, err := s.CompleteTask("fwd-trigger", TaskAccepted, "ok")
+	if err != nil || len(unlocked) != 1 || unlocked[0] != "fwd-waiter" {
+		t.Fatalf("fwd-trigger unlocked=%v err=%v, want [fwd-waiter]", unlocked, err)
+	}
+
+	// Concurrent GetTask (archived + active) and Stats under -race.
+	doneCh := make(chan struct{})
+	errCh := make(chan error, 4)
+	go func() {
+		for {
+			select {
+			case <-doneCh:
+				return
+			default:
+				if _, gerr := s.GetTask("c-0000"); gerr != nil {
+					errCh <- gerr
+					return
+				}
+				if _, gerr := s.GetTask("fwd-waiter"); gerr != nil {
+					errCh <- gerr
+					return
+				}
+				_ = s.Stats()
+			}
+		}
+	}()
+	if err := s.CompactAll(); err != nil {
+		close(doneCh)
+		t.Fatalf("CompactAll: %v", err)
+	}
+	close(doneCh)
+	select {
+	case rerr := <-errCh:
+		t.Fatalf("concurrent GetTask error: %v", rerr)
+	default:
+	}
+}
+
+func TestCacheBoundedMapAndOrderShrink(t *testing.T) {
+	t.Parallel()
+	// 1. Delete-driven shrink: map and order slice both shrink as occupancy drops, and nil on empty.
+	var c boundedCache[int]
+	c.setLimits(5000, 0, 5000)
+	for i := 0; i < 2000; i++ {
+		c.put(fmt.Sprintf("k-%04d", i), i, checkpointMeta{exists: true}, 256, 5000)
+	}
+	if c.peakEntries != 2000 {
+		t.Fatalf("peakEntries = %d, want 2000", c.peakEntries)
+	}
+	for i := 0; i < 1990; i++ {
+		c.delete(fmt.Sprintf("k-%04d", i))
+	}
+	if st := c.stats(); st.entries != 10 {
+		t.Fatalf("entries after delete drain = %+v, want 10", st)
+	}
+	if c.peakEntries > 64 {
+		t.Fatalf("boundedCache map did not shrink after delete drain: peakEntries=%d", c.peakEntries)
+	}
+	if cap(c.order) > 256 {
+		t.Fatalf("boundedCache order did not shrink after delete drain: cap=%d", cap(c.order))
+	}
+	for i := 1990; i < 2000; i++ {
+		if v, ok := c.get(fmt.Sprintf("k-%04d", i)); !ok || v != i {
+			t.Fatalf("missing surviving key k-%04d after map shrink", i)
+		}
+	}
+	for i := 1990; i < 2000; i++ {
+		c.delete(fmt.Sprintf("k-%04d", i))
+	}
+	if c.entries != nil || c.order != nil || c.peakEntries != 0 || c.head != 0 {
+		t.Fatalf("boundedCache did not release empty map/order: entriesNil=%v orderNil=%v peak=%d head=%d",
+			c.entries == nil, c.order == nil, c.peakEntries, c.head)
+	}
+
+	// 2. Byte-eviction shrink: inserting one large entry evicts thousands of tiny entries and shrinks map.
+	var cb boundedCache[int]
+	cb.setLimits(0, 200_000, 5000)
+	for i := 0; i < 1500; i++ {
+		cb.put(fmt.Sprintf("tiny-%04d", i), i, checkpointMeta{exists: true}, 100, 5000)
+	}
+	cb.put("large", 9999, checkpointMeta{exists: true}, 199_500, 5000)
+	if st := cb.stats(); st.entries > 6 || st.evictions < 1490 {
+		t.Fatalf("unexpected byte-eviction stats: %+v", st)
+	}
+	if cb.peakEntries > 64 || cap(cb.order) > 256 {
+		t.Fatalf("boundedCache did not shrink after mass byte eviction: peakEntries=%d orderCap=%d", cb.peakEntries, cap(cb.order))
+	}
+	if v, ok := cb.get("large"); !ok || v != 9999 {
+		t.Fatalf("large entry missing after byte eviction shrink: ok=%v v=%d", ok, v)
+	}
+}

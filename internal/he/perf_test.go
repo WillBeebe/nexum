@@ -261,3 +261,182 @@ func TestThresholdPaillierBatchParity(t *testing.T) {
 		t.Fatal("pk.Paillier() modulus mismatch")
 	}
 }
+
+func TestPoolHygieneWipeAndPoisonOnRelease(t *testing.T) {
+	priv := sharedPaillier3072(t)
+	pub, err := FromPublic(priv.N().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, shares := sharedThreshold3of5(t)
+
+	// 1) Verify releaseBigInt, releaseByteBuf, and releaseSha256Hasher zero-wipe all backing storage.
+	secretBig := acquireBigInt()
+	secretBig.SetBytes(bytes.Repeat([]byte{0xfe}, 64))
+	words := secretBig.Bits()
+	if cap(words) == 0 {
+		t.Fatal("expected non-zero backing capacity on secretBig")
+	}
+	releaseBigInt(secretBig)
+	if secretBig.Sign() != 0 || len(secretBig.Bits()) != 0 {
+		t.Fatal("releaseBigInt did not reset value to zero")
+	}
+	fullWords := words[:cap(words)]
+	for i, w := range fullWords {
+		if w != 0 {
+			t.Fatalf("releaseBigInt left non-zero word at index %d: %#x", i, w)
+		}
+	}
+
+	secretBuf := acquireByteBuf(128)
+	for i := range secretBuf.b {
+		secretBuf.b[i] = 0x7b
+	}
+	backing := secretBuf.b[:cap(secretBuf.b)]
+	releaseByteBuf(secretBuf)
+	if len(secretBuf.b) != 0 {
+		t.Fatalf("releaseByteBuf left non-zero len=%d", len(secretBuf.b))
+	}
+	for i, v := range backing {
+		if v != 0 {
+			t.Fatalf("releaseByteBuf left non-zero byte at index %d: %#x", i, v)
+		}
+	}
+
+	hs := acquireSha256Hasher()
+	hs.h.Write([]byte("secret-transcript"))
+	hs.lenBuf = [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	hs.idxBuf = [4]byte{9, 10, 11, 12}
+	hs.rootBuf[0] = 0xff
+	hs.sumBuf[0] = 0xee
+	releaseSha256Hasher(hs)
+	emptyDigest := sha256.Sum256(nil)
+	var gotDigest [sha256.Size]byte
+	copy(gotDigest[:], hs.h.Sum(nil))
+	if gotDigest != emptyDigest {
+		t.Fatal("releaseSha256Hasher did not reset hash state")
+	}
+	if hs.lenBuf != ([8]byte{}) || hs.idxBuf != ([4]byte{}) || hs.rootBuf != ([sha256.Size]byte{}) || hs.sumBuf != ([sha256.Size]byte{}) {
+		t.Fatal("releaseSha256Hasher did not wipe framing/digest buffers")
+	}
+
+	// 2) Enable poison-on-release across Paillier ProveEqual/VerifyEqual, ORProof ProveBit/VerifyBit,
+	//    and ThresholdPaillier PartialDecrypt/CombinePartialDecryptions to verify every acquirer
+	//    sanitizes poisoned pooled scratch without corrupting math or ZKP transcripts.
+	poolPoisonOnRelease.Store(true)
+	defer func() {
+		poolPoisonOnRelease.Store(false)
+		// Drain any poisoned entries back into clean state.
+		for range 32 {
+			releaseBigInt(acquireBigInt())
+			releaseByteBuf(acquireByteBuf(0))
+			releaseSha256Hasher(acquireSha256Hasher())
+		}
+	}()
+
+	// Pre-populate pools with poisoned entries before running full crypto flows.
+	for range 16 {
+		releaseBigInt(acquireBigInt())
+		releaseByteBuf(acquireByteBuf(64))
+		releaseSha256Hasher(acquireSha256Hasher())
+	}
+
+	// Paillier ProveEqual / VerifyEqual under poison-on-release.
+	m := big.NewInt(1337)
+	r, err := randomUnit(priv.n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := priv.EncryptWithR(m, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqProof, err := priv.ProveEqual(ct, m, r)
+	if err != nil {
+		t.Fatalf("ProveEqual under poison-on-release: %v", err)
+	}
+	ok, err := pub.VerifyEqual(ct, m, eqProof)
+	if err != nil || !ok {
+		t.Fatalf("VerifyEqual under poison-on-release: ok=%v err=%v", ok, err)
+	}
+	okSeq, err := pub.VerifyEqualSeq(ct, m, eqProof)
+	if err != nil || !okSeq {
+		t.Fatalf("VerifyEqualSeq under poison-on-release: ok=%v err=%v", okSeq, err)
+	}
+
+	// ORProof ProveBit / VerifyBit / VerifyBitSeq under poison-on-release.
+	domain := []byte("poison-or-domain")
+	for _, bit := range []int{0, 1} {
+		bct, br, err := priv.EncryptBitWithR(bit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bpf, err := priv.ProveBit(new(big.Int).SetBytes(bct), br, bit, domain)
+		if err != nil {
+			t.Fatalf("ProveBit(%d) under poison-on-release: %v", bit, err)
+		}
+		if err := pub.VerifyBit(bct, bpf, domain); err != nil {
+			t.Fatalf("VerifyBit(%d) under poison-on-release: %v", bit, err)
+		}
+		if err := pub.VerifyBitSeq(bct, bpf, domain); err != nil {
+			t.Fatalf("VerifyBitSeq(%d) under poison-on-release: %v", bit, err)
+		}
+	}
+
+	// ThresholdPaillier PartialDecrypt / PartialDecryptBatch / Combine under poison-on-release.
+	tVal := big.NewInt(4242)
+	tCT, err := pk.Encrypt(tVal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := testContextDigest("poison-threshold")
+	partials := make([]ThresholdPartialShare, 3)
+	for i := range 3 {
+		sh, err := shares[i].PartialDecrypt(tCT, ctx)
+		if err != nil {
+			t.Fatalf("PartialDecrypt(%d) under poison-on-release: %v", i, err)
+		}
+		partials[i] = *sh
+	}
+	got, err := CombinePartialDecryptions(pk, tCT, partials, ctx)
+	if err != nil || got.Cmp(tVal) != 0 {
+		t.Fatalf("CombinePartialDecryptions under poison-on-release: got=%v err=%v", got, err)
+	}
+	batchRes, err := CombinePartialDecryptionsBatch(pk, []ThresholdCombineRequest{{
+		Ciphertext:    tCT,
+		ContextDigest: ctx,
+		Partials:      partials,
+	}}, false)
+	if err != nil || len(batchRes) != 1 || batchRes[0].Cmp(tVal) != 0 {
+		t.Fatalf("CombinePartialDecryptionsBatch under poison-on-release: res=%v err=%v", batchRes, err)
+	}
+}
+
+func TestUnitN2EquivalenceAdversarial(t *testing.T) {
+	t.Parallel()
+	priv := sharedPaillier3072(t)
+	ct, err := priv.Encrypt(big.NewInt(77))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validUnit := new(big.Int).SetBytes(ct)
+	cases := []*big.Int{
+		nil,
+		big.NewInt(-1),
+		big.NewInt(0),
+		big.NewInt(1),
+		new(big.Int).Set(priv.n),
+		new(big.Int).Mul(priv.n, big.NewInt(2)),
+		new(big.Int).Add(priv.n, big.NewInt(1)),
+		new(big.Int).Set(priv.n2),
+		new(big.Int).Add(priv.n2, big.NewInt(1)),
+		validUnit,
+	}
+	for i, c := range cases {
+		want := unit(c, priv.n2)
+		got := unitN2(c, priv.n, priv.n2)
+		if got != want {
+			t.Fatalf("case %d: unitN2=%v != unit(n2)=%v", i, got, want)
+		}
+	}
+}

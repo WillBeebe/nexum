@@ -1,10 +1,12 @@
 package consensus
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -1640,5 +1642,668 @@ func TestJustifyQCRecursiveVerificationAndMultiHopAccountability(t *testing.T) {
 	}
 	if len(r1.Equivocations()) < 3 {
 		t.Fatalf("expected >= 3 recorded equivocations on R1, got %d", len(r1.Equivocations()))
+	}
+}
+
+func TestValidHexHashAndJSONTranscriptParity(t *testing.T) {
+	t.Parallel()
+	valid := testHash("valid-hex")
+	if !validHexHash(valid) {
+		t.Fatalf("expected valid lowercase sha256 hex to pass")
+	}
+	badHexes := []string{
+		"",
+		valid[:63],
+		valid + "0",
+		"A" + valid[1:], // uppercase ASCII
+		"g" + valid[1:], // just past 'f'
+		"/" + valid[1:], // just before '0'
+		":" + valid[1:], // just past '9'
+		"`" + valid[1:], // just before 'a'
+	}
+	for _, h := range badHexes {
+		if validHexHash(h) {
+			t.Fatalf("validHexHash(%q) unexpectedly returned true", h)
+		}
+	}
+
+	// Verify zero-reflection stack JSON/RFC3339Nano encoders match encoding/json byte-for-byte,
+	// including HTML characters (<>&), quotes, UTF-8, and trailing-zero subsecond UTC timestamps.
+	specialIDs := []string{
+		"auth-01",
+		`cluster-"<>&\é`,
+	}
+	ts := time.Date(2026, 12, 12, 5, 14, 38, 123456000, time.UTC)
+	for _, cid := range specialIDs {
+		var rawBuf []byte
+		rawBuf = appendJSONString(rawBuf, cid)
+		wantRaw, _ := json.Marshal(cid)
+		if !bytes.Equal(rawBuf, wantRaw) {
+			t.Fatalf("appendJSONString(%q) mismatch: got %q, want %q", cid, rawBuf, wantRaw)
+		}
+
+		prop := Proposal{
+			ClusterID:      cid,
+			QuorumMode:     QuorumBFT,
+			View:           7,
+			Height:         42,
+			PrevCommitHash: testHash("prev"),
+			StateRoot:      testHash("state"),
+			PayloadHash:    testHash("payload"),
+			TimestampUTC:   ts,
+			ProposerID:     `proposer-"<>`,
+		}
+		gotProp, err := proposalSigningBytes(prop)
+		if err != nil {
+			t.Fatalf("proposalSigningBytes: %v", err)
+		}
+		wantPropPayload := struct {
+			ClusterID      string     `json:"cluster_id"`
+			QuorumMode     QuorumMode `json:"quorum_mode"`
+			View           uint64     `json:"view"`
+			Height         uint64     `json:"height"`
+			PrevCommitHash string     `json:"prev_commit_hash"`
+			StateRoot      string     `json:"state_root"`
+			PayloadHash    string     `json:"payload_hash"`
+			TimestampUTC   string     `json:"timestamp_utc"`
+			JustifyView    uint64     `json:"justify_view,omitempty"`
+			JustifyQCHash  string     `json:"justify_qc_hash,omitempty"`
+			ProposerID     string     `json:"proposer_id"`
+		}{
+			ClusterID:      prop.ClusterID,
+			QuorumMode:     prop.QuorumMode,
+			View:           prop.View,
+			Height:         prop.Height,
+			PrevCommitHash: prop.PrevCommitHash,
+			StateRoot:      prop.StateRoot,
+			PayloadHash:    prop.PayloadHash,
+			TimestampUTC:   ts.UTC().Truncate(0).Format(time.RFC3339Nano),
+			ProposerID:     prop.ProposerID,
+		}
+		wantProp, err := domainTranscriptBytes(ProposalDomain, wantPropPayload)
+		if err != nil {
+			t.Fatalf("domainTranscriptBytes(proposal): %v", err)
+		}
+		if !bytes.Equal(gotProp, wantProp) {
+			t.Fatalf("proposalSigningBytes mismatch for %q:\ngot:  %x\nwant: %x", cid, gotProp, wantProp)
+		}
+
+		vote := Vote{
+			ClusterID:      cid,
+			QuorumMode:     QuorumBFT,
+			Phase:          PhasePrepare,
+			View:           7,
+			Height:         42,
+			PrevCommitHash: testHash("prev"),
+			StateRoot:      testHash("state"),
+			PayloadHash:    testHash("payload"),
+			TimestampUTC:   ts,
+			VoterID:        `voter-"<>&`,
+		}
+		gotVote, err := voteSigningBytes(vote)
+		if err != nil {
+			t.Fatalf("voteSigningBytes: %v", err)
+		}
+		wantVotePayload := struct {
+			ClusterID      string     `json:"cluster_id"`
+			QuorumMode     QuorumMode `json:"quorum_mode"`
+			Phase          VotePhase  `json:"phase"`
+			View           uint64     `json:"view"`
+			Height         uint64     `json:"height"`
+			PrevCommitHash string     `json:"prev_commit_hash"`
+			StateRoot      string     `json:"state_root"`
+			PayloadHash    string     `json:"payload_hash"`
+			TimestampUTC   string     `json:"timestamp_utc"`
+			JustifyView    uint64     `json:"justify_view,omitempty"`
+			JustifyQCHash  string     `json:"justify_qc_hash,omitempty"`
+			VoterID        string     `json:"voter_id"`
+		}{
+			ClusterID:      vote.ClusterID,
+			QuorumMode:     vote.QuorumMode,
+			Phase:          vote.Phase,
+			View:           vote.View,
+			Height:         vote.Height,
+			PrevCommitHash: vote.PrevCommitHash,
+			StateRoot:      vote.StateRoot,
+			PayloadHash:    vote.PayloadHash,
+			TimestampUTC:   ts.UTC().Truncate(0).Format(time.RFC3339Nano),
+			VoterID:        vote.VoterID,
+		}
+		wantVote, err := domainTranscriptBytes(VoteDomain, wantVotePayload)
+		if err != nil {
+			t.Fatalf("domainTranscriptBytes(vote): %v", err)
+		}
+		if !bytes.Equal(gotVote, wantVote) {
+			t.Fatalf("voteSigningBytes mismatch for %q:\ngot:  %x\nwant: %x", cid, gotVote, wantVote)
+		}
+
+		lockedQC := &QuorumCertificate{
+			View:           3,
+			ClusterID:      cid,
+			QuorumMode:     QuorumBFT,
+			Phase:          PhasePrepare,
+			Height:         42,
+			PrevCommitHash: testHash("head"),
+			StateRoot:      testHash("s"),
+			PayloadHash:    testHash("p"),
+			TimestampUTC:   ts,
+		}
+		lockedHash, err := lockedQC.Hash()
+		if err != nil {
+			t.Fatalf("lockedQC.Hash: %v", err)
+		}
+		vc := ViewChangeVote{
+			ClusterID:       cid,
+			QuorumMode:      QuorumBFT,
+			NewView:         9,
+			CommittedHeight: 41,
+			HeadCommitHash:  testHash("head"),
+			LockedQC:        lockedQC,
+			VoterID:         `vc-"<>`,
+		}
+		gotVC, err := viewChangeSigningBytes(vc)
+		if err != nil {
+			t.Fatalf("viewChangeSigningBytes: %v", err)
+		}
+		wantVCPayload := struct {
+			ClusterID       string     `json:"cluster_id"`
+			QuorumMode      QuorumMode `json:"quorum_mode"`
+			NewView         uint64     `json:"new_view"`
+			CommittedHeight uint64     `json:"committed_height"`
+			HeadCommitHash  string     `json:"head_commit_hash"`
+			LockedQCView    uint64     `json:"locked_qc_view,omitempty"`
+			LockedQCHash    string     `json:"locked_qc_hash,omitempty"`
+			VoterID         string     `json:"voter_id"`
+		}{
+			ClusterID:       vc.ClusterID,
+			QuorumMode:      vc.QuorumMode,
+			NewView:         vc.NewView,
+			CommittedHeight: vc.CommittedHeight,
+			HeadCommitHash:  vc.HeadCommitHash,
+			LockedQCView:    lockedQC.View,
+			LockedQCHash:    lockedHash,
+			VoterID:         vc.VoterID,
+		}
+		wantVC, err := domainTranscriptBytes(ViewChangeDomain, wantVCPayload)
+		if err != nil {
+			t.Fatalf("domainTranscriptBytes(vc): %v", err)
+		}
+		if !bytes.Equal(gotVC, wantVC) {
+			t.Fatalf("viewChangeSigningBytes mismatch for %q:\ngot:  %x\nwant: %x", cid, gotVC, wantVC)
+		}
+
+		commit := EpochCommit{
+			ClusterID:      cid,
+			QuorumMode:     QuorumBFT,
+			Height:         42,
+			PrevCommitHash: testHash("prev"),
+			StateRoot:      testHash("state"),
+			PayloadHash:    testHash("payload"),
+			TimestampUTC:   ts,
+		}
+		gotCommitHash, err := ComputeCommitHash(commit)
+		if err != nil {
+			t.Fatalf("ComputeCommitHash: %v", err)
+		}
+		rawVal, _ := json.Marshal(struct {
+			ClusterID      string     `json:"cluster_id"`
+			QuorumMode     QuorumMode `json:"quorum_mode"`
+			Height         uint64     `json:"height"`
+			PrevCommitHash string     `json:"prev_commit_hash"`
+			StateRoot      string     `json:"state_root"`
+			PayloadHash    string     `json:"payload_hash"`
+			TimestampUTC   string     `json:"timestamp_utc"`
+		}{
+			ClusterID:      commit.ClusterID,
+			QuorumMode:     commit.QuorumMode,
+			Height:         commit.Height,
+			PrevCommitHash: commit.PrevCommitHash,
+			StateRoot:      commit.StateRoot,
+			PayloadHash:    commit.PayloadHash,
+			TimestampUTC:   ts.UTC().Truncate(0).Format(time.RFC3339Nano),
+		})
+		sum := sha256.Sum256(append([]byte(CommitDomain), rawVal...))
+		if wantHex := hex.EncodeToString(sum[:]); gotCommitHash != wantHex {
+			t.Fatalf("ComputeCommitHash mismatch: got %s, want %s", gotCommitHash, wantHex)
+		}
+	}
+}
+
+func TestVotesFromQCSharedJustifySafety(t *testing.T) {
+	t.Parallel()
+	ta := makeTestAuthorities(t, 4)
+	ts := time.Date(2026, 12, 12, 5, 30, 0, 0, time.UTC)
+	prev := GenesisPrevCommitHash
+
+	var prepVotes []Vote
+	for _, id := range []string{"auth-01", "auth-02", "auth-03"} {
+		v, err := SignVote(ta.privs[id], Vote{
+			ClusterID: "shared-justify-cluster", QuorumMode: QuorumBFT, Phase: PhasePrepare,
+			View: 0, Height: 1, PrevCommitHash: prev,
+			StateRoot: testHash("s1"), PayloadHash: testHash("p1"), TimestampUTC: ts, VoterID: id,
+		})
+		if err != nil {
+			t.Fatalf("SignVote(prep %s): %v", id, err)
+		}
+		prepVotes = append(prepVotes, v)
+	}
+	prepQC, err := BuildQuorumCertificate(ta.set, prepVotes)
+	if err != nil {
+		t.Fatalf("BuildQuorumCertificate(prep): %v", err)
+	}
+	prepHash, _ := prepQC.Hash()
+
+	var commitVotes []Vote
+	for _, id := range []string{"auth-01", "auth-02", "auth-03"} {
+		j := prepQC
+		v, err := SignVote(ta.privs[id], Vote{
+			ClusterID: "shared-justify-cluster", QuorumMode: QuorumBFT, Phase: PhaseCommit,
+			View: 0, Height: 1, PrevCommitHash: prev,
+			StateRoot: testHash("s1"), PayloadHash: testHash("p1"), TimestampUTC: ts,
+			JustifyView: 0, JustifyQCHash: prepHash, JustifyQC: &j, VoterID: id,
+		})
+		if err != nil {
+			t.Fatalf("SignVote(commit %s): %v", id, err)
+		}
+		commitVotes = append(commitVotes, v)
+	}
+	commitQC, err := BuildQuorumCertificate(ta.set, commitVotes)
+	if err != nil {
+		t.Fatalf("BuildQuorumCertificate(commit): %v", err)
+	}
+
+	unpacked := votesFromQC(commitQC)
+	if len(unpacked) != 3 {
+		t.Fatalf("expected 3 votes, got %d", len(unpacked))
+	}
+	for i := range unpacked {
+		if unpacked[i].JustifyQC == nil {
+			t.Fatalf("unpacked[%d].JustifyQC is nil", i)
+		}
+		if unpacked[i].JustifyQC == commitQC.JustifyQC {
+			t.Fatalf("unpacked[%d].JustifyQC aliases caller commitQC.JustifyQC", i)
+		}
+		if i > 0 && unpacked[i].JustifyQC != unpacked[0].JustifyQC {
+			t.Fatalf("expected shared JustifyQC clone across votesFromQC output")
+		}
+		if err := VerifyVote(ta.set, unpacked[i]); err != nil {
+			t.Fatalf("VerifyVote(unpacked[%d]): %v", i, err)
+		}
+	}
+	// Mutating caller's commitQC must not corrupt unpacked votes.
+	commitQC.JustifyQC.Signatures[0].Signature[0] ^= 0xff
+	if err := VerifyVote(ta.set, unpacked[0]); err != nil {
+		t.Fatalf("VerifyVote after caller mutation failed: %v", err)
+	}
+}
+
+func TestEquivocationDetectorHeightWindowBounding(t *testing.T) {
+	t.Parallel()
+	ta := makeTestAuthorities(t, 4)
+	det, err := NewEquivocationDetector(ta.set)
+	if err != nil {
+		t.Fatalf("NewEquivocationDetector: %v", err)
+	}
+	if det.heightWindow != DefaultEquivocationWindowHeights {
+		t.Fatalf("expected heightWindow=%d, got %d", DefaultEquivocationWindowHeights, det.heightWindow)
+	}
+
+	ts := time.Date(2026, 12, 12, 6, 0, 0, 0, time.UTC)
+	quorumIDs := []string{"auth-01", "auth-02", "auth-03"}
+
+	// Seed a second cluster at height 1 to verify per-cluster window isolation.
+	otherV1, err := SignVote(ta.privs["auth-01"], Vote{
+		ClusterID:      "other-cluster",
+		QuorumMode:     QuorumBFT,
+		Phase:          PhasePrepare,
+		View:           0,
+		Height:         1,
+		PrevCommitHash: GenesisPrevCommitHash,
+		StateRoot:      testHash("other-s1"),
+		PayloadHash:    testHash("other-p1"),
+		TimestampUTC:   ts,
+		VoterID:        "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(other-cluster): %v", err)
+	}
+	if ev, err := det.ObserveVote(otherV1); err != nil || ev != nil {
+		t.Fatalf("ObserveVote(other-cluster): ev=%v err=%v", ev, err)
+	}
+
+	// Advance window-cluster strictly via quorum-verified ObserveQC across >2x window heights
+	// to exercise both eviction and map recompaction.
+	totalHeights := int(DefaultEquivocationWindowHeights)*2 + 12
+	votes := make([]Vote, len(quorumIDs))
+	for h := 1; h <= totalHeights; h++ {
+		prevH := GenesisPrevCommitHash
+		if h > 1 {
+			prevH = testHash(fmt.Sprintf("prev-%d", h))
+		}
+		stateH := testHash(fmt.Sprintf("state-%d", h))
+		payloadH := testHash(fmt.Sprintf("payload-%d", h))
+		for i, id := range quorumIDs {
+			v, err := SignVote(ta.privs[id], Vote{
+				ClusterID:      "window-cluster",
+				QuorumMode:     QuorumBFT,
+				Phase:          PhasePrepare,
+				View:           0,
+				Height:         uint64(h),
+				PrevCommitHash: prevH,
+				StateRoot:      stateH,
+				PayloadHash:    payloadH,
+				TimestampUTC:   ts,
+				VoterID:        id,
+			})
+			if err != nil {
+				t.Fatalf("SignVote(%d, %s): %v", h, id, err)
+			}
+			votes[i] = v
+		}
+		qc, err := BuildQuorumCertificate(ta.set, votes)
+		if err != nil {
+			t.Fatalf("BuildQuorumCertificate(%d): %v", h, err)
+		}
+		ev, err := det.ObserveQC(qc)
+		if err != nil || ev != nil {
+			t.Fatalf("ObserveQC(%d): ev=%v err=%v", h, ev, err)
+		}
+	}
+
+	det.mu.RLock()
+	winBuckets := 0
+	for ck := range det.byHeightIdx {
+		if ck.clusterID == "window-cluster" {
+			winBuckets++
+		}
+	}
+	gotCommitted := det.committedHeight["window-cluster"]
+	otherCommitted := det.committedHeight["other-cluster"]
+	gotSeen := len(det.seenVotes)
+	gotByH := len(det.votesByHeight)
+	det.mu.RUnlock()
+
+	if gotCommitted != uint64(totalHeights) {
+		t.Fatalf("committedHeight[window-cluster] = %d, want %d", gotCommitted, totalHeights)
+	}
+	if otherCommitted != 0 {
+		t.Fatalf("committedHeight[other-cluster] = %d, want 0", otherCommitted)
+	}
+	if winBuckets > int(DefaultEquivocationWindowHeights) {
+		t.Fatalf("window-cluster buckets exceeded window: got %d > %d", winBuckets, DefaultEquivocationWindowHeights)
+	}
+	maxExpectedVotes := int(DefaultEquivocationWindowHeights)*len(quorumIDs) + 1 // +1 for other-cluster
+	if gotSeen > maxExpectedVotes {
+		t.Fatalf("seenVotes exceeded bounded window: got %d > %d", gotSeen, maxExpectedVotes)
+	}
+	if gotByH > maxExpectedVotes {
+		t.Fatalf("votesByHeight exceeded bounded window: got %d > %d", gotByH, maxExpectedVotes)
+	}
+
+	// Conflicting vote at evicted stale height 1 on window-cluster should be ignored.
+	priv := ta.privs["auth-01"]
+	staleEvil, err := SignVote(priv, Vote{
+		ClusterID:      "window-cluster",
+		QuorumMode:     QuorumBFT,
+		Phase:          PhasePrepare,
+		View:           0,
+		Height:         1,
+		PrevCommitHash: GenesisPrevCommitHash,
+		StateRoot:      testHash("state-1-evil"),
+		PayloadHash:    testHash("payload-1-evil"),
+		TimestampUTC:   ts,
+		VoterID:        "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(staleEvil): %v", err)
+	}
+	if ev, err := det.ObserveVote(staleEvil); err != nil || ev != nil {
+		t.Fatalf("expected evicted height vote to be ignored, got ev=%v err=%v", ev, err)
+	}
+
+	// Conflicting vote within the active window MUST still be detected and pass VerifyEquivocation.
+	inWinH := uint64(totalHeights - 10)
+	winEvil, err := SignVote(priv, Vote{
+		ClusterID:      "window-cluster",
+		QuorumMode:     QuorumBFT,
+		Phase:          PhasePrepare,
+		View:           0,
+		Height:         inWinH,
+		PrevCommitHash: testHash(fmt.Sprintf("prev-%d", inWinH)),
+		StateRoot:      testHash("state-win-evil"),
+		PayloadHash:    testHash("payload-win-evil"),
+		TimestampUTC:   ts,
+		VoterID:        "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(winEvil): %v", err)
+	}
+	ev, err := det.ObserveVote(winEvil)
+	if err != nil || ev == nil || ev.Kind != EquivocationVote {
+		t.Fatalf("expected same-view equivocation inside window at height %d, got ev=%v err=%v", inWinH, ev, err)
+	}
+	if err := VerifyEquivocation(ta.set, *ev); err != nil {
+		t.Fatalf("VerifyEquivocation(in-window): %v", err)
+	}
+
+	// Unrelated cluster at height 1 MUST NOT have been evicted by window-cluster advancing.
+	otherEvil, err := SignVote(priv, Vote{
+		ClusterID:      "other-cluster",
+		QuorumMode:     QuorumBFT,
+		Phase:          PhasePrepare,
+		View:           0,
+		Height:         1,
+		PrevCommitHash: GenesisPrevCommitHash,
+		StateRoot:      testHash("other-s1-evil"),
+		PayloadHash:    testHash("other-p1-evil"),
+		TimestampUTC:   ts,
+		VoterID:        "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(otherEvil): %v", err)
+	}
+	otherEv, err := det.ObserveVote(otherEvil)
+	if err != nil || otherEv == nil || otherEv.Kind != EquivocationVote {
+		t.Fatalf("other-cluster height 1 equivocation missed after window-cluster advanced: ev=%v err=%v", otherEv, err)
+	}
+	if err := VerifyEquivocation(ta.set, *otherEv); err != nil {
+		t.Fatalf("VerifyEquivocation(other-cluster): %v", err)
+	}
+}
+
+// TestEquivocationDetectorFutureHeightBlindingAttack verifies that a single Byzantine
+// authority signing a valid Vote or Proposal at Height=1<<62 cannot advance the detector's
+// eviction window or disable equivocation/slashing detection at current honest heights.
+func TestEquivocationDetectorFutureHeightBlindingAttack(t *testing.T) {
+	t.Parallel()
+	ta := makeTestAuthorities(t, 4)
+	det, err := NewEquivocationDetector(ta.set)
+	if err != nil {
+		t.Fatalf("NewEquivocationDetector: %v", err)
+	}
+
+	ts := time.Date(2026, 12, 12, 7, 30, 0, 0, time.UTC)
+	const cid = "blinding-cluster"
+
+	// 1. Honest observations at current height 1.
+	v1Auth1, err := SignVote(ta.privs["auth-01"], Vote{
+		ClusterID: cid, QuorumMode: QuorumBFT, Phase: PhasePrepare, View: 0, Height: 1,
+		PrevCommitHash: GenesisPrevCommitHash, StateRoot: testHash("s1"), PayloadHash: testHash("p1"),
+		TimestampUTC: ts, VoterID: "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(v1Auth1): %v", err)
+	}
+	v1Auth2, err := SignVote(ta.privs["auth-02"], Vote{
+		ClusterID: cid, QuorumMode: QuorumBFT, Phase: PhasePrepare, View: 0, Height: 1,
+		PrevCommitHash: GenesisPrevCommitHash, StateRoot: testHash("s1"), PayloadHash: testHash("p1"),
+		TimestampUTC: ts, VoterID: "auth-02",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(v1Auth2): %v", err)
+	}
+	p1Auth1, err := SignProposal(ta.privs["auth-01"], Proposal{
+		ClusterID: cid, QuorumMode: QuorumBFT, View: 0, Height: 1,
+		PrevCommitHash: GenesisPrevCommitHash, StateRoot: testHash("s1"), PayloadHash: testHash("p1"),
+		TimestampUTC: ts, ProposerID: "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignProposal(p1Auth1): %v", err)
+	}
+	if ev, err := det.ObserveVote(v1Auth1); err != nil || ev != nil {
+		t.Fatalf("ObserveVote(v1Auth1): ev=%v err=%v", ev, err)
+	}
+	if ev, err := det.ObserveVote(v1Auth2); err != nil || ev != nil {
+		t.Fatalf("ObserveVote(v1Auth2): ev=%v err=%v", ev, err)
+	}
+	if ev, err := det.ObserveProposal(p1Auth1); err != nil || ev != nil {
+		t.Fatalf("ObserveProposal(p1Auth1): ev=%v err=%v", ev, err)
+	}
+
+	// 2. Attack: Byzantine auth-01 signs a lone Prepare vote AND Proposal at Height = 1<<62.
+	const farHeight uint64 = 1 << 62
+	farVote, err := SignVote(ta.privs["auth-01"], Vote{
+		ClusterID: cid, QuorumMode: QuorumBFT, Phase: PhasePrepare, View: 0, Height: farHeight,
+		PrevCommitHash: testHash("far-prev"), StateRoot: testHash("far-s"), PayloadHash: testHash("far-p"),
+		TimestampUTC: ts, VoterID: "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(farVote): %v", err)
+	}
+	farProp, err := SignProposal(ta.privs["auth-01"], Proposal{
+		ClusterID: cid, QuorumMode: QuorumBFT, View: 0, Height: farHeight,
+		PrevCommitHash: testHash("far-prev"), StateRoot: testHash("far-s"), PayloadHash: testHash("far-p"),
+		TimestampUTC: ts, ProposerID: "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignProposal(farProp): %v", err)
+	}
+	if ev, err := det.ObserveVote(farVote); err != nil || ev != nil {
+		t.Fatalf("ObserveVote(farVote): ev=%v err=%v", ev, err)
+	}
+	if ev, err := det.ObserveProposal(farProp); err != nil || ev != nil {
+		t.Fatalf("ObserveProposal(farProp): ev=%v err=%v", ev, err)
+	}
+
+	det.mu.RLock()
+	committedAfterAttack := det.committedHeight[cid]
+	det.mu.RUnlock()
+	if committedAfterAttack != 0 {
+		t.Fatalf("single-signer future vote/proposal moved committedHeight to %d, want 0", committedAfterAttack)
+	}
+
+	// 3. Conflicting same-view votes & proposals at current height 1 MUST still be detected!
+	v1Auth1Evil, err := SignVote(ta.privs["auth-01"], Vote{
+		ClusterID: cid, QuorumMode: QuorumBFT, Phase: PhasePrepare, View: 0, Height: 1,
+		PrevCommitHash: GenesisPrevCommitHash, StateRoot: testHash("s1-evil"), PayloadHash: testHash("p1-evil"),
+		TimestampUTC: ts, VoterID: "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(v1Auth1Evil): %v", err)
+	}
+	ev1, err := det.ObserveVote(v1Auth1Evil)
+	if err != nil || ev1 == nil || ev1.Kind != EquivocationVote {
+		t.Fatalf("auth-01 height 1 equivocation missed after 1<<62 blinding attack: ev=%v err=%v", ev1, err)
+	}
+	if err := VerifyEquivocation(ta.set, *ev1); err != nil {
+		t.Fatalf("VerifyEquivocation(ev1): %v", err)
+	}
+
+	v1Auth2Evil, err := SignVote(ta.privs["auth-02"], Vote{
+		ClusterID: cid, QuorumMode: QuorumBFT, Phase: PhasePrepare, View: 0, Height: 1,
+		PrevCommitHash: GenesisPrevCommitHash, StateRoot: testHash("s1-evil2"), PayloadHash: testHash("p1-evil2"),
+		TimestampUTC: ts, VoterID: "auth-02",
+	})
+	if err != nil {
+		t.Fatalf("SignVote(v1Auth2Evil): %v", err)
+	}
+	ev2, err := det.ObserveVote(v1Auth2Evil)
+	if err != nil || ev2 == nil || ev2.Kind != EquivocationVote {
+		t.Fatalf("auth-02 height 1 equivocation missed after 1<<62 blinding attack: ev=%v err=%v", ev2, err)
+	}
+	if err := VerifyEquivocation(ta.set, *ev2); err != nil {
+		t.Fatalf("VerifyEquivocation(ev2): %v", err)
+	}
+
+	p1Auth1Evil, err := SignProposal(ta.privs["auth-01"], Proposal{
+		ClusterID: cid, QuorumMode: QuorumBFT, View: 0, Height: 1,
+		PrevCommitHash: GenesisPrevCommitHash, StateRoot: testHash("s1-evil"), PayloadHash: testHash("p1-evil"),
+		TimestampUTC: ts, ProposerID: "auth-01",
+	})
+	if err != nil {
+		t.Fatalf("SignProposal(p1Auth1Evil): %v", err)
+	}
+	evProp, err := det.ObserveProposal(p1Auth1Evil)
+	if err != nil || evProp == nil || evProp.Kind != EquivocationProposal {
+		t.Fatalf("auth-01 height 1 proposal equivocation missed after 1<<62 blinding attack: ev=%v err=%v", evProp, err)
+	}
+	if err := VerifyEquivocation(ta.set, *evProp); err != nil {
+		t.Fatalf("VerifyEquivocation(evProp): %v", err)
+	}
+
+	// 4. Verify quorum jump per-step cap (+heightWindow): jumping from height 1 -> 1000
+	// advances committedHeight to at most 1+256=257 (cutoff=1), retaining height 2.
+	detStep, err := NewEquivocationDetector(ta.set)
+	if err != nil {
+		t.Fatalf("NewEquivocationDetector(detStep): %v", err)
+	}
+	quorumIDs := []string{"auth-01", "auth-02", "auth-03"}
+	buildQC := func(h uint64, tag string) QuorumCertificate {
+		prevH := GenesisPrevCommitHash
+		if h > 1 {
+			prevH = testHash(fmt.Sprintf("step-prev-%d", h))
+		}
+		vs := make([]Vote, len(quorumIDs))
+		for i, id := range quorumIDs {
+			v, err := SignVote(ta.privs[id], Vote{
+				ClusterID: "step-cap-cluster", QuorumMode: QuorumBFT, Phase: PhasePrepare,
+				View: 0, Height: h, PrevCommitHash: prevH,
+				StateRoot: testHash(tag + "-s"), PayloadHash: testHash(tag + "-p"),
+				TimestampUTC: ts, VoterID: id,
+			})
+			if err != nil {
+				t.Fatalf("SignVote(step %d): %v", h, err)
+			}
+			vs[i] = v
+		}
+		qc, err := BuildQuorumCertificate(ta.set, vs)
+		if err != nil {
+			t.Fatalf("BuildQuorumCertificate(step %d): %v", h, err)
+		}
+		return qc
+	}
+	if ev, err := detStep.ObserveQC(buildQC(1, "h1")); err != nil || ev != nil {
+		t.Fatalf("ObserveQC(h1): ev=%v err=%v", ev, err)
+	}
+	v2, _ := SignVote(ta.privs["auth-01"], Vote{
+		ClusterID: "step-cap-cluster", QuorumMode: QuorumBFT, Phase: PhasePrepare,
+		View: 0, Height: 2, PrevCommitHash: testHash("step-prev-2"),
+		StateRoot: testHash("h2-s"), PayloadHash: testHash("h2-p"),
+		TimestampUTC: ts, VoterID: "auth-01",
+	})
+	if ev, err := detStep.ObserveVote(v2); err != nil || ev != nil {
+		t.Fatalf("ObserveVote(h2): ev=%v err=%v", ev, err)
+	}
+	if ev, err := detStep.ObserveQC(buildQC(1000, "h1000")); err != nil || ev != nil {
+		t.Fatalf("ObserveQC(h1000): ev=%v err=%v", ev, err)
+	}
+	detStep.mu.RLock()
+	stepCommitted := detStep.committedHeight["step-cap-cluster"]
+	detStep.mu.RUnlock()
+	if stepCommitted != 1+DefaultEquivocationWindowHeights {
+		t.Fatalf("step-capped committedHeight = %d, want %d", stepCommitted, 1+DefaultEquivocationWindowHeights)
+	}
+	v2Evil, _ := SignVote(ta.privs["auth-01"], Vote{
+		ClusterID: "step-cap-cluster", QuorumMode: QuorumBFT, Phase: PhasePrepare,
+		View: 0, Height: 2, PrevCommitHash: testHash("step-prev-2"),
+		StateRoot: testHash("h2-evil-s"), PayloadHash: testHash("h2-evil-p"),
+		TimestampUTC: ts, VoterID: "auth-01",
+	})
+	evStep, err := detStep.ObserveVote(v2Evil)
+	if err != nil || evStep == nil || evStep.Kind != EquivocationVote {
+		t.Fatalf("height 2 equivocation missed after step-capped quorum jump: ev=%v err=%v", evStep, err)
+	}
+	if err := VerifyEquivocation(ta.set, *evStep); err != nil {
+		t.Fatalf("VerifyEquivocation(evStep): %v", err)
 	}
 }

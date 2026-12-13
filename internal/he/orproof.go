@@ -21,6 +21,8 @@ const (
 	bitORBinaryMagicV1 = "NXOR\x01"
 )
 
+var bitORDomainBytes = []byte(bitORDomain)
+
 // ErrBitProof indicates a malformed, non-canonical, or mathematically invalid
 // CDS94 disjunctive {0,1} Paillier OR-proof.
 var ErrBitProof = errors.New("he: invalid bit proof")
@@ -78,42 +80,41 @@ func encodeBitORProofBinaryV1(rounds []bitORRound) ([]byte, error) {
 	return buf, nil
 }
 
-func decodeBitORProofBinaryV1(proof []byte) (bitORProof, error) {
+func decodeBitORProofBinaryV1Into(proof []byte, rounds *[bitORRounds]bitORRound) error {
 	if len(proof) <= len(bitORBinaryMagicV1) || len(proof) > maxBitProofBytes ||
 		string(proof[:len(bitORBinaryMagicV1)]) != bitORBinaryMagicV1 {
-		return bitORProof{}, ErrBitProof
+		return ErrBitProof
 	}
 	off := len(bitORBinaryMagicV1)
-	rounds := make([]bitORRound, bitORRounds)
 	for i := 0; i < bitORRounds; i++ {
 		if off+2*sha256.Size+4 > len(proof) {
-			return bitORProof{}, ErrBitProof
+			return ErrBitProof
 		}
-		e0 := bytes.Clone(proof[off : off+sha256.Size])
+		e0 := proof[off : off+sha256.Size]
 		off += sha256.Size
-		e1 := bytes.Clone(proof[off : off+sha256.Size])
+		e1 := proof[off : off+sha256.Size]
 		off += sha256.Size
 
 		z0Len := int(binary.BigEndian.Uint16(proof[off : off+2]))
 		off += 2
 		if z0Len == 0 || off+z0Len+2 > len(proof) {
-			return bitORProof{}, ErrBitProof
+			return ErrBitProof
 		}
-		z0 := bytes.Clone(proof[off : off+z0Len])
+		z0 := proof[off : off+z0Len]
 		off += z0Len
 		if !isCanonicalPositive(z0) {
-			return bitORProof{}, ErrBitProof
+			return ErrBitProof
 		}
 
 		z1Len := int(binary.BigEndian.Uint16(proof[off : off+2]))
 		off += 2
 		if z1Len == 0 || off+z1Len > len(proof) {
-			return bitORProof{}, ErrBitProof
+			return ErrBitProof
 		}
-		z1 := bytes.Clone(proof[off : off+z1Len])
+		z1 := proof[off : off+z1Len]
 		off += z1Len
 		if !isCanonicalPositive(z1) {
-			return bitORProof{}, ErrBitProof
+			return ErrBitProof
 		}
 
 		rounds[i] = bitORRound{
@@ -124,7 +125,24 @@ func decodeBitORProofBinaryV1(proof []byte) (bitORProof, error) {
 		}
 	}
 	if off != len(proof) {
-		return bitORProof{}, ErrBitProof
+		return ErrBitProof
+	}
+	return nil
+}
+
+func decodeBitORProofBinaryV1(proof []byte) (bitORProof, error) {
+	var raw [bitORRounds]bitORRound
+	if err := decodeBitORProofBinaryV1Into(proof, &raw); err != nil {
+		return bitORProof{}, err
+	}
+	rounds := make([]bitORRound, bitORRounds)
+	for i := 0; i < bitORRounds; i++ {
+		rounds[i] = bitORRound{
+			E0: bytes.Clone(raw[i].E0),
+			E1: bytes.Clone(raw[i].E1),
+			Z0: bytes.Clone(raw[i].Z0),
+			Z1: bytes.Clone(raw[i].Z1),
+		}
 	}
 	return bitORProof{Rounds: rounds}, nil
 }
@@ -163,26 +181,31 @@ func decodeBitORProof(proof []byte) (bitORProof, bool, error) {
 }
 
 func bitORChallenges(mod *big.Int, domain, ct []byte, a0s, a1s [][]byte) [bitORRounds][sha256.Size]byte {
-	h := sha256.New()
-	h.Write([]byte(bitORDomain))
-	writeLenFramed(h, mod.Bytes())
-	writeLenFramed(h, domain)
-	writeLenFramed(h, ct)
+	var nBufVal byteBuf
+	return bitORChallengesInto(bigIntBytesInto(mod, &nBufVal), domain, ct, a0s, a1s)
+}
+
+func bitORChallengesInto(modBytes, domain, ct []byte, a0s, a1s [][]byte) [bitORRounds][sha256.Size]byte {
+	hs := acquireSha256Hasher()
+	defer releaseSha256Hasher(hs)
+
+	hs.h.Write(bitORDomainBytes)
+	hs.writeLenFramed(modBytes)
+	hs.writeLenFramed(domain)
+	hs.writeLenFramed(ct)
 	for i := 0; i < bitORRounds; i++ {
-		writeLenFramed(h, a0s[i])
-		writeLenFramed(h, a1s[i])
+		hs.writeLenFramed(a0s[i])
+		hs.writeLenFramed(a1s[i])
 	}
-	root := h.Sum(nil)
+	hs.sumTo(hs.rootBuf[:0])
 
 	var out [bitORRounds][sha256.Size]byte
-	var idxBuf [4]byte
 	for i := 0; i < bitORRounds; i++ {
-		binary.BigEndian.PutUint32(idxBuf[:], uint32(i))
-		rh := sha256.New()
-		rh.Write([]byte(bitORDomain))
-		rh.Write(root)
-		rh.Write(idxBuf[:])
-		copy(out[i][:], rh.Sum(nil))
+		hs.h.Reset()
+		hs.h.Write(bitORDomainBytes)
+		hs.h.Write(hs.rootBuf[:])
+		hs.writeUint32(uint32(i))
+		copy(out[i][:], hs.sumTo(hs.sumBuf[:0]))
 	}
 	return out
 }
@@ -198,7 +221,11 @@ func (p *Paillier) EncryptBitWithR(bit int) (ct []byte, r *big.Int, err error) {
 	if err != nil {
 		return nil, nil, ErrEnc
 	}
-	ct, err = p.EncryptWithR(big.NewInt(int64(bit)), r)
+	mBig := bigZero
+	if bit == 1 {
+		mBig = bigOne
+	}
+	ct, err = p.EncryptWithR(mBig, r)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -219,17 +246,28 @@ func (p *Paillier) MulUnits(r1, r2 *big.Int) *big.Int {
 // ct as a canonical unit in Z_{N^2}* and returning canonical positive bytes.
 // For scalar == 0, Scale returns []byte{1} (E(0; r=1)).
 func (p *Paillier) Scale(ct []byte, scalar uint64) ([]byte, error) {
-	if !p.validPublic() || !isCanonicalPositive(ct) || len(ct) > len(p.n2.Bytes()) {
+	if !p.validPublic() || !isCanonicalPositive(ct) {
 		return nil, ErrAdd
 	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, p.n2) {
+	_, n2Len := p.modulusByteLens()
+	if len(ct) > n2Len {
+		return nil, ErrAdd
+	}
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	if !unitN2(c, p.n, p.n2) {
 		return nil, ErrAdd
 	}
 	if scalar == 0 {
 		return []byte{1}, nil
 	}
-	out := new(big.Int).Exp(c, new(big.Int).SetUint64(scalar), p.n2)
+	exp := acquireBigInt()
+	defer releaseBigInt(exp)
+	exp.SetUint64(scalar)
+	out := acquireBigInt()
+	defer releaseBigInt(out)
+	out.Exp(c, exp, p.n2)
 	return out.Bytes(), nil
 }
 
@@ -238,7 +276,7 @@ func (p *Paillier) Scale(ct []byte, scalar uint64) ([]byte, error) {
 // challenge that ct encrypts bit in {0, 1} with randomness r under domain
 // separation bytes. Works on public-key-only *Paillier instances from FromPublic.
 func (p *Paillier) ProveBit(ct, r *big.Int, bit int, domain []byte) ([]byte, error) {
-	rounds, err := p.proveBitRounds(ct, r, bit, domain)
+	rounds, err := p.proveBitRoundsCore(ct, r, bit, domain, false)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +286,7 @@ func (p *Paillier) ProveBit(ct, r *big.Int, bit int, domain []byte) ([]byte, err
 // ProveBitJSON builds the exact same bitORRounds-parallel CDS94 proof encoded
 // in the legacy JSON wire format for backward-compatibility testing and interop.
 func (p *Paillier) ProveBitJSON(ct, r *big.Int, bit int, domain []byte) ([]byte, error) {
-	rounds, err := p.proveBitRounds(ct, r, bit, domain)
+	rounds, err := p.proveBitRoundsCore(ct, r, bit, domain, true)
 	if err != nil {
 		return nil, err
 	}
@@ -260,66 +298,121 @@ func (p *Paillier) ProveBitJSON(ct, r *big.Int, bit int, domain []byte) ([]byte,
 }
 
 func (p *Paillier) proveBitRounds(ct, r *big.Int, bit int, domain []byte) ([]bitORRound, error) {
-	if !p.validPublic() || (bit != 0 && bit != 1) || !unit(ct, p.n2) || !unit(r, p.n) {
+	return p.proveBitRoundsCore(ct, r, bit, domain, true)
+}
+
+func (p *Paillier) proveBitRoundsCore(ct, r *big.Int, bit int, domain []byte, includeCommitments bool) ([]bitORRound, error) {
+	if !p.validPublic() || (bit != 0 && bit != 1) || !unitN2(ct, p.n, p.n2) || !unit(r, p.n) {
 		return nil, ErrEnc
 	}
+	nLen, n2Len := p.modulusByteLens()
 	gInv := p.gInverse()
-	u0 := new(big.Int).Set(ct)
-	u1 := new(big.Int).Mod(new(big.Int).Mul(ct, gInv), p.n2)
+	u0 := acquireBigInt()
+	defer releaseBigInt(u0)
+	u0.Set(ct)
+	u1 := acquireBigInt()
+	defer releaseBigInt(u1)
+	u1.Mul(ct, gInv)
+	u1.Mod(u1, p.n2)
 	u := [2]*big.Int{u0, u1}
 
 	// Ensure witness (ct, r) matches claimed branch before emitting a proof.
-	if new(big.Int).Exp(r, p.n, p.n2).Cmp(u[bit]) != 0 {
+	witnessCheck := acquireBigInt()
+	witnessOK := witnessCheck.Exp(r, p.n, p.n2).Cmp(u[bit]) == 0
+	releaseBigInt(witnessCheck)
+	if !witnessOK {
 		return nil, ErrEnc
 	}
 
 	sim := 1 - bit
-	uSimInv := new(big.Int).ModInverse(u[sim], p.n2)
-	if uSimInv == nil {
+	uSimInv := acquireBigInt()
+	defer releaseBigInt(uSimInv)
+	if uSimInv.ModInverse(u[sim], p.n2) == nil {
 		return nil, ErrEnc
 	}
-	ctBytes := ct.Bytes()
+	ctBuf := acquireByteBuf(n2Len)
+	defer releaseByteBuf(ctBuf)
+	ctBytes := bigIntBytesInto(ct, ctBuf)
 	if !isCanonicalPositive(ctBytes) {
 		return nil, ErrEnc
 	}
 
-	ws := make([]*big.Int, bitORRounds)
-	zSims := make([]*big.Int, bitORRounds)
-	eSims := make([][sha256.Size]byte, bitORRounds)
+	var ws, zSims [bitORRounds]*big.Int
+	defer func() {
+		for _, w := range ws {
+			releaseBigInt(w)
+		}
+		for _, z := range zSims {
+			releaseBigInt(z)
+		}
+	}()
+	var eSims [bitORRounds][sha256.Size]byte
 	for i := 0; i < bitORRounds; i++ {
-		w, err := randomUnit(p.n)
-		if err != nil {
+		w := acquireBigInt()
+		if err := randomUnitInto(w, p.n); err != nil {
+			releaseBigInt(w)
 			return nil, ErrEnc
 		}
-		zSim, err := randomUnit(p.n)
-		if err != nil {
+		zSim := acquireBigInt()
+		if err := randomUnitInto(zSim, p.n); err != nil {
+			releaseBigInt(w)
+			releaseBigInt(zSim)
 			return nil, ErrEnc
 		}
 		if _, err := io.ReadFull(rand.Reader, eSims[i][:]); err != nil {
+			releaseBigInt(w)
+			releaseBigInt(zSim)
 			return nil, ErrEnc
 		}
 		ws[i] = w
 		zSims[i] = zSim
 	}
 
-	a0s := make([][]byte, bitORRounds)
-	a1s := make([][]byte, bitORRounds)
+	var a0Bufs, a1Bufs [bitORRounds]*byteBuf
+	defer func() {
+		for _, bb := range a0Bufs {
+			releaseByteBuf(bb)
+		}
+		for _, bb := range a1Bufs {
+			releaseByteBuf(bb)
+		}
+	}()
+	var a0sArr, a1sArr [bitORRounds][]byte
+	a0s := a0sArr[:]
+	a1s := a1sArr[:]
 	var wg sync.WaitGroup
 	wg.Add(bitORRounds)
 	for i := 0; i < bitORRounds; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			var a [2]*big.Int
-			a[bit] = new(big.Int).Exp(ws[idx], p.n, p.n2)
+			aReal := acquireBigInt()
+			eSim := acquireBigInt()
+			aSim := acquireBigInt()
+			zPow := acquireBigInt()
+			defer func() {
+				releaseBigInt(aReal)
+				releaseBigInt(eSim)
+				releaseBigInt(aSim)
+				releaseBigInt(zPow)
+			}()
 
-			eSim := new(big.Int).SetBytes(eSims[idx][:])
-			aSim := new(big.Int).Exp(uSimInv, eSim, p.n2)
-			aSim.Mul(aSim, new(big.Int).Exp(zSims[idx], p.n, p.n2))
+			aReal.Exp(ws[idx], p.n, p.n2)
+			eSim.SetBytes(eSims[idx][:])
+			aSim.Exp(uSimInv, eSim, p.n2)
+			zPow.Exp(zSims[idx], p.n, p.n2)
+			aSim.Mul(aSim, zPow)
 			aSim.Mod(aSim, p.n2)
+
+			var a [2]*big.Int
+			a[bit] = aReal
 			a[sim] = aSim
 
-			a0s[idx] = a[0].Bytes()
-			a1s[idx] = a[1].Bytes()
+			b0 := acquireByteBuf(n2Len)
+			b1 := acquireByteBuf(n2Len)
+			a0Bufs[idx] = b0
+			a1Bufs[idx] = b1
+			a0s[idx] = bigIntBytesInto(a[0], b0)
+			a1s[idx] = bigIntBytesInto(a[1], b1)
 		}(i)
 	}
 	wg.Wait()
@@ -330,32 +423,48 @@ func (p *Paillier) proveBitRounds(ct, r *big.Int, bit int, domain []byte) ([]bit
 		}
 	}
 
-	challenges := bitORChallenges(p.n, domain, ctBytes, a0s, a1s)
+	nBuf := acquireByteBuf(nLen)
+	defer releaseByteBuf(nBuf)
+	challenges := bitORChallengesInto(p.modulusBytes(nBuf), domain, ctBytes, a0s, a1s)
 
 	rounds := make([]bitORRound, bitORRounds)
+	eReal := acquireBigInt()
+	defer releaseBigInt(eReal)
+	zReal := acquireBigInt()
+	defer releaseBigInt(zReal)
+
 	for i := 0; i < bitORRounds; i++ {
-		var e [2][]byte
-		e[sim] = append([]byte(nil), eSims[i][:]...)
+		eSimBytes := make([]byte, sha256.Size)
+		copy(eSimBytes, eSims[i][:])
 		eRealBytes := make([]byte, sha256.Size)
 		for j := range eRealBytes {
 			eRealBytes[j] = challenges[i][j] ^ eSims[i][j]
 		}
+		var e [2][]byte
+		e[sim] = eSimBytes
 		e[bit] = eRealBytes
 
-		eReal := new(big.Int).SetBytes(eRealBytes)
-		var z [2]*big.Int
-		z[sim] = zSims[i]
-		zReal := new(big.Int).Exp(r, eReal, p.n)
+		eReal.SetBytes(eRealBytes)
+		zReal.Exp(r, eReal, p.n)
 		zReal.Mul(zReal, ws[i])
 		zReal.Mod(zReal, p.n)
-		if !unit(zReal, p.n) {
+		// Since r and ws[i] are validated units mod n, zReal is guaranteed in Z_n*;
+		// only bounds check is needed.
+		if zReal.Sign() <= 0 || zReal.Cmp(p.n) >= 0 {
 			return nil, ErrEnc
 		}
+		var z [2]*big.Int
+		z[sim] = zSims[i]
 		z[bit] = zReal
 
+		var a0Out, a1Out []byte
+		if includeCommitments {
+			a0Out = bytes.Clone(a0s[i])
+			a1Out = bytes.Clone(a1s[i])
+		}
 		rounds[i] = bitORRound{
-			A0: a0s[i],
-			A1: a1s[i],
+			A0: a0Out,
+			A1: a1Out,
 			E0: e[0],
 			E1: e[1],
 			Z0: z[0].Bytes(),
@@ -389,8 +498,29 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 	if !isCanonicalPositive(ct) || len(ct) > n2Len {
 		return ErrBitProof
 	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, p.n2) {
+
+	// Fast zero-copy path for binary NXOR01 proofs.
+	if len(proof) >= len(bitORBinaryMagicV1) && len(proof) <= maxBitProofBytes &&
+		string(proof[:len(bitORBinaryMagicV1)]) == bitORBinaryMagicV1 {
+		var rounds [bitORRounds]bitORRound
+		if err := decodeBitORProofBinaryV1Into(proof, &rounds); err != nil {
+			return err
+		}
+		c := acquireBigInt()
+		defer releaseBigInt(c)
+		c.SetBytes(ct)
+		// Bounds check here; verifyCompressedBitRounds checks unit membership of both
+		// u0=c and u1=c*g^-1 mod n^2 in one simultaneous ModInverse(u0*u1, n^2).
+		if c.Sign() <= 0 || c.Cmp(p.n2) >= 0 {
+			return ErrBitProof
+		}
+		return p.verifyCompressedBitRounds(c, ct, rounds[:], domain, nLen, n2Len, parallel)
+	}
+
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	if !unitN2(c, p.n, p.n2) {
 		return ErrBitProof
 	}
 	pf, compressed, err := decodeBitORProof(proof)
@@ -398,15 +528,27 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 		return err
 	}
 	if compressed {
-		return p.verifyCompressedBit(c, ct, pf, domain, nLen, n2Len, parallel)
+		return p.verifyCompressedBitRounds(c, ct, pf.Rounds, domain, nLen, n2Len, parallel)
 	}
 
-	a0Bytes := make([][]byte, bitORRounds)
-	a1Bytes := make([][]byte, bitORRounds)
-	a0s := make([]*big.Int, bitORRounds)
-	a1s := make([]*big.Int, bitORRounds)
-	z0s := make([]*big.Int, bitORRounds)
-	z1s := make([]*big.Int, bitORRounds)
+	var a0BytesArr, a1BytesArr [bitORRounds][]byte
+	a0Bytes := a0BytesArr[:]
+	a1Bytes := a1BytesArr[:]
+	var a0s, a1s, z0s, z1s [bitORRounds]*big.Int
+	defer func() {
+		for _, x := range a0s {
+			releaseBigInt(x)
+		}
+		for _, x := range a1s {
+			releaseBigInt(x)
+		}
+		for _, x := range z0s {
+			releaseBigInt(x)
+		}
+		for _, x := range z1s {
+			releaseBigInt(x)
+		}
+	}()
 
 	for i, rd := range pf.Rounds {
 		if !isCanonicalPositive(rd.A0) || len(rd.A0) > n2Len ||
@@ -418,11 +560,19 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 		if len(rd.E0) != sha256.Size || len(rd.E1) != sha256.Size {
 			return ErrBitProof
 		}
-		a0 := new(big.Int).SetBytes(rd.A0)
-		a1 := new(big.Int).SetBytes(rd.A1)
-		z0 := new(big.Int).SetBytes(rd.Z0)
-		z1 := new(big.Int).SetBytes(rd.Z1)
-		if !unit(a0, p.n2) || !unit(a1, p.n2) || !unit(z0, p.n) || !unit(z1, p.n) {
+		a0 := acquireBigInt()
+		a0.SetBytes(rd.A0)
+		a1 := acquireBigInt()
+		a1.SetBytes(rd.A1)
+		z0 := acquireBigInt()
+		z0.SetBytes(rd.Z0)
+		z1 := acquireBigInt()
+		z1.SetBytes(rd.Z1)
+		if !unitN2(a0, p.n, p.n2) || !unitN2(a1, p.n, p.n2) || !unit(z0, p.n) || !unit(z1, p.n) {
+			releaseBigInt(a0)
+			releaseBigInt(a1)
+			releaseBigInt(z0)
+			releaseBigInt(z1)
 			return ErrBitProof
 		}
 		a0Bytes[i] = rd.A0
@@ -433,7 +583,9 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 		z1s[i] = z1
 	}
 
-	expected := bitORChallenges(p.n, domain, ct, a0Bytes, a1Bytes)
+	nBuf := acquireByteBuf(nLen)
+	defer releaseByteBuf(nBuf)
+	expected := bitORChallengesInto(p.modulusBytes(nBuf), domain, ct, a0Bytes, a1Bytes)
 
 	var xor [sha256.Size]byte
 	for i, rd := range pf.Rounds {
@@ -447,15 +599,28 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 
 	gInv := p.gInverse()
 	u0 := c
-	u1 := new(big.Int).Mod(new(big.Int).Mul(c, gInv), p.n2)
+	u1 := acquireBigInt()
+	defer releaseBigInt(u1)
+	u1.Mul(c, gInv)
+	u1.Mod(u1, p.n2)
 
 	if !parallel {
+		eTmp := acquireBigInt()
+		lhs := acquireBigInt()
+		rhs := acquireBigInt()
+		defer func() {
+			releaseBigInt(eTmp)
+			releaseBigInt(lhs)
+			releaseBigInt(rhs)
+		}()
 		for i := 0; i < bitORRounds; i++ {
 			rd := pf.Rounds[i]
-			if !verifyORBranch(p.n, p.n2, u0, a0s[i], new(big.Int).SetBytes(rd.E0), z0s[i]) {
+			eTmp.SetBytes(rd.E0)
+			if !verifyORBranchWith(p.n, p.n2, u0, a0s[i], eTmp, z0s[i], lhs, rhs) {
 				return ErrBitProof
 			}
-			if !verifyORBranch(p.n, p.n2, u1, a1s[i], new(big.Int).SetBytes(rd.E1), z1s[i]) {
+			eTmp.SetBytes(rd.E1)
+			if !verifyORBranchWith(p.n, p.n2, u1, a1s[i], eTmp, z1s[i], lhs, rhs) {
 				return ErrBitProof
 			}
 		}
@@ -468,11 +633,21 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 	for i := 0; i < bitORRounds; i++ {
 		go func(idx int) {
 			defer wg.Done()
+			eTmp := acquireBigInt()
+			lhs := acquireBigInt()
+			rhs := acquireBigInt()
+			defer func() {
+				releaseBigInt(eTmp)
+				releaseBigInt(lhs)
+				releaseBigInt(rhs)
+			}()
 			rd := pf.Rounds[idx]
-			if !verifyORBranch(p.n, p.n2, u0, a0s[idx], new(big.Int).SetBytes(rd.E0), z0s[idx]) {
+			eTmp.SetBytes(rd.E0)
+			if !verifyORBranchWith(p.n, p.n2, u0, a0s[idx], eTmp, z0s[idx], lhs, rhs) {
 				return
 			}
-			if !verifyORBranch(p.n, p.n2, u1, a1s[idx], new(big.Int).SetBytes(rd.E1), z1s[idx]) {
+			eTmp.SetBytes(rd.E1)
+			if !verifyORBranchWith(p.n, p.n2, u1, a1s[idx], eTmp, z1s[idx], lhs, rhs) {
 				return
 			}
 			roundOK[idx] = true
@@ -489,12 +664,32 @@ func (p *Paillier) verifyBit(ct []byte, proof []byte, domain []byte, parallel bo
 }
 
 func (p *Paillier) verifyCompressedBit(c *big.Int, ct []byte, pf bitORProof, domain []byte, nLen, n2Len int, parallel bool) error {
-	z0s := make([]*big.Int, bitORRounds)
-	z1s := make([]*big.Int, bitORRounds)
-	e0s := make([]*big.Int, bitORRounds)
-	e1s := make([]*big.Int, bitORRounds)
+	return p.verifyCompressedBitRounds(c, ct, pf.Rounds, domain, nLen, n2Len, parallel)
+}
 
-	for i, rd := range pf.Rounds {
+func (p *Paillier) verifyCompressedBitRounds(c *big.Int, ct []byte, rounds []bitORRound, domain []byte, nLen, n2Len int, parallel bool) error {
+	if len(rounds) != bitORRounds || c == nil || c.Sign() <= 0 || c.Cmp(p.n2) >= 0 {
+		return ErrBitProof
+	}
+	var z0s, z1s, e0s, e1s [bitORRounds]*big.Int
+	defer func() {
+		for _, x := range z0s {
+			releaseBigInt(x)
+		}
+		for _, x := range z1s {
+			releaseBigInt(x)
+		}
+		for _, x := range e0s {
+			releaseBigInt(x)
+		}
+		for _, x := range e1s {
+			releaseBigInt(x)
+		}
+	}()
+
+	g := acquireBigInt()
+	defer releaseBigInt(g)
+	for i, rd := range rounds {
 		if !isCanonicalPositive(rd.Z0) || len(rd.Z0) > nLen ||
 			!isCanonicalPositive(rd.Z1) || len(rd.Z1) > nLen {
 			return ErrBitProof
@@ -502,50 +697,92 @@ func (p *Paillier) verifyCompressedBit(c *big.Int, ct []byte, pf bitORProof, dom
 		if len(rd.E0) != sha256.Size || len(rd.E1) != sha256.Size {
 			return ErrBitProof
 		}
-		z0 := new(big.Int).SetBytes(rd.Z0)
-		z1 := new(big.Int).SetBytes(rd.Z1)
-		if !unit(z0, p.n) || !unit(z1, p.n) {
+		z0 := acquireBigInt()
+		z0.SetBytes(rd.Z0)
+		z1 := acquireBigInt()
+		z1.SetBytes(rd.Z1)
+		if z0.Sign() <= 0 || z0.Cmp(p.n) >= 0 || z1.Sign() <= 0 || z1.Cmp(p.n) >= 0 ||
+			g.GCD(nil, nil, z0, p.n).Cmp(bigOne) != 0 ||
+			g.GCD(nil, nil, z1, p.n).Cmp(bigOne) != 0 {
+			releaseBigInt(z0)
+			releaseBigInt(z1)
 			return ErrBitProof
 		}
+		e0 := acquireBigInt()
+		e0.SetBytes(rd.E0)
+		e1 := acquireBigInt()
+		e1.SetBytes(rd.E1)
 		z0s[i] = z0
 		z1s[i] = z1
-		e0s[i] = new(big.Int).SetBytes(rd.E0)
-		e1s[i] = new(big.Int).SetBytes(rd.E1)
+		e0s[i] = e0
+		e1s[i] = e1
 	}
 
 	gInv := p.gInverse()
 	u0 := c
-	u1 := new(big.Int).Mod(new(big.Int).Mul(c, gInv), p.n2)
+	u1 := acquireBigInt()
+	defer releaseBigInt(u1)
+	u1.Mul(c, gInv)
+	u1.Mod(u1, p.n2)
 	if u0.Sign() <= 0 || u1.Sign() <= 0 {
 		return ErrBitProof
 	}
 	// Montgomery simultaneous inversion: compute (u0 * u1)^-1 mod N^2 once
 	// instead of two independent 6144-bit ModInverse calls. Since Z/N^2Z is
 	// commutative, gcd(u0*u1 mod N^2, N^2) == 1 iff both u0 and u1 are units.
-	prod := new(big.Int).Mul(u0, u1)
+	prod := acquireBigInt()
+	defer releaseBigInt(prod)
+	prod.Mul(u0, u1)
 	prod.Mod(prod, p.n2)
 	if prod.Sign() <= 0 {
 		return ErrBitProof
 	}
-	inv := new(big.Int).ModInverse(prod, p.n2)
-	if inv == nil {
+	inv := acquireBigInt()
+	defer releaseBigInt(inv)
+	if inv.ModInverse(prod, p.n2) == nil {
 		return ErrBitProof
 	}
-	u0Inv := new(big.Int).Mul(inv, u1)
+	u0Inv := acquireBigInt()
+	defer releaseBigInt(u0Inv)
+	u0Inv.Mul(inv, u1)
 	u0Inv.Mod(u0Inv, p.n2)
-	u1Inv := new(big.Int).Mul(inv, u0)
+	u1Inv := acquireBigInt()
+	defer releaseBigInt(u1Inv)
+	u1Inv.Mul(inv, u0)
 	u1Inv.Mod(u1Inv, p.n2)
 
-	a0Bytes := make([][]byte, bitORRounds)
-	a1Bytes := make([][]byte, bitORRounds)
+	var a0Bufs, a1Bufs [bitORRounds]*byteBuf
+	defer func() {
+		for _, bb := range a0Bufs {
+			releaseByteBuf(bb)
+		}
+		for _, bb := range a1Bufs {
+			releaseByteBuf(bb)
+		}
+	}()
+	var a0BytesArr, a1BytesArr [bitORRounds][]byte
+	a0Bytes := a0BytesArr[:]
+	a1Bytes := a1BytesArr[:]
 
 	if !parallel {
+		zn := acquireBigInt()
+		ue := acquireBigInt()
+		a := acquireBigInt()
+		defer func() {
+			releaseBigInt(zn)
+			releaseBigInt(ue)
+			releaseBigInt(a)
+		}()
 		for i := 0; i < bitORRounds; i++ {
-			a0b, ok0 := reconstructORCommitment(p.n, p.n2, n2Len, u0Inv, e0s[i], z0s[i])
+			b0 := acquireByteBuf(n2Len)
+			a0Bufs[i] = b0
+			a0b, ok0 := reconstructORCommitmentInto(p.n, p.n2, n2Len, u0Inv, e0s[i], z0s[i], zn, ue, a, b0)
 			if !ok0 {
 				return ErrBitProof
 			}
-			a1b, ok1 := reconstructORCommitment(p.n, p.n2, n2Len, u1Inv, e1s[i], z1s[i])
+			b1 := acquireByteBuf(n2Len)
+			a1Bufs[i] = b1
+			a1b, ok1 := reconstructORCommitmentInto(p.n, p.n2, n2Len, u1Inv, e1s[i], z1s[i], zn, ue, a, b1)
 			if !ok1 {
 				return ErrBitProof
 			}
@@ -559,11 +796,23 @@ func (p *Paillier) verifyCompressedBit(c *big.Int, ct []byte, pf bitORProof, dom
 		for i := 0; i < bitORRounds; i++ {
 			go func(idx int) {
 				defer wg.Done()
-				a0b, ok0 := reconstructORCommitment(p.n, p.n2, n2Len, u0Inv, e0s[idx], z0s[idx])
+				zn := acquireBigInt()
+				ue := acquireBigInt()
+				a := acquireBigInt()
+				defer func() {
+					releaseBigInt(zn)
+					releaseBigInt(ue)
+					releaseBigInt(a)
+				}()
+				b0 := acquireByteBuf(n2Len)
+				a0Bufs[idx] = b0
+				a0b, ok0 := reconstructORCommitmentInto(p.n, p.n2, n2Len, u0Inv, e0s[idx], z0s[idx], zn, ue, a, b0)
 				if !ok0 {
 					return
 				}
-				a1b, ok1 := reconstructORCommitment(p.n, p.n2, n2Len, u1Inv, e1s[idx], z1s[idx])
+				b1 := acquireByteBuf(n2Len)
+				a1Bufs[idx] = b1
+				a1b, ok1 := reconstructORCommitmentInto(p.n, p.n2, n2Len, u1Inv, e1s[idx], z1s[idx], zn, ue, a, b1)
 				if !ok1 {
 					return
 				}
@@ -580,10 +829,12 @@ func (p *Paillier) verifyCompressedBit(c *big.Int, ct []byte, pf bitORProof, dom
 		}
 	}
 
-	expected := bitORChallenges(p.n, domain, ct, a0Bytes, a1Bytes)
+	nBuf := acquireByteBuf(nLen)
+	defer releaseByteBuf(nBuf)
+	expected := bitORChallengesInto(p.modulusBytes(nBuf), domain, ct, a0Bytes, a1Bytes)
 
 	var xor [sha256.Size]byte
-	for i, rd := range pf.Rounds {
+	for i, rd := range rounds {
 		for j := range xor {
 			xor[j] = rd.E0[j] ^ rd.E1[j]
 		}
@@ -595,14 +846,28 @@ func (p *Paillier) verifyCompressedBit(c *big.Int, ct []byte, pf bitORProof, dom
 }
 
 func reconstructORCommitment(n, n2 *big.Int, n2Len int, uInv, e, z *big.Int) ([]byte, bool) {
-	zn := new(big.Int).Exp(z, n, n2)
-	ue := new(big.Int).Exp(uInv, e, n2)
-	a := new(big.Int).Mul(zn, ue)
-	a.Mod(a, n2)
-	if !unit(a, n2) {
+	var zn, ue, a big.Int
+	var out byteBuf
+	ab, ok := reconstructORCommitmentInto(n, n2, n2Len, uInv, e, z, &zn, &ue, &a, &out)
+	if !ok {
 		return nil, false
 	}
-	ab := a.Bytes()
+	return bytes.Clone(ab), true
+}
+
+// reconstructORCommitmentInto computes a = z^n * uInv^e mod n^2.
+// Because caller has already validated gcd(z, n) == 1 (hence gcd(z, n^2) == 1)
+// and uInv invertible mod n^2, a is mathematically guaranteed to be a unit in
+// Z_{n^2}*; a redundant 6144-bit GCD check on a is omitted.
+func reconstructORCommitmentInto(n, n2 *big.Int, n2Len int, uInv, e, z, zn, ue, a *big.Int, outBuf *byteBuf) ([]byte, bool) {
+	zn.Exp(z, n, n2)
+	ue.Exp(uInv, e, n2)
+	a.Mul(zn, ue)
+	a.Mod(a, n2)
+	if a.Sign() <= 0 || a.Cmp(n2) >= 0 {
+		return nil, false
+	}
+	ab := bigIntBytesInto(a, outBuf)
 	if !isCanonicalPositive(ab) || len(ab) > n2Len {
 		return nil, false
 	}
@@ -610,8 +875,13 @@ func reconstructORCommitment(n, n2 *big.Int, n2Len int, uInv, e, z *big.Int) ([]
 }
 
 func verifyORBranch(n, n2, u, a, e, z *big.Int) bool {
-	lhs := new(big.Int).Exp(z, n, n2)
-	rhs := new(big.Int).Exp(u, e, n2)
+	var lhs, rhs big.Int
+	return verifyORBranchWith(n, n2, u, a, e, z, &lhs, &rhs)
+}
+
+func verifyORBranchWith(n, n2, u, a, e, z, lhs, rhs *big.Int) bool {
+	lhs.Exp(z, n, n2)
+	rhs.Exp(u, e, n2)
 	rhs.Mul(rhs, a)
 	rhs.Mod(rhs, n2)
 	return lhs.Cmp(rhs) == 0
@@ -628,16 +898,25 @@ func (p *Paillier) DecryptAndProve(ct []byte) (*big.Int, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	c := new(big.Int).SetBytes(ct)
-	gminv := p.powGInv(m)
-	u := new(big.Int).Mul(c, gminv)
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	gminv := acquireBigInt()
+	defer releaseBigInt(gminv)
+	p.powGInvInto(gminv, m)
+	u := acquireBigInt()
+	defer releaseBigInt(u)
+	u.Mul(c, gminv)
 	u.Mod(u, p.n2)
-	rBase := new(big.Int).Mod(u, p.n)
-	dN := new(big.Int).ModInverse(p.n, p.lambda)
-	if dN == nil {
+	rBase := acquireBigInt()
+	defer releaseBigInt(rBase)
+	rBase.Mod(u, p.n)
+	if _, _, gmrErr := p.getPrivateGMR(); gmrErr != nil || p.gmrPrivDN == nil {
 		return nil, nil, ErrDec
 	}
-	r := new(big.Int).Exp(rBase, dN, p.n)
+	r := acquireBigInt()
+	defer releaseBigInt(r)
+	r.Exp(rBase, p.gmrPrivDN, p.n)
 	if !unit(r, p.n) {
 		return nil, nil, ErrDec
 	}

@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -558,14 +557,11 @@ func (c CertifiedCheckpoint) Clone() CertifiedCheckpoint {
 	}
 }
 
-type stateRootKey struct {
-	domain   CheckpointDomain
-	objectID string
-}
-
 const authorityLogWALMagic = "NXWL"
 
 const authorityLogWALExt = ".wal"
+
+var emptyStateRoot = encodeDigestHex(sha256.Sum256([]byte(authorityLogStateDomain + "[]")))
 
 type storedAuthorityLog struct {
 	Version          int                   `json:"version"`
@@ -581,40 +577,53 @@ func ComputeCheckpointPayloadHash(payload CheckpointPayload) (string, Checkpoint
 	if err != nil {
 		return "", CheckpointPayload{}, err
 	}
-	raw, err := json.Marshal(canon)
-	if err != nil {
-		return "", CheckpointPayload{}, err
+	var stack [512]byte
+	need := len(authorityLogPayloadDomain) + 64 + len(canon.Entries)*192 + len(canon.SummaryHash)
+	var buf []byte
+	if need <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, need)
 	}
-	h := sha256.New()
-	h.Write([]byte(authorityLogPayloadDomain))
-	h.Write(raw)
-	return hex.EncodeToString(h.Sum(nil)), canon, nil
+	buf = append(buf, authorityLogPayloadDomain...)
+	buf = appendCheckpointPayloadJSON(buf, canon)
+	sum := sha256.Sum256(buf)
+	return encodeDigestHex(sum), canon, nil
 }
 
 // ComputeCumulativeStateRoot computes the deterministic cumulative state root hash
 // over sorted (Domain, ObjectID -> Head) Nexum checkpoint anchors.
 func ComputeCumulativeStateRoot(entries []StateRootEntry) (string, error) {
-	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, compareStateRootEntries)
-	for i, e := range sorted {
-		if !e.Domain.validEntryDomain() || !protocolHash(e.ObjectID) || !protocolHash(e.Head) {
+	if len(entries) == 0 {
+		return emptyStateRoot, nil
+	}
+	sortedStrict := true
+	for i, e := range entries {
+		if !e.Domain.validEntryDomain() || !validStateRootHex(e.ObjectID) || !validStateRootHex(e.Head) {
 			return "", ErrInvalidCheckpointPayload
 		}
-		if i > 0 && sorted[i-1].Domain == e.Domain && sorted[i-1].ObjectID == e.ObjectID {
-			return "", fmt.Errorf("%w: duplicate state root entry (%s, %s)", ErrInvalidCheckpointPayload, e.Domain, e.ObjectID)
+		if i > 0 {
+			c := compareStateRootEntries(entries[i-1], e)
+			if c == 0 {
+				return "", fmt.Errorf("%w: duplicate state root entry (%s, %s)", ErrInvalidCheckpointPayload, e.Domain, e.ObjectID)
+			}
+			if c > 0 {
+				sortedStrict = false
+			}
 		}
 	}
-	if sorted == nil {
-		sorted = []StateRootEntry{}
+	sorted := entries
+	if !sortedStrict {
+		sorted = slices.Clone(entries)
+		slices.SortFunc(sorted, compareStateRootEntries)
+		for i := 1; i < len(sorted); i++ {
+			e := sorted[i]
+			if sorted[i-1].Domain == e.Domain && sorted[i-1].ObjectID == e.ObjectID {
+				return "", fmt.Errorf("%w: duplicate state root entry (%s, %s)", ErrInvalidCheckpointPayload, e.Domain, e.ObjectID)
+			}
+		}
 	}
-	raw, err := json.Marshal(sorted)
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	h.Write([]byte(authorityLogStateDomain))
-	h.Write(raw)
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hashSortedStateRootEntries(nil, sorted), nil
 }
 
 // VerifyReplicatedCheckpoints performs pure offline verification of a genesis-anchored
@@ -635,7 +644,9 @@ func VerifyReplicatedCheckpoints(set AuthoritySet, checkpoints []CertifiedCheckp
 	if err := VerifyEpochChain(set, commits); err != nil {
 		return err
 	}
-	roots := make(map[stateRootKey]string)
+	curRoots := make([]StateRootEntry, 0, len(checkpoints))
+	nextRoots := make([]StateRootEntry, 0, len(checkpoints))
+	var stateRootBuf []byte
 	for i, cp := range checkpoints {
 		payloadHash, canon, err := ComputeCheckpointPayloadHash(cp.Payload)
 		if err != nil {
@@ -644,16 +655,12 @@ func VerifyReplicatedCheckpoints(set AuthoritySet, checkpoints []CertifiedCheckp
 		if payloadHash != cp.Commit.PayloadHash {
 			return fmt.Errorf("%w: height %d payload hash mismatch", ErrCheckpointMismatch, cp.Commit.Height)
 		}
-		for _, entry := range canon.Entries {
-			roots[stateRootKey{domain: entry.Domain, objectID: entry.ObjectID}] = entry.Head
-		}
-		wantStateRoot, err := computeStateRootFromMap(roots)
-		if err != nil {
-			return fmt.Errorf("%w: height %d: %v", ErrCheckpointMismatch, cp.Commit.Height, err)
-		}
+		nextRoots = mergeSortedStateRoots(nextRoots, curRoots, canon.Entries)
+		wantStateRoot := hashSortedStateRootEntries(&stateRootBuf, nextRoots)
 		if wantStateRoot != cp.Commit.StateRoot {
 			return fmt.Errorf("%w: height %d state root mismatch (index %d)", ErrCheckpointMismatch, cp.Commit.Height, i)
 		}
+		curRoots, nextRoots = nextRoots, curRoots[:0]
 	}
 	return nil
 }
@@ -666,7 +673,11 @@ type ReplicatedAuthorityLog struct {
 	mu               sync.RWMutex
 	cluster          *AuthorityCluster
 	authoritySetHash string
-	stateRoots       map[stateRootKey]string
+	sortedRoots      []StateRootEntry
+	scratchRoots     []StateRootEntry
+	stateRootBuf     []byte
+	walAADBuf        []byte
+	cachedStateRoot  string
 	entries          []CertifiedCheckpoint
 
 	store         *Store
@@ -692,7 +703,7 @@ func NewReplicatedAuthorityLog(cluster *AuthorityCluster) (*ReplicatedAuthorityL
 	return &ReplicatedAuthorityLog{
 		cluster:          cluster,
 		authoritySetHash: setHash,
-		stateRoots:       make(map[stateRootKey]string),
+		cachedStateRoot:  emptyStateRoot,
 	}, nil
 }
 
@@ -717,7 +728,7 @@ func OpenReplicatedAuthorityLog(dir string, key []byte, cfg AuthorityClusterConf
 	log := &ReplicatedAuthorityLog{
 		cluster:          cluster,
 		authoritySetHash: setHash,
-		stateRoots:       make(map[stateRootKey]string),
+		cachedStateRoot:  emptyStateRoot,
 		store:            store,
 		storeID:          storeID,
 	}
@@ -750,10 +761,7 @@ func OpenReplicatedAuthorityLog(dir string, key []byte, cfg AuthorityClusterConf
 		log.basePersisted = true
 		log.baseCount = len(rec.Checkpoints)
 
-		checkpoints := make([]CertifiedCheckpoint, len(rec.Checkpoints))
-		for i, cp := range rec.Checkpoints {
-			checkpoints[i] = cp.Clone()
-		}
+		checkpoints := rec.Checkpoints
 		if walPath != "" {
 			walEntries, hasWAL, err := readAuthorityWALFrames(store, storeID, walPath, uint64(len(checkpoints)))
 			if err != nil {
@@ -769,15 +777,29 @@ func OpenReplicatedAuthorityLog(dir string, key []byte, cfg AuthorityClusterConf
 			if err := VerifyReplicatedCheckpoints(cfg.Authorities, checkpoints); err != nil {
 				return fmt.Errorf("%w: %v", ErrCorruptStore, err)
 			}
+			log.entries = make([]CertifiedCheckpoint, 0, len(checkpoints))
+			curRoots := make([]StateRootEntry, 0, len(checkpoints))
+			nextRoots := make([]StateRootEntry, 0, len(checkpoints))
 			for _, cp := range checkpoints {
 				if err := log.cluster.ApplyEpochCommit(cp.Commit); err != nil {
 					return fmt.Errorf("%w: %v", ErrCorruptStore, err)
 				}
-				for _, entry := range cp.Payload.Entries {
-					log.stateRoots[stateRootKey{domain: entry.Domain, objectID: entry.ObjectID}] = entry.Head
+				updates := cp.Payload.Entries
+				if !stateRootEntriesStrictlySorted(updates) {
+					canon, err := canonicalizeCheckpointPayload(cp.Payload)
+					if err != nil {
+						return fmt.Errorf("%w: %v", ErrCorruptStore, err)
+					}
+					updates = canon.Entries
 				}
+				nextRoots = mergeSortedStateRoots(nextRoots, curRoots, updates)
+				curRoots, nextRoots = nextRoots, curRoots[:0]
 				log.entries = append(log.entries, cp.Clone())
 			}
+			clear(nextRoots)
+			log.sortedRoots = curRoots
+			log.scratchRoots = nextRoots[:0]
+			log.cachedStateRoot = hashSortedStateRootEntries(&log.stateRootBuf, log.sortedRoots)
 		}
 		if err := store.syncDir(); err != nil {
 			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
@@ -813,8 +835,7 @@ func (l *ReplicatedAuthorityLog) StateRoot() string {
 	}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	root, _ := computeStateRootFromMap(l.stateRoots)
-	return root
+	return l.cachedStateRoot
 }
 
 // ObjectHead returns the latest quorum-certified Head anchored for (domain, objectID).
@@ -824,8 +845,11 @@ func (l *ReplicatedAuthorityLog) ObjectHead(domain CheckpointDomain, objectID st
 	}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	head, ok := l.stateRoots[stateRootKey{domain: domain, objectID: objectID}]
-	return head, ok
+	idx, found := slices.BinarySearchFunc(l.sortedRoots, StateRootEntry{Domain: domain, ObjectID: objectID}, compareStateRootEntries)
+	if !found {
+		return "", false
+	}
+	return l.sortedRoots[idx].Head, true
 }
 
 // Checkpoints returns a deep-cloned slice of all certified checkpoints in height order.
@@ -890,17 +914,13 @@ func (l *ReplicatedAuthorityLog) CommitCheckpoint(payload CheckpointPayload, sig
 		return CertifiedCheckpoint{}, fmt.Errorf("%w: log length %d diverges from cluster height %d", ErrCheckpointMismatch, len(l.entries), l.cluster.Height())
 	}
 
-	nextRoots := cloneStateRootMap(l.stateRoots)
-	for _, entry := range canon.Entries {
-		nextRoots[stateRootKey{domain: entry.Domain, objectID: entry.ObjectID}] = entry.Head
-	}
-	nextStateRoot, err := computeStateRootFromMap(nextRoots)
-	if err != nil {
-		return CertifiedCheckpoint{}, err
-	}
+	nextRoots := mergeSortedStateRoots(l.scratchRoots, l.sortedRoots, canon.Entries)
+	nextStateRoot := hashSortedStateRootEntries(&l.stateRootBuf, nextRoots)
 
 	commit, err := l.cluster.PrepareCommitWithSigners(signers, nextStateRoot, payloadHash, ts)
 	if err != nil {
+		clear(nextRoots)
+		l.scratchRoots = nextRoots[:0]
 		return CertifiedCheckpoint{}, err
 	}
 	cp := CertifiedCheckpoint{
@@ -908,13 +928,21 @@ func (l *ReplicatedAuthorityLog) CommitCheckpoint(payload CheckpointPayload, sig
 		Commit:  commit,
 	}
 	if err := l.persistAppendLocked(cp); err != nil {
+		clear(nextRoots)
+		l.scratchRoots = nextRoots[:0]
 		return CertifiedCheckpoint{}, err
 	}
 	if err := l.cluster.ApplyEpochCommit(commit); err != nil {
+		clear(nextRoots)
+		l.scratchRoots = nextRoots[:0]
 		return CertifiedCheckpoint{}, err
 	}
-	l.stateRoots = nextRoots
-	l.entries = append(l.entries, cp.Clone())
+	oldRoots := l.sortedRoots
+	l.sortedRoots = nextRoots
+	clear(oldRoots)
+	l.scratchRoots = oldRoots[:0]
+	l.cachedStateRoot = nextStateRoot
+	l.entries = append(l.entries, cp)
 	return cp.Clone(), nil
 }
 
@@ -952,15 +980,11 @@ func (l *ReplicatedAuthorityLog) ApplyCertifiedCheckpoint(cp CertifiedCheckpoint
 		return fmt.Errorf("%w: commit view %d < last committed view %d", ErrStaleView, cp.Commit.View, l.entries[len(l.entries)-1].Commit.View)
 	}
 
-	nextRoots := cloneStateRootMap(l.stateRoots)
-	for _, entry := range canon.Entries {
-		nextRoots[stateRootKey{domain: entry.Domain, objectID: entry.ObjectID}] = entry.Head
-	}
-	nextStateRoot, err := computeStateRootFromMap(nextRoots)
-	if err != nil {
-		return err
-	}
+	nextRoots := mergeSortedStateRoots(l.scratchRoots, l.sortedRoots, canon.Entries)
+	nextStateRoot := hashSortedStateRootEntries(&l.stateRootBuf, nextRoots)
 	if cp.Commit.StateRoot != nextStateRoot {
+		clear(nextRoots)
+		l.scratchRoots = nextRoots[:0]
 		return fmt.Errorf("%w: commit state_root does not match cumulative state root", ErrCheckpointMismatch)
 	}
 
@@ -969,13 +993,21 @@ func (l *ReplicatedAuthorityLog) ApplyCertifiedCheckpoint(cp CertifiedCheckpoint
 		Commit:  cp.Commit.Clone(),
 	}
 	if err := l.persistAppendLocked(normalized); err != nil {
+		clear(nextRoots)
+		l.scratchRoots = nextRoots[:0]
 		return err
 	}
 	if err := l.cluster.ApplyEpochCommit(normalized.Commit); err != nil {
+		clear(nextRoots)
+		l.scratchRoots = nextRoots[:0]
 		return err
 	}
-	l.stateRoots = nextRoots
-	l.entries = append(l.entries, normalized.Clone())
+	oldRoots := l.sortedRoots
+	l.sortedRoots = nextRoots
+	clear(oldRoots)
+	l.scratchRoots = oldRoots[:0]
+	l.cachedStateRoot = nextStateRoot
+	l.entries = append(l.entries, normalized)
 	return nil
 }
 
@@ -1055,13 +1087,11 @@ func authorityLogWALPath(store *Store, storeID string) string {
 	return filepath.Join(store.dir, storeID+authorityLogWALExt)
 }
 
-func authorityLogWALFrameAAD(store *Store, storeID string, seq uint64) []byte {
+func appendAuthorityLogWALFrameAAD(dst []byte, store *Store, storeID string, seq uint64) []byte {
 	base := store.backend.aad(storeID)
-	aad := make([]byte, len(base)+5+8)
-	copy(aad, base)
-	copy(aad[len(base):], ":wal:")
-	binary.BigEndian.PutUint64(aad[len(base)+5:], seq)
-	return aad
+	dst = append(dst, base...)
+	dst = append(dst, ":wal:"...)
+	return binary.BigEndian.AppendUint64(dst, seq)
 }
 
 func readAuthorityWALFrames(store *Store, storeID, walPath string, startSeq uint64) ([]CertifiedCheckpoint, bool, error) {
@@ -1084,6 +1114,7 @@ func readAuthorityWALFrames(store *Store, storeID, walPath string, startSeq uint
 	nonceSize := store.aead.NonceSize()
 	minPayload := nonceSize + store.aead.Overhead()
 	var hdr [8]byte
+	var aadBuf []byte
 	seq := startSeq
 	var out []CertifiedCheckpoint
 
@@ -1108,7 +1139,8 @@ func readAuthorityWALFrames(store *Store, storeID, walPath string, startSeq uint
 		}
 		store.checkpointReads.Add(1)
 		store.authDecryptOps.Add(1)
-		plain, err := store.aead.Open(nil, frame[:nonceSize], frame[nonceSize:], authorityLogWALFrameAAD(store, storeID, seq))
+		aadBuf = appendAuthorityLogWALFrameAAD(aadBuf[:0], store, storeID, seq)
+		plain, err := store.aead.Open(nil, frame[:nonceSize], frame[nonceSize:], aadBuf)
 		if err != nil {
 			return nil, true, ErrCorruptStore
 		}
@@ -1166,7 +1198,8 @@ func (l *ReplicatedAuthorityLog) persistAppendLocked(cp CertifiedCheckpoint) err
 	if _, err := rand.Read(frame[8 : 8+nonceSize]); err != nil {
 		return err
 	}
-	frame = l.store.aead.Seal(frame, frame[8:8+nonceSize], plain, authorityLogWALFrameAAD(l.store, l.storeID, seq))
+	l.walAADBuf = appendAuthorityLogWALFrameAAD(l.walAADBuf[:0], l.store, l.storeID, seq)
+	frame = l.store.aead.Seal(frame, frame[8:8+nonceSize], plain, l.walAADBuf)
 
 	return l.store.withLocked(l.storeID, func(tx checkpointTx) error {
 		created := false
@@ -1206,6 +1239,104 @@ func (l *ReplicatedAuthorityLog) persistAppendLocked(cp CertifiedCheckpoint) err
 	})
 }
 
+const authorityHexDigits = "0123456789abcdef"
+
+func validStateRootHex(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeDigestHex(sum [sha256.Size]byte) string {
+	var buf [sha256.Size * 2]byte
+	for i, b := range sum {
+		buf[i*2] = authorityHexDigits[b>>4]
+		buf[i*2+1] = authorityHexDigits[b&0x0f]
+	}
+	return string(buf[:])
+}
+
+func appendAuthorityJSONString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			raw, _ := json.Marshal(s)
+			return append(dst, raw...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	return append(dst, '"')
+}
+
+func appendStateRootEntryJSON(dst []byte, e StateRootEntry) []byte {
+	dst = append(dst, `{"domain":`...)
+	dst = appendAuthorityJSONString(dst, string(e.Domain))
+	dst = append(dst, `,"object_id":`...)
+	dst = appendAuthorityJSONString(dst, e.ObjectID)
+	dst = append(dst, `,"head":`...)
+	dst = appendAuthorityJSONString(dst, e.Head)
+	return append(dst, '}')
+}
+
+func appendCheckpointPayloadJSON(dst []byte, payload CheckpointPayload) []byte {
+	dst = append(dst, `{"domain":`...)
+	dst = appendAuthorityJSONString(dst, string(payload.Domain))
+	dst = append(dst, `,"entries":[`...)
+	for i, e := range payload.Entries {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendStateRootEntryJSON(dst, e)
+	}
+	dst = append(dst, ']')
+	if payload.SummaryHash != "" {
+		dst = append(dst, `,"summary_hash":`...)
+		dst = appendAuthorityJSONString(dst, payload.SummaryHash)
+	}
+	return append(dst, '}')
+}
+
+func hashSortedStateRootEntries(bufPtr *[]byte, entries []StateRootEntry) string {
+	if len(entries) == 0 {
+		return emptyStateRoot
+	}
+	var stack [512]byte
+	need := len(authorityLogStateDomain) + 4 + len(entries)*192
+	var buf []byte
+	heapBacked := false
+	if bufPtr != nil && cap(*bufPtr) >= need {
+		buf = (*bufPtr)[:0]
+		heapBacked = true
+	} else if need <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, need)
+		heapBacked = true
+	}
+	buf = append(buf, authorityLogStateDomain...)
+	buf = append(buf, '[')
+	for i, e := range entries {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendStateRootEntryJSON(buf, e)
+	}
+	buf = append(buf, ']')
+	sum := sha256.Sum256(buf)
+	if bufPtr != nil && heapBacked {
+		*bufPtr = buf[:0]
+	}
+	return encodeDigestHex(sum)
+}
+
 func canonicalizeCheckpointPayload(payload CheckpointPayload) (CheckpointPayload, error) {
 	if !payload.Domain.validPayloadDomain() {
 		return CheckpointPayload{}, fmt.Errorf("%w: unsupported domain %q", ErrInvalidCheckpointPayload, string(payload.Domain))
@@ -1213,25 +1344,37 @@ func canonicalizeCheckpointPayload(payload CheckpointPayload) (CheckpointPayload
 	if len(payload.Entries) == 0 || len(payload.Entries) > maxCheckpointEntriesPerLog {
 		return CheckpointPayload{}, fmt.Errorf("%w: entries count %d out of bounds [1,%d]", ErrInvalidCheckpointPayload, len(payload.Entries), maxCheckpointEntriesPerLog)
 	}
-	if payload.SummaryHash != "" && !protocolHash(payload.SummaryHash) {
+	if payload.SummaryHash != "" && !validStateRootHex(payload.SummaryHash) {
 		return CheckpointPayload{}, fmt.Errorf("%w: invalid summary_hash", ErrInvalidCheckpointPayload)
 	}
 	entries := slices.Clone(payload.Entries)
-	for _, e := range entries {
+	sortedStrict := true
+	for i, e := range entries {
 		if !e.Domain.validEntryDomain() {
 			return CheckpointPayload{}, fmt.Errorf("%w: invalid entry domain %q", ErrInvalidCheckpointPayload, string(e.Domain))
 		}
 		if payload.Domain != CheckpointBundle && e.Domain != payload.Domain {
 			return CheckpointPayload{}, fmt.Errorf("%w: entry domain %q does not match payload domain %q", ErrInvalidCheckpointPayload, string(e.Domain), string(payload.Domain))
 		}
-		if !protocolHash(e.ObjectID) || !protocolHash(e.Head) {
+		if !validStateRootHex(e.ObjectID) || !validStateRootHex(e.Head) {
 			return CheckpointPayload{}, fmt.Errorf("%w: entry object_id and head must be lowercase SHA-256 hex digests", ErrInvalidCheckpointPayload)
 		}
+		if i > 0 {
+			c := compareStateRootEntries(entries[i-1], e)
+			if c == 0 {
+				return CheckpointPayload{}, fmt.Errorf("%w: duplicate entry (%s, %s)", ErrInvalidCheckpointPayload, e.Domain, e.ObjectID)
+			}
+			if c > 0 {
+				sortedStrict = false
+			}
+		}
 	}
-	slices.SortFunc(entries, compareStateRootEntries)
-	for i := 1; i < len(entries); i++ {
-		if entries[i-1].Domain == entries[i].Domain && entries[i-1].ObjectID == entries[i].ObjectID {
-			return CheckpointPayload{}, fmt.Errorf("%w: duplicate entry (%s, %s)", ErrInvalidCheckpointPayload, entries[i].Domain, entries[i].ObjectID)
+	if !sortedStrict {
+		slices.SortFunc(entries, compareStateRootEntries)
+		for i := 1; i < len(entries); i++ {
+			if entries[i-1].Domain == entries[i].Domain && entries[i-1].ObjectID == entries[i].ObjectID {
+				return CheckpointPayload{}, fmt.Errorf("%w: duplicate entry (%s, %s)", ErrInvalidCheckpointPayload, entries[i].Domain, entries[i].ObjectID)
+			}
 		}
 	}
 	return CheckpointPayload{
@@ -1248,31 +1391,59 @@ func compareStateRootEntries(a, b StateRootEntry) int {
 	return cmp.Compare(a.ObjectID, b.ObjectID)
 }
 
-func computeStateRootFromMap(m map[stateRootKey]string) (string, error) {
-	entries := make([]StateRootEntry, 0, len(m))
-	for k, head := range m {
-		entries = append(entries, StateRootEntry{
-			Domain:   k.domain,
-			ObjectID: k.objectID,
-			Head:     head,
-		})
+func stateRootEntriesStrictlySorted(entries []StateRootEntry) bool {
+	for i := 1; i < len(entries); i++ {
+		if compareStateRootEntries(entries[i-1], entries[i]) >= 0 {
+			return false
+		}
 	}
-	return ComputeCumulativeStateRoot(entries)
+	return true
 }
 
-func cloneStateRootMap(in map[stateRootKey]string) map[stateRootKey]string {
-	out := make(map[stateRootKey]string, len(in))
-	for k, v := range in {
-		out[k] = v
+func mergeSortedStateRoots(dst, base, updates []StateRootEntry) []StateRootEntry {
+	need := len(base) + len(updates)
+	if cap(dst) < need {
+		newCap := cap(dst) * 2
+		if newCap < need {
+			newCap = need
+		}
+		dst = make([]StateRootEntry, 0, newCap)
+	} else {
+		dst = dst[:0]
 	}
-	return out
+	i, j := 0, 0
+	for i < len(base) && j < len(updates) {
+		c := compareStateRootEntries(base[i], updates[j])
+		switch {
+		case c < 0:
+			dst = append(dst, base[i])
+			i++
+		case c > 0:
+			dst = append(dst, updates[j])
+			j++
+		default:
+			dst = append(dst, updates[j])
+			i++
+			j++
+		}
+	}
+	dst = append(dst, base[i:]...)
+	dst = append(dst, updates[j:]...)
+	return dst
 }
 
 func deriveAuthorityLogStoreID(clusterID, authoritySetHash string) string {
-	h := sha256.New()
-	h.Write([]byte(authorityLogStoreIDDomain))
-	h.Write([]byte(clusterID))
-	h.Write([]byte{0})
-	h.Write([]byte(authoritySetHash))
-	return hex.EncodeToString(h.Sum(nil))
+	var stack [256]byte
+	need := len(authorityLogStoreIDDomain) + len(clusterID) + 1 + len(authoritySetHash)
+	var buf []byte
+	if need <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, need)
+	}
+	buf = append(buf, authorityLogStoreIDDomain...)
+	buf = append(buf, clusterID...)
+	buf = append(buf, 0)
+	buf = append(buf, authoritySetHash...)
+	return encodeDigestHex(sha256.Sum256(buf))
 }

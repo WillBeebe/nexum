@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,8 @@ const (
 	AccordProofHashDomain   = "accord-evidence/v1"
 	AccordOutcomeHashDomain = "accord-outcome/v1"
 
+	accordSignMsgPrefix = "nex-example/v1/" + AccordCommandDomain + "/"
+
 	maxAccordParticipants = 256
 	maxAccordRoles        = 512
 	maxAccordDomainRoles  = 16
@@ -41,6 +44,18 @@ const (
 	maxAccordTotalWeight  = uint64(1) << 50
 	maxCachedAccords      = 512
 	accordStoreVersion    = 1
+)
+
+const (
+	accordSharedOptions uint8 = 1 << iota
+	accordSharedEvidence
+	accordSharedVotes
+	accordSharedSealedBallots
+	accordSharedVetoes
+	accordSharedVoteSpans
+	accordSharedVoteBuf
+	accordSharedAll = accordSharedOptions | accordSharedEvidence | accordSharedVotes |
+		accordSharedSealedBallots | accordSharedVetoes | accordSharedVoteSpans | accordSharedVoteBuf
 )
 
 var (
@@ -319,10 +334,12 @@ type accordActorReqKey struct {
 }
 
 type accordSeenCommand struct {
-	cmdHash     string
+	cmdHash     [sha256.Size]byte
 	receiptHash string
 	signature   []byte
 }
+
+var jsonCloseArrayObj = []byte("]}")
 
 type accordEventsHasher struct {
 	accordID    string
@@ -356,89 +373,144 @@ func (h accordEventsHasher) clone() accordEventsHasher {
 }
 
 func (h *accordEventsHasher) appendEvent(ev AccordEvent, allEvents []AccordEvent) {
-	if h.count == 0 {
-		raw, err := json.Marshal(struct {
-			Domain   string        `json:"domain"`
-			AccordID string        `json:"accord_id"`
-			Events   []AccordEvent `json:"events,omitempty"`
-		}{
-			Domain:   AccordEventsHashDomain,
-			AccordID: h.accordID,
-			Events:   []AccordEvent{ev},
-		})
-		if err != nil || !bytes.HasSuffix(raw, []byte("]}")) {
-			h.hasher = nil
-			h.count = len(allEvents)
-			h.digestCache = accordEventsDigest(h.accordID, allEvents)
-			return
-		}
-		s := sha256.New()
-		_, _ = s.Write(raw[:len(raw)-2])
-		h.hasher = s
-		h.count = 1
-		sum := sha256.Sum256(raw)
-		h.digestCache = hex.EncodeToString(sum[:])
-		return
-	}
-	if h.hasher == nil {
-		h.count = len(allEvents)
-		h.digestCache = accordEventsDigest(h.accordID, allEvents)
-		return
-	}
-	evRaw, err := json.Marshal(ev)
+	s := getAccordDigestScratch()
+	cmdRaw, err := appendAccordCommandJSON(s.buf[:0], ev.Command)
 	if err != nil {
+		putAccordDigestScratch(s)
 		h.hasher = nil
 		h.count = len(allEvents)
 		h.digestCache = accordEventsDigest(h.accordID, allEvents)
 		return
 	}
-	_, _ = h.hasher.Write([]byte{','})
-	_, _ = h.hasher.Write(evRaw)
+	s.buf = cmdRaw
+	h.appendEventRaw(cmdRaw, ev.Signature, ev.ReceiptHash, allEvents)
+	putAccordDigestScratch(s)
+}
+
+func (h *accordEventsHasher) appendEventRaw(cmdRaw, sig []byte, receiptHash string, allEvents []AccordEvent) {
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+
+	if h.count == 0 {
+		h.hasher = sha256.New()
+		s.buf = append(s.buf, "{\"domain\":\"accord-events/v1\",\"accord_id\":"...)
+		s.buf = appendJSONString(s.buf, h.accordID)
+		s.buf = append(s.buf, ",\"events\":["...)
+		_, _ = h.hasher.Write(s.buf)
+		s.buf = s.buf[:0]
+	} else if h.hasher == nil {
+		h.count = len(allEvents)
+		h.digestCache = ""
+		return
+	} else {
+		s.buf = append(s.buf, ',')
+	}
+
+	s.buf = append(s.buf, "{\"command\":"...)
+	_, _ = h.hasher.Write(s.buf)
+	s.buf = s.buf[:0]
+	_, _ = h.hasher.Write(cmdRaw)
+	s.buf = append(s.buf, ",\"signature\":"...)
+	s.buf = appendJSONBytes(s.buf, sig)
+	s.buf = append(s.buf, ",\"receipt_hash\":"...)
+	s.buf = appendJSONString(s.buf, receiptHash)
+	s.buf = append(s.buf, '}')
+	_, _ = h.hasher.Write(s.buf)
+	s.buf = s.buf[:0]
+
 	h.count++
-	if cloner, ok := h.hasher.(hash.Cloner); ok {
-		if cloned, err := cloner.Clone(); err == nil {
-			_, _ = cloned.Write([]byte("]}"))
-			h.digestCache = hex.EncodeToString(cloned.Sum(nil))
-			return
+	h.digestCache = ""
+}
+
+func (h *accordEventsHasher) digest(allEvents []AccordEvent) string {
+	if h.digestCache != "" {
+		return h.digestCache
+	}
+	if h.count == 0 {
+		h.digestCache = accordEventsDigest(h.accordID, nil)
+		return h.digestCache
+	}
+	if h.hasher != nil {
+		s := getAccordDigestScratch()
+		if ba, ok := h.hasher.(encoding.BinaryAppender); ok {
+			if bu, ok2 := s.h.(encoding.BinaryUnmarshaler); ok2 {
+				if state, err := ba.AppendBinary(s.stateBuf[:0]); err == nil {
+					s.stateBuf = state
+					if err := bu.UnmarshalBinary(state); err == nil {
+						s.buf = append(s.buf, ']', '}')
+						h.digestCache = s.sumHex()
+						putAccordDigestScratch(s)
+						return h.digestCache
+					}
+				}
+			}
 		}
+		if cloner, ok := h.hasher.(hash.Cloner); ok {
+			if cloned, err := cloner.Clone(); err == nil {
+				_, _ = cloned.Write(jsonCloseArrayObj)
+				sum := cloned.Sum(s.sumBuf[:0])
+				hex.Encode(s.hexBuf[:], sum)
+				h.digestCache = string(s.hexBuf[:])
+				putAccordDigestScratch(s)
+				return h.digestCache
+			}
+		}
+		putAccordDigestScratch(s)
 	}
 	h.hasher = nil
 	h.digestCache = accordEventsDigest(h.accordID, allEvents)
+	return h.digestCache
 }
 
 // Hosts supply authoritative monotone heights; Accord is not a distributed consensus engine.
 type Accord struct {
-	mu              sync.Mutex
-	spec            AccordSpec
-	events          []AccordEvent
-	view            AccordView
-	evidenceByID    map[string]EvidenceSlot
-	roleVoterCount  map[string]uint64
-	roleVoterWeight map[string]uint64
-	sealedPub       *he.Paillier
-	seenCmds        map[accordActorReqKey]accordSeenCommand
-	eventsHasher    accordEventsHasher
+	mu                sync.Mutex
+	spec              AccordSpec
+	events            []AccordEvent
+	view              AccordView
+	participantsByID  map[string]int
+	rolesByID         map[string]int
+	grantSortedRoles  [][]string
+	evidenceByID      map[string]EvidenceSlot
+	roleVoterCount    map[string]uint64
+	roleVoterWeight   map[string]uint64
+	sealedPub         *he.Paillier
+	seenCmds          map[accordActorReqKey]accordSeenCommand
+	approvedActors    map[string]struct{}
+	eventsHasher      accordEventsHasher
+	sharedSlices      uint8
+	optionsJSON       []byte
+	evidenceJSON      []byte
+	sealedBallotsJSON []byte
+	vetoesJSON        []byte
+	voteJSONBuf       []byte
+	voteJSONSpans     []accordByteSpan
 }
 
 // NewAccord validates and initializes a new Accord from spec.
 func NewAccord(spec AccordSpec) (*Accord, error) {
-	if err := spec.Validate(); err != nil {
+	idx, err := spec.validateAndIndex(true)
+	if err != nil {
 		return nil, err
 	}
 	spec = cloneAccordSpec(spec)
-	id := spec.ID()
+	id := idx.specID
 
-	evidenceByID := make(map[string]EvidenceSlot, len(spec.Evidence))
-	for _, slot := range spec.Evidence {
-		evidenceByID[slot.ID] = slot
-	}
-	roleVoterCount := make(map[string]uint64)
-	roleVoterWeight := make(map[string]uint64)
+	grantSortedRoles := make([][]string, len(spec.Roles))
+	totalSortedDR := 0
 	for _, g := range spec.Roles {
-		if hasAccordPermission(g, AccordPermitVote) {
-			for _, dr := range g.DomainRoles {
-				roleVoterCount[dr]++
-				roleVoterWeight[dr] += g.Weight
+		totalSortedDR += len(g.DomainRoles)
+	}
+	if totalSortedDR > 0 {
+		sortedDRSlab := make([]string, totalSortedDR)
+		off := 0
+		for i, g := range spec.Roles {
+			if n := len(g.DomainRoles); n > 0 {
+				dst := sortedDRSlab[off : off+n : off+n]
+				copy(dst, g.DomainRoles)
+				slices.Sort(dst)
+				grantSortedRoles[i] = dst
+				off += n
 			}
 		}
 	}
@@ -463,13 +535,16 @@ func NewAccord(spec AccordSpec) (*Accord, error) {
 		Options:          opts,
 	}
 	return &Accord{
-		spec:            spec,
-		view:            view,
-		evidenceByID:    evidenceByID,
-		roleVoterCount:  roleVoterCount,
-		roleVoterWeight: roleVoterWeight,
-		seenCmds:        make(map[accordActorReqKey]accordSeenCommand),
-		eventsHasher:    newAccordEventsHasher(id),
+		spec:             spec,
+		view:             view,
+		participantsByID: idx.participantsByID,
+		rolesByID:        idx.rolesByID,
+		grantSortedRoles: grantSortedRoles,
+		evidenceByID:     idx.evidenceByID,
+		roleVoterCount:   idx.roleVoterCount,
+		roleVoterWeight:  idx.roleVoterWeight,
+		seenCmds:         make(map[accordActorReqKey]accordSeenCommand),
+		eventsHasher:     newAccordEventsHasher(id),
 	}, nil
 }
 
@@ -482,10 +557,21 @@ func SignAccordCommand(id Identity, cmd AccordCommand) ([]byte, error) {
 	if !validAccordCommandStrings(cmd) || !accordCommandShape(cmd) {
 		return nil, ErrAccordSpec
 	}
-	if err := checkAccordCommandSize(cmd); err != nil {
-		return nil, err
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+	raw, err := appendAccordCommandJSON(s.buf[:0], cmd)
+	if err != nil {
+		return nil, ErrAccordSpec
 	}
-	return Sign(id, AccordCommandDomain, cmd), nil
+	s.buf = raw
+	if len(raw) > accordCommandSizeLimit(cmd) {
+		return nil, ErrAccordSpec
+	}
+	cmdHash := sha256.Sum256(raw)
+	var signMsg [len(accordSignMsgPrefix) + sha256.Size*2]byte
+	copy(signMsg[:], accordSignMsgPrefix)
+	hex.Encode(signMsg[len(accordSignMsgPrefix):], cmdHash[:])
+	return ed25519.Sign(id.Signing, signMsg[:]), nil
 }
 
 // View returns a detached copy of the current canonical AccordView.
@@ -514,7 +600,92 @@ func (a *Accord) restoreSnapshotState(events []AccordEvent, view AccordView) {
 	a.events = events
 	a.view = view
 	a.seenCmds = nil
+	a.approvedActors = nil
 	a.eventsHasher = accordEventsHasher{}
+	a.sharedSlices = 0
+	a.optionsJSON = nil
+	a.evidenceJSON = nil
+	a.sealedBallotsJSON = nil
+	a.vetoesJSON = nil
+	a.voteJSONBuf = nil
+	a.voteJSONSpans = nil
+}
+
+func (a *Accord) cowViewLocked() AccordView {
+	v := a.view
+	if len(v.Options) > 0 {
+		v.Options = v.Options[:len(v.Options):len(v.Options)]
+		a.sharedSlices |= accordSharedOptions
+	}
+	if len(v.Evidence) > 0 {
+		v.Evidence = v.Evidence[:len(v.Evidence):len(v.Evidence)]
+		a.sharedSlices |= accordSharedEvidence
+	}
+	if len(v.Votes) > 0 {
+		v.Votes = v.Votes[:len(v.Votes):len(v.Votes)]
+		a.sharedSlices |= accordSharedVotes
+	}
+	if len(v.SealedBallots) > 0 {
+		v.SealedBallots = v.SealedBallots[:len(v.SealedBallots):len(v.SealedBallots)]
+		a.sharedSlices |= accordSharedSealedBallots
+	}
+	if len(v.Vetoes) > 0 {
+		v.Vetoes = v.Vetoes[:len(v.Vetoes):len(v.Vetoes)]
+		a.sharedSlices |= accordSharedVetoes
+	}
+	return v
+}
+
+func (a *Accord) snapshotDigestLocked(snap accordSnapshot) string {
+	if len(a.view.Options) > 0 && a.optionsJSON == nil {
+		b, err := json.Marshal(a.view.Options)
+		if err != nil {
+			panic(err)
+		}
+		a.optionsJSON = b
+	}
+	if len(a.view.Evidence) > 0 && a.evidenceJSON == nil {
+		b, err := json.Marshal(a.view.Evidence)
+		if err != nil {
+			panic(err)
+		}
+		a.evidenceJSON = b
+	}
+	if len(a.view.SealedBallots) > 0 && a.sealedBallotsJSON == nil {
+		b, err := json.Marshal(a.view.SealedBallots)
+		if err != nil {
+			panic(err)
+		}
+		a.sealedBallotsJSON = b
+	}
+	if len(a.view.Vetoes) > 0 && a.vetoesJSON == nil {
+		b, err := json.Marshal(a.view.Vetoes)
+		if err != nil {
+			panic(err)
+		}
+		a.vetoesJSON = b
+	}
+	if len(a.view.Votes) > 0 && len(a.voteJSONSpans) != len(a.view.Votes) {
+		buf := make([]byte, 0, len(a.view.Votes)*340)
+		spans := make([]accordByteSpan, len(a.view.Votes))
+		for i := range a.view.Votes {
+			off := uint32(len(buf))
+			buf = appendRecordedVoteJSON(buf, a.view.Votes[i])
+			spans[i] = accordByteSpan{off: off, len: uint32(len(buf)) - off}
+		}
+		a.voteJSONBuf = buf
+		a.voteJSONSpans = spans
+		a.sharedSlices &^= accordSharedVoteSpans | accordSharedVoteBuf
+	}
+	return computeAccordSnapshotDigest(
+		snap,
+		a.optionsJSON,
+		a.evidenceJSON,
+		a.sealedBallotsJSON,
+		a.vetoesJSON,
+		a.voteJSONBuf,
+		a.voteJSONSpans,
+	)
 }
 
 func (a *Accord) ensureSeenCmdsLocked() {
@@ -522,9 +693,16 @@ func (a *Accord) ensureSeenCmdsLocked() {
 		return
 	}
 	m := make(map[accordActorReqKey]accordSeenCommand, len(a.events))
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
 	for _, e := range a.events {
+		raw, err := appendAccordCommandJSON(s.buf[:0], e.Command)
+		if err != nil {
+			panic(err)
+		}
+		s.buf = raw
 		m[accordActorReqKey{actor: e.Command.Actor, requestID: e.Command.RequestID}] = accordSeenCommand{
-			cmdHash:     Hash(e.Command),
+			cmdHash:     sha256.Sum256(raw),
 			receiptHash: e.ReceiptHash,
 			signature:   e.Signature,
 		}
@@ -532,8 +710,21 @@ func (a *Accord) ensureSeenCmdsLocked() {
 	a.seenCmds = m
 }
 
+func (a *Accord) ensureApprovedActorsLocked() {
+	if a.approvedActors != nil {
+		return
+	}
+	m := make(map[string]struct{}, len(a.view.Votes))
+	for i := range a.view.Votes {
+		if a.view.Votes[i].Position == BallotApprove {
+			m[a.view.Votes[i].Actor] = struct{}{}
+		}
+	}
+	a.approvedActors = m
+}
+
 func (a *Accord) ensureEventsHasherSyncedLocked() {
-	if a.eventsHasher.accordID == a.view.ID && a.eventsHasher.count == len(a.events) && a.eventsHasher.digestCache != "" {
+	if a.eventsHasher.accordID == a.view.ID && a.eventsHasher.count == len(a.events) && (a.eventsHasher.hasher != nil || a.eventsHasher.count == 0) {
 		return
 	}
 	h := newAccordEventsHasher(a.view.ID)
@@ -545,7 +736,7 @@ func (a *Accord) ensureEventsHasherSyncedLocked() {
 
 func (a *Accord) eventsDigestLocked() string {
 	a.ensureEventsHasherSyncedLocked()
-	return a.eventsHasher.digestCache
+	return a.eventsHasher.digest(a.events)
 }
 
 // EvaluateGuards evaluates every registered option's evidence guard against
@@ -599,14 +790,21 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 	if !accordCommandShape(cmd) {
 		return "", ErrAccordSpec
 	}
-	// 3. Serialized JSON byte bound.
-	if err := checkAccordCommandSize(cmd); err != nil {
-		return "", err
+	// 3. Single-pass command serialization + serialized JSON byte bound.
+	cmdScratch := getAccordDigestScratch()
+	cmdRaw, err := appendAccordCommandJSON(cmdScratch.buf[:0], cmd)
+	if err != nil {
+		putAccordDigestScratch(cmdScratch)
+		return "", ErrAccordSpec
 	}
-	// 4. Explicit typed deep clone of cmd (preserves nil vs [] on embedded structs).
-	cmd = cloneAccordCommand(cmd)
+	cmdScratch.buf = cmdRaw
+	if len(cmdRaw) > accordCommandSizeLimit(cmd) {
+		putAccordDigestScratch(cmdScratch)
+		return "", ErrAccordSpec
+	}
+	defer putAccordDigestScratch(cmdScratch)
 
-	// 5. Actor lookup -> Ed25519 signature length & verification -> AccordID check.
+	// 4. Actor lookup (O(1)) -> Ed25519 signature length & verification -> AccordID check.
 	actor, ok := a.public(cmd.Actor)
 	if !ok {
 		return "", ErrAccordAuthority
@@ -614,65 +812,86 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 	if len(signature) != ed25519.SignatureSize {
 		return "", errors.New("invalid signature")
 	}
-	sig := slices.Clone(signature)
-	if err := Verify(actor, AccordCommandDomain, cmd, sig); err != nil {
+	if err := actor.Validate(); err != nil {
 		return "", err
+	}
+	cmdHash := sha256.Sum256(cmdRaw)
+	var verifyMsg [len(accordSignMsgPrefix) + sha256.Size*2]byte
+	copy(verifyMsg[:], accordSignMsgPrefix)
+	hex.Encode(verifyMsg[len(accordSignMsgPrefix):], cmdHash[:])
+	if !ed25519.Verify(actor.Signing, verifyMsg[:], signature) {
+		return "", errors.New("invalid signature")
 	}
 	if cmd.AccordID != a.view.ID {
 		return "", ErrAccordStale
 	}
 
-	// 6. Exact signed (Actor, RequestID) retry lookup before stale/terminal checks.
-	cmdHash := Hash(cmd)
+	// 5. Exact signed (Actor, RequestID) retry lookup before stale/terminal checks.
 	a.ensureSeenCmdsLocked()
 	key := accordActorReqKey{actor: cmd.Actor, requestID: cmd.RequestID}
 	if prev, ok := a.seenCmds[key]; ok {
-		if prev.cmdHash == cmdHash && bytes.Equal(prev.signature, sig) {
+		if prev.cmdHash == cmdHash && bytes.Equal(prev.signature, signature) {
 			return prev.receiptHash, nil
 		}
 		return "", ErrOperationConflict
 	}
 
-	// 7. Stale head or non-monotone / mismatched height.
+	// 6. Stale head or non-monotone / mismatched height.
 	if cmd.Head != a.view.Head || cmd.Height != height || height == 0 || height < a.view.Height {
 		return "", ErrAccordStale
 	}
 
-	// 8. Phase & event cap.
+	// 7. Phase & event cap.
 	if a.view.Phase != AccordPhaseOpen || uint32(len(a.events)) >= a.spec.MaxEvents {
 		return "", ErrAccordPhase
 	}
 
-	// 9. Grant authorization (scope, actor, permission, expiry).
-	grant, err := a.authorize(cmd, height)
+	// 8. Grant authorization (O(1) by GrantID: scope, actor, permission, expiry).
+	grant, roleIdx, err := a.authorizeWithIndex(cmd, height)
 	if err != nil {
 		return "", err
 	}
 
-	// 10. Action window, payload validation, and atomic commit on a cloned view.
-	receipt := accordReceiptHash(a.view.ID, cmd, sig)
-	v := cloneAccordView(a.view)
+	// 9. Explicit typed deep clone of cmd + signature before payload use & storage.
+	cmd = cloneAccordCommand(cmd)
+	sig := slices.Clone(signature)
+
+	// 10. Action window, payload validation, and atomic CoW commit on only the mutated slice.
+	receipt := accordReceiptHashRaw(a.view.ID, cmdRaw, sig)
 
 	switch cmd.Action {
 	case "propose":
-		if !a.spec.AllowProposals || height >= a.spec.ProposalByHeight || len(v.Options) >= maxAccordOptions {
+		if !a.spec.AllowProposals || height >= a.spec.ProposalByHeight || len(a.view.Options) >= maxAccordOptions {
 			return "", ErrAccordPhase
 		}
 		opt := cmd.Propose.Option
 		if err := validateAccordOption(opt, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight); err != nil {
 			return "", err
 		}
-		for _, existing := range v.Options {
-			if existing.Option.ID == opt.ID {
-				return "", ErrAccordSpec
-			}
+		insertIdx, exists := slices.BinarySearchFunc(a.view.Options, opt.ID, func(ro RecordedOption, id string) int {
+			return strings.Compare(ro.Option.ID, id)
+		})
+		if exists {
+			return "", ErrAccordSpec
 		}
-		v.Options = append(v.Options, RecordedOption{
+		newOpt := RecordedOption{
 			Option:           cloneAccordOption(opt),
 			ProposedBy:       cmd.Actor,
 			ProposedAtHeight: height,
-		})
-		sortRecordedOptions(v.Options)
+		}
+		if (a.sharedSlices & accordSharedOptions) != 0 {
+			next := make([]RecordedOption, len(a.view.Options)+1)
+			copy(next[:insertIdx], a.view.Options[:insertIdx])
+			next[insertIdx] = newOpt
+			copy(next[insertIdx+1:], a.view.Options[insertIdx:])
+			a.view.Options = next
+			a.sharedSlices &^= accordSharedOptions
+		} else {
+			a.view.Options = append(a.view.Options, RecordedOption{})
+			copy(a.view.Options[insertIdx+1:], a.view.Options[insertIdx:])
+			a.view.Options[insertIdx] = newOpt
+		}
+		a.optionsJSON = nil
 
 	case "attest":
 		if height >= a.spec.VoteByHeight {
@@ -682,10 +901,11 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		if !exists {
 			return "", ErrAccordEvidence
 		}
-		for _, existing := range v.Evidence {
-			if existing.EvidenceID == slot.ID {
-				return "", ErrAccordPhase
-			}
+		insertIdx, already := slices.BinarySearchFunc(a.view.Evidence, slot.ID, func(f VerifiedEvidenceFact, id string) int {
+			return strings.Compare(f.EvidenceID, id)
+		})
+		if already {
+			return "", ErrAccordPhase
 		}
 		if slot.RequiredAttester != "" && cmd.Actor != slot.RequiredAttester {
 			return "", ErrAccordAuthority
@@ -694,17 +914,37 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		if err != nil {
 			return "", err
 		}
-		v.Evidence = append(v.Evidence, fact)
-		sortVerifiedEvidenceFacts(v.Evidence)
+		if (a.sharedSlices & accordSharedEvidence) != 0 {
+			next := make([]VerifiedEvidenceFact, len(a.view.Evidence)+1)
+			copy(next[:insertIdx], a.view.Evidence[:insertIdx])
+			next[insertIdx] = fact
+			copy(next[insertIdx+1:], a.view.Evidence[insertIdx:])
+			a.view.Evidence = next
+			a.sharedSlices &^= accordSharedEvidence
+		} else {
+			a.view.Evidence = append(a.view.Evidence, VerifiedEvidenceFact{})
+			copy(a.view.Evidence[insertIdx+1:], a.view.Evidence[insertIdx:])
+			a.view.Evidence[insertIdx] = fact
+		}
+		a.evidenceJSON = nil
 
 	case "vote":
 		if height < a.spec.ProposalByHeight || height >= a.spec.VoteByHeight {
 			return "", ErrAccordPhase
 		}
 		if a.spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier {
+			v := a.view
+			if (a.sharedSlices&accordSharedSealedBallots) != 0 && len(a.view.SealedBallots) > 0 {
+				sb := make([]RecordedSealedBallot, len(a.view.SealedBallots), len(a.view.SealedBallots)+1)
+				copy(sb, a.view.SealedBallots)
+				v.SealedBallots = sb
+			}
 			if err := a.applySealedVoteWithOptions(&v, cmd, grant, height, receipt, workers, deferred); err != nil {
 				return "", err
 			}
+			a.view.SealedBallots = v.SealedBallots
+			a.sharedSlices &^= accordSharedSealedBallots
+			a.sealedBallotsJSON = nil
 			break
 		}
 		vp := cmd.Vote
@@ -714,31 +954,32 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		if !validAccordID(vp.OptionID) || !allowedBallotPosition(vp.Position) || !protocolHash(vp.RationaleHash) {
 			return "", ErrAccordSpec
 		}
-		if !hasRecordedOption(v.Options, vp.OptionID) {
+		if !hasRecordedOption(a.view.Options, vp.OptionID) {
 			return "", ErrAccordPhase
 		}
-		for _, existing := range v.Votes {
-			if existing.Actor == cmd.Actor && existing.OptionID == vp.OptionID {
-				return "", ErrAccordEquivocation
-			}
-			if a.spec.Rules.BallotMode == BallotSingleChoice && vp.Position == BallotApprove &&
-				existing.Actor == cmd.Actor && existing.Position == BallotApprove {
+		insertIdx, dupVote := slices.BinarySearchFunc(a.view.Votes, RecordedVote{OptionID: vp.OptionID, Actor: cmd.Actor}, compareRecordedVoteKey)
+		if dupVote {
+			return "", ErrAccordEquivocation
+		}
+		if a.spec.Rules.BallotMode == BallotSingleChoice && vp.Position == BallotApprove {
+			a.ensureApprovedActorsLocked()
+			if _, dupApprove := a.approvedActors[cmd.Actor]; dupApprove {
 				return "", ErrAccordEquivocation
 			}
 		}
-		if vp.Position == BallotApprove || vp.Position == BallotAbstain {
-			for _, existingVeto := range v.Vetoes {
-				if existingVeto.Actor == cmd.Actor && existingVeto.OptionID == vp.OptionID {
-					return "", ErrAccordEquivocation
-				}
+		if (vp.Position == BallotApprove || vp.Position == BallotAbstain) && len(a.view.Vetoes) > 0 {
+			if _, hasVeto := slices.BinarySearchFunc(a.view.Vetoes, RecordedVeto{OptionID: vp.OptionID, Actor: cmd.Actor}, compareRecordedVetoKey); hasVeto {
+				return "", ErrAccordEquivocation
 			}
 		}
 		var roles []string
-		if len(grant.DomainRoles) > 0 {
+		if roleIdx >= 0 && roleIdx < len(a.grantSortedRoles) {
+			roles = a.grantSortedRoles[roleIdx]
+		} else if len(grant.DomainRoles) > 0 {
 			roles = slices.Clone(grant.DomainRoles)
 			slices.Sort(roles)
 		}
-		v.Votes = append(v.Votes, RecordedVote{
+		recVote := RecordedVote{
 			Actor:         cmd.Actor,
 			GrantID:       cmd.GrantID,
 			OptionID:      vp.OptionID,
@@ -748,8 +989,43 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			RationaleHash: vp.RationaleHash,
 			Height:        height,
 			ReceiptHash:   receipt,
-		})
-		sortRecordedVotes(v.Votes)
+		}
+		if (a.sharedSlices&accordSharedVotes) != 0 && (insertIdx < len(a.view.Votes) || len(a.view.Votes) == cap(a.view.Votes)) {
+			next := make([]RecordedVote, len(a.view.Votes)+1)
+			copy(next[:insertIdx], a.view.Votes[:insertIdx])
+			next[insertIdx] = recVote
+			copy(next[insertIdx+1:], a.view.Votes[insertIdx:])
+			a.view.Votes = next
+			a.sharedSlices &^= accordSharedVotes
+		} else {
+			a.view.Votes = append(a.view.Votes, RecordedVote{})
+			copy(a.view.Votes[insertIdx+1:], a.view.Votes[insertIdx:])
+			a.view.Votes[insertIdx] = recVote
+		}
+		if a.approvedActors != nil && vp.Position == BallotApprove {
+			a.approvedActors[cmd.Actor] = struct{}{}
+		}
+		if len(a.voteJSONSpans) == len(a.view.Votes)-1 {
+			off := uint32(len(a.voteJSONBuf))
+			a.voteJSONBuf = appendRecordedVoteJSON(a.voteJSONBuf, recVote)
+			span := accordByteSpan{off: off, len: uint32(len(a.voteJSONBuf)) - off}
+			if (a.sharedSlices&accordSharedVoteSpans) != 0 && (insertIdx < len(a.voteJSONSpans) || len(a.voteJSONSpans) == cap(a.voteJSONSpans)) {
+				nextSpans := make([]accordByteSpan, len(a.voteJSONSpans)+1)
+				copy(nextSpans[:insertIdx], a.voteJSONSpans[:insertIdx])
+				nextSpans[insertIdx] = span
+				copy(nextSpans[insertIdx+1:], a.voteJSONSpans[insertIdx:])
+				a.voteJSONSpans = nextSpans
+				a.sharedSlices &^= accordSharedVoteSpans
+			} else {
+				a.voteJSONSpans = append(a.voteJSONSpans, accordByteSpan{})
+				copy(a.voteJSONSpans[insertIdx+1:], a.voteJSONSpans[insertIdx:])
+				a.voteJSONSpans[insertIdx] = span
+			}
+		} else {
+			a.voteJSONBuf = nil
+			a.voteJSONSpans = nil
+			a.sharedSlices &^= accordSharedVoteSpans | accordSharedVoteBuf
+		}
 
 	case "veto":
 		if height < a.spec.ProposalByHeight || height >= a.spec.VoteByHeight {
@@ -766,31 +1042,29 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			!uniqueStrings(vp.EvidenceIDs, maxAccordVetoEvidence, validAccordID) {
 			return "", ErrAccordSpec
 		}
-		if !hasRecordedOption(v.Options, vp.OptionID) {
+		if !hasRecordedOption(a.view.Options, vp.OptionID) {
 			return "", ErrAccordPhase
 		}
-		for _, existingVeto := range v.Vetoes {
-			if existingVeto.Actor == cmd.Actor && existingVeto.OptionID == vp.OptionID {
-				return "", ErrAccordEquivocation
-			}
+		insertIdx, dupVeto := slices.BinarySearchFunc(a.view.Vetoes, RecordedVeto{OptionID: vp.OptionID, Actor: cmd.Actor}, compareRecordedVetoKey)
+		if dupVeto {
+			return "", ErrAccordEquivocation
 		}
 		if a.spec.Rules.BallotPrivacy != BallotPrivacySealedPaillier {
 			if len(vp.DissentRandomness) != 0 {
 				return "", ErrAccordSpec
 			}
-			for _, existingVote := range v.Votes {
-				if existingVote.Actor == cmd.Actor && existingVote.OptionID == vp.OptionID &&
-					(existingVote.Position == BallotApprove || existingVote.Position == BallotAbstain) {
+			if idx, hasVote := slices.BinarySearchFunc(a.view.Votes, RecordedVote{OptionID: vp.OptionID, Actor: cmd.Actor}, compareRecordedVoteKey); hasVote {
+				if pos := a.view.Votes[idx].Position; pos == BallotApprove || pos == BallotAbstain {
 					return "", ErrAccordEquivocation
 				}
 			}
 		} else {
-			if err := a.verifySealedVetoConsistency(v, cmd.Actor, vp.OptionID, vp.DissentRandomness, deferred); err != nil {
+			if err := a.verifySealedVetoConsistency(a.view, cmd.Actor, vp.OptionID, vp.DissentRandomness, deferred); err != nil {
 				return "", err
 			}
 		}
 		var priorVetoes uint32
-		for _, existingVeto := range v.Vetoes {
+		for _, existingVeto := range a.view.Vetoes {
 			if existingVeto.Actor == cmd.Actor {
 				priorVetoes++
 			}
@@ -801,14 +1075,19 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		if a.spec.Rules.Veto.RequireEvidence && len(vp.EvidenceIDs) == 0 {
 			return "", ErrAccordEvidence
 		}
-		attested := factsMapFromSlice(v.Evidence)
-		for _, evID := range vp.EvidenceIDs {
-			if _, ok := attested[evID]; !ok {
-				return "", ErrAccordEvidence
+		if len(vp.EvidenceIDs) > 0 {
+			for _, evID := range vp.EvidenceIDs {
+				if _, ok := slices.BinarySearchFunc(a.view.Evidence, evID, func(f VerifiedEvidenceFact, id string) int {
+					return strings.Compare(f.EvidenceID, id)
+				}); !ok {
+					return "", ErrAccordEvidence
+				}
 			}
 		}
 		var roles []string
-		if len(grant.DomainRoles) > 0 {
+		if roleIdx >= 0 && roleIdx < len(a.grantSortedRoles) {
+			roles = a.grantSortedRoles[roleIdx]
+		} else if len(grant.DomainRoles) > 0 {
 			roles = slices.Clone(grant.DomainRoles)
 			slices.Sort(roles)
 		}
@@ -817,7 +1096,7 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			evIDs = slices.Clone(vp.EvidenceIDs)
 			slices.Sort(evIDs)
 		}
-		v.Vetoes = append(v.Vetoes, RecordedVeto{
+		recVeto := RecordedVeto{
 			Actor:       cmd.Actor,
 			GrantID:     cmd.GrantID,
 			OptionID:    vp.OptionID,
@@ -826,8 +1105,20 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			EvidenceIDs: evIDs,
 			Height:      height,
 			ReceiptHash: receipt,
-		})
-		sortRecordedVetoes(v.Vetoes)
+		}
+		if (a.sharedSlices & accordSharedVetoes) != 0 {
+			next := make([]RecordedVeto, len(a.view.Vetoes)+1)
+			copy(next[:insertIdx], a.view.Vetoes[:insertIdx])
+			next[insertIdx] = recVeto
+			copy(next[insertIdx+1:], a.view.Vetoes[insertIdx:])
+			a.view.Vetoes = next
+			a.sharedSlices &^= accordSharedVetoes
+		} else {
+			a.view.Vetoes = append(a.view.Vetoes, RecordedVeto{})
+			copy(a.view.Vetoes[insertIdx+1:], a.view.Vetoes[insertIdx:])
+			a.view.Vetoes[insertIdx] = recVeto
+		}
+		a.vetoesJSON = nil
 
 	case "resolve":
 		if height < a.spec.VoteByHeight || height >= a.spec.ResolveByHeight {
@@ -837,20 +1128,20 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 			return "", ErrAccordSpec
 		}
 		if a.spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier {
-			outcome, err := a.applySealedResolveWithWorkers(v, cmd, height, workers)
+			outcome, err := a.applySealedResolveWithWorkers(a.view, cmd, height, workers)
 			if err != nil {
 				return "", err
 			}
-			v.Outcome = &outcome
-			v.Phase = outcome.Phase
+			a.view.Outcome = &outcome
+			a.view.Phase = outcome.Phase
 			break
 		}
 		if cmd.Resolve.SealedTally != nil {
 			return "", ErrAccordSpec
 		}
-		outcome := evaluateAccordOutcome(a.spec, v, cmd.Actor, height, cmd.Resolve.ReasonHash)
-		v.Outcome = &outcome
-		v.Phase = outcome.Phase
+		outcome := evaluateAccordOutcome(a.spec, a.view, cmd.Actor, height, cmd.Resolve.ReasonHash)
+		a.view.Outcome = &outcome
+		a.view.Phase = outcome.Phase
 
 	case "expire":
 		if height < a.spec.ResolveByHeight {
@@ -859,16 +1150,16 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		if !protocolHash(cmd.Expire.ReasonHash) {
 			return "", ErrAccordSpec
 		}
-		outcome := evaluateExpiredOutcome(a.spec, v, cmd.Actor, height, cmd.Expire.ReasonHash)
-		v.Outcome = &outcome
-		v.Phase = AccordPhaseExpired
+		outcome := evaluateExpiredOutcome(a.spec, a.view, cmd.Actor, height, cmd.Expire.ReasonHash)
+		a.view.Outcome = &outcome
+		a.view.Phase = AccordPhaseExpired
 
 	default:
 		return "", ErrAccordPhase
 	}
 
-	v.Head = receipt
-	v.Height = height
+	a.view.Head = receipt
+	a.view.Height = height
 	a.ensureEventsHasherSyncedLocked()
 	ev := AccordEvent{
 		Command:     cmd,
@@ -881,21 +1172,29 @@ func (a *Accord) applyWithOptions(cmd AccordCommand, signature []byte, height ui
 		receiptHash: receipt,
 		signature:   sig,
 	}
-	a.eventsHasher.appendEvent(ev, a.events)
-	a.view = v
+	a.eventsHasher.appendEventRaw(cmdRaw, sig, receipt, a.events)
 	return receipt, nil
 }
 
 func accordReceiptHash(accordID string, cmd AccordCommand, sig []byte) string {
-	return Hash(struct {
-		Domain    string        `json:"domain"`
-		AccordID  string        `json:"accord_id"`
-		Command   AccordCommand `json:"command"`
-		Signature []byte        `json:"signature"`
-	}{AccordReceiptHashDomain, accordID, cmd, sig})
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+	cmdRaw, err := appendAccordCommandJSON(s.buf[:0], cmd)
+	if err != nil {
+		panic(err)
+	}
+	s.buf = cmdRaw
+	return accordReceiptHashRaw(accordID, cmdRaw, sig)
 }
 
 func (a *Accord) public(actor string) (Public, bool) {
+	if a.participantsByID != nil {
+		idx, ok := a.participantsByID[actor]
+		if !ok {
+			return Public{}, false
+		}
+		return a.spec.Participants[idx], true
+	}
 	for _, p := range a.spec.Participants {
 		if p.ID() == actor {
 			return p, true
@@ -940,25 +1239,50 @@ func hasAccordPermission(g AccordRoleGrant, p AccordPermission) bool {
 }
 
 func (a *Accord) authorize(cmd AccordCommand, height uint64) (AccordRoleGrant, error) {
+	g, _, err := a.authorizeWithIndex(cmd, height)
+	return g, err
+}
+
+func (a *Accord) authorizeWithIndex(cmd AccordCommand, height uint64) (AccordRoleGrant, int, error) {
 	perm := accordActionPermission(cmd.Action)
 	if perm == "" || cmd.Scope != a.spec.Scope {
-		return AccordRoleGrant{}, ErrAccordAuthority
+		return AccordRoleGrant{}, -1, ErrAccordAuthority
 	}
-	for _, g := range a.spec.Roles {
+	if a.rolesByID != nil {
+		idx, ok := a.rolesByID[cmd.GrantID]
+		if !ok {
+			return AccordRoleGrant{}, -1, ErrAccordAuthority
+		}
+		g := a.spec.Roles[idx]
+		if g.Actor != cmd.Actor || g.Scope != cmd.Scope || !hasAccordPermission(g, perm) {
+			return AccordRoleGrant{}, -1, ErrAccordAuthority
+		}
+		if cmd.Action == "expire" {
+			if height >= a.spec.ResolveByHeight && g.ExpiresAtHeight == a.spec.ResolveByHeight {
+				return g, idx, nil
+			}
+			return AccordRoleGrant{}, -1, ErrAccordAuthority
+		}
+		if height < g.ExpiresAtHeight {
+			return g, idx, nil
+		}
+		return AccordRoleGrant{}, -1, ErrAccordAuthority
+	}
+	for i, g := range a.spec.Roles {
 		if g.ID != cmd.GrantID || g.Actor != cmd.Actor || g.Scope != cmd.Scope || !hasAccordPermission(g, perm) {
 			continue
 		}
 		if cmd.Action == "expire" {
 			if height >= a.spec.ResolveByHeight && g.ExpiresAtHeight == a.spec.ResolveByHeight {
-				return g, nil
+				return g, i, nil
 			}
-			return AccordRoleGrant{}, ErrAccordAuthority
+			return AccordRoleGrant{}, -1, ErrAccordAuthority
 		}
 		if height < g.ExpiresAtHeight {
-			return g, nil
+			return g, i, nil
 		}
 	}
-	return AccordRoleGrant{}, ErrAccordAuthority
+	return AccordRoleGrant{}, -1, ErrAccordAuthority
 }
 
 func slicesIntersect(a, b []string) bool {
@@ -991,20 +1315,24 @@ func sortVerifiedEvidenceFacts(facts []VerifiedEvidenceFact) {
 	})
 }
 
+func compareRecordedVoteKey(a, b RecordedVote) int {
+	if c := strings.Compare(a.OptionID, b.OptionID); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Actor, b.Actor)
+}
+
 func sortRecordedVotes(votes []RecordedVote) {
-	slices.SortFunc(votes, func(a, b RecordedVote) int {
-		if c := strings.Compare(a.OptionID, b.OptionID); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Actor, b.Actor)
-	})
+	slices.SortFunc(votes, compareRecordedVoteKey)
+}
+
+func compareRecordedVetoKey(a, b RecordedVeto) int {
+	if c := strings.Compare(a.OptionID, b.OptionID); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Actor, b.Actor)
 }
 
 func sortRecordedVetoes(vetoes []RecordedVeto) {
-	slices.SortFunc(vetoes, func(a, b RecordedVeto) int {
-		if c := strings.Compare(a.OptionID, b.OptionID); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Actor, b.Actor)
-	})
+	slices.SortFunc(vetoes, compareRecordedVetoKey)
 }

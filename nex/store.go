@@ -6,7 +6,6 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -35,6 +35,68 @@ var (
 
 const storeHeader = "NEXSTORE1"
 const maxCheckpoint = 16 << 20
+const maxPooledGCMScratch = 1 << 20
+
+var (
+	errInvalidContractID = errors.New("nex: invalid contract ID")
+
+	// gcmScratchPool reuses transient AEAD decrypt/seal and local read scratch
+	// buffers up to maxPooledGCMScratch bytes. Every released buffer is cleared
+	// (or poisoned with gcmScratchPoisonByte in tests) before returning to the
+	// pool so decrypted plaintext never leaks across calls or aliases callers.
+	gcmScratchPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 4096)
+			return &b
+		},
+	}
+
+	// gcmScratchPoisonByte is zero in production (scrubbing released scratch
+	// buffers with zero bytes). Tests may set a non-zero sentinel byte (e.g.
+	// 0xA5) to prove poison-on-release and zero caller aliasing.
+	gcmScratchPoisonByte atomic.Uint32
+)
+
+func getGCMScratch(minCap int) *[]byte {
+	if minCap > maxPooledGCMScratch {
+		b := make([]byte, 0, minCap)
+		return &b
+	}
+	bp := gcmScratchPool.Get().(*[]byte)
+	if cap(*bp) < minCap {
+		*bp = make([]byte, 0, minCap)
+	} else {
+		*bp = (*bp)[:0]
+	}
+	return bp
+}
+
+func putGCMScratch(bp *[]byte, usedLen int) {
+	if bp == nil {
+		return
+	}
+	b := *bp
+	if usedLen < 0 {
+		usedLen = 0
+	}
+	if usedLen > cap(b) {
+		usedLen = cap(b)
+	}
+	if p := byte(gcmScratchPoisonByte.Load()); p != 0 {
+		full := b[:cap(b)]
+		for i := range full {
+			full[i] = p
+		}
+	} else if usedLen > 0 {
+		clear(b[:usedLen])
+	}
+	if cap(b) > maxPooledGCMScratch {
+		*bp = nil
+		return
+	}
+	*bp = b[:0]
+	gcmScratchPool.Put(bp)
+}
 
 // Operation binds a caller-generated, stable ID to one complete command.
 // Sign the whole Operation with Sign(identity, "operation", operation).
@@ -134,6 +196,18 @@ type checkpointTx interface {
 	readRaw(id string) ([]byte, checkpointMeta, error)
 	writeRaw(id string, data []byte) error
 	onCommit(fn func())
+}
+
+// rawVisitTx is an optional fast path implemented by local and SQL checkpoint
+// transactions to expose raw ciphertext bytes transiently (e.g. via
+// sql.RawBytes or a pooled read buffer) without cloning ciphertext before AEAD
+// decryption. Callers MUST NOT retain data after fn returns.
+type rawVisitTx interface {
+	visitRaw(id string, fn func(data []byte, meta checkpointMeta) error) error
+}
+
+type aadAppender interface {
+	appendAAD(dst []byte, id string) []byte
 }
 
 type checkpointBackend interface {
@@ -342,9 +416,8 @@ func validateOperationID(id string) error {
 }
 
 func validateStoreID(id string) error {
-	decoded, err := hex.DecodeString(id)
-	if err != nil || len(decoded) != 32 || hex.EncodeToString(decoded) != id {
-		return errors.New("nex: invalid contract ID")
+	if !protocolHash(id) {
+		return errInvalidContractID
 	}
 	return nil
 }
@@ -385,6 +458,13 @@ func (s *Store) withLock(id string, fn func() error) error {
 	return s.withLocked(id, func(checkpointTx) error { return fn() })
 }
 
+func (s *Store) appendAAD(dst []byte, id string) []byte {
+	if aa, ok := s.backend.(aadAppender); ok {
+		return aa.appendAAD(dst, id)
+	}
+	return append(dst, s.backend.aad(id)...)
+}
+
 func (s *Store) decryptRawCheckpoint(id string, raw rawCheckpoint) ([]byte, checkpointMeta, error) {
 	data := raw.data
 	s.checkpointReads.Add(1)
@@ -396,15 +476,79 @@ func (s *Store) decryptRawCheckpoint(id string, raw rawCheckpoint) ([]byte, chec
 		return nil, checkpointMeta{}, ErrStoreVersion
 	}
 	nonce := data[len(storeHeader) : len(storeHeader)+n]
+	var aadBuf [256]byte
+	aad := s.appendAAD(aadBuf[:0], id)
 	s.authDecryptOps.Add(1)
-	plain, err := s.aead.Open(nil, nonce, data[len(storeHeader)+n:], s.backend.aad(id))
+	plain, err := s.aead.Open(nil, nonce, data[len(storeHeader)+n:], aad)
 	if err != nil {
 		return nil, checkpointMeta{}, ErrCorruptStore
 	}
 	return plain, raw.meta, nil
 }
 
+// withDecryptedRawCheckpoint authenticates and decrypts raw into a pooled
+// scratch buffer, passes plain to fn, and scrubs/releases the buffer before
+// returning. Callers MUST NOT retain plain after fn returns.
+func (s *Store) withDecryptedRawCheckpoint(id string, raw rawCheckpoint, fn func(plain []byte, meta checkpointMeta) error) error {
+	data := raw.data
+	s.checkpointReads.Add(1)
+	n := s.aead.NonceSize()
+	overhead := s.aead.Overhead()
+	if len(data) > maxCheckpoint || len(data) < len(storeHeader)+n+overhead {
+		return ErrCorruptStore
+	}
+	if string(data[:len(storeHeader)]) != storeHeader {
+		return ErrStoreVersion
+	}
+	nonce := data[len(storeHeader) : len(storeHeader)+n]
+	ciphertext := data[len(storeHeader)+n:]
+	plainCap := len(ciphertext) - overhead
+	bp := getGCMScratch(plainCap)
+	var aadBuf [256]byte
+	aad := s.appendAAD(aadBuf[:0], id)
+	s.authDecryptOps.Add(1)
+	plain, err := s.aead.Open((*bp)[:0], nonce, ciphertext, aad)
+	if err != nil {
+		putGCMScratch(bp, plainCap)
+		return ErrCorruptStore
+	}
+	*bp = plain
+	defer putGCMScratch(bp, len(plain))
+	return fn(plain, raw.meta)
+}
+
+// withDecryptedCheckpoint reads and authenticates checkpoint id using zero-copy
+// rawVisitTx when available and a pooled GCM decrypt scratch buffer. Callers
+// MUST NOT retain plain after fn returns.
+func (s *Store) withDecryptedCheckpoint(tx checkpointTx, id string, fn func(plain []byte, meta checkpointMeta) error) error {
+	if vtx, ok := tx.(rawVisitTx); ok {
+		return vtx.visitRaw(id, func(data []byte, meta checkpointMeta) error {
+			return s.withDecryptedRawCheckpoint(id, rawCheckpoint{data: data, meta: meta}, fn)
+		})
+	}
+	data, meta, err := tx.readRaw(id)
+	if err != nil {
+		return err
+	}
+	return s.withDecryptedRawCheckpoint(id, rawCheckpoint{data: data, meta: meta}, fn)
+}
+
 func (s *Store) readEncryptedWithMeta(tx checkpointTx, id string) ([]byte, checkpointMeta, error) {
+	if vtx, ok := tx.(rawVisitTx); ok {
+		var (
+			plain []byte
+			meta  checkpointMeta
+		)
+		err := vtx.visitRaw(id, func(data []byte, m checkpointMeta) error {
+			p, dm, derr := s.decryptRawCheckpoint(id, rawCheckpoint{data: data, meta: m})
+			if derr != nil {
+				return derr
+			}
+			plain, meta = p, dm
+			return nil
+		})
+		return plain, meta, err
+	}
 	data, meta, err := tx.readRaw(id)
 	if err != nil {
 		return nil, checkpointMeta{}, err
@@ -419,13 +563,14 @@ func (s *Store) readEncrypted(id string) ([]byte, error) {
 
 func (s *Store) readWith(tx checkpointTx, id string) (storedContract, *Contract, error) {
 	var record storedContract
-	plain, _, err := s.readEncryptedWithMeta(tx, id)
-	if err != nil {
+	if err := s.withDecryptedCheckpoint(tx, id, func(plain []byte, _ checkpointMeta) error {
+		s.replayValidationOps.Add(1)
+		if err := json.Unmarshal(plain, &record); err != nil {
+			return ErrCorruptStore
+		}
+		return nil
+	}); err != nil {
 		return record, nil, err
-	}
-	s.replayValidationOps.Add(1)
-	if err = json.Unmarshal(plain, &record); err != nil {
-		return record, nil, ErrCorruptStore
 	}
 	if record.Version != 1 {
 		return record, nil, ErrStoreVersion
@@ -545,12 +690,27 @@ func (s *Store) writeWithMeta(tx checkpointTx, id string, record any) (checkpoin
 	if err != nil {
 		return checkpointMeta{}, [32]byte{}, 0, err
 	}
-	nonce := make([]byte, s.aead.NonceSize())
+	nonceSize := s.aead.NonceSize()
+	var nonceBuf [32]byte
+	nonce := nonceBuf[:nonceSize]
+	if nonceSize > len(nonceBuf) {
+		nonce = make([]byte, nonceSize)
+	}
 	if _, err = rand.Read(nonce); err != nil {
 		return checkpointMeta{}, [32]byte{}, 0, err
 	}
-	data := append([]byte(storeHeader), nonce...)
-	data = s.aead.Seal(data, nonce, plain, s.backend.aad(id))
+	needed := len(storeHeader) + nonceSize + len(plain) + s.aead.Overhead()
+	if needed > maxCheckpoint {
+		return checkpointMeta{}, [32]byte{}, 0, errors.New("nex: checkpoint size limit exceeded")
+	}
+	bp := getGCMScratch(needed)
+	data := append((*bp)[:0], storeHeader...)
+	data = append(data, nonce...)
+	var aadBuf [256]byte
+	aad := s.appendAAD(aadBuf[:0], id)
+	data = s.aead.Seal(data, nonce, plain, aad)
+	*bp = data
+	defer putGCMScratch(bp, len(data))
 	if len(data) > maxCheckpoint {
 		return checkpointMeta{}, [32]byte{}, 0, errors.New("nex: checkpoint size limit exceeded")
 	}
@@ -595,6 +755,12 @@ type localCheckpointBackend struct {
 
 func (b *localCheckpointBackend) aad(id string) []byte {
 	return []byte(storeHeader + "/" + id)
+}
+
+func (b *localCheckpointBackend) appendAAD(dst []byte, id string) []byte {
+	dst = append(dst, storeHeader...)
+	dst = append(dst, '/')
+	return append(dst, id...)
 }
 
 func (b *localCheckpointBackend) withLock(id string, fn func(checkpointTx) error) error {
@@ -689,14 +855,15 @@ func (tx *localCheckpointTx) stat(id string) (checkpointMeta, error) {
 }
 
 func (tx *localCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) {
-	info, err := os.Lstat(tx.store.path(id))
+	p := tx.store.path(id)
+	info, err := os.Lstat(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, checkpointMeta{}, ErrNotFound
 	}
 	if err != nil {
 		return nil, checkpointMeta{}, err
 	}
-	f, err := os.Open(tx.store.path(id))
+	f, err := os.Open(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, checkpointMeta{}, ErrNotFound
 	}
@@ -709,6 +876,64 @@ func (tx *localCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) 
 		return nil, checkpointMeta{}, err
 	}
 	return data, checkpointMeta{exists: true, fileInfo: info}, nil
+}
+
+func (tx *localCheckpointTx) visitRaw(id string, fn func(data []byte, meta checkpointMeta) error) error {
+	p := tx.store.path(id)
+	info, err := os.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	hint := 4096
+	if sz := info.Size(); sz > 0 {
+		if sz > maxCheckpoint+1 {
+			hint = maxCheckpoint + 1
+		} else {
+			hint = int(sz) + 1
+		}
+	}
+	bp := getGCMScratch(hint)
+	buf := (*bp)[:0]
+	for len(buf) < maxCheckpoint+1 {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if nextCap < 512 {
+				nextCap = 512
+			}
+			if nextCap > maxCheckpoint+1 {
+				nextCap = maxCheckpoint + 1
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			clear(buf)
+			buf = grown
+		}
+		n, rerr := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = f.Close()
+			*bp = buf
+			putGCMScratch(bp, len(buf))
+			return rerr
+		}
+	}
+	_ = f.Close()
+	*bp = buf
+	defer putGCMScratch(bp, len(buf))
+	return fn(buf, checkpointMeta{exists: true, fileInfo: info})
 }
 
 func (tx *localCheckpointTx) writeRaw(id string, data []byte) error {

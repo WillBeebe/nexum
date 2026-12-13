@@ -1631,3 +1631,78 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestCausalSoDBitsetMultiWordAndIncrementalAdmit(t *testing.T) {
+	t.Parallel()
+	const numActors = 75 // >64 actors to exercise multi-word []uint64 bitset boundaries
+	g := NewEmptyCausalSoDGraph(CausalSoDPolicy{RequireCrossFamilyAllStages: true})
+
+	families := []string{"hydrogen", "opus", "sonnet", "gemini"}
+	for i := 0; i < numActors; i++ {
+		forkSrc := ""
+		if i == 70 {
+			forkSrc = "conv-063" // actor-070 shares fork lineage with actor-063 across word boundary
+		}
+		if err := g.RegisterActor(makeCausalActor(t, fmt.Sprintf("actor-%03d", i), families[i%len(families)], fmt.Sprintf("conv-%03d", i), forkSrc, "")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := g.AddStage(StageArtifactEvent{StageID: "s1", Generation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.AddStage(StageArtifactEvent{StageID: "s2", Generation: 1, ParentStageIDs: []string{"s1"}, TaintPropagating: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Prime compiled snapshot before incremental admits.
+	if err := g.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admit actor-063 (word 0, bit 63) as worker on s1.
+	if err := g.AdmitStageAction("s1", "actor-063", StageRoleWorker); err != nil {
+		t.Fatalf("AdmitStageAction worker s1: %v", err)
+	}
+	// Self-review and fork-tainted review across word boundary (actor-070, word 1, bit 6) must fail.
+	if err := g.AdmitStageAction("s1", "actor-063", StageRoleReviewer); !errors.Is(err, ErrCausalSoDViolation) {
+		t.Fatalf("expected ErrCausalSoDViolation on self-review, got %v", err)
+	}
+	if err := g.AdmitStageAction("s1", "actor-070", StageRoleReviewer); !errors.Is(err, ErrForkTaintViolation) {
+		t.Fatalf("expected ErrForkTaintViolation on fork-tainted actor-070, got %v", err)
+	}
+	// Same family ("gemini", index 67 % 4 == 3 == 63 % 4) must fail cross-family check.
+	if err := g.AdmitStageAction("s1", "actor-067", StageRoleReviewer); !errors.Is(err, ErrCausalSoDViolation) {
+		t.Fatalf("expected cross-family rejection for actor-067, got %v", err)
+	}
+	// Taint-propagating s2 must also reject actor-070 as reviewer/decider.
+	if err := g.AdmitStageAction("s2", "actor-070", StageRoleDecider); !errors.Is(err, ErrForkTaintViolation) {
+		t.Fatalf("expected ErrForkTaintViolation on taint-propagating s2 decider, got %v", err)
+	}
+
+	// Clean reviewer (actor-064, word 1, bit 0, family "hydrogen") and decider (actor-065, "opus") succeed.
+	if err := g.AdmitStageAction("s1", "actor-064", StageRoleReviewer); err != nil {
+		t.Fatalf("AdmitStageAction clean reviewer actor-064: %v", err)
+	}
+	if err := g.AdmitStageAction("s1", "actor-065", StageRoleDecider); err != nil {
+		t.Fatalf("AdmitStageAction clean decider actor-065: %v", err)
+	}
+	if err := g.AdmitStageAction("s2", "actor-066", StageRoleWorker); err != nil {
+		t.Fatalf("AdmitStageAction clean worker s2: %v", err)
+	}
+	if err := g.AdmitStageAction("s2", "actor-068", StageRoleReviewer); err != nil {
+		t.Fatalf("AdmitStageAction clean reviewer s2: %v", err)
+	}
+	// Adding actor-064 as delegator on s1 after already being reviewer on s1 must fail cleanly without mutating.
+	if err := g.AdmitStageAction("s1", "actor-064", StageRoleDelegator); !errors.Is(err, ErrCausalSoDViolation) {
+		t.Fatalf("expected ErrCausalSoDViolation adding reviewer as delegator, got %v", err)
+	}
+	if err := g.Validate(); err != nil {
+		t.Fatalf("graph validation after rejected admit failed: %v", err)
+	}
+	writers, err := g.CausalWriters("s2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(writers, "actor-063") || !slices.Contains(writers, "actor-070") || !slices.Contains(writers, "actor-066") {
+		t.Fatalf("unexpected CausalWriters(s2): %v", writers)
+	}
+}

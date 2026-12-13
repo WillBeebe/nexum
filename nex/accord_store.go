@@ -23,17 +23,27 @@ type storedAccord struct {
 }
 
 type cachedAccord struct {
-	meta            checkpointMeta
-	plainDigest     [32]byte
-	spec            AccordSpec
-	events          []AccordEvent
-	view            AccordView
-	evidenceByID    map[string]EvidenceSlot
-	roleVoterCount  map[string]uint64
-	roleVoterWeight map[string]uint64
-	sealedPub       *he.Paillier
-	seenCmds        map[accordActorReqKey]accordSeenCommand
-	eventsHasher    accordEventsHasher
+	meta              checkpointMeta
+	plainDigest       [32]byte
+	spec              AccordSpec
+	events            []AccordEvent
+	view              AccordView
+	participantsByID  map[string]int
+	rolesByID         map[string]int
+	grantSortedRoles  [][]string
+	evidenceByID      map[string]EvidenceSlot
+	roleVoterCount    map[string]uint64
+	roleVoterWeight   map[string]uint64
+	sealedPub         *he.Paillier
+	seenCmds          map[accordActorReqKey]accordSeenCommand
+	approvedActors    map[string]struct{}
+	eventsHasher      accordEventsHasher
+	optionsJSON       []byte
+	evidenceJSON      []byte
+	sealedBallotsJSON []byte
+	vetoesJSON        []byte
+	voteJSONBuf       []byte
+	voteJSONSpans     []accordByteSpan
 }
 
 // AccordStore persists Accord histories through AES-256-GCM authenticated
@@ -83,14 +93,16 @@ func (s *AccordStore) Stats() StoreStats {
 	return st
 }
 
-// loadLocked authenticates and loads accord id; callers MUST hold s.store.withLocked(id, ...) or s.store.withReadOnly(id, ...).
-func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, error) {
+// loadReadOnlyLocked returns an immutable cachedAccord entry on hit (zero Accord
+// reconstruction or deep clones), or loads/replays and caches on miss.
+// Callers MUST hold s.store.withReadOnly(id, ...) or s.store.withLocked(id, ...).
+func (s *AccordStore) loadReadOnlyLocked(tx checkpointTx, id string) (cachedAccord, bool, error) {
 	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, id)
 	if err != nil {
-		return nil, false, err
+		return cachedAccord{}, false, err
 	}
 	if !utf8.Valid(plainJSON) {
-		return nil, false, ErrCorruptStore
+		return cachedAccord{}, false, ErrCorruptStore
 	}
 	plainDigest := sha256.Sum256(plainJSON)
 
@@ -99,7 +111,7 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, err
 	s.mu.Unlock()
 	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
-		return restoreCachedAccord(entry), true, nil
+		return entry, true, nil
 	}
 
 	s.store.cacheMisses.Add(1)
@@ -107,14 +119,14 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, err
 
 	var rec storedAccord
 	if json.Unmarshal(plainJSON, &rec) != nil || rec.Version != accordStoreVersion {
-		return nil, false, ErrCorruptStore
+		return cachedAccord{}, false, ErrCorruptStore
 	}
 	var a *Accord
 	if rec.Snapshot != nil {
 		tailCount := 0
 		a, tailCount, err = restoreAccordFromSnapshot(rec.Bundle, rec.Snapshot, id, rec.Head, 0)
 		if err != nil {
-			return nil, false, ErrCorruptStore
+			return cachedAccord{}, false, ErrCorruptStore
 		}
 		s.snapshotRestores.Add(1)
 		if tailCount > 0 {
@@ -123,12 +135,22 @@ func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, err
 	} else {
 		a, err = replayAccordBundle(rec.Bundle, id, rec.Head)
 		if err != nil {
-			return nil, false, ErrCorruptStore
+			return cachedAccord{}, false, ErrCorruptStore
 		}
 	}
 
-	s.putCacheLocked(id, snapshotCachedAccord(meta, plainDigest, a), len(plainJSON))
-	return a, false, nil
+	entry = moveAccordToCache(meta, plainDigest, a)
+	s.putCacheLocked(id, entry, len(plainJSON))
+	return entry, false, nil
+}
+
+// loadLocked authenticates and loads a mutable Accord for id; callers MUST hold s.store.withLocked(id, ...) or s.store.withReadOnly(id, ...).
+func (s *AccordStore) loadLocked(tx checkpointTx, id string) (*Accord, bool, error) {
+	entry, fromCache, err := s.loadReadOnlyLocked(tx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	return restoreCachedAccord(entry), fromCache, nil
 }
 
 func (s *AccordStore) putCacheLocked(id string, entry cachedAccord, plainLen int) {
@@ -137,31 +159,65 @@ func (s *AccordStore) putCacheLocked(id string, entry cachedAccord, plainLen int
 	s.mu.Unlock()
 }
 
-func snapshotCachedAccord(meta checkpointMeta, plainDigest [32]byte, a *Accord) cachedAccord {
-	evMap := make(map[string]EvidenceSlot, len(a.evidenceByID))
-	for k, v := range a.evidenceByID {
-		evMap[k] = v
+func clipBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
 	}
-	rcMap := make(map[string]uint64, len(a.roleVoterCount))
-	for k, v := range a.roleVoterCount {
-		rcMap[k] = v
+	return b[:len(b):len(b)]
+}
+
+func clipAccordView(v AccordView) AccordView {
+	if len(v.Options) > 0 {
+		v.Options = v.Options[:len(v.Options):len(v.Options)]
 	}
-	rwMap := make(map[string]uint64, len(a.roleVoterWeight))
-	for k, v := range a.roleVoterWeight {
-		rwMap[k] = v
+	if len(v.Evidence) > 0 {
+		v.Evidence = v.Evidence[:len(v.Evidence):len(v.Evidence)]
+	}
+	if len(v.Votes) > 0 {
+		v.Votes = v.Votes[:len(v.Votes):len(v.Votes)]
+	}
+	if len(v.SealedBallots) > 0 {
+		v.SealedBallots = v.SealedBallots[:len(v.SealedBallots):len(v.SealedBallots)]
+	}
+	if len(v.Vetoes) > 0 {
+		v.Vetoes = v.Vetoes[:len(v.Vetoes):len(v.Vetoes)]
+	}
+	return v
+}
+
+// moveAccordToCache transfers ownership of a local, no-longer-mutated *Accord
+// into an immutable cachedAccord with 3-index clipped CoW slices (zero deep clones).
+func moveAccordToCache(meta checkpointMeta, plainDigest [32]byte, a *Accord) cachedAccord {
+	events := a.events
+	if len(events) > 0 {
+		events = events[:len(events):len(events)]
+	}
+	spans := a.voteJSONSpans
+	if len(spans) > 0 {
+		spans = spans[:len(spans):len(spans)]
 	}
 	return cachedAccord{
-		meta:            meta,
-		plainDigest:     plainDigest,
-		spec:            cloneAccordSpec(a.spec),
-		events:          cloneAccordEvents(a.events),
-		view:            cloneAccordView(a.view),
-		evidenceByID:    evMap,
-		roleVoterCount:  rcMap,
-		roleVoterWeight: rwMap,
-		sealedPub:       a.sealedPub,
-		seenCmds:        cloneSeenCmds(a.seenCmds),
-		eventsHasher:    a.eventsHasher.clone(),
+		meta:              meta,
+		plainDigest:       plainDigest,
+		spec:              a.spec,
+		events:            events,
+		view:              clipAccordView(a.view),
+		participantsByID:  a.participantsByID,
+		rolesByID:         a.rolesByID,
+		grantSortedRoles:  a.grantSortedRoles,
+		evidenceByID:      a.evidenceByID,
+		roleVoterCount:    a.roleVoterCount,
+		roleVoterWeight:   a.roleVoterWeight,
+		sealedPub:         a.sealedPub,
+		seenCmds:          a.seenCmds,
+		approvedActors:    a.approvedActors,
+		eventsHasher:      a.eventsHasher,
+		optionsJSON:       clipBytes(a.optionsJSON),
+		evidenceJSON:      clipBytes(a.evidenceJSON),
+		sealedBallotsJSON: clipBytes(a.sealedBallotsJSON),
+		vetoesJSON:        clipBytes(a.vetoesJSON),
+		voteJSONBuf:       clipBytes(a.voteJSONBuf),
+		voteJSONSpans:     spans,
 	}
 }
 
@@ -176,29 +232,39 @@ func cloneSeenCmds(in map[accordActorReqKey]accordSeenCommand) map[accordActorRe
 	return out
 }
 
+func cloneApprovedActors(in map[string]struct{}) map[string]struct{} {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(in))
+	for k := range in {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
 func restoreCachedAccord(entry cachedAccord) *Accord {
-	evMap := make(map[string]EvidenceSlot, len(entry.evidenceByID))
-	for k, v := range entry.evidenceByID {
-		evMap[k] = v
-	}
-	rcMap := make(map[string]uint64, len(entry.roleVoterCount))
-	for k, v := range entry.roleVoterCount {
-		rcMap[k] = v
-	}
-	rwMap := make(map[string]uint64, len(entry.roleVoterWeight))
-	for k, v := range entry.roleVoterWeight {
-		rwMap[k] = v
-	}
 	return &Accord{
-		spec:            cloneAccordSpec(entry.spec),
-		events:          cloneAccordEvents(entry.events),
-		view:            cloneAccordView(entry.view),
-		evidenceByID:    evMap,
-		roleVoterCount:  rcMap,
-		roleVoterWeight: rwMap,
-		sealedPub:       entry.sealedPub,
-		seenCmds:        cloneSeenCmds(entry.seenCmds),
-		eventsHasher:    entry.eventsHasher.clone(),
+		spec:              entry.spec,
+		events:            entry.events,
+		view:              entry.view,
+		participantsByID:  entry.participantsByID,
+		rolesByID:         entry.rolesByID,
+		grantSortedRoles:  entry.grantSortedRoles,
+		evidenceByID:      entry.evidenceByID,
+		roleVoterCount:    entry.roleVoterCount,
+		roleVoterWeight:   entry.roleVoterWeight,
+		sealedPub:         entry.sealedPub,
+		seenCmds:          cloneSeenCmds(entry.seenCmds),
+		approvedActors:    cloneApprovedActors(entry.approvedActors),
+		eventsHasher:      entry.eventsHasher.clone(),
+		sharedSlices:      accordSharedAll,
+		optionsJSON:       entry.optionsJSON,
+		evidenceJSON:      entry.evidenceJSON,
+		sealedBallotsJSON: entry.sealedBallotsJSON,
+		vetoesJSON:        entry.vetoesJSON,
+		voteJSONBuf:       entry.voteJSONBuf,
+		voteJSONSpans:     entry.voteJSONSpans,
 	}
 }
 
@@ -215,46 +281,47 @@ func (s *AccordStore) Create(spec AccordSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	v := a.View()
-	err = s.store.withLocked(v.ID, func(tx checkpointTx) error {
-		exists, err := tx.exists(v.ID)
+	id := a.view.ID
+	head := a.view.Head
+	err = s.store.withLocked(id, func(tx checkpointTx) error {
+		exists, err := tx.exists(id)
 		if err != nil {
 			return err
 		}
 		if exists {
 			return ErrExists
 		}
-		s.invalidateCacheLocked(v.ID)
-		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, v.ID, storedAccord{
+		s.invalidateCacheLocked(id)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedAccord{
 			Version:  accordStoreVersion,
-			Bundle:   a.Bundle(),
-			Head:     v.Head,
+			Bundle:   AccordBundle{Spec: a.spec, Events: a.events},
+			Head:     head,
 			Snapshot: buildAccordSnapshot(a),
 		})
 		if err != nil {
 			return err
 		}
-		entry := snapshotCachedAccord(meta, plainDigest, a)
+		entry := moveAccordToCache(meta, plainDigest, a)
 		tx.onCommit(func() {
-			s.putCacheLocked(v.ID, entry, plainLen)
+			s.putCacheLocked(id, entry, plainLen)
 		})
 		return nil
 	})
-	return v.ID, err
+	return id, err
 }
 
 // View returns a durable, detached AccordView after confirming durability.
 func (s *AccordStore) View(id string) (AccordView, error) {
 	var v AccordView
 	err := s.store.withReadOnly(id, func(tx checkpointTx) error {
-		a, fromCache, err := s.loadLocked(tx, id)
+		entry, fromCache, err := s.loadReadOnlyLocked(tx, id)
 		if err != nil {
 			return err
 		}
 		if err = s.store.syncDirForRead(fromCache); err != nil {
 			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
 		}
-		v = a.View()
+		v = cloneAccordView(entry.view)
 		return nil
 	})
 	return v, err
@@ -262,14 +329,25 @@ func (s *AccordStore) View(id string) (AccordView, error) {
 
 // Prepare builds a command skeleton pinned to the stored Accord's current Head.
 func (s *AccordStore) Prepare(id, actor, grant, scope, action, requestID string, height uint64) (AccordCommand, error) {
-	v, err := s.View(id)
+	var head string
+	err := s.store.withReadOnly(id, func(tx checkpointTx) error {
+		entry, fromCache, err := s.loadReadOnlyLocked(tx, id)
+		if err != nil {
+			return err
+		}
+		if err = s.store.syncDirForRead(fromCache); err != nil {
+			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
+		}
+		head = entry.view.Head
+		return nil
+	})
 	if err != nil {
 		return AccordCommand{}, err
 	}
 	return AccordCommand{
 		RequestID: requestID,
 		AccordID:  id,
-		Head:      v.Head,
+		Head:      head,
 		Actor:     actor,
 		GrantID:   grant,
 		Scope:     scope,
@@ -288,13 +366,13 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 		if err != nil {
 			return err
 		}
-		prior := a.View().Head
+		prior := a.view.Head
 		head, err = a.Apply(cmd, signature, height)
 		if err != nil {
 			return err
 		}
-		v := a.View()
-		if v.Head == prior {
+		headNow := a.view.Head
+		if headNow == prior {
 			if err = s.store.syncDir(); err != nil {
 				return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
 			}
@@ -303,14 +381,14 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 		s.invalidateCacheLocked(id)
 		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedAccord{
 			Version:  accordStoreVersion,
-			Bundle:   a.Bundle(),
-			Head:     v.Head,
+			Bundle:   AccordBundle{Spec: a.spec, Events: a.events},
+			Head:     headNow,
 			Snapshot: buildAccordSnapshot(a),
 		})
 		if err != nil {
 			return err
 		}
-		entry := snapshotCachedAccord(meta, plainDigest, a)
+		entry := moveAccordToCache(meta, plainDigest, a)
 		tx.onCommit(func() {
 			s.putCacheLocked(id, entry, plainLen)
 		})
@@ -323,14 +401,17 @@ func (s *AccordStore) Apply(id string, cmd AccordCommand, signature []byte, heig
 func (s *AccordStore) Export(id string) (AccordBundle, error) {
 	var b AccordBundle
 	err := s.store.withReadOnly(id, func(tx checkpointTx) error {
-		a, _, err := s.loadLocked(tx, id)
+		entry, _, err := s.loadReadOnlyLocked(tx, id)
 		if err != nil {
 			return err
 		}
 		if err = s.store.syncDir(); err != nil {
 			return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
 		}
-		b = a.Bundle()
+		b = AccordBundle{
+			Spec:   cloneAccordSpec(entry.spec),
+			Events: cloneAccordEvents(entry.events),
+		}
 		return nil
 	})
 	return b, err
@@ -345,7 +426,7 @@ func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (A
 		if err != nil {
 			return err
 		}
-		prior := a.View().Head
+		prior := a.view.Head
 		for _, step := range steps {
 			if step == nil {
 				continue
@@ -361,29 +442,29 @@ func (s *AccordStore) Transact(id string, height uint64, steps ...AccordStep) (A
 				return err
 			}
 		}
-		v := a.View()
-		if v.Head == prior {
+		headNow := a.view.Head
+		if headNow == prior {
 			if err = s.store.syncDir(); err != nil {
 				return fmt.Errorf("%w: %v", ErrCommitUncertain, err)
 			}
-			out = v
+			out = a.View()
 			return nil
 		}
 		s.invalidateCacheLocked(id)
 		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, id, storedAccord{
 			Version:  accordStoreVersion,
-			Bundle:   a.Bundle(),
-			Head:     v.Head,
+			Bundle:   AccordBundle{Spec: a.spec, Events: a.events},
+			Head:     headNow,
 			Snapshot: buildAccordSnapshot(a),
 		})
 		if err != nil {
 			return err
 		}
-		entry := snapshotCachedAccord(meta, plainDigest, a)
+		out = a.View()
+		entry := moveAccordToCache(meta, plainDigest, a)
 		tx.onCommit(func() {
 			s.putCacheLocked(id, entry, plainLen)
 		})
-		out = v
 		return nil
 	})
 	return out, err

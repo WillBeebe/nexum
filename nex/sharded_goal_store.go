@@ -1,6 +1,7 @@
 package nex
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -8,17 +9,22 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unique"
 )
 
 const (
@@ -212,24 +218,386 @@ func shardForTask(taskID string, shardCount int) int {
 	if shardCount <= 1 {
 		return 0
 	}
-	sum := sha256.Sum256([]byte(taskID))
+	var stackBuf [256]byte
+	var sum [sha256.Size]byte
+	if len(taskID) <= len(stackBuf) {
+		n := copy(stackBuf[:], taskID)
+		sum = sha256.Sum256(stackBuf[:n])
+	} else {
+		sum = sha256.Sum256([]byte(taskID))
+	}
 	v := binary.BigEndian.Uint64(sum[:8])
 	return int(v % uint64(shardCount))
 }
 
+func shardForTaskBytes(taskID []byte, shardCount int) int {
+	if shardCount <= 1 {
+		return 0
+	}
+	sum := sha256.Sum256(taskID)
+	v := binary.BigEndian.Uint64(sum[:8])
+	return int(v % uint64(shardCount))
+}
+
+const (
+	shardedStatePending  uint8 = 0
+	shardedStateReady    uint8 = 1
+	shardedStateDequeued uint8 = 2
+	shardedStateArchived uint8 = 3 // completed and archived to ShardBackend
+
+	shardedOutcomeNone       uint8 = 0
+	shardedOutcomeAccepted   uint8 = 1
+	shardedOutcomeRejected   uint8 = 2
+	shardedOutcomeIncomplete uint8 = 3
+
+	activeFlagHasExtra uint8 = 1 << 0
+
+	activeBucketEmpty     uint32 = 0
+	activeBucketTombstone uint32 = 0xffffffff
+	invalidActiveSlot     uint32 = math.MaxUint32
+
+	maxInternedNonGoalStrings = 8192
+)
+
+// strInterner deduplicates repeated task metadata strings (GoalID unconditionally,
+// and Purpose/Scope up to a cardinality cap) via Go stdlib unique.Handle[string],
+// exposing compact 4-byte uint32 IDs so activeTaskSlot stays 100% pointer-free (noscan).
+type strInterner struct {
+	byHandle map[unique.Handle[string]]uint32
+	handles  []unique.Handle[string] // slot 0 reserved for ""
+}
+
+func (p *strInterner) intern(s string, force bool) (uint32, bool) {
+	if s == "" {
+		return 0, true
+	}
+	h := unique.Make(s)
+	if id, ok := p.byHandle[h]; ok {
+		return id, true
+	}
+	if !force && len(p.handles) >= maxInternedNonGoalStrings {
+		return 0, false
+	}
+	if p.byHandle == nil {
+		p.byHandle = make(map[unique.Handle[string]]uint32, 8)
+		p.handles = make([]unique.Handle[string], 1, 9)
+	}
+	id := uint32(len(p.handles))
+	p.handles = append(p.handles, h)
+	p.byHandle[h] = id
+	return id, true
+}
+
+func (p *strInterner) resolve(id uint32) string {
+	if id == 0 || int(id) >= len(p.handles) {
+		return ""
+	}
+	return p.handles[id].Value()
+}
+
+func (p *strInterner) reset() {
+	p.byHandle = nil
+	p.handles = nil
+}
+
+// completedSlot is an 8-byte pointer-free (noscan) open-addressed table entry
+// storing existence + 2-bit TaskOutcome for an archived completed task.
+// Full task fields live durably in ShardBackend and are loaded on demand by GetTask.
+type completedSlot struct {
+	off     uint32 // 1-based byte offset into completedArchive.arena (0 = empty slot)
+	tag     uint16 // 16-bit hash fingerprint for fast L1 mismatch rejection
+	lenM1   uint8  // len(id)-1 (exact for validated 1..256-byte task IDs)
+	outcome uint8  // shardedOutcomeAccepted / Rejected / Incomplete
+}
+
+type completedArchive struct {
+	seed     maphash.Seed
+	seeded   bool
+	slots    []completedSlot // power-of-2 length, 100% noscan
+	arena    []byte          // byte 0 is sentinel 0x00 so valid offsets are >= 1, 100% noscan
+	count    int
+	overflow map[string]uint8 // defensive fallback if arena > 4GiB or len(id) outside [1,256]
+}
+
+func (a *completedArchive) initSeed() {
+	if !a.seeded {
+		a.seed = maphash.MakeSeed()
+		a.seeded = true
+	}
+}
+
+func completedTableCapFor(targetCount int) int {
+	capSlots := 16
+	for targetCount*100 > capSlots*78 {
+		capSlots <<= 1
+	}
+	return capSlots
+}
+
+func (a *completedArchive) prealloc(expectedCount, expectedIDBytes int) {
+	a.initSeed()
+	if expectedCount <= 0 {
+		return
+	}
+	a.slots = make([]completedSlot, completedTableCapFor(expectedCount))
+	if expectedIDBytes > 0 && expectedIDBytes < math.MaxUint32-1 {
+		a.arena = make([]byte, 1, 1+expectedIDBytes)
+	} else {
+		a.arena = []byte{0}
+	}
+}
+
+func (a *completedArchive) ensureCap(targetCount, extraIDBytes int) {
+	a.initSeed()
+	if targetCount <= 0 {
+		return
+	}
+	if len(a.slots) == 0 || targetCount*100 > len(a.slots)*78 {
+		a.grow(completedTableCapFor(targetCount))
+	}
+	if extraIDBytes > 0 {
+		if len(a.arena) == 0 {
+			a.arena = make([]byte, 1, 1+extraIDBytes)
+		} else if cap(a.arena)-len(a.arena) < extraIDBytes && uint64(len(a.arena))+uint64(extraIDBytes) < math.MaxUint32 {
+			a.arena = slices.Grow(a.arena, extraIDBytes)
+		}
+	}
+}
+
+func (a *completedArchive) grow(newCap int) {
+	next := make([]completedSlot, newCap)
+	mask := uint64(newCap - 1)
+	for _, sl := range a.slots {
+		if sl.off == 0 {
+			continue
+		}
+		start := int(sl.off)
+		n := int(sl.lenM1) + 1
+		h := maphash.Bytes(a.seed, a.arena[start:start+n])
+		for pos := h & mask; ; pos = (pos + 1) & mask {
+			if next[pos].off == 0 {
+				next[pos] = sl
+				break
+			}
+		}
+	}
+	a.slots = next
+}
+
+func (a *completedArchive) lookup(id string) (uint8, bool) {
+	if a.count == 0 {
+		return 0, false
+	}
+	n := len(id)
+	if len(a.slots) > 0 && n >= 1 && n <= 256 {
+		h := maphash.String(a.seed, id)
+		tag := uint16(h >> 48)
+		lenM1 := uint8(n - 1)
+		mask := uint64(len(a.slots) - 1)
+		for pos := h & mask; ; pos = (pos + 1) & mask {
+			sl := a.slots[pos]
+			if sl.off == 0 {
+				break
+			}
+			if sl.tag == tag && sl.lenM1 == lenM1 {
+				start := int(sl.off)
+				if string(a.arena[start:start+n]) == id {
+					return sl.outcome, true
+				}
+			}
+		}
+	}
+	if a.overflow != nil {
+		o, ok := a.overflow[id]
+		return o, ok
+	}
+	return 0, false
+}
+
+func (a *completedArchive) lookupBytes(id []byte) (uint8, bool) {
+	if a.count == 0 {
+		return 0, false
+	}
+	n := len(id)
+	if len(a.slots) > 0 && n >= 1 && n <= 256 {
+		h := maphash.Bytes(a.seed, id)
+		tag := uint16(h >> 48)
+		lenM1 := uint8(n - 1)
+		mask := uint64(len(a.slots) - 1)
+		for pos := h & mask; ; pos = (pos + 1) & mask {
+			sl := a.slots[pos]
+			if sl.off == 0 {
+				break
+			}
+			if sl.tag == tag && sl.lenM1 == lenM1 {
+				start := int(sl.off)
+				if bytes.Equal(a.arena[start:start+n], id) {
+					return sl.outcome, true
+				}
+			}
+		}
+	}
+	if a.overflow != nil {
+		o, ok := a.overflow[string(id)]
+		return o, ok
+	}
+	return 0, false
+}
+
+func (a *completedArchive) add(id string, outcome uint8) bool {
+	a.initSeed()
+	n := len(id)
+	if n < 1 || n > 256 || uint64(len(a.arena))+uint64(n) >= math.MaxUint32 {
+		if _, dup := a.lookup(id); dup {
+			return false
+		}
+		if a.overflow == nil {
+			a.overflow = make(map[string]uint8)
+		}
+		a.overflow[id] = outcome
+		a.count++
+		return true
+	}
+	if a.overflow != nil {
+		if _, dup := a.overflow[id]; dup {
+			return false
+		}
+	}
+	if len(a.slots) == 0 || (a.count+1)*100 > len(a.slots)*78 {
+		a.grow(completedTableCapFor(a.count + 1))
+	}
+	if len(a.arena) == 0 {
+		a.arena = []byte{0}
+	}
+	h := maphash.String(a.seed, id)
+	tag := uint16(h >> 48)
+	lenM1 := uint8(n - 1)
+	mask := uint64(len(a.slots) - 1)
+	for pos := h & mask; ; pos = (pos + 1) & mask {
+		sl := a.slots[pos]
+		if sl.off == 0 {
+			off := uint32(len(a.arena))
+			a.arena = append(a.arena, id...)
+			a.slots[pos] = completedSlot{
+				off:     off,
+				tag:     tag,
+				lenM1:   lenM1,
+				outcome: outcome,
+			}
+			a.count++
+			return true
+		}
+		if sl.tag == tag && sl.lenM1 == lenM1 {
+			start := int(sl.off)
+			if string(a.arena[start:start+n]) == id {
+				return false
+			}
+		}
+	}
+}
+
+func (a *completedArchive) addBytes(id []byte, outcome uint8) bool {
+	a.initSeed()
+	n := len(id)
+	if n < 1 || n > 256 || uint64(len(a.arena))+uint64(n) >= math.MaxUint32 {
+		return a.add(string(id), outcome)
+	}
+	if a.overflow != nil {
+		if _, dup := a.overflow[string(id)]; dup {
+			return false
+		}
+	}
+	if len(a.slots) == 0 || (a.count+1)*100 > len(a.slots)*78 {
+		a.grow(completedTableCapFor(a.count + 1))
+	}
+	if len(a.arena) == 0 {
+		a.arena = []byte{0}
+	}
+	h := maphash.Bytes(a.seed, id)
+	tag := uint16(h >> 48)
+	lenM1 := uint8(n - 1)
+	mask := uint64(len(a.slots) - 1)
+	for pos := h & mask; ; pos = (pos + 1) & mask {
+		sl := a.slots[pos]
+		if sl.off == 0 {
+			off := uint32(len(a.arena))
+			a.arena = append(a.arena, id...)
+			a.slots[pos] = completedSlot{
+				off:     off,
+				tag:     tag,
+				lenM1:   lenM1,
+				outcome: outcome,
+			}
+			a.count++
+			return true
+		}
+		if sl.tag == tag && sl.lenM1 == lenM1 {
+			start := int(sl.off)
+			if bytes.Equal(a.arena[start:start+n], id) {
+				return false
+			}
+		}
+	}
+}
+
+// activeTaskSlot is a 48-byte pointer-free (noscan) dense record for an active
+// (pending, ready, or dequeued) task. Rare/high-cardinality fields spill into activeExtras.
+type activeTaskSlot struct {
+	createdSeq   uint64
+	idOff        uint32
+	depOff       uint32
+	firstOutEdge uint32 // 1-based index into outEdges (0 = none)
+	lastOutEdge  uint32 // 1-based index into outEdges (0 = none)
+	inDegree     uint32
+	goalStrID    uint32
+	purposeStrID uint32
+	scopeStrID   uint32
+	depCount     uint16
+	shard        uint16
+	idLenM1      uint8
+	state        uint8
+	flags        uint8
+	_            uint8
+}
+
+type activeTaskExtra struct {
+	purpose     string
+	scope       string
+	extraDeps   []string
+	plannedDeps []ShardedTaskDep
+	spec        *TaskSpec
+}
+
+type activeBucket struct {
+	slotIdxPlus1 uint32 // 0=empty, 0xffffffff=tombstone, else slotIdx+1
+	tag          uint32 // upper 32 bits of maphash
+}
+
+type compactOutEdge struct {
+	dependentSlot   uint32
+	nextEdge        uint32 // 1-based next edge (0 = end)
+	requiredOutcome uint8
+	_               [3]byte
+}
+
+type pendingDepEdge struct {
+	dependentSlot   uint32
+	requiredOutcome uint8
+}
+
 type readyRingQueue struct {
-	buf   []string
+	buf   []uint32
 	head  int
 	count int
 }
 
-func (q *readyRingQueue) push(id string) {
+func (q *readyRingQueue) push(slot uint32) {
 	if q.count == len(q.buf) {
 		newCap := 64
 		if len(q.buf) > 0 {
 			newCap = len(q.buf) * 2
 		}
-		next := make([]string, newCap)
+		next := make([]uint32, newCap)
 		if q.count > 0 {
 			first := len(q.buf) - q.head
 			if first > q.count {
@@ -244,11 +612,11 @@ func (q *readyRingQueue) push(id string) {
 		q.head = 0
 	}
 	tail := (q.head + q.count) % len(q.buf)
-	q.buf[tail] = id
+	q.buf[tail] = slot
 	q.count++
 }
 
-func (q *readyRingQueue) peekReady(n int, isReady func(string) bool) (picked []string, consumed int) {
+func (q *readyRingQueue) peekReady(n int, isReady func(uint32) bool) (picked []uint32, consumed int) {
 	if n <= 0 || q.count == 0 {
 		return nil, 0
 	}
@@ -256,13 +624,13 @@ func (q *readyRingQueue) peekReady(n int, isReady func(string) bool) (picked []s
 	if capHint > q.count {
 		capHint = q.count
 	}
-	picked = make([]string, 0, capHint)
+	picked = make([]uint32, 0, capHint)
 	for i := 0; i < q.count && len(picked) < n; i++ {
 		idx := (q.head + i) % len(q.buf)
-		id := q.buf[idx]
+		slot := q.buf[idx]
 		consumed++
-		if isReady(id) {
-			picked = append(picked, id)
+		if isReady(slot) {
+			picked = append(picked, slot)
 		}
 	}
 	return picked, consumed
@@ -275,27 +643,83 @@ func (q *readyRingQueue) discard(consumed int) {
 	if consumed > q.count {
 		consumed = q.count
 	}
-	for i := 0; i < consumed; i++ {
-		idx := (q.head + i) % len(q.buf)
-		q.buf[idx] = ""
-	}
 	if len(q.buf) > 0 {
 		q.head = (q.head + consumed) % len(q.buf)
 	}
 	q.count -= consumed
 	if q.count == 0 {
+		q.buf = nil
 		q.head = 0
+		return
+	}
+	if len(q.buf) > 256 && q.count <= len(q.buf)/4 {
+		newCap := 64
+		for newCap < q.count*2 {
+			newCap *= 2
+		}
+		if newCap < len(q.buf) {
+			next := make([]uint32, newCap)
+			first := len(q.buf) - q.head
+			if first > q.count {
+				first = q.count
+			}
+			copy(next, q.buf[q.head:q.head+first])
+			if first < q.count {
+				copy(next[first:], q.buf[:q.count-first])
+			}
+			q.buf = next
+			q.head = 0
+		}
 	}
 }
 
-type dependentEdge struct {
-	dependentID     string
-	requiredOutcome TaskOutcome
+func (q *readyRingQueue) remap(oldToNew []uint32, isReady func(uint32) bool) {
+	if q.count == 0 {
+		q.buf = nil
+		q.head = 0
+		return
+	}
+	live := 0
+	for i := 0; i < q.count; i++ {
+		oldSlot := q.buf[(q.head+i)%len(q.buf)]
+		if isReady(oldSlot) && int(oldSlot) < len(oldToNew) && oldToNew[oldSlot] != invalidActiveSlot {
+			live++
+		}
+	}
+	if live == 0 {
+		q.buf = nil
+		q.head = 0
+		q.count = 0
+		return
+	}
+	newCap := 64
+	for newCap < live*2 {
+		newCap *= 2
+	}
+	next := make([]uint32, newCap)
+	w := 0
+	for i := 0; i < q.count; i++ {
+		oldSlot := q.buf[(q.head+i)%len(q.buf)]
+		if isReady(oldSlot) && int(oldSlot) < len(oldToNew) && oldToNew[oldSlot] != invalidActiveSlot {
+			next[w] = oldToNew[oldSlot]
+			w++
+		}
+	}
+	q.buf = next
+	q.head = 0
+	q.count = w
+}
+
+func (q *readyRingQueue) reset() {
+	q.buf = nil
+	q.head = 0
+	q.count = 0
 }
 
 // ShardedGoalStore distributes tasks across N hash-partitioned append-only shards
 // (breaking the 16 MiB single-blob checkpoint limit) and maintains O(1) indexed
-// ready queues driven by explicit in-degree and dependent adjacency lists.
+// ready queues driven by dense pointer-free (noscan) active slabs, compact edge pools,
+// unique.Handle string interning, and cold archival of terminal completed tasks.
 type ShardedGoalStore struct {
 	cfg     ShardedGoalStoreConfig
 	backend ShardBackend
@@ -304,15 +728,32 @@ type ShardedGoalStore struct {
 	failed  error        // sticky error set on uncertain commit / failed rollback; cleared only via Reopen
 	mu      sync.RWMutex // protects in-memory indexes & O(1) ready ring (held only for microseconds)
 
-	tasks          map[string]*ShardedTask
-	inDegree       map[string]int
-	dependents     map[string][]dependentEdge
-	ring           readyRingQueue
-	readyCount     int
-	shardIndex     []map[string]struct{}
-	shardLastSeq   []uint64
-	shardByteSizes []int64
-	nextCreatedSeq uint64
+	activeSeed       maphash.Seed
+	activeSlots      []activeTaskSlot
+	activeBuckets    []activeBucket
+	activeIDArena    []byte
+	activeDepArena   []byte
+	outEdges         []compactOutEdge
+	activeExtras     map[uint32]activeTaskExtra
+	pendingDeps      map[string][]pendingDepEdge
+	activeShardSlots [][]uint32
+	strPool          strInterner
+
+	completed completedArchive
+
+	ring readyRingQueue
+
+	activeCount          int
+	activeUsed           int // live + tombstone buckets in activeBuckets
+	pendingCount         int
+	readyCount           int
+	dequeuedCount        int
+	completedCount       int
+	shardTaskCounts      []int
+	shardCompletedCounts []int
+	shardLastSeq         []uint64
+	shardByteSizes       []int64
+	nextCreatedSeq       uint64
 
 	logAppends  atomic.Int64
 	compactions atomic.Int64
@@ -386,46 +827,68 @@ func OpenShardedGoalStore(backend ShardBackend, cfg ShardedGoalStoreConfig) (*Sh
 		return nil, err
 	}
 	s := &ShardedGoalStore{
-		cfg:            norm,
-		backend:        backend,
-		tasks:          make(map[string]*ShardedTask),
-		inDegree:       make(map[string]int),
-		dependents:     make(map[string][]dependentEdge),
-		shardIndex:     make([]map[string]struct{}, norm.ShardCount),
-		shardLastSeq:   make([]uint64, norm.ShardCount),
-		shardByteSizes: make([]int64, norm.ShardCount),
+		cfg:                  norm,
+		backend:              backend,
+		activeSeed:           maphash.MakeSeed(),
+		activeShardSlots:     make([][]uint32, norm.ShardCount),
+		shardTaskCounts:      make([]int, norm.ShardCount),
+		shardCompletedCounts: make([]int, norm.ShardCount),
+		shardLastSeq:         make([]uint64, norm.ShardCount),
+		shardByteSizes:       make([]int64, norm.ShardCount),
 	}
-	for i := 0; i < norm.ShardCount; i++ {
-		s.shardIndex[i] = make(map[string]struct{})
-	}
+	s.completed.initSeed()
 	if err := s.coldLoadAll(); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
+type coldShardLoadResult struct {
+	completedIDs      []byte        // packed [lenM1 byte][id bytes] for completed tasks
+	completedOutcomes []uint8       // parallel outcome byte per completed task
+	completedOverflow []completedKV // defensive fallback if len(id) outside [1,256]
+	completedCount    int
+	activeTasks       []ShardedTask
+	maxCreatedSeq     uint64
+	lastSeq           uint64
+	bytes             int64
+}
+
+type completedKV struct {
+	id      string
+	outcome uint8
+}
+
+type coldShardLoader interface {
+	loadShardCold(shard, shardCount int) (coldShardLoadResult, error)
+}
+
+type singleTaskShardLoader interface {
+	loadTaskFromShard(shard int, taskID string) (ShardedTask, bool, error)
+}
+
 func (s *ShardedGoalStore) coldLoadAll() error {
 	n := s.cfg.ShardCount
-	type shardLoadResult struct {
-		tasks   map[string]*ShardedTask
-		lastSeq uint64
-		bytes   int64
-	}
-	loaded := make([]shardLoadResult, n)
+	loaded := make([]coldShardLoadResult, n)
+	cl, hasFastCold := s.backend.(coldShardLoader)
 	err := runParallelOrdered(n, 0, func(shard int) error {
+		if hasFastCold {
+			res, err := cl.loadShardCold(shard, n)
+			if err != nil {
+				return err
+			}
+			loaded[shard] = res
+			return nil
+		}
 		snap, deltas, byteSize, err := s.backend.LoadShard(shard)
 		if err != nil {
 			return err
 		}
-		shardTasks, lastSeq, err := replayShardData(shard, n, snap, deltas)
+		res, err := replayShardDataCold(shard, n, snap, deltas, byteSize)
 		if err != nil {
 			return err
 		}
-		loaded[shard] = shardLoadResult{
-			tasks:   shardTasks,
-			lastSeq: lastSeq,
-			bytes:   byteSize,
-		}
+		loaded[shard] = res
 		return nil
 	})
 	if err != nil {
@@ -433,165 +896,749 @@ func (s *ShardedGoalStore) coldLoadAll() error {
 	}
 	s.readOps.Add(int64(n))
 
-	totalTasks := 0
-	for i := 0; i < n; i++ {
-		totalTasks += len(loaded[i].tasks)
-	}
-	s.tasks = make(map[string]*ShardedTask, totalTasks)
+	totalCompleted := 0
+	totalCompletedIDBytes := 0
+	totalActive := 0
+	totalActiveIDBytes := 0
+	totalActiveDepBytes := 0
 	var maxCreatedSeq uint64
 	for shard := 0; shard < n; shard++ {
-		res := loaded[shard]
+		res := &loaded[shard]
 		s.shardLastSeq[shard] = res.lastSeq
 		s.shardByteSizes[shard] = res.bytes
-		s.shardIndex[shard] = make(map[string]struct{}, len(res.tasks))
-		for id, task := range res.tasks {
-			if _, dup := s.tasks[id]; dup {
-				return ErrCorruptStore
-			}
-			s.tasks[id] = task
-			s.shardIndex[shard][id] = struct{}{}
-			if task.CreatedSeq > maxCreatedSeq {
-				maxCreatedSeq = task.CreatedSeq
+		s.shardCompletedCounts[shard] = res.completedCount
+		s.shardTaskCounts[shard] = res.completedCount + len(res.activeTasks)
+		totalCompleted += res.completedCount
+		if len(res.completedIDs) > res.completedCount {
+			totalCompletedIDBytes += len(res.completedIDs) - res.completedCount
+		}
+		totalActive += len(res.activeTasks)
+		for i := range res.activeTasks {
+			t := &res.activeTasks[i]
+			totalActiveIDBytes += len(t.ID)
+			for _, d := range t.Dependencies {
+				totalActiveDepBytes += 1 + len(d)
 			}
 		}
+		if res.maxCreatedSeq > maxCreatedSeq {
+			maxCreatedSeq = res.maxCreatedSeq
+		}
 	}
+
+	if totalCompleted > 0 {
+		s.completed.prealloc(totalCompleted, totalCompletedIDBytes)
+	}
+	if totalActive > 0 {
+		s.preallocActiveLocked(totalActive, totalActiveIDBytes, totalActiveDepBytes)
+	}
+
+	for shard := 0; shard < n; shard++ {
+		res := &loaded[shard]
+		pos := 0
+		for _, outByte := range res.completedOutcomes {
+			if pos >= len(res.completedIDs) {
+				return ErrCorruptStore
+			}
+			idLen := int(res.completedIDs[pos]) + 1
+			pos++
+			if pos+idLen > len(res.completedIDs) {
+				return ErrCorruptStore
+			}
+			idBytes := res.completedIDs[pos : pos+idLen]
+			pos += idLen
+			if !s.completed.addBytes(idBytes, outByte) {
+				return ErrCorruptStore
+			}
+			s.completedCount++
+		}
+		for _, ov := range res.completedOverflow {
+			if !s.completed.add(ov.id, ov.outcome) {
+				return ErrCorruptStore
+			}
+			s.completedCount++
+		}
+		// Release shard completed buffer eagerly so GC doesn't hold it while loading remaining shards.
+		res.completedIDs = nil
+		res.completedOutcomes = nil
+		res.completedOverflow = nil
+
+		if len(res.activeTasks) > 0 {
+			s.activeShardSlots[shard] = make([]uint32, 0, len(res.activeTasks))
+		}
+		for i := range res.activeTasks {
+			t := &res.activeTasks[i]
+			if _, dup := s.completed.lookup(t.ID); dup {
+				return ErrCorruptStore
+			}
+			if _, dup := s.findActiveLocked(t.ID); dup {
+				return ErrCorruptStore
+			}
+			stByte, err := encodeStateByte(t.State)
+			if err != nil || stByte == shardedStateArchived {
+				return ErrCorruptStore
+			}
+			slotIdx := s.appendActiveSlotLocked(*t, uint16(shard), stByte, 0)
+			s.activeShardSlots[shard] = append(s.activeShardSlots[shard], slotIdx)
+		}
+		res.activeTasks = nil
+	}
+
 	s.nextCreatedSeq = maxCreatedSeq
 	s.rebuildDAGIndexLocked()
 	return nil
 }
 
-func replayShardData(shard, shardCount int, snap *shardSnapshot, deltas []shardLogFrame) (map[string]*ShardedTask, uint64, error) {
-	tasks := make(map[string]*ShardedTask)
-	var lastSeq uint64
-	if snap != nil {
-		if snap.Version != 1 || snap.Shard != shard {
-			return nil, 0, ErrCorruptStore
+func replayShardDataCold(shard, shardCount int, snap *shardSnapshot, deltas []shardLogFrame, byteSize int64) (coldShardLoadResult, error) {
+	tasks, _, lastSeq, err := replayShardDataSlice(shard, shardCount, snap, deltas)
+	if err != nil {
+		return coldShardLoadResult{}, err
+	}
+	res := coldShardLoadResult{
+		lastSeq: lastSeq,
+		bytes:   byteSize,
+	}
+	for i := range tasks {
+		t := &tasks[i]
+		if t.CreatedSeq > res.maxCreatedSeq {
+			res.maxCreatedSeq = t.CreatedSeq
 		}
-		lastSeq = snap.CompactedSeq
-		tasks = make(map[string]*ShardedTask, len(snap.Tasks))
-		for i := range snap.Tasks {
-			t := snap.Tasks[i]
-			if shardForTask(t.ID, shardCount) != shard {
-				return nil, 0, ErrCorruptStore
+		if t.State == ShardedTaskCompleted {
+			outByte, err := encodeOutcomeByte(t.Outcome)
+			if err != nil {
+				return coldShardLoadResult{}, err
 			}
-			if _, dup := tasks[t.ID]; dup {
-				return nil, 0, ErrCorruptStore
+			if len(t.ID) >= 1 && len(t.ID) <= 256 {
+				res.completedIDs = append(res.completedIDs, byte(len(t.ID)-1))
+				res.completedIDs = append(res.completedIDs, t.ID...)
+				res.completedOutcomes = append(res.completedOutcomes, outByte)
+			} else {
+				res.completedOverflow = append(res.completedOverflow, completedKV{id: t.ID, outcome: outByte})
 			}
-			tasks[t.ID] = &t
+			res.completedCount++
+		} else {
+			res.activeTasks = append(res.activeTasks, *t)
 		}
 	}
-	for _, f := range deltas {
-		if f.Version != 1 || f.Shard != shard {
-			return nil, 0, ErrCorruptStore
-		}
-		if snap != nil && f.Seq <= snap.CompactedSeq {
+	return res, nil
+}
+
+// ---------------------------------------------------------------------------
+// Active slab, open-addressed index, edge pool, and compaction helpers
+// ---------------------------------------------------------------------------
+
+func activeBucketCapFor(target int) int {
+	c := 16
+	for target*100 > c*78 {
+		c <<= 1
+	}
+	return c
+}
+
+func (s *ShardedGoalStore) preallocActiveLocked(addCount, addIDBytes, addDepBytes int) {
+	if addCount <= 0 {
+		return
+	}
+	targetSlots := len(s.activeSlots) + addCount
+	if cap(s.activeSlots) < targetSlots {
+		s.activeSlots = slices.Grow(s.activeSlots, addCount)
+	}
+	targetUsed := s.activeUsed + addCount
+	if len(s.activeBuckets) == 0 || targetUsed*100 > len(s.activeBuckets)*78 {
+		newCap := activeBucketCapFor(s.activeCount + addCount)
+		s.rehashActiveBucketsLocked(newCap)
+	}
+	if addIDBytes > 0 && cap(s.activeIDArena)-len(s.activeIDArena) < addIDBytes {
+		s.activeIDArena = slices.Grow(s.activeIDArena, addIDBytes)
+	}
+	if addDepBytes > 0 && cap(s.activeDepArena)-len(s.activeDepArena) < addDepBytes {
+		s.activeDepArena = slices.Grow(s.activeDepArena, addDepBytes)
+	}
+}
+
+func (s *ShardedGoalStore) rehashActiveBucketsLocked(newCap int) {
+	next := make([]activeBucket, newCap)
+	mask := uint64(newCap - 1)
+	live := 0
+	for i := range s.activeSlots {
+		sl := &s.activeSlots[i]
+		if sl.state == shardedStateArchived {
 			continue
 		}
-		if f.Seq != lastSeq+1 {
-			return nil, 0, ErrCorruptStore
-		}
-		lastSeq = f.Seq
-		switch f.Kind {
-		case shardedFrameOpPut:
-			for i := range f.Tasks {
-				t := f.Tasks[i]
-				if shardForTask(t.ID, shardCount) != shard {
-					return nil, 0, ErrCorruptStore
+		idBytes := s.activeIDArena[sl.idOff : sl.idOff+uint32(sl.idLenM1)+1]
+		h := maphash.Bytes(s.activeSeed, idBytes)
+		tag := uint32(h >> 32)
+		for pos := h & mask; ; pos = (pos + 1) & mask {
+			if next[pos].slotIdxPlus1 == activeBucketEmpty {
+				next[pos] = activeBucket{
+					slotIdxPlus1: uint32(i) + 1,
+					tag:          tag,
 				}
-				if _, dup := tasks[t.ID]; dup {
-					return nil, 0, ErrCorruptStore
-				}
-				tasks[t.ID] = &t
+				live++
+				break
 			}
-		case shardedFrameOpDeq:
-			for _, id := range f.TaskIDs {
-				t, ok := tasks[id]
-				if !ok || t.State == ShardedTaskCompleted {
-					return nil, 0, ErrCorruptStore
-				}
-				t.State = ShardedTaskDequeued
-			}
-		case shardedFrameOpDone:
-			for _, c := range f.Completions {
-				t, ok := tasks[c.TaskID]
-				if !ok || t.State == ShardedTaskCompleted {
-					return nil, 0, ErrCorruptStore
-				}
-				t.State = ShardedTaskCompleted
-				t.Outcome = c.Outcome
-				t.ResultDigest = c.ResultDigest
-			}
-		default:
-			return nil, 0, ErrCorruptStore
 		}
 	}
-	return tasks, lastSeq, nil
+	s.activeBuckets = next
+	s.activeUsed = live
+}
+
+func (s *ShardedGoalStore) activeIDBytesLocked(slotIdx uint32) []byte {
+	sl := &s.activeSlots[slotIdx]
+	return s.activeIDArena[sl.idOff : sl.idOff+uint32(sl.idLenM1)+1]
+}
+
+func (s *ShardedGoalStore) activeIDStringLocked(slotIdx uint32) string {
+	return string(s.activeIDBytesLocked(slotIdx))
+}
+
+func (s *ShardedGoalStore) findActiveLocked(id string) (uint32, bool) {
+	if s.activeCount == 0 || len(s.activeBuckets) == 0 {
+		return 0, false
+	}
+	n := len(id)
+	if n < 1 || n > 256 {
+		return 0, false
+	}
+	lenM1 := uint8(n - 1)
+	h := maphash.String(s.activeSeed, id)
+	tag := uint32(h >> 32)
+	mask := uint64(len(s.activeBuckets) - 1)
+	for pos := h & mask; ; pos = (pos + 1) & mask {
+		b := s.activeBuckets[pos]
+		if b.slotIdxPlus1 == activeBucketEmpty {
+			return 0, false
+		}
+		if b.slotIdxPlus1 == activeBucketTombstone || b.tag != tag {
+			continue
+		}
+		slotIdx := b.slotIdxPlus1 - 1
+		sl := &s.activeSlots[slotIdx]
+		if sl.idLenM1 == lenM1 && string(s.activeIDArena[sl.idOff:sl.idOff+uint32(n)]) == id {
+			return slotIdx, true
+		}
+	}
+}
+
+func (s *ShardedGoalStore) findActiveBytesLocked(id []byte) (uint32, bool) {
+	if s.activeCount == 0 || len(s.activeBuckets) == 0 {
+		return 0, false
+	}
+	n := len(id)
+	if n < 1 || n > 256 {
+		return 0, false
+	}
+	lenM1 := uint8(n - 1)
+	h := maphash.Bytes(s.activeSeed, id)
+	tag := uint32(h >> 32)
+	mask := uint64(len(s.activeBuckets) - 1)
+	for pos := h & mask; ; pos = (pos + 1) & mask {
+		b := s.activeBuckets[pos]
+		if b.slotIdxPlus1 == activeBucketEmpty {
+			return 0, false
+		}
+		if b.slotIdxPlus1 == activeBucketTombstone || b.tag != tag {
+			continue
+		}
+		slotIdx := b.slotIdxPlus1 - 1
+		sl := &s.activeSlots[slotIdx]
+		if sl.idLenM1 == lenM1 && bytes.Equal(s.activeIDArena[sl.idOff:sl.idOff+uint32(n)], id) {
+			return slotIdx, true
+		}
+	}
+}
+
+func (s *ShardedGoalStore) hasTaskLocked(id string) bool {
+	if _, ok := s.findActiveLocked(id); ok {
+		return true
+	}
+	_, done := s.completed.lookup(id)
+	return done
+}
+
+func (s *ShardedGoalStore) insertActiveBucketLocked(id string, slotIdx uint32) {
+	if len(s.activeBuckets) == 0 || (s.activeUsed+1)*100 > len(s.activeBuckets)*78 {
+		newCap := activeBucketCapFor(s.activeCount + 1)
+		s.rehashActiveBucketsLocked(newCap)
+	}
+	h := maphash.String(s.activeSeed, id)
+	tag := uint32(h >> 32)
+	mask := uint64(len(s.activeBuckets) - 1)
+	firstTomb := -1
+	for pos := h & mask; ; pos = (pos + 1) & mask {
+		b := s.activeBuckets[pos]
+		if b.slotIdxPlus1 == activeBucketEmpty {
+			target := pos
+			if firstTomb >= 0 {
+				target = uint64(firstTomb)
+			} else {
+				s.activeUsed++
+			}
+			s.activeBuckets[target] = activeBucket{
+				slotIdxPlus1: slotIdx + 1,
+				tag:          tag,
+			}
+			s.activeCount++
+			return
+		}
+		if b.slotIdxPlus1 == activeBucketTombstone && firstTomb < 0 {
+			firstTomb = int(pos)
+		}
+	}
+}
+
+func (s *ShardedGoalStore) removeActiveBucketLocked(id string, expectedSlot uint32) {
+	if len(s.activeBuckets) == 0 {
+		return
+	}
+	h := maphash.String(s.activeSeed, id)
+	tag := uint32(h >> 32)
+	mask := uint64(len(s.activeBuckets) - 1)
+	wantPlus1 := expectedSlot + 1
+	for pos := h & mask; ; pos = (pos + 1) & mask {
+		b := s.activeBuckets[pos]
+		if b.slotIdxPlus1 == activeBucketEmpty {
+			return
+		}
+		if b.slotIdxPlus1 == wantPlus1 && b.tag == tag {
+			s.activeBuckets[pos] = activeBucket{slotIdxPlus1: activeBucketTombstone}
+			s.activeCount--
+			return
+		}
+	}
+}
+
+func (s *ShardedGoalStore) appendActiveSlotLocked(t ShardedTask, shard uint16, stByte uint8, inDeg uint32) uint32 {
+	idOff := uint32(len(s.activeIDArena))
+	s.activeIDArena = append(s.activeIDArena, t.ID...)
+
+	goalID, _ := s.strPool.intern(t.GoalID, true)
+	purposeID, purposeInterned := s.strPool.intern(t.Purpose, false)
+	scopeID, scopeInterned := s.strPool.intern(t.Scope, false)
+
+	var (
+		depOff   uint32
+		depCount uint16
+		flags    uint8
+		extra    activeTaskExtra
+		hasExtra bool
+	)
+	if !purposeInterned {
+		extra.purpose = t.Purpose
+		hasExtra = true
+	}
+	if !scopeInterned {
+		extra.scope = t.Scope
+		hasExtra = true
+	}
+	if len(t.Dependencies) > 0 {
+		canPack := len(t.Dependencies) <= math.MaxUint16
+		packedLen := 0
+		if canPack {
+			for _, d := range t.Dependencies {
+				if len(d) < 1 || len(d) > 256 {
+					canPack = false
+					break
+				}
+				packedLen += 1 + len(d)
+			}
+		}
+		if canPack && uint64(len(s.activeDepArena))+uint64(packedLen) < math.MaxUint32 {
+			depOff = uint32(len(s.activeDepArena))
+			depCount = uint16(len(t.Dependencies))
+			for _, d := range t.Dependencies {
+				s.activeDepArena = append(s.activeDepArena, byte(len(d)-1))
+				s.activeDepArena = append(s.activeDepArena, d...)
+			}
+		} else {
+			extra.extraDeps = slices.Clone(t.Dependencies)
+			hasExtra = true
+		}
+	}
+	if len(t.PlannedDeps) > 0 {
+		extra.plannedDeps = slices.Clone(t.PlannedDeps)
+		hasExtra = true
+	}
+	if t.Spec != nil {
+		sp := cloneTaskSpec(*t.Spec)
+		extra.spec = &sp
+		hasExtra = true
+	}
+
+	slotIdx := uint32(len(s.activeSlots))
+	if hasExtra {
+		flags |= activeFlagHasExtra
+		if s.activeExtras == nil {
+			s.activeExtras = make(map[uint32]activeTaskExtra)
+		}
+		s.activeExtras[slotIdx] = extra
+	}
+	s.activeSlots = append(s.activeSlots, activeTaskSlot{
+		createdSeq:   t.CreatedSeq,
+		idOff:        idOff,
+		depOff:       depOff,
+		inDegree:     inDeg,
+		goalStrID:    goalID,
+		purposeStrID: purposeID,
+		scopeStrID:   scopeID,
+		depCount:     depCount,
+		shard:        shard,
+		idLenM1:      uint8(len(t.ID) - 1),
+		state:        stByte,
+		flags:        flags,
+	})
+	s.insertActiveBucketLocked(t.ID, slotIdx)
+	return slotIdx
+}
+
+func (s *ShardedGoalStore) appendOutEdgeLocked(upSlot, depSlot uint32, reqOutcome uint8) {
+	s.outEdges = append(s.outEdges, compactOutEdge{
+		dependentSlot:   depSlot,
+		requiredOutcome: reqOutcome,
+	})
+	edgeIdx := uint32(len(s.outEdges)) // 1-based
+	up := &s.activeSlots[upSlot]
+	if up.firstOutEdge == 0 {
+		up.firstOutEdge = edgeIdx
+		up.lastOutEdge = edgeIdx
+	} else {
+		s.outEdges[up.lastOutEdge-1].nextEdge = edgeIdx
+		up.lastOutEdge = edgeIdx
+	}
+}
+
+func (s *ShardedGoalStore) materializeActiveLocked(slotIdx uint32) ShardedTask {
+	sl := &s.activeSlots[slotIdx]
+	st, _ := decodeStateByte(sl.state)
+	out := ShardedTask{
+		ID:         s.activeIDStringLocked(slotIdx),
+		GoalID:     s.strPool.resolve(sl.goalStrID),
+		Purpose:    s.strPool.resolve(sl.purposeStrID),
+		Scope:      s.strPool.resolve(sl.scopeStrID),
+		State:      st,
+		CreatedSeq: sl.createdSeq,
+	}
+	if sl.depCount > 0 {
+		deps := make([]string, sl.depCount)
+		pos := sl.depOff
+		for i := 0; i < int(sl.depCount); i++ {
+			n := uint32(s.activeDepArena[pos]) + 1
+			pos++
+			deps[i] = string(s.activeDepArena[pos : pos+n])
+			pos += n
+		}
+		out.Dependencies = deps
+	}
+	if sl.flags&activeFlagHasExtra != 0 {
+		if ex, ok := s.activeExtras[slotIdx]; ok {
+			if ex.purpose != "" {
+				out.Purpose = ex.purpose
+			}
+			if ex.scope != "" {
+				out.Scope = ex.scope
+			}
+			if ex.extraDeps != nil {
+				out.Dependencies = slices.Clone(ex.extraDeps)
+			}
+			if ex.plannedDeps != nil {
+				out.PlannedDeps = slices.Clone(ex.plannedDeps)
+			}
+			if ex.spec != nil {
+				sp := cloneTaskSpec(*ex.spec)
+				out.Spec = &sp
+			}
+		}
+	}
+	return out
+}
+
+func (s *ShardedGoalStore) releaseActiveMemoryLocked() {
+	s.activeSlots = nil
+	s.activeBuckets = nil
+	s.activeIDArena = nil
+	s.activeDepArena = nil
+	s.outEdges = nil
+	s.activeExtras = nil
+	s.activeUsed = 0
+	for i := range s.activeShardSlots {
+		s.activeShardSlots[i] = nil
+	}
+	s.strPool.reset()
+	s.ring.reset()
+	if len(s.pendingDeps) == 0 {
+		s.pendingDeps = nil
+	}
+}
+
+func (s *ShardedGoalStore) shouldCompactActiveLocked() bool {
+	if len(s.activeSlots) >= 1024 && s.activeCount <= len(s.activeSlots)/2 {
+		return true
+	}
+	if len(s.activeBuckets) >= 1024 && s.activeCount <= len(s.activeBuckets)/4 {
+		return true
+	}
+	return false
+}
+
+func (s *ShardedGoalStore) compactActiveLocked() {
+	if s.activeCount == 0 {
+		s.releaseActiveMemoryLocked()
+		return
+	}
+	oldSlots := s.activeSlots
+	oldIDArena := s.activeIDArena
+	oldDepArena := s.activeDepArena
+	oldOutEdges := s.outEdges
+	oldExtras := s.activeExtras
+
+	oldToNew := make([]uint32, len(oldSlots))
+	for i := range oldToNew {
+		oldToNew[i] = invalidActiveSlot
+	}
+
+	newIDBytes := 0
+	newDepBytes := 0
+	shardCounts := make([]int, s.cfg.ShardCount)
+	for i := range oldSlots {
+		sl := &oldSlots[i]
+		if sl.state == shardedStateArchived {
+			continue
+		}
+		newIDBytes += int(sl.idLenM1) + 1
+		if sl.depCount > 0 {
+			pos := sl.depOff
+			for d := 0; d < int(sl.depCount); d++ {
+				n := uint32(oldDepArena[pos]) + 1
+				pos += 1 + n
+			}
+			newDepBytes += int(pos - sl.depOff)
+		}
+		shardCounts[sl.shard]++
+	}
+
+	newSlots := make([]activeTaskSlot, 0, s.activeCount)
+	newIDArena := make([]byte, 0, newIDBytes)
+	var newDepArena []byte
+	if newDepBytes > 0 {
+		newDepArena = make([]byte, 0, newDepBytes)
+	}
+	var newExtras map[uint32]activeTaskExtra
+	newShardSlots := make([][]uint32, s.cfg.ShardCount)
+	for sh, cnt := range shardCounts {
+		if cnt > 0 {
+			newShardSlots[sh] = make([]uint32, 0, cnt)
+		}
+	}
+
+	for oldIdx := range oldSlots {
+		sl := oldSlots[oldIdx]
+		if sl.state == shardedStateArchived {
+			continue
+		}
+		newIdx := uint32(len(newSlots))
+		oldToNew[oldIdx] = newIdx
+
+		idLen := uint32(sl.idLenM1) + 1
+		newIDOff := uint32(len(newIDArena))
+		newIDArena = append(newIDArena, oldIDArena[sl.idOff:sl.idOff+idLen]...)
+		sl.idOff = newIDOff
+
+		if sl.depCount > 0 {
+			pos := sl.depOff
+			for d := 0; d < int(sl.depCount); d++ {
+				n := uint32(oldDepArena[pos]) + 1
+				pos += 1 + n
+			}
+			newDepOff := uint32(len(newDepArena))
+			newDepArena = append(newDepArena, oldDepArena[sl.depOff:pos]...)
+			sl.depOff = newDepOff
+		} else {
+			sl.depOff = 0
+		}
+
+		sl.firstOutEdge = 0
+		sl.lastOutEdge = 0
+		newSlots = append(newSlots, sl)
+		newShardSlots[sl.shard] = append(newShardSlots[sl.shard], newIdx)
+
+		if sl.flags&activeFlagHasExtra != 0 {
+			if ex, ok := oldExtras[uint32(oldIdx)]; ok {
+				if newExtras == nil {
+					newExtras = make(map[uint32]activeTaskExtra)
+				}
+				newExtras[newIdx] = ex
+			}
+		}
+	}
+
+	var newOutEdges []compactOutEdge
+	for oldIdx := range oldSlots {
+		newUp := oldToNew[oldIdx]
+		if newUp == invalidActiveSlot {
+			continue
+		}
+		edgeIdx := oldSlots[oldIdx].firstOutEdge
+		for edgeIdx != 0 {
+			e := oldOutEdges[edgeIdx-1]
+			edgeIdx = e.nextEdge
+			if int(e.dependentSlot) >= len(oldToNew) {
+				continue
+			}
+			newDep := oldToNew[e.dependentSlot]
+			if newDep == invalidActiveSlot {
+				continue
+			}
+			newOutEdges = append(newOutEdges, compactOutEdge{
+				dependentSlot:   newDep,
+				requiredOutcome: e.requiredOutcome,
+			})
+			newEdgeIdx := uint32(len(newOutEdges))
+			up := &newSlots[newUp]
+			if up.firstOutEdge == 0 {
+				up.firstOutEdge = newEdgeIdx
+				up.lastOutEdge = newEdgeIdx
+			} else {
+				newOutEdges[up.lastOutEdge-1].nextEdge = newEdgeIdx
+				up.lastOutEdge = newEdgeIdx
+			}
+		}
+	}
+
+	s.ring.remap(oldToNew, func(oldSlot uint32) bool {
+		return int(oldSlot) < len(oldSlots) && oldSlots[oldSlot].state == shardedStateReady
+	})
+
+	if len(s.pendingDeps) > 0 {
+		newPending := make(map[string][]pendingDepEdge, len(s.pendingDeps))
+		for upID, edges := range s.pendingDeps {
+			remapped := make([]pendingDepEdge, 0, len(edges))
+			for _, e := range edges {
+				if int(e.dependentSlot) < len(oldToNew) && oldToNew[e.dependentSlot] != invalidActiveSlot {
+					remapped = append(remapped, pendingDepEdge{
+						dependentSlot:   oldToNew[e.dependentSlot],
+						requiredOutcome: e.requiredOutcome,
+					})
+				}
+			}
+			if len(remapped) > 0 {
+				newPending[upID] = remapped
+			}
+		}
+		if len(newPending) > 0 {
+			s.pendingDeps = newPending
+		} else {
+			s.pendingDeps = nil
+		}
+	}
+
+	s.activeSlots = newSlots
+	s.activeIDArena = newIDArena
+	s.activeDepArena = newDepArena
+	s.outEdges = newOutEdges
+	s.activeExtras = newExtras
+	s.activeShardSlots = newShardSlots
+	s.rehashActiveBucketsLocked(activeBucketCapFor(len(newSlots)))
 }
 
 func (s *ShardedGoalStore) rebuildDAGIndexLocked() {
-	s.inDegree = make(map[string]int, len(s.tasks))
-	s.dependents = make(map[string][]dependentEdge)
-	s.ring = readyRingQueue{}
+	s.outEdges = nil
+	s.pendingDeps = nil
+	s.ring.reset()
+	s.pendingCount = 0
 	s.readyCount = 0
+	s.dequeuedCount = 0
 
-	readyTasks := make([]*ShardedTask, 0)
-	for id, t := range s.tasks {
-		if t.State == ShardedTaskCompleted {
+	if s.activeCount == 0 {
+		s.releaseActiveMemoryLocked()
+		return
+	}
+
+	for i := range s.activeSlots {
+		s.activeSlots[i].firstOutEdge = 0
+		s.activeSlots[i].lastOutEdge = 0
+	}
+
+	readySlots := make([]uint32, 0)
+	for i := range s.activeSlots {
+		slotIdx := uint32(i)
+		sl := &s.activeSlots[i]
+		if sl.state == shardedStateArchived {
 			continue
 		}
-		unsatisfied := 0
-		if len(t.PlannedDeps) == 0 && len(t.Dependencies) == 1 {
-			depID := t.Dependencies[0]
-			up, ok := s.tasks[depID]
-			if ok && up.State == ShardedTaskCompleted {
-				if up.Outcome != TaskAccepted {
+
+		unsatisfied := uint32(0)
+		if sl.depCount == 1 && sl.flags&activeFlagHasExtra == 0 {
+			pos := sl.depOff
+			depLen := uint32(s.activeDepArena[pos]) + 1
+			depBytes := s.activeDepArena[pos+1 : pos+1+depLen]
+			if out, done := s.completed.lookupBytes(depBytes); done {
+				if out != shardedOutcomeAccepted {
 					unsatisfied = 1
 				}
+			} else if upSlot, ok := s.findActiveBytesLocked(depBytes); ok {
+				unsatisfied = 1
+				s.appendOutEdgeLocked(upSlot, slotIdx, shardedOutcomeAccepted)
 			} else {
 				unsatisfied = 1
-				s.dependents[depID] = append(s.dependents[depID], dependentEdge{
-					dependentID:     id,
-					requiredOutcome: TaskAccepted,
+				if s.pendingDeps == nil {
+					s.pendingDeps = make(map[string][]pendingDepEdge)
+				}
+				depID := string(depBytes)
+				s.pendingDeps[depID] = append(s.pendingDeps[depID], pendingDepEdge{
+					dependentSlot:   slotIdx,
+					requiredOutcome: shardedOutcomeAccepted,
 				})
 			}
-		} else if len(t.PlannedDeps) > 0 || len(t.Dependencies) > 1 {
-			deps := normalizedTaskDeps(*t)
+		} else if sl.depCount > 0 || (sl.flags&activeFlagHasExtra != 0) {
+			t := s.materializeActiveLocked(slotIdx)
+			deps := normalizedTaskDeps(t)
 			for _, dep := range deps {
-				up, ok := s.tasks[dep.TaskID]
-				if ok && up.State == ShardedTaskCompleted {
-					if up.Outcome == dep.Outcome {
+				reqOut, _ := encodeOutcomeByte(dep.Outcome)
+				if out, done := s.completed.lookup(dep.TaskID); done {
+					if out == reqOut {
 						continue
 					}
 					unsatisfied++
 					continue
 				}
 				unsatisfied++
-				s.dependents[dep.TaskID] = append(s.dependents[dep.TaskID], dependentEdge{
-					dependentID:     id,
-					requiredOutcome: dep.Outcome,
-				})
+				if upSlot, ok := s.findActiveLocked(dep.TaskID); ok {
+					s.appendOutEdgeLocked(upSlot, slotIdx, reqOut)
+				} else {
+					if s.pendingDeps == nil {
+						s.pendingDeps = make(map[string][]pendingDepEdge)
+					}
+					s.pendingDeps[dep.TaskID] = append(s.pendingDeps[dep.TaskID], pendingDepEdge{
+						dependentSlot:   slotIdx,
+						requiredOutcome: reqOut,
+					})
+				}
 			}
 		}
-		s.inDegree[id] = unsatisfied
-		if t.State == ShardedTaskDequeued {
+		// Re-fetch pointer in case outEdges grew (activeSlots didn't change, safe either way).
+		s.activeSlots[i].inDegree = unsatisfied
+		if s.activeSlots[i].state == shardedStateDequeued {
+			s.dequeuedCount++
 			continue
 		}
 		if unsatisfied == 0 {
-			t.State = ShardedTaskReady
-			readyTasks = append(readyTasks, t)
+			s.activeSlots[i].state = shardedStateReady
+			readySlots = append(readySlots, slotIdx)
 		} else {
-			t.State = ShardedTaskPending
+			s.activeSlots[i].state = shardedStatePending
+			s.pendingCount++
 		}
 	}
 
-	sort.Slice(readyTasks, func(i, j int) bool {
-		if readyTasks[i].CreatedSeq != readyTasks[j].CreatedSeq {
-			return readyTasks[i].CreatedSeq < readyTasks[j].CreatedSeq
+	sort.Slice(readySlots, func(i, j int) bool {
+		a := &s.activeSlots[readySlots[i]]
+		b := &s.activeSlots[readySlots[j]]
+		if a.createdSeq != b.createdSeq {
+			return a.createdSeq < b.createdSeq
 		}
-		return readyTasks[i].ID < readyTasks[j].ID
+		return bytes.Compare(s.activeIDBytesLocked(readySlots[i]), s.activeIDBytesLocked(readySlots[j])) < 0
 	})
-	for _, t := range readyTasks {
-		s.ring.push(t.ID)
+	for _, slotIdx := range readySlots {
+		s.ring.push(slotIdx)
 		s.readyCount++
 	}
 }
@@ -629,7 +1676,7 @@ func (s *ShardedGoalStore) TaskCount() int {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.tasks)
+	return s.activeCount + s.completedCount
 }
 
 // InDegree returns the current unsatisfied dependency count for taskID in O(1).
@@ -639,28 +1686,130 @@ func (s *ShardedGoalStore) InDegree(taskID string) (int, bool) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	t, ok := s.tasks[taskID]
-	if !ok {
-		return 0, false
+	if slotIdx, ok := s.findActiveLocked(taskID); ok {
+		return int(s.activeSlots[slotIdx].inDegree), true
 	}
-	if t.State == ShardedTaskCompleted {
+	if _, done := s.completed.lookup(taskID); done {
 		return 0, true
 	}
-	return s.inDegree[taskID], true
+	return 0, false
 }
 
-// GetTask returns a detached copy of taskID from the store index in O(1).
+// GetTask returns a detached copy of taskID from the store index (O(1) for active tasks;
+// on-demand single-shard read from ShardBackend for archived terminal completed tasks).
 func (s *ShardedGoalStore) GetTask(taskID string) (ShardedTask, error) {
 	if s == nil {
 		return ShardedTask{}, ErrInvalidShardConfig
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	t, ok := s.tasks[taskID]
-	if !ok {
+	if slotIdx, ok := s.findActiveLocked(taskID); ok {
+		out := s.materializeActiveLocked(slotIdx)
+		s.mu.RUnlock()
+		return out, nil
+	}
+	_, isCompleted := s.completed.lookup(taskID)
+	s.mu.RUnlock()
+	if !isCompleted {
 		return ShardedTask{}, ErrNotFound
 	}
-	return cloneShardedTask(*t), nil
+
+	shard := shardForTask(taskID, s.cfg.ShardCount)
+	if loader, ok := s.backend.(singleTaskShardLoader); ok {
+		task, found, err := loader.loadTaskFromShard(shard, taskID)
+		if err != nil {
+			return ShardedTask{}, err
+		}
+		s.readOps.Add(1)
+		if !found {
+			return ShardedTask{}, ErrNotFound
+		}
+		return task, nil
+	}
+	var (
+		snap   *shardSnapshot
+		deltas []shardLogFrame
+		err    error
+	)
+	if ro, ok := s.backend.(readOnlyShardLoader); ok {
+		snap, deltas, _, err = ro.loadShardReadOnly(shard)
+	} else {
+		snap, deltas, _, err = s.backend.LoadShard(shard)
+	}
+	if err != nil {
+		return ShardedTask{}, err
+	}
+	s.readOps.Add(1)
+	task, found, err := extractTaskFromShardData(shard, s.cfg.ShardCount, taskID, snap, deltas)
+	if err != nil {
+		return ShardedTask{}, err
+	}
+	if !found {
+		return ShardedTask{}, ErrNotFound
+	}
+	return cloneShardedTask(task), nil
+}
+
+func extractTaskFromShardData(shard, shardCount int, taskID string, snap *shardSnapshot, deltas []shardLogFrame) (ShardedTask, bool, error) {
+	var (
+		found   bool
+		current ShardedTask
+		lastSeq uint64
+	)
+	if snap != nil {
+		if snap.Version != 1 || snap.Shard != shard {
+			return ShardedTask{}, false, ErrCorruptStore
+		}
+		lastSeq = snap.CompactedSeq
+		for i := range snap.Tasks {
+			if snap.Tasks[i].ID == taskID {
+				current = snap.Tasks[i]
+				found = true
+				break
+			}
+		}
+	}
+	for _, f := range deltas {
+		if f.Version != 1 || f.Shard != shard {
+			return ShardedTask{}, false, ErrCorruptStore
+		}
+		if snap != nil && f.Seq <= snap.CompactedSeq {
+			continue
+		}
+		if f.Seq != lastSeq+1 {
+			return ShardedTask{}, false, ErrCorruptStore
+		}
+		lastSeq = f.Seq
+		switch f.Kind {
+		case shardedFrameOpPut:
+			for i := range f.Tasks {
+				if f.Tasks[i].ID == taskID {
+					current = f.Tasks[i]
+					found = true
+				}
+			}
+		case shardedFrameOpDeq:
+			if found {
+				for _, id := range f.TaskIDs {
+					if id == taskID {
+						current.State = ShardedTaskDequeued
+					}
+				}
+			}
+		case shardedFrameOpDone:
+			if found {
+				for _, c := range f.Completions {
+					if c.TaskID == taskID {
+						current.State = ShardedTaskCompleted
+						current.Outcome = c.Outcome
+						current.ResultDigest = c.ResultDigest
+					}
+				}
+			}
+		default:
+			return ShardedTask{}, false, ErrCorruptStore
+		}
+	}
+	return current, found, nil
 }
 
 type readOnlyShardLoader interface {
@@ -688,13 +1837,13 @@ func (s *ShardedGoalStore) ReadShard(shard int) ([]ShardedTask, error) {
 		return nil, err
 	}
 	s.readOps.Add(1)
-	tasks, _, err := replayShardData(shard, s.cfg.ShardCount, snap, deltas)
+	tasks, _, _, err := replayShardDataSlice(shard, s.cfg.ShardCount, snap, deltas)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]ShardedTask, 0, len(tasks))
-	for _, t := range tasks {
-		out = append(out, cloneShardedTask(*t))
+	out := make([]ShardedTask, len(tasks))
+	for i := range tasks {
+		out[i] = cloneShardedTask(tasks[i])
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedSeq != out[j].CreatedSeq {
@@ -728,102 +1877,106 @@ func (s *ShardedGoalStore) PutTasksBatch(tasks []ShardedTask) error {
 	}
 
 	s.mu.RLock()
-	batchMap := make(map[string]*ShardedTask, len(tasks))
 	batchIdx := make(map[string]int, len(tasks))
-	cloned := make([]ShardedTask, len(tasks))
+	prepared := make([]ShardedTask, len(tasks))
+	shards := make([]uint16, len(tasks))
+	inDegrees := make([]uint32, len(tasks))
+	shardCounts := make([]int, s.cfg.ShardCount)
 	seqCursor := s.nextCreatedSeq
+	addIDBytes := 0
+	addDepBytes := 0
+
 	for i, raw := range tasks {
 		if err := validateShardedTaskInput(raw); err != nil {
 			s.mu.RUnlock()
 			return err
 		}
-		if _, exists := s.tasks[raw.ID]; exists {
+		if s.hasTaskLocked(raw.ID) {
 			s.mu.RUnlock()
 			return ErrExists
 		}
-		if _, dup := batchMap[raw.ID]; dup {
+		if _, dup := batchIdx[raw.ID]; dup {
 			s.mu.RUnlock()
 			return ErrExists
 		}
-		cp := cloneShardedTask(raw)
+		cp := raw
 		seqCursor++
 		cp.CreatedSeq = seqCursor
 		cp.Outcome = ""
 		cp.ResultDigest = ""
 		cp.State = ShardedTaskPending
-		cloned[i] = cp
-		batchMap[cp.ID] = &cloned[i]
+		prepared[i] = cp
 		batchIdx[cp.ID] = i
+		sh := shardForTask(cp.ID, s.cfg.ShardCount)
+		shards[i] = uint16(sh)
+		shardCounts[sh]++
+		addIDBytes += len(cp.ID)
+		for _, d := range cp.Dependencies {
+			addDepBytes += 1 + len(d)
+		}
 	}
 
-	// Reject in-batch dependency cycles in O(batch + batch_edges) without scanning s.tasks.
-	if hasInBatchCycle(cloned, batchIdx) {
+	// Reject in-batch dependency cycles in O(batch + batch_edges) without scanning active tasks.
+	if hasInBatchCycle(prepared, batchIdx) {
 		s.mu.RUnlock()
 		return ErrTaskSpec
 	}
 
-	inDegrees := make(map[string]int, len(cloned))
-	newEdges := make(map[string][]dependentEdge)
-	byShard := make(map[int][]ShardedTask)
-	for i := range cloned {
-		t := &cloned[i]
-		unsatisfied := 0
+	byShard := make([][]ShardedTask, s.cfg.ShardCount)
+	nonEmptyShards := 0
+	for sh, cnt := range shardCounts {
+		if cnt > 0 {
+			byShard[sh] = make([]ShardedTask, 0, cnt)
+			nonEmptyShards++
+		}
+	}
+
+	for i := range prepared {
+		t := &prepared[i]
+		unsatisfied := uint32(0)
 		if len(t.PlannedDeps) == 0 && len(t.Dependencies) == 1 {
-			depID := t.Dependencies[0]
-			up, ok := s.tasks[depID]
-			if !ok {
-				up = batchMap[depID]
-			}
-			if up != nil && up.State == ShardedTaskCompleted {
-				if up.Outcome != TaskAccepted {
+			if out, done := s.completed.lookup(t.Dependencies[0]); done {
+				if out != shardedOutcomeAccepted {
 					unsatisfied = 1
 				}
 			} else {
 				unsatisfied = 1
-				newEdges[depID] = append(newEdges[depID], dependentEdge{
-					dependentID:     t.ID,
-					requiredOutcome: TaskAccepted,
-				})
 			}
 		} else if len(t.PlannedDeps) > 0 || len(t.Dependencies) > 1 {
 			deps := normalizedTaskDeps(*t)
 			for _, dep := range deps {
-				up, ok := s.tasks[dep.TaskID]
-				if !ok {
-					up = batchMap[dep.TaskID]
-				}
-				if up != nil && up.State == ShardedTaskCompleted {
-					if up.Outcome == dep.Outcome {
+				reqOut, _ := encodeOutcomeByte(dep.Outcome)
+				if out, done := s.completed.lookup(dep.TaskID); done {
+					if out == reqOut {
 						continue
 					}
 					unsatisfied++
 					continue
 				}
 				unsatisfied++
-				newEdges[dep.TaskID] = append(newEdges[dep.TaskID], dependentEdge{
-					dependentID:     t.ID,
-					requiredOutcome: dep.Outcome,
-				})
 			}
 		}
-		inDegrees[t.ID] = unsatisfied
+		inDegrees[i] = unsatisfied
 		if unsatisfied == 0 {
 			t.State = ShardedTaskReady
 		} else {
 			t.State = ShardedTaskPending
 		}
-		shard := shardForTask(t.ID, s.cfg.ShardCount)
-		byShard[shard] = append(byShard[shard], *t)
+		sh := shards[i]
+		byShard[sh] = append(byShard[sh], *t)
 	}
 
-	frames := make([]shardLogFrame, 0, len(byShard))
-	for shard, shardTasks := range byShard {
+	frames := make([]shardLogFrame, 0, nonEmptyShards)
+	for shard := 0; shard < s.cfg.ShardCount; shard++ {
+		if len(byShard[shard]) == 0 {
+			continue
+		}
 		frames = append(frames, shardLogFrame{
 			Version: 1,
 			Shard:   shard,
 			Seq:     s.shardLastSeq[shard] + 1,
 			Kind:    shardedFrameOpPut,
-			Tasks:   shardTasks,
+			Tasks:   byShard[shard],
 		})
 	}
 	s.mu.RUnlock()
@@ -833,20 +1986,89 @@ func (s *ShardedGoalStore) PutTasksBatch(tasks []ShardedTask) error {
 	}
 
 	s.mu.Lock()
-	for i := range cloned {
-		cp := cloned[i]
-		s.tasks[cp.ID] = &cp
-		shard := shardForTask(cp.ID, s.cfg.ShardCount)
-		s.shardIndex[shard][cp.ID] = struct{}{}
-		deg := inDegrees[cp.ID]
-		s.inDegree[cp.ID] = deg
-		if deg == 0 {
-			s.ring.push(cp.ID)
-			s.readyCount++
+	s.preallocActiveLocked(len(prepared), addIDBytes, addDepBytes)
+	addEdges := 0
+	for i := range prepared {
+		if inDegrees[i] > 0 {
+			addEdges += len(prepared[i].Dependencies) + len(prepared[i].PlannedDeps)
 		}
 	}
-	for upID, edges := range newEdges {
-		s.dependents[upID] = append(s.dependents[upID], edges...)
+	if addEdges > 0 && cap(s.outEdges)-len(s.outEdges) < addEdges {
+		s.outEdges = slices.Grow(s.outEdges, addEdges)
+	}
+	batchSlots := make([]uint32, len(prepared))
+	for i := range prepared {
+		cp := prepared[i]
+		deg := inDegrees[i]
+		stByte := shardedStatePending
+		if deg == 0 {
+			stByte = shardedStateReady
+			s.readyCount++
+		} else {
+			s.pendingCount++
+		}
+		sh := shards[i]
+		slotIdx := s.appendActiveSlotLocked(cp, sh, stByte, deg)
+		batchSlots[i] = slotIdx
+		s.activeShardSlots[sh] = append(s.activeShardSlots[sh], slotIdx)
+		s.shardTaskCounts[sh]++
+
+		if len(s.pendingDeps) > 0 {
+			if waiting, ok := s.pendingDeps[cp.ID]; ok {
+				for _, e := range waiting {
+					s.appendOutEdgeLocked(slotIdx, e.dependentSlot, e.requiredOutcome)
+				}
+				delete(s.pendingDeps, cp.ID)
+				if len(s.pendingDeps) == 0 {
+					s.pendingDeps = nil
+				}
+			}
+		}
+	}
+
+	for i := range prepared {
+		slotIdx := batchSlots[i]
+		deg := inDegrees[i]
+		if deg == 0 {
+			s.ring.push(slotIdx)
+			continue
+		}
+		t := &prepared[i]
+		if len(t.PlannedDeps) == 0 && len(t.Dependencies) == 1 {
+			depID := t.Dependencies[0]
+			if _, done := s.completed.lookup(depID); !done {
+				if upSlot, ok := s.findActiveLocked(depID); ok {
+					s.appendOutEdgeLocked(upSlot, slotIdx, shardedOutcomeAccepted)
+				} else {
+					if s.pendingDeps == nil {
+						s.pendingDeps = make(map[string][]pendingDepEdge)
+					}
+					s.pendingDeps[depID] = append(s.pendingDeps[depID], pendingDepEdge{
+						dependentSlot:   slotIdx,
+						requiredOutcome: shardedOutcomeAccepted,
+					})
+				}
+			}
+		} else if len(t.PlannedDeps) > 0 || len(t.Dependencies) > 1 {
+			deps := normalizedTaskDeps(*t)
+			for _, dep := range deps {
+				reqOut, _ := encodeOutcomeByte(dep.Outcome)
+				if _, done := s.completed.lookup(dep.TaskID); done {
+					continue
+				}
+				if upSlot, ok := s.findActiveLocked(dep.TaskID); ok {
+					s.appendOutEdgeLocked(upSlot, slotIdx, reqOut)
+				} else {
+					if s.pendingDeps == nil {
+						s.pendingDeps = make(map[string][]pendingDepEdge)
+					}
+					s.pendingDeps[dep.TaskID] = append(s.pendingDeps[dep.TaskID], pendingDepEdge{
+						dependentSlot:   slotIdx,
+						requiredOutcome: reqOut,
+					})
+				}
+			}
+		}
 	}
 	s.nextCreatedSeq = seqCursor
 	s.mu.Unlock()
@@ -882,11 +2104,10 @@ func (s *ShardedGoalStore) ReadyBatch(n int) ([]ShardedTask, error) {
 	}
 
 	s.mu.RLock()
-	pickedIDs, consumed := s.ring.peekReady(n, func(id string) bool {
-		t, ok := s.tasks[id]
-		return ok && t.State == ShardedTaskReady
+	pickedSlots, consumed := s.ring.peekReady(n, func(slotIdx uint32) bool {
+		return int(slotIdx) < len(s.activeSlots) && s.activeSlots[slotIdx].state == shardedStateReady
 	})
-	if len(pickedIDs) == 0 {
+	if len(pickedSlots) == 0 {
 		s.mu.RUnlock()
 		if consumed > 0 {
 			s.mu.Lock()
@@ -896,25 +2117,31 @@ func (s *ShardedGoalStore) ReadyBatch(n int) ([]ShardedTask, error) {
 		return nil, nil
 	}
 
-	byShard := make(map[int][]string)
-	out := make([]ShardedTask, len(pickedIDs))
-	for i, id := range pickedIDs {
-		t := s.tasks[id]
-		cp := cloneShardedTask(*t)
+	byShard := make([][]string, s.cfg.ShardCount)
+	nonEmptyShards := 0
+	out := make([]ShardedTask, len(pickedSlots))
+	for i, slotIdx := range pickedSlots {
+		cp := s.materializeActiveLocked(slotIdx)
 		cp.State = ShardedTaskDequeued
 		out[i] = cp
-		shard := shardForTask(id, s.cfg.ShardCount)
-		byShard[shard] = append(byShard[shard], id)
+		sh := int(s.activeSlots[slotIdx].shard)
+		if len(byShard[sh]) == 0 {
+			nonEmptyShards++
+		}
+		byShard[sh] = append(byShard[sh], cp.ID)
 	}
 
-	frames := make([]shardLogFrame, 0, len(byShard))
-	for shard, ids := range byShard {
+	frames := make([]shardLogFrame, 0, nonEmptyShards)
+	for shard := 0; shard < s.cfg.ShardCount; shard++ {
+		if len(byShard[shard]) == 0 {
+			continue
+		}
 		frames = append(frames, shardLogFrame{
 			Version: 1,
 			Shard:   shard,
 			Seq:     s.shardLastSeq[shard] + 1,
 			Kind:    shardedFrameOpDeq,
-			TaskIDs: ids,
+			TaskIDs: byShard[shard],
 		})
 	}
 	s.mu.RUnlock()
@@ -925,10 +2152,11 @@ func (s *ShardedGoalStore) ReadyBatch(n int) ([]ShardedTask, error) {
 
 	s.mu.Lock()
 	s.ring.discard(consumed)
-	for _, id := range pickedIDs {
-		if t, ok := s.tasks[id]; ok && t.State == ShardedTaskReady {
-			t.State = ShardedTaskDequeued
+	for _, slotIdx := range pickedSlots {
+		if int(slotIdx) < len(s.activeSlots) && s.activeSlots[slotIdx].state == shardedStateReady {
+			s.activeSlots[slotIdx].state = shardedStateDequeued
 			s.readyCount--
+			s.dequeuedCount++
 		}
 	}
 	s.mu.Unlock()
@@ -947,7 +2175,8 @@ func (s *ShardedGoalStore) CompleteTask(taskID string, outcome TaskOutcome, resu
 }
 
 // CompleteTasksBatch validates and completes a batch of tasks across touched shards,
-// propagating dependency decrements in O(sum(out-degree)) and returning newly ready task IDs.
+// propagating dependency decrements in O(sum(out-degree)), archiving terminal completed
+// tasks out of active RAM slabs, and returning newly ready task IDs.
 func (s *ShardedGoalStore) CompleteTasksBatch(completions []ShardedTaskCompletion) ([]string, error) {
 	if s == nil {
 		return nil, ErrInvalidShardConfig
@@ -963,43 +2192,62 @@ func (s *ShardedGoalStore) CompleteTasksBatch(completions []ShardedTaskCompletio
 	}
 
 	s.mu.RLock()
-	seen := make(map[string]bool, len(completions))
-	byShard := make(map[int][]ShardedTaskCompletion)
-	for _, c := range completions {
+	seen := make(map[string]struct{}, len(completions))
+	compSlots := make([]uint32, len(completions))
+	compOuts := make([]uint8, len(completions))
+	byShard := make([][]ShardedTaskCompletion, s.cfg.ShardCount)
+	nonEmptyShards := 0
+	batchIDBytes := 0
+
+	for i, c := range completions {
 		if !validTaskOutcome(c.Outcome) || len(c.ResultDigest) > 4096 || !validUTF8NoControl(c.ResultDigest) {
 			s.mu.RUnlock()
 			return nil, ErrTaskSpec
 		}
-		if seen[c.TaskID] {
+		if _, dup := seen[c.TaskID]; dup {
 			s.mu.RUnlock()
 			return nil, ErrTaskClosed
 		}
-		seen[c.TaskID] = true
-		t, ok := s.tasks[c.TaskID]
+		seen[c.TaskID] = struct{}{}
+		slotIdx, ok := s.findActiveLocked(c.TaskID)
 		if !ok {
+			if _, done := s.completed.lookup(c.TaskID); done {
+				s.mu.RUnlock()
+				return nil, ErrTaskClosed
+			}
 			s.mu.RUnlock()
 			return nil, ErrNotFound
 		}
-		if t.State == ShardedTaskCompleted {
-			s.mu.RUnlock()
-			return nil, ErrTaskClosed
-		}
-		if s.inDegree[c.TaskID] > 0 {
+		if s.activeSlots[slotIdx].inDegree > 0 {
 			s.mu.RUnlock()
 			return nil, ErrTaskDependency
 		}
-		shard := shardForTask(c.TaskID, s.cfg.ShardCount)
-		byShard[shard] = append(byShard[shard], c)
+		outByte, err := encodeOutcomeByte(c.Outcome)
+		if err != nil {
+			s.mu.RUnlock()
+			return nil, ErrTaskSpec
+		}
+		compSlots[i] = slotIdx
+		compOuts[i] = outByte
+		sh := int(s.activeSlots[slotIdx].shard)
+		if len(byShard[sh]) == 0 {
+			nonEmptyShards++
+		}
+		byShard[sh] = append(byShard[sh], c)
+		batchIDBytes += len(c.TaskID)
 	}
 
-	frames := make([]shardLogFrame, 0, len(byShard))
-	for shard, items := range byShard {
+	frames := make([]shardLogFrame, 0, nonEmptyShards)
+	for shard := 0; shard < s.cfg.ShardCount; shard++ {
+		if len(byShard[shard]) == 0 {
+			continue
+		}
 		frames = append(frames, shardLogFrame{
 			Version:     1,
 			Shard:       shard,
 			Seq:         s.shardLastSeq[shard] + 1,
 			Kind:        shardedFrameOpDone,
-			Completions: items,
+			Completions: byShard[shard],
 		})
 	}
 	s.mu.RUnlock()
@@ -1009,39 +2257,62 @@ func (s *ShardedGoalStore) CompleteTasksBatch(completions []ShardedTaskCompletio
 	}
 
 	s.mu.Lock()
+	s.completed.ensureCap(s.completed.count+len(completions), batchIDBytes)
 	var newlyReady []string
-	for _, c := range completions {
-		t := s.tasks[c.TaskID]
-		if t.State == ShardedTaskReady {
+	for i, c := range completions {
+		slotIdx := compSlots[i]
+		outByte := compOuts[i]
+		sl := &s.activeSlots[slotIdx]
+		switch sl.state {
+		case shardedStateReady:
 			s.readyCount--
+		case shardedStateDequeued:
+			s.dequeuedCount--
+		case shardedStatePending:
+			s.pendingCount--
 		}
-		t.State = ShardedTaskCompleted
-		t.Outcome = c.Outcome
-		t.ResultDigest = c.ResultDigest
-		delete(s.inDegree, c.TaskID)
+		edgeIdx := sl.firstOutEdge
+		sh := int(sl.shard)
+		hasExtra := sl.flags&activeFlagHasExtra != 0
 
-		edges := s.dependents[c.TaskID]
-		delete(s.dependents, c.TaskID)
-		for _, edge := range edges {
-			if edge.requiredOutcome != c.Outcome {
+		sl.state = shardedStateArchived
+		sl.firstOutEdge = 0
+		sl.lastOutEdge = 0
+		if hasExtra {
+			delete(s.activeExtras, slotIdx)
+		}
+		s.removeActiveBucketLocked(c.TaskID, slotIdx)
+		s.completed.add(c.TaskID, outByte)
+		s.completedCount++
+		s.shardCompletedCounts[sh]++
+
+		for edgeIdx != 0 {
+			e := s.outEdges[edgeIdx-1]
+			edgeIdx = e.nextEdge
+			if e.requiredOutcome != outByte {
 				continue
 			}
-			depTask, ok := s.tasks[edge.dependentID]
-			if !ok || depTask.State == ShardedTaskCompleted {
+			depSlot := &s.activeSlots[e.dependentSlot]
+			if depSlot.state == shardedStateArchived {
 				continue
 			}
-			deg := s.inDegree[edge.dependentID]
-			if deg > 0 {
-				deg--
-				s.inDegree[edge.dependentID] = deg
+			if depSlot.inDegree > 0 {
+				depSlot.inDegree--
 			}
-			if deg == 0 && depTask.State == ShardedTaskPending {
-				depTask.State = ShardedTaskReady
-				s.ring.push(edge.dependentID)
+			if depSlot.inDegree == 0 && depSlot.state == shardedStatePending {
+				depSlot.state = shardedStateReady
+				s.pendingCount--
 				s.readyCount++
-				newlyReady = append(newlyReady, edge.dependentID)
+				s.ring.push(e.dependentSlot)
+				newlyReady = append(newlyReady, s.activeIDStringLocked(e.dependentSlot))
 			}
 		}
+	}
+
+	if s.activeCount == 0 {
+		s.releaseActiveMemoryLocked()
+	} else if s.shouldCompactActiveLocked() {
+		s.compactActiveLocked()
 	}
 	s.mu.Unlock()
 	return newlyReady, nil
@@ -1051,9 +2322,19 @@ func (s *ShardedGoalStore) appendBatchAtomic(frames []shardLogFrame) error {
 	if len(frames) == 0 {
 		return nil
 	}
-	sort.Slice(frames, func(i, j int) bool {
-		return frames[i].Shard < frames[j].Shard
-	})
+	if !slices.IsSortedFunc(frames, func(a, b shardLogFrame) int {
+		if a.Shard < b.Shard {
+			return -1
+		}
+		if a.Shard > b.Shard {
+			return 1
+		}
+		return 0
+	}) {
+		sort.Slice(frames, func(i, j int) bool {
+			return frames[i].Shard < frames[j].Shard
+		})
+	}
 	newSizes, err := s.backend.AppendBatch(frames)
 	if err != nil {
 		if errors.Is(err, ErrCommitUncertain) {
@@ -1091,9 +2372,10 @@ func (s *ShardedGoalStore) CompactShard(shard int) error {
 		return s.failed
 	}
 
-	s.mu.RLock()
-	snap := s.buildShardSnapshotLocked(shard)
-	s.mu.RUnlock()
+	snap, err := s.buildShardSnapshotForCompaction(shard)
+	if err != nil {
+		return err
+	}
 
 	newSize, err := s.backend.CompactShard(shard, snap)
 	if err != nil {
@@ -1108,7 +2390,8 @@ func (s *ShardedGoalStore) CompactShard(shard int) error {
 	return nil
 }
 
-// CompactAll compacts all shards in parallel, trimming append-only logs into bounded snapshots.
+// CompactAll compacts all shards in parallel, trimming append-only logs into bounded snapshots
+// while streaming per shard to bound peak transient memory.
 func (s *ShardedGoalStore) CompactAll() error {
 	if s == nil {
 		return ErrInvalidShardConfig
@@ -1120,17 +2403,14 @@ func (s *ShardedGoalStore) CompactAll() error {
 	}
 
 	n := s.cfg.ShardCount
-	snaps := make([]shardSnapshot, n)
-	s.mu.RLock()
-	for shard := 0; shard < n; shard++ {
-		snaps[shard] = s.buildShardSnapshotLocked(shard)
-	}
-	s.mu.RUnlock()
-
 	newSizes := make([]int64, n)
 	if lb, ok := s.backend.(*localShardBackend); ok {
 		err := runParallelOrdered(n, 0, func(shard int) error {
-			sz, err := lb.compactShardNoDirSync(shard, snaps[shard])
+			snap, err := s.buildShardSnapshotForCompaction(shard)
+			if err != nil {
+				return err
+			}
+			sz, err := lb.compactShardNoDirSync(shard, snap)
 			if err != nil {
 				return err
 			}
@@ -1147,7 +2427,11 @@ func (s *ShardedGoalStore) CompactAll() error {
 		}
 	} else {
 		err := runParallelOrdered(n, 0, func(shard int) error {
-			sz, err := s.backend.CompactShard(shard, snaps[shard])
+			snap, err := s.buildShardSnapshotForCompaction(shard)
+			if err != nil {
+				return err
+			}
+			sz, err := s.backend.CompactShard(shard, snap)
 			if err != nil {
 				return err
 			}
@@ -1169,14 +2453,139 @@ func (s *ShardedGoalStore) CompactAll() error {
 	return nil
 }
 
-func (s *ShardedGoalStore) buildShardSnapshotLocked(shard int) shardSnapshot {
-	ids := s.shardIndex[shard]
-	tasks := make([]ShardedTask, 0, len(ids))
-	for id := range ids {
-		if t, ok := s.tasks[id]; ok {
-			tasks = append(tasks, cloneShardedTask(*t))
+func replayShardDataSlice(shard, shardCount int, snap *shardSnapshot, deltas []shardLogFrame) ([]ShardedTask, map[string]int, uint64, error) {
+	totalPut := 0
+	if snap != nil {
+		if snap.Version != 1 || snap.Shard != shard {
+			return nil, nil, 0, ErrCorruptStore
+		}
+		totalPut += len(snap.Tasks)
+	}
+	for i := range deltas {
+		f := &deltas[i]
+		if snap != nil && f.Seq <= snap.CompactedSeq {
+			continue
+		}
+		if f.Kind == shardedFrameOpPut {
+			totalPut += len(f.Tasks)
 		}
 	}
+	tasks := make([]ShardedTask, 0, totalPut)
+	idxByID := make(map[string]int, totalPut)
+	var lastSeq uint64
+	if snap != nil {
+		lastSeq = snap.CompactedSeq
+		for i := range snap.Tasks {
+			t := snap.Tasks[i]
+			if shardForTask(t.ID, shardCount) != shard {
+				return nil, nil, 0, ErrCorruptStore
+			}
+			if _, dup := idxByID[t.ID]; dup {
+				return nil, nil, 0, ErrCorruptStore
+			}
+			idxByID[t.ID] = len(tasks)
+			tasks = append(tasks, t)
+		}
+	}
+	for _, f := range deltas {
+		if f.Version != 1 || f.Shard != shard {
+			return nil, nil, 0, ErrCorruptStore
+		}
+		if snap != nil && f.Seq <= snap.CompactedSeq {
+			continue
+		}
+		if f.Seq != lastSeq+1 {
+			return nil, nil, 0, ErrCorruptStore
+		}
+		lastSeq = f.Seq
+		switch f.Kind {
+		case shardedFrameOpPut:
+			for i := range f.Tasks {
+				t := f.Tasks[i]
+				if shardForTask(t.ID, shardCount) != shard {
+					return nil, nil, 0, ErrCorruptStore
+				}
+				if _, dup := idxByID[t.ID]; dup {
+					return nil, nil, 0, ErrCorruptStore
+				}
+				idxByID[t.ID] = len(tasks)
+				tasks = append(tasks, t)
+			}
+		case shardedFrameOpDeq:
+			for _, id := range f.TaskIDs {
+				idx, ok := idxByID[id]
+				if !ok || tasks[idx].State == ShardedTaskCompleted {
+					return nil, nil, 0, ErrCorruptStore
+				}
+				tasks[idx].State = ShardedTaskDequeued
+			}
+		case shardedFrameOpDone:
+			for _, c := range f.Completions {
+				idx, ok := idxByID[c.TaskID]
+				if !ok || tasks[idx].State == ShardedTaskCompleted {
+					return nil, nil, 0, ErrCorruptStore
+				}
+				tasks[idx].State = ShardedTaskCompleted
+				tasks[idx].Outcome = c.Outcome
+				tasks[idx].ResultDigest = c.ResultDigest
+			}
+		default:
+			return nil, nil, 0, ErrCorruptStore
+		}
+	}
+	return tasks, idxByID, lastSeq, nil
+}
+
+// buildShardSnapshotForCompaction constructs the full sorted snapshot for shard
+// under s.writeMu. Active tasks come from RAM slabs; if shard has archived completed
+// tasks, those immutable terminal records are recovered from ShardBackend for this shard only.
+func (s *ShardedGoalStore) buildShardSnapshotForCompaction(shard int) (shardSnapshot, error) {
+	s.mu.RLock()
+	compactedSeq := s.shardLastSeq[shard]
+	hasArchived := s.shardCompletedCounts[shard] > 0
+	slotList := s.activeShardSlots[shard]
+	activeList := make([]ShardedTask, 0, len(slotList))
+	for _, slotIdx := range slotList {
+		if int(slotIdx) < len(s.activeSlots) && s.activeSlots[slotIdx].state != shardedStateArchived {
+			activeList = append(activeList, s.materializeActiveLocked(slotIdx))
+		}
+	}
+	s.mu.RUnlock()
+
+	var tasks []ShardedTask
+	if !hasArchived {
+		tasks = activeList
+	} else {
+		var (
+			prevSnap   *shardSnapshot
+			prevDeltas []shardLogFrame
+			err        error
+		)
+		if ro, ok := s.backend.(readOnlyShardLoader); ok {
+			prevSnap, prevDeltas, _, err = ro.loadShardReadOnly(shard)
+		} else {
+			prevSnap, prevDeltas, _, err = s.backend.LoadShard(shard)
+		}
+		if err != nil {
+			return shardSnapshot{}, err
+		}
+		replayed, idxByID, _, err := replayShardDataSlice(shard, s.cfg.ShardCount, prevSnap, prevDeltas)
+		if err != nil {
+			return shardSnapshot{}, err
+		}
+		// Overlay up-to-date RAM state (e.g. Pending -> Ready transitions) for active tasks.
+		for i := range activeList {
+			t := activeList[i]
+			if idx, ok := idxByID[t.ID]; ok {
+				replayed[idx] = t
+			} else {
+				idxByID[t.ID] = len(replayed)
+				replayed = append(replayed, t)
+			}
+		}
+		tasks = replayed
+	}
+
 	sort.Slice(tasks, func(i, j int) bool {
 		if tasks[i].CreatedSeq != tasks[j].CreatedSeq {
 			return tasks[i].CreatedSeq < tasks[j].CreatedSeq
@@ -1186,9 +2595,9 @@ func (s *ShardedGoalStore) buildShardSnapshotLocked(shard int) shardSnapshot {
 	return shardSnapshot{
 		Version:      1,
 		Shard:        shard,
-		CompactedSeq: s.shardLastSeq[shard],
+		CompactedSeq: compactedSeq,
 		Tasks:        tasks,
-	}
+	}, nil
 }
 
 // Reopen opens a fresh cold ShardedGoalStore instance backed by the same persistent storage,
@@ -1223,29 +2632,21 @@ func (s *ShardedGoalStore) Stats() ShardedGoalStoreStats {
 	defer s.mu.RUnlock()
 
 	st := ShardedGoalStoreStats{
-		ShardCount:    s.cfg.ShardCount,
-		TotalTasks:    len(s.tasks),
-		PerShardTasks: make([]int, s.cfg.ShardCount),
-		PerShardBytes: make([]int64, s.cfg.ShardCount),
-		LogAppends:    s.logAppends.Load(),
-		Compactions:   s.compactions.Load(),
-		ReadOps:       s.readOps.Load(),
-		WriteOps:      s.writeOps.Load(),
-	}
-	for _, t := range s.tasks {
-		switch t.State {
-		case ShardedTaskPending:
-			st.PendingTasks++
-		case ShardedTaskReady:
-			st.ReadyTasks++
-		case ShardedTaskDequeued:
-			st.DequeuedTasks++
-		case ShardedTaskCompleted:
-			st.CompletedTasks++
-		}
+		ShardCount:     s.cfg.ShardCount,
+		TotalTasks:     s.activeCount + s.completedCount,
+		PendingTasks:   s.pendingCount,
+		ReadyTasks:     s.readyCount,
+		DequeuedTasks:  s.dequeuedCount,
+		CompletedTasks: s.completedCount,
+		PerShardTasks:  make([]int, s.cfg.ShardCount),
+		PerShardBytes:  make([]int64, s.cfg.ShardCount),
+		LogAppends:     s.logAppends.Load(),
+		Compactions:    s.compactions.Load(),
+		ReadOps:        s.readOps.Load(),
+		WriteOps:       s.writeOps.Load(),
 	}
 	for i := 0; i < s.cfg.ShardCount; i++ {
-		st.PerShardTasks[i] = len(s.shardIndex[i])
+		st.PerShardTasks[i] = s.shardTaskCounts[i]
 		b := s.shardByteSizes[i]
 		st.PerShardBytes[i] = b
 		st.TotalShardBytes += b
@@ -1462,22 +2863,837 @@ func decodeOutcomeByte(b byte) (TaskOutcome, error) {
 	}
 }
 
+const (
+	shardBufPoolMaxCap = 512 << 10 // cap pooled buffers at 512 KiB so pools never retain oversized slabs
+)
+
+var shardByteBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+func getShardBuf(hint int) *[]byte {
+	bp := shardByteBufPool.Get().(*[]byte)
+	if cap(*bp) < hint {
+		*bp = make([]byte, 0, hint)
+	} else {
+		*bp = (*bp)[:0]
+	}
+	return bp
+}
+
+func putShardBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > shardBufPoolMaxCap {
+		return
+	}
+	*bp = (*bp)[:0]
+	shardByteBufPool.Put(bp)
+}
+
+func uvarintLen(x uint64) int {
+	n := 1
+	for x >= 0x80 {
+		x >>= 7
+		n++
+	}
+	return n
+}
+
+func binStringLen(s string) int {
+	return uvarintLen(uint64(len(s))) + len(s)
+}
+
+func exactBinTaskWireSize(t ShardedTask) (int, error) {
+	if _, err := encodeStateByte(t.State); err != nil {
+		return 0, err
+	}
+	if _, err := encodeOutcomeByte(t.Outcome); err != nil {
+		return 0, err
+	}
+	n := binStringLen(t.ID) + binStringLen(t.GoalID) + binStringLen(t.Purpose) + binStringLen(t.Scope)
+	n += uvarintLen(uint64(len(t.Dependencies)))
+	for _, d := range t.Dependencies {
+		n += binStringLen(d)
+	}
+	n += uvarintLen(uint64(len(t.PlannedDeps)))
+	for _, pd := range t.PlannedDeps {
+		if _, err := encodeOutcomeByte(pd.Outcome); err != nil {
+			return 0, err
+		}
+		n += binStringLen(pd.TaskID) + 1
+	}
+	if t.Spec == nil {
+		n++
+	} else {
+		rawSpec, err := json.Marshal(t.Spec)
+		if err != nil {
+			return 0, err
+		}
+		n += 1 + uvarintLen(uint64(len(rawSpec))) + len(rawSpec)
+	}
+	n += 2 + binStringLen(t.ResultDigest) + uvarintLen(t.CreatedSeq)
+	return n, nil
+}
+
+func exactShardLogFrameWireSize(f shardLogFrame) (int64, error) {
+	if f.Version != 1 || f.Shard < 0 || f.Shard > 65535 {
+		return 0, ErrCorruptStore
+	}
+	n := 16
+	switch f.Kind {
+	case shardedFrameOpPut:
+		n += uvarintLen(uint64(len(f.Tasks)))
+		for i := range f.Tasks {
+			tn, err := exactBinTaskWireSize(f.Tasks[i])
+			if err != nil {
+				return 0, err
+			}
+			n += tn
+		}
+	case shardedFrameOpDeq:
+		n += uvarintLen(uint64(len(f.TaskIDs)))
+		for _, id := range f.TaskIDs {
+			n += binStringLen(id)
+		}
+	case shardedFrameOpDone:
+		n += uvarintLen(uint64(len(f.Completions)))
+		for i := range f.Completions {
+			c := &f.Completions[i]
+			if _, err := encodeOutcomeByte(c.Outcome); err != nil {
+				return 0, err
+			}
+			n += binStringLen(c.TaskID) + 1 + binStringLen(c.ResultDigest)
+		}
+	default:
+		return 0, ErrCorruptStore
+	}
+	return int64(n), nil
+}
+
+func exactShardSnapshotWireSize(snap shardSnapshot) (int64, error) {
+	if snap.Version != 1 || snap.Shard < 0 || snap.Shard > 65535 {
+		return 0, ErrCorruptStore
+	}
+	n := 15 + uvarintLen(uint64(len(snap.Tasks)))
+	for i := range snap.Tasks {
+		tn, err := exactBinTaskWireSize(snap.Tasks[i])
+		if err != nil {
+			return 0, err
+		}
+		n += tn
+	}
+	return int64(n), nil
+}
+
+// ---------------------------------------------------------------------------
+// Zero-state compact codec for memoryShardBackend (stack string dict + raw
+// 32-byte hex packing + prefix coding; zero flate state, 100% noscan blobs)
+// ---------------------------------------------------------------------------
+
+func shardedIsLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func shardedFromHexNibble(c byte) byte {
+	if c <= '9' {
+		return c - '0'
+	}
+	return c - 'a' + 10
+}
+
+func appendCompactHexOrStr(buf []byte, s string) []byte {
+	if s == "" {
+		return append(buf, 0)
+	}
+	if shardedIsLowerHex64(s) {
+		buf = append(buf, 1)
+		var raw [32]byte
+		for i := 0; i < 32; i++ {
+			raw[i] = (shardedFromHexNibble(s[i*2]) << 4) | shardedFromHexNibble(s[i*2+1])
+		}
+		return append(buf, raw[:]...)
+	}
+	buf = append(buf, 2)
+	return appendBinString(buf, s)
+}
+
+func readCompactHexOrStr(data []byte, pos int) (string, int, error) {
+	if pos >= len(data) {
+		return "", pos, ErrCorruptStore
+	}
+	tag := data[pos]
+	pos++
+	switch tag {
+	case 0:
+		return "", pos, nil
+	case 1:
+		if pos+32 > len(data) {
+			return "", pos, ErrCorruptStore
+		}
+		var hexBuf [64]byte
+		hex.Encode(hexBuf[:], data[pos:pos+32])
+		return string(hexBuf[:]), pos + 32, nil
+	case 2:
+		return readBinString(data, pos)
+	default:
+		return "", pos, ErrCorruptStore
+	}
+}
+
+func sharedPrefixLen255(a, b string) int {
+	limit := len(a)
+	if len(b) < limit {
+		limit = len(b)
+	}
+	if limit > 255 {
+		limit = 255
+	}
+	i := 0
+	for i < limit && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func appendPrefixCoded(buf []byte, base, s string) []byte {
+	common := sharedPrefixLen255(base, s)
+	buf = append(buf, byte(common))
+	return appendBinString(buf, s[common:])
+}
+
+func readPrefixCodedBytes(data []byte, pos int, base []byte, dst []byte) ([]byte, int, error) {
+	if pos >= len(data) {
+		return nil, pos, ErrCorruptStore
+	}
+	common := int(data[pos])
+	pos++
+	if common > len(base) {
+		return nil, pos, ErrCorruptStore
+	}
+	suf, nextPos, err := readBinBytes(data, pos)
+	if err != nil {
+		return nil, pos, err
+	}
+	out := append(dst[:0], base[:common]...)
+	out = append(out, suf...)
+	return out, nextPos, nil
+}
+
+type memCompactDict struct {
+	vals [32]string
+	n    int
+}
+
+func (d *memCompactDict) encode(buf []byte, s string) []byte {
+	if s == "" {
+		return append(buf, 0x7f)
+	}
+	for i := 0; i < d.n; i++ {
+		if d.vals[i] == s {
+			return append(buf, byte(0x80|i))
+		}
+	}
+	if d.n < len(d.vals) {
+		d.vals[d.n] = s
+		d.n++
+		buf = append(buf, 0x40)
+		return appendCompactHexOrStr(buf, s)
+	}
+	buf = append(buf, 0x00)
+	return appendCompactHexOrStr(buf, s)
+}
+
+func (d *memCompactDict) decode(data []byte, pos int) (string, int, error) {
+	if pos >= len(data) {
+		return "", pos, ErrCorruptStore
+	}
+	b := data[pos]
+	pos++
+	if b == 0x7f {
+		return "", pos, nil
+	}
+	if b&0x80 != 0 {
+		idx := int(b & 0x7f)
+		if idx >= d.n {
+			return "", pos, ErrCorruptStore
+		}
+		return d.vals[idx], pos, nil
+	}
+	switch b {
+	case 0x40:
+		s, nextPos, err := readCompactHexOrStr(data, pos)
+		if err != nil {
+			return "", pos, err
+		}
+		if d.n >= len(d.vals) {
+			return "", pos, ErrCorruptStore
+		}
+		s = unique.Make(s).Value()
+		d.vals[d.n] = s
+		d.n++
+		return s, nextPos, nil
+	case 0x00:
+		return readCompactHexOrStr(data, pos)
+	default:
+		return "", pos, ErrCorruptStore
+	}
+}
+
+func appendMemCompactTask(buf []byte, t ShardedTask, prevID *string, dict *memCompactDict) ([]byte, error) {
+	stByte, err := encodeStateByte(t.State)
+	if err != nil {
+		return nil, err
+	}
+	outByte, err := encodeOutcomeByte(t.Outcome)
+	if err != nil {
+		return nil, err
+	}
+	buf = appendPrefixCoded(buf, *prevID, t.ID)
+	*prevID = t.ID
+	buf = dict.encode(buf, t.GoalID)
+	buf = dict.encode(buf, t.Purpose)
+	buf = dict.encode(buf, t.Scope)
+	buf = binary.AppendUvarint(buf, uint64(len(t.Dependencies)))
+	for _, d := range t.Dependencies {
+		buf = appendPrefixCoded(buf, t.ID, d)
+	}
+	buf = binary.AppendUvarint(buf, uint64(len(t.PlannedDeps)))
+	for _, pd := range t.PlannedDeps {
+		pdOut, err := encodeOutcomeByte(pd.Outcome)
+		if err != nil {
+			return nil, err
+		}
+		buf = appendPrefixCoded(buf, t.ID, pd.TaskID)
+		buf = append(buf, pdOut)
+	}
+	if t.Spec == nil {
+		buf = append(buf, 0)
+	} else {
+		rawSpec, err := json.Marshal(t.Spec)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, 1)
+		buf = binary.AppendUvarint(buf, uint64(len(rawSpec)))
+		buf = append(buf, rawSpec...)
+	}
+	buf = append(buf, (stByte<<4)|outByte)
+	buf = appendCompactHexOrStr(buf, t.ResultDigest)
+	buf = binary.AppendUvarint(buf, t.CreatedSeq)
+	return buf, nil
+}
+
+func readMemCompactTask(data []byte, pos int, prevID *[]byte, scratch *[]byte, dict *memCompactDict, depSlab *[]string) (ShardedTask, int, error) {
+	var t ShardedTask
+	var err error
+	idBytes, pos, err := readPrefixCodedBytes(data, pos, *prevID, *scratch)
+	if err != nil {
+		return ShardedTask{}, pos, err
+	}
+	*scratch = idBytes
+	*prevID = append((*prevID)[:0], idBytes...)
+	t.ID = string(idBytes)
+
+	if t.GoalID, pos, err = dict.decode(data, pos); err != nil {
+		return ShardedTask{}, pos, err
+	}
+	if t.Purpose, pos, err = dict.decode(data, pos); err != nil {
+		return ShardedTask{}, pos, err
+	}
+	if t.Scope, pos, err = dict.decode(data, pos); err != nil {
+		return ShardedTask{}, pos, err
+	}
+
+	depCnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || depCnt > uint64(len(data)-pos) {
+		return ShardedTask{}, pos, ErrCorruptStore
+	}
+	pos += read
+	if depCnt > 0 {
+		var deps []string
+		if depSlab != nil && depCnt <= 8 {
+			if cap(*depSlab)-len(*depSlab) < int(depCnt) {
+				*depSlab = make([]string, 0, max(int(depCnt), 64))
+			}
+			base := len(*depSlab)
+			*depSlab = (*depSlab)[:base+int(depCnt)]
+			deps = (*depSlab)[base : base+int(depCnt) : base+int(depCnt)]
+		} else {
+			deps = make([]string, depCnt)
+		}
+		for i := uint64(0); i < depCnt; i++ {
+			var depBytes []byte
+			depBytes, pos, err = readPrefixCodedBytes(data, pos, *prevID, *scratch)
+			if err != nil {
+				return ShardedTask{}, pos, err
+			}
+			*scratch = depBytes
+			deps[i] = string(depBytes)
+		}
+		t.Dependencies = deps
+	}
+
+	pdCnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || pdCnt > uint64(len(data)-pos) {
+		return ShardedTask{}, pos, ErrCorruptStore
+	}
+	pos += read
+	if pdCnt > 0 {
+		t.PlannedDeps = make([]ShardedTaskDep, pdCnt)
+		for i := uint64(0); i < pdCnt; i++ {
+			var pdBytes []byte
+			pdBytes, pos, err = readPrefixCodedBytes(data, pos, *prevID, *scratch)
+			if err != nil {
+				return ShardedTask{}, pos, err
+			}
+			*scratch = pdBytes
+			t.PlannedDeps[i].TaskID = string(pdBytes)
+			if pos >= len(data) {
+				return ShardedTask{}, pos, ErrCorruptStore
+			}
+			if t.PlannedDeps[i].Outcome, err = decodeOutcomeByte(data[pos]); err != nil {
+				return ShardedTask{}, pos, err
+			}
+			pos++
+		}
+	}
+
+	if pos >= len(data) {
+		return ShardedTask{}, pos, ErrCorruptStore
+	}
+	hasSpec := data[pos]
+	pos++
+	switch hasSpec {
+	case 0:
+	case 1:
+		specLen, r := binary.Uvarint(data[pos:])
+		if r <= 0 || specLen > uint64(len(data)-pos-r) {
+			return ShardedTask{}, pos, ErrCorruptStore
+		}
+		pos += r
+		var sp TaskSpec
+		if json.Unmarshal(data[pos:pos+int(specLen)], &sp) != nil {
+			return ShardedTask{}, pos, ErrCorruptStore
+		}
+		pos += int(specLen)
+		t.Spec = &sp
+	default:
+		return ShardedTask{}, pos, ErrCorruptStore
+	}
+
+	if pos >= len(data) {
+		return ShardedTask{}, pos, ErrCorruptStore
+	}
+	packed := data[pos]
+	pos++
+	if t.State, err = decodeStateByte(packed >> 4); err != nil {
+		return ShardedTask{}, pos, err
+	}
+	if t.Outcome, err = decodeOutcomeByte(packed & 0x0f); err != nil {
+		return ShardedTask{}, pos, err
+	}
+	if t.ResultDigest, pos, err = readCompactHexOrStr(data, pos); err != nil {
+		return ShardedTask{}, pos, err
+	}
+	cSeq, r := binary.Uvarint(data[pos:])
+	if r <= 0 {
+		return ShardedTask{}, pos, ErrCorruptStore
+	}
+	t.CreatedSeq = cSeq
+	pos += r
+	return t, pos, nil
+}
+
+func encodeMemCompactLogFrame(f shardLogFrame) ([]byte, error) {
+	if f.Version != 1 || f.Shard < 0 || f.Shard > 65535 {
+		return nil, ErrCorruptStore
+	}
+	var kindByte byte
+	est := 16
+	switch f.Kind {
+	case shardedFrameOpPut:
+		kindByte = 1
+		est += len(f.Tasks)*56 + 128
+	case shardedFrameOpDeq:
+		kindByte = 2
+		est += len(f.TaskIDs)*10 + 16
+	case shardedFrameOpDone:
+		kindByte = 3
+		est += len(f.Completions)*44 + 16
+	default:
+		return nil, ErrCorruptStore
+	}
+	bp := getShardBuf(est)
+	defer putShardBuf(bp)
+	buf := (*bp)[:0]
+	buf = append(buf, byte(f.Version))
+	buf = binary.BigEndian.AppendUint16(buf, uint16(f.Shard))
+	buf = binary.BigEndian.AppendUint64(buf, f.Seq)
+	buf = append(buf, kindByte)
+	var prevID string
+	var dict memCompactDict
+	switch kindByte {
+	case 1:
+		buf = binary.AppendUvarint(buf, uint64(len(f.Tasks)))
+		for i := range f.Tasks {
+			var err error
+			if buf, err = appendMemCompactTask(buf, f.Tasks[i], &prevID, &dict); err != nil {
+				return nil, err
+			}
+		}
+	case 2:
+		buf = binary.AppendUvarint(buf, uint64(len(f.TaskIDs)))
+		for _, id := range f.TaskIDs {
+			buf = appendPrefixCoded(buf, prevID, id)
+			prevID = id
+		}
+	case 3:
+		buf = binary.AppendUvarint(buf, uint64(len(f.Completions)))
+		for i := range f.Completions {
+			c := &f.Completions[i]
+			ob, err := encodeOutcomeByte(c.Outcome)
+			if err != nil {
+				return nil, err
+			}
+			buf = appendPrefixCoded(buf, prevID, c.TaskID)
+			prevID = c.TaskID
+			buf = append(buf, ob)
+			buf = appendCompactHexOrStr(buf, c.ResultDigest)
+		}
+	}
+	*bp = buf
+	out := make([]byte, len(buf))
+	copy(out, buf)
+	return out, nil
+}
+
+func decodeMemCompactLogFrame(data []byte) (shardLogFrame, error) {
+	if len(data) < 12 {
+		return shardLogFrame{}, ErrCorruptStore
+	}
+	f := shardLogFrame{
+		Version: int(data[0]),
+		Shard:   int(binary.BigEndian.Uint16(data[1:3])),
+		Seq:     binary.BigEndian.Uint64(data[3:11]),
+	}
+	if f.Version != 1 {
+		return shardLogFrame{}, ErrCorruptStore
+	}
+	kindByte := data[11]
+	pos := 12
+	cnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || cnt > uint64(len(data)-pos) {
+		return shardLogFrame{}, ErrCorruptStore
+	}
+	pos += read
+	var prevID, scratch []byte
+	var dict memCompactDict
+	var depSlab []string
+	var err error
+	switch kindByte {
+	case 1:
+		f.Kind = shardedFrameOpPut
+		if cnt > 0 {
+			f.Tasks = make([]ShardedTask, cnt)
+			for i := uint64(0); i < cnt; i++ {
+				if f.Tasks[i], pos, err = readMemCompactTask(data, pos, &prevID, &scratch, &dict, &depSlab); err != nil {
+					return shardLogFrame{}, err
+				}
+			}
+		}
+	case 2:
+		f.Kind = shardedFrameOpDeq
+		if cnt > 0 {
+			f.TaskIDs = make([]string, cnt)
+			for i := uint64(0); i < cnt; i++ {
+				var idBytes []byte
+				idBytes, pos, err = readPrefixCodedBytes(data, pos, prevID, scratch)
+				if err != nil {
+					return shardLogFrame{}, err
+				}
+				scratch = idBytes
+				prevID = append(prevID[:0], idBytes...)
+				f.TaskIDs[i] = string(idBytes)
+			}
+		}
+	case 3:
+		f.Kind = shardedFrameOpDone
+		if cnt > 0 {
+			f.Completions = make([]ShardedTaskCompletion, cnt)
+			for i := uint64(0); i < cnt; i++ {
+				var idBytes []byte
+				idBytes, pos, err = readPrefixCodedBytes(data, pos, prevID, scratch)
+				if err != nil {
+					return shardLogFrame{}, err
+				}
+				scratch = idBytes
+				prevID = append(prevID[:0], idBytes...)
+				f.Completions[i].TaskID = string(idBytes)
+				if pos >= len(data) {
+					return shardLogFrame{}, ErrCorruptStore
+				}
+				if f.Completions[i].Outcome, err = decodeOutcomeByte(data[pos]); err != nil {
+					return shardLogFrame{}, err
+				}
+				pos++
+				if f.Completions[i].ResultDigest, pos, err = readCompactHexOrStr(data, pos); err != nil {
+					return shardLogFrame{}, err
+				}
+			}
+		}
+	default:
+		return shardLogFrame{}, ErrCorruptStore
+	}
+	if pos != len(data) {
+		return shardLogFrame{}, ErrCorruptStore
+	}
+	return f, nil
+}
+
+func encodeMemCompactSnapshot(snap shardSnapshot) ([]byte, error) {
+	if snap.Version != 1 || snap.Shard < 0 || snap.Shard > 65535 {
+		return nil, ErrCorruptStore
+	}
+	bp := getShardBuf(16 + len(snap.Tasks)*56 + 128)
+	defer putShardBuf(bp)
+	buf := (*bp)[:0]
+	buf = append(buf, byte(snap.Version))
+	buf = binary.BigEndian.AppendUint16(buf, uint16(snap.Shard))
+	buf = binary.BigEndian.AppendUint64(buf, snap.CompactedSeq)
+	buf = binary.AppendUvarint(buf, uint64(len(snap.Tasks)))
+	var prevID string
+	var dict memCompactDict
+	for i := range snap.Tasks {
+		var err error
+		if buf, err = appendMemCompactTask(buf, snap.Tasks[i], &prevID, &dict); err != nil {
+			return nil, err
+		}
+	}
+	*bp = buf
+	out := make([]byte, len(buf))
+	copy(out, buf)
+	return out, nil
+}
+
+func decodeMemCompactSnapshot(data []byte) (shardSnapshot, error) {
+	if len(data) < 12 {
+		return shardSnapshot{}, ErrCorruptStore
+	}
+	snap := shardSnapshot{
+		Version:      int(data[0]),
+		Shard:        int(binary.BigEndian.Uint16(data[1:3])),
+		CompactedSeq: binary.BigEndian.Uint64(data[3:11]),
+	}
+	if snap.Version != 1 {
+		return shardSnapshot{}, ErrCorruptStore
+	}
+	pos := 11
+	cnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || cnt > uint64(len(data)-pos) {
+		return shardSnapshot{}, ErrCorruptStore
+	}
+	pos += read
+	if cnt > 0 {
+		snap.Tasks = make([]ShardedTask, cnt)
+		var prevID, scratch []byte
+		var dict memCompactDict
+		var depSlab []string
+		var err error
+		for i := uint64(0); i < cnt; i++ {
+			if snap.Tasks[i], pos, err = readMemCompactTask(data, pos, &prevID, &scratch, &dict, &depSlab); err != nil {
+				return shardSnapshot{}, err
+			}
+		}
+	}
+	if pos != len(data) {
+		return shardSnapshot{}, ErrCorruptStore
+	}
+	return snap, nil
+}
+
+func decodeMemCompactSnapshotCold(data []byte, shard, shardCount int, byteSize int64) (coldShardLoadResult, error) {
+	if len(data) < 12 {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	version := int(data[0])
+	snapShard := int(binary.BigEndian.Uint16(data[1:3]))
+	compactedSeq := binary.BigEndian.Uint64(data[3:11])
+	if version != 1 || snapShard != shard {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	pos := 11
+	cnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || cnt > uint64(len(data)-pos) {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	pos += read
+	res := coldShardLoadResult{
+		lastSeq: compactedSeq,
+		bytes:   byteSize,
+	}
+	if cnt > 0 {
+		res.completedOutcomes = make([]uint8, 0, cnt)
+		res.completedIDs = make([]byte, 0, cnt*12)
+	}
+	var prevID, scratch []byte
+	var dict memCompactDict
+	var depSlab []string
+	for i := uint64(0); i < cnt; i++ {
+		// Decode dict entries monotonically so dict state stays exact even when skipping completed tasks.
+		t, nextPos, err := readMemCompactTask(data, pos, &prevID, &scratch, &dict, &depSlab)
+		if err != nil {
+			return coldShardLoadResult{}, err
+		}
+		if shardForTask(t.ID, shardCount) != shard {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		if t.CreatedSeq > res.maxCreatedSeq {
+			res.maxCreatedSeq = t.CreatedSeq
+		}
+		if t.State == ShardedTaskCompleted {
+			outByte, err := encodeOutcomeByte(t.Outcome)
+			if err != nil {
+				return coldShardLoadResult{}, err
+			}
+			if len(t.ID) >= 1 && len(t.ID) <= 256 {
+				res.completedIDs = append(res.completedIDs, byte(len(t.ID)-1))
+				res.completedIDs = append(res.completedIDs, t.ID...)
+				res.completedOutcomes = append(res.completedOutcomes, outByte)
+			} else {
+				res.completedOverflow = append(res.completedOverflow, completedKV{id: t.ID, outcome: outByte})
+			}
+			res.completedCount++
+		} else {
+			res.activeTasks = append(res.activeTasks, t)
+		}
+		pos = nextPos
+	}
+	if pos != len(data) {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	if len(res.completedOutcomes) == 0 {
+		res.completedOutcomes = nil
+		res.completedIDs = nil
+	}
+	return res, nil
+}
+
+func estimatedBinTaskSize(t ShardedTask) int {
+	n := binStringLen(t.ID) + binStringLen(t.GoalID) + binStringLen(t.Purpose) + binStringLen(t.Scope)
+	n += uvarintLen(uint64(len(t.Dependencies)))
+	for _, d := range t.Dependencies {
+		n += binStringLen(d)
+	}
+	n += uvarintLen(uint64(len(t.PlannedDeps)))
+	for _, pd := range t.PlannedDeps {
+		n += binStringLen(pd.TaskID) + 1
+	}
+	if t.Spec == nil {
+		n++
+	} else {
+		n += 256
+	}
+	n += 2 + binStringLen(t.ResultDigest) + uvarintLen(t.CreatedSeq)
+	return n
+}
+
+func estimatedShardLogFrameSize(f shardLogFrame) int {
+	est := 16
+	switch f.Kind {
+	case shardedFrameOpPut:
+		est += uvarintLen(uint64(len(f.Tasks)))
+		for i := range f.Tasks {
+			est += estimatedBinTaskSize(f.Tasks[i])
+		}
+	case shardedFrameOpDeq:
+		est += uvarintLen(uint64(len(f.TaskIDs)))
+		for _, id := range f.TaskIDs {
+			est += binStringLen(id)
+		}
+	case shardedFrameOpDone:
+		est += uvarintLen(uint64(len(f.Completions)))
+		for i := range f.Completions {
+			est += binStringLen(f.Completions[i].TaskID) + 1 + binStringLen(f.Completions[i].ResultDigest)
+		}
+	}
+	return est
+}
+
+func estimatedShardSnapshotSize(snap shardSnapshot) int {
+	est := 15 + uvarintLen(uint64(len(snap.Tasks)))
+	for i := range snap.Tasks {
+		est += estimatedBinTaskSize(snap.Tasks[i])
+	}
+	return est
+}
+
 func appendBinString(buf []byte, s string) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(s)))
 	return append(buf, s...)
 }
 
-func readBinString(data []byte, pos int) (string, int, error) {
+func readBinBytes(data []byte, pos int) ([]byte, int, error) {
 	n, read := binary.Uvarint(data[pos:])
 	if read <= 0 {
-		return "", pos, ErrCorruptStore
+		return nil, pos, ErrCorruptStore
 	}
 	pos += read
 	if n > uint64(len(data)-pos) {
-		return "", pos, ErrCorruptStore
+		return nil, pos, ErrCorruptStore
 	}
-	s := string(data[pos : pos+int(n)])
-	return s, pos + int(n), nil
+	return data[pos : pos+int(n)], pos + int(n), nil
+}
+
+func readBinString(data []byte, pos int) (string, int, error) {
+	b, nextPos, err := readBinBytes(data, pos)
+	if err != nil {
+		return "", pos, err
+	}
+	if len(b) == 0 {
+		return "", nextPos, nil
+	}
+	return string(b), nextPos, nil
+}
+
+// readBinStringDedup avoids heap allocations for repeated metadata strings (GoalID/Purpose/Scope)
+// by zero-alloc comparing against last and backing distinct values with unique.Handle[string].
+func readBinStringDedup(data []byte, pos int, last *string, internUnique bool) (string, int, error) {
+	b, nextPos, err := readBinBytes(data, pos)
+	if err != nil {
+		return "", pos, err
+	}
+	if len(b) == 0 {
+		return "", nextPos, nil
+	}
+	if len(b) == len(*last) && string(b) == *last {
+		return *last, nextPos, nil
+	}
+	var s string
+	if internUnique {
+		s = unique.Make(string(b)).Value()
+	} else {
+		s = string(b)
+	}
+	*last = s
+	return s, nextPos, nil
+}
+
+type binDecodeCache struct {
+	lastGoal    string
+	lastPurpose string
+	lastScope   string
+	depSlab     []string
 }
 
 func appendBinTask(buf []byte, t ShardedTask) ([]byte, error) {
@@ -1523,20 +3739,32 @@ func appendBinTask(buf []byte, t ShardedTask) ([]byte, error) {
 	return buf, nil
 }
 
-func readBinTask(data []byte, pos int) (ShardedTask, int, error) {
+func readBinTaskWithCache(data []byte, pos int, cache *binDecodeCache) (ShardedTask, int, error) {
 	var t ShardedTask
 	var err error
 	if t.ID, pos, err = readBinString(data, pos); err != nil {
 		return ShardedTask{}, pos, err
 	}
-	if t.GoalID, pos, err = readBinString(data, pos); err != nil {
-		return ShardedTask{}, pos, err
-	}
-	if t.Purpose, pos, err = readBinString(data, pos); err != nil {
-		return ShardedTask{}, pos, err
-	}
-	if t.Scope, pos, err = readBinString(data, pos); err != nil {
-		return ShardedTask{}, pos, err
+	if cache != nil {
+		if t.GoalID, pos, err = readBinStringDedup(data, pos, &cache.lastGoal, true); err != nil {
+			return ShardedTask{}, pos, err
+		}
+		if t.Purpose, pos, err = readBinStringDedup(data, pos, &cache.lastPurpose, true); err != nil {
+			return ShardedTask{}, pos, err
+		}
+		if t.Scope, pos, err = readBinStringDedup(data, pos, &cache.lastScope, true); err != nil {
+			return ShardedTask{}, pos, err
+		}
+	} else {
+		if t.GoalID, pos, err = readBinString(data, pos); err != nil {
+			return ShardedTask{}, pos, err
+		}
+		if t.Purpose, pos, err = readBinString(data, pos); err != nil {
+			return ShardedTask{}, pos, err
+		}
+		if t.Scope, pos, err = readBinString(data, pos); err != nil {
+			return ShardedTask{}, pos, err
+		}
 	}
 	depCnt, read := binary.Uvarint(data[pos:])
 	if read <= 0 || depCnt > uint64(len(data)-pos) {
@@ -1544,12 +3772,23 @@ func readBinTask(data []byte, pos int) (ShardedTask, int, error) {
 	}
 	pos += read
 	if depCnt > 0 {
-		t.Dependencies = make([]string, depCnt)
+		var deps []string
+		if cache != nil && depCnt <= 8 {
+			if cap(cache.depSlab)-len(cache.depSlab) < int(depCnt) {
+				cache.depSlab = make([]string, 0, max(int(depCnt), 64))
+			}
+			base := len(cache.depSlab)
+			cache.depSlab = cache.depSlab[:base+int(depCnt)]
+			deps = cache.depSlab[base : base+int(depCnt) : base+int(depCnt)]
+		} else {
+			deps = make([]string, depCnt)
+		}
 		for i := uint64(0); i < depCnt; i++ {
-			if t.Dependencies[i], pos, err = readBinString(data, pos); err != nil {
+			if deps[i], pos, err = readBinString(data, pos); err != nil {
 				return ShardedTask{}, pos, err
 			}
 		}
+		t.Dependencies = deps
 	}
 	pdCnt, read := binary.Uvarint(data[pos:])
 	if read <= 0 || pdCnt > uint64(len(data)-pos) {
@@ -1618,26 +3857,322 @@ func readBinTask(data []byte, pos int) (ShardedTask, int, error) {
 	return t, pos, nil
 }
 
-func encodeShardLogFrame(f shardLogFrame) ([]byte, error) {
+// skipOrScanBinTask validates a binary task record in-place and returns its exact
+// byte span and key header fields without allocating any strings or slices.
+func scanBinTaskRaw(data []byte, pos int) (
+	startPos int,
+	nextPos int,
+	idBytes []byte,
+	stateByte byte,
+	outcomeByte byte,
+	createdSeq uint64,
+	err error,
+) {
+	startPos = pos
+	if idBytes, pos, err = readBinBytes(data, pos); err != nil {
+		return startPos, pos, nil, 0, 0, 0, err
+	}
+	if _, pos, err = readBinBytes(data, pos); err != nil { // GoalID
+		return startPos, pos, nil, 0, 0, 0, err
+	}
+	if _, pos, err = readBinBytes(data, pos); err != nil { // Purpose
+		return startPos, pos, nil, 0, 0, 0, err
+	}
+	if _, pos, err = readBinBytes(data, pos); err != nil { // Scope
+		return startPos, pos, nil, 0, 0, 0, err
+	}
+	depCnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || depCnt > uint64(len(data)-pos) {
+		return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+	}
+	pos += read
+	for i := uint64(0); i < depCnt; i++ {
+		if _, pos, err = readBinBytes(data, pos); err != nil {
+			return startPos, pos, nil, 0, 0, 0, err
+		}
+	}
+	pdCnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || pdCnt > uint64(len(data)-pos) {
+		return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+	}
+	pos += read
+	for i := uint64(0); i < pdCnt; i++ {
+		if _, pos, err = readBinBytes(data, pos); err != nil {
+			return startPos, pos, nil, 0, 0, 0, err
+		}
+		if pos >= len(data) {
+			return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+		}
+		if _, err = decodeOutcomeByte(data[pos]); err != nil {
+			return startPos, pos, nil, 0, 0, 0, err
+		}
+		pos++
+	}
+	if pos >= len(data) {
+		return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+	}
+	hasSpec := data[pos]
+	pos++
+	switch hasSpec {
+	case 0:
+	case 1:
+		specLen, r := binary.Uvarint(data[pos:])
+		if r <= 0 {
+			return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+		}
+		pos += r
+		if specLen > uint64(len(data)-pos) {
+			return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+		}
+		var sp TaskSpec
+		if json.Unmarshal(data[pos:pos+int(specLen)], &sp) != nil {
+			return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+		}
+		pos += int(specLen)
+	default:
+		return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+	}
+	if pos+2 > len(data) {
+		return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+	}
+	stateByte = data[pos]
+	outcomeByte = data[pos+1]
+	if _, err = decodeStateByte(stateByte); err != nil {
+		return startPos, pos, nil, 0, 0, 0, err
+	}
+	if _, err = decodeOutcomeByte(outcomeByte); err != nil {
+		return startPos, pos, nil, 0, 0, 0, err
+	}
+	pos += 2
+	if _, pos, err = readBinBytes(data, pos); err != nil { // ResultDigest
+		return startPos, pos, nil, 0, 0, 0, err
+	}
+	cSeq, r := binary.Uvarint(data[pos:])
+	if r <= 0 {
+		return startPos, pos, nil, 0, 0, 0, ErrCorruptStore
+	}
+	pos += r
+	return startPos, pos, idBytes, stateByte, outcomeByte, cSeq, nil
+}
+
+// decodeShardSnapshotCold streams a binary shardSnapshot directly into packed completed
+// IDs + active tasks, performing all format/shard/JSON checks while allocating ZERO
+// ShardedTask/string/slice objects for completed terminal tasks.
+func decodeShardSnapshotCold(data []byte, shard, shardCount int, byteSize int64) (coldShardLoadResult, error) {
+	if len(data) < 16 || string(data[:4]) != shardedBinSnapMagic {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	version := int(data[4])
+	snapShard := int(binary.BigEndian.Uint16(data[5:7]))
+	compactedSeq := binary.BigEndian.Uint64(data[7:15])
+	if version != 1 || snapShard != shard {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	pos := 15
+	cnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || cnt > uint64(len(data)-pos) {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	pos += read
+	res := coldShardLoadResult{
+		lastSeq: compactedSeq,
+		bytes:   byteSize,
+	}
+	if cnt > 0 {
+		res.completedOutcomes = make([]uint8, 0, cnt)
+		res.completedIDs = make([]byte, 0, cnt*12)
+	}
+	var cache binDecodeCache
+	for i := uint64(0); i < cnt; i++ {
+		startPos, nextPos, idBytes, stByte, outByte, cSeq, err := scanBinTaskRaw(data, pos)
+		if err != nil {
+			return coldShardLoadResult{}, err
+		}
+		if shardForTaskBytes(idBytes, shardCount) != shard {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		if cSeq > res.maxCreatedSeq {
+			res.maxCreatedSeq = cSeq
+		}
+		if stByte == shardedStateArchived {
+			if len(idBytes) >= 1 && len(idBytes) <= 256 {
+				res.completedIDs = append(res.completedIDs, byte(len(idBytes)-1))
+				res.completedIDs = append(res.completedIDs, idBytes...)
+				res.completedOutcomes = append(res.completedOutcomes, outByte)
+			} else {
+				res.completedOverflow = append(res.completedOverflow, completedKV{id: string(idBytes), outcome: outByte})
+			}
+			res.completedCount++
+		} else {
+			if res.activeTasks == nil {
+				rem := int(cnt - i)
+				if rem > 64 {
+					res.activeTasks = make([]ShardedTask, 0, rem)
+				}
+			}
+			t, _, err := readBinTaskWithCache(data, startPos, &cache)
+			if err != nil {
+				return coldShardLoadResult{}, err
+			}
+			res.activeTasks = append(res.activeTasks, t)
+		}
+		pos = nextPos
+	}
+	if pos != len(data) {
+		return coldShardLoadResult{}, ErrCorruptStore
+	}
+	if len(res.completedOutcomes) == 0 {
+		res.completedOutcomes = nil
+		res.completedIDs = nil
+	}
+	return res, nil
+}
+
+// findTaskInBinSnapshot scans a binary shardSnapshot for taskID without allocating
+// any ShardedTask structs or strings for non-matching tasks.
+func findTaskInBinSnapshot(data []byte, shard int, taskID string) (ShardedTask, uint64, bool, error) {
+	if len(data) < 16 || string(data[:4]) != shardedBinSnapMagic {
+		return ShardedTask{}, 0, false, ErrCorruptStore
+	}
+	if int(data[4]) != 1 || int(binary.BigEndian.Uint16(data[5:7])) != shard {
+		return ShardedTask{}, 0, false, ErrCorruptStore
+	}
+	compactedSeq := binary.BigEndian.Uint64(data[7:15])
+	pos := 15
+	cnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || cnt > uint64(len(data)-pos) {
+		return ShardedTask{}, 0, false, ErrCorruptStore
+	}
+	pos += read
+	var found ShardedTask
+	var hasFound bool
+	for i := uint64(0); i < cnt; i++ {
+		startPos, nextPos, idBytes, _, _, _, err := scanBinTaskRaw(data, pos)
+		if err != nil {
+			return ShardedTask{}, 0, false, err
+		}
+		if !hasFound && len(idBytes) == len(taskID) && string(idBytes) == taskID {
+			t, _, err := readBinTaskWithCache(data, startPos, nil)
+			if err != nil {
+				return ShardedTask{}, 0, false, err
+			}
+			found = t
+			hasFound = true
+		}
+		pos = nextPos
+	}
+	if pos != len(data) {
+		return ShardedTask{}, 0, false, ErrCorruptStore
+	}
+	return found, compactedSeq, hasFound, nil
+}
+
+func applyBinLogFrameToTask(data []byte, shard int, taskID string, compactedSeq uint64, hasSnap bool, lastSeq *uint64, current *ShardedTask, found *bool) error {
+	if len(data) < 16 || string(data[:4]) != shardedBinFrameMagic {
+		return ErrCorruptStore
+	}
+	if int(data[4]) != 1 || int(binary.BigEndian.Uint16(data[5:7])) != shard {
+		return ErrCorruptStore
+	}
+	seq := binary.BigEndian.Uint64(data[7:15])
+	if hasSnap && seq <= compactedSeq {
+		return nil
+	}
+	if seq != *lastSeq+1 {
+		return ErrCorruptStore
+	}
+	*lastSeq = seq
+	kindByte := data[15]
+	pos := 16
+	cnt, read := binary.Uvarint(data[pos:])
+	if read <= 0 || cnt > uint64(len(data)-pos) {
+		return ErrCorruptStore
+	}
+	pos += read
+	switch kindByte {
+	case 1:
+		for i := uint64(0); i < cnt; i++ {
+			startPos, nextPos, idBytes, _, _, _, err := scanBinTaskRaw(data, pos)
+			if err != nil {
+				return err
+			}
+			if len(idBytes) == len(taskID) && string(idBytes) == taskID {
+				t, _, err := readBinTaskWithCache(data, startPos, nil)
+				if err != nil {
+					return err
+				}
+				*current = t
+				*found = true
+			}
+			pos = nextPos
+		}
+	case 2:
+		for i := uint64(0); i < cnt; i++ {
+			idBytes, nextPos, err := readBinBytes(data, pos)
+			if err != nil {
+				return err
+			}
+			if *found && len(idBytes) == len(taskID) && string(idBytes) == taskID {
+				current.State = ShardedTaskDequeued
+			}
+			pos = nextPos
+		}
+	case 3:
+		for i := uint64(0); i < cnt; i++ {
+			idBytes, nextPos, err := readBinBytes(data, pos)
+			if err != nil {
+				return err
+			}
+			pos = nextPos
+			if pos >= len(data) {
+				return ErrCorruptStore
+			}
+			out, err := decodeOutcomeByte(data[pos])
+			if err != nil {
+				return err
+			}
+			pos++
+			digBytes, nextPos, err := readBinBytes(data, pos)
+			if err != nil {
+				return err
+			}
+			if *found && len(idBytes) == len(taskID) && string(idBytes) == taskID {
+				current.State = ShardedTaskCompleted
+				current.Outcome = out
+				current.ResultDigest = string(digBytes)
+			}
+			pos = nextPos
+		}
+	default:
+		return ErrCorruptStore
+	}
+	if pos != len(data) {
+		return ErrCorruptStore
+	}
+	return nil
+}
+
+func encodeShardLogFrameInto(buf []byte, f shardLogFrame) ([]byte, error) {
 	if f.Version != 1 || f.Shard < 0 || f.Shard > 65535 {
 		return nil, ErrCorruptStore
 	}
 	var kindByte byte
-	est := 16
 	switch f.Kind {
 	case shardedFrameOpPut:
 		kindByte = 1
-		est += len(f.Tasks) * 96
 	case shardedFrameOpDeq:
 		kindByte = 2
-		est += len(f.TaskIDs) * 16
 	case shardedFrameOpDone:
 		kindByte = 3
-		est += len(f.Completions) * 80
 	default:
 		return nil, ErrCorruptStore
 	}
-	buf := make([]byte, 0, est)
+	est := estimatedShardLogFrameSize(f)
+	if cap(buf) < est {
+		buf = make([]byte, 0, est)
+	} else {
+		buf = buf[:0]
+	}
 	buf = append(buf, shardedBinFrameMagic...)
 	buf = append(buf, byte(f.Version))
 	buf = binary.BigEndian.AppendUint16(buf, uint16(f.Shard))
@@ -1646,9 +4181,9 @@ func encodeShardLogFrame(f shardLogFrame) ([]byte, error) {
 	switch kindByte {
 	case 1:
 		buf = binary.AppendUvarint(buf, uint64(len(f.Tasks)))
-		for _, t := range f.Tasks {
+		for i := range f.Tasks {
 			var err error
-			if buf, err = appendBinTask(buf, t); err != nil {
+			if buf, err = appendBinTask(buf, f.Tasks[i]); err != nil {
 				return nil, err
 			}
 		}
@@ -1659,7 +4194,8 @@ func encodeShardLogFrame(f shardLogFrame) ([]byte, error) {
 		}
 	case 3:
 		buf = binary.AppendUvarint(buf, uint64(len(f.Completions)))
-		for _, c := range f.Completions {
+		for i := range f.Completions {
+			c := &f.Completions[i]
 			ob, err := encodeOutcomeByte(c.Outcome)
 			if err != nil {
 				return nil, err
@@ -1670,6 +4206,10 @@ func encodeShardLogFrame(f shardLogFrame) ([]byte, error) {
 		}
 	}
 	return buf, nil
+}
+
+func encodeShardLogFrame(f shardLogFrame) ([]byte, error) {
+	return encodeShardLogFrameInto(nil, f)
 }
 
 func decodeShardLogFrame(data []byte) (shardLogFrame, error) {
@@ -1692,13 +4232,14 @@ func decodeShardLogFrame(data []byte) (shardLogFrame, error) {
 	}
 	pos += read
 	var err error
+	var cache binDecodeCache
 	switch kindByte {
 	case 1:
 		f.Kind = shardedFrameOpPut
 		if cnt > 0 {
 			f.Tasks = make([]ShardedTask, cnt)
 			for i := uint64(0); i < cnt; i++ {
-				if f.Tasks[i], pos, err = readBinTask(data, pos); err != nil {
+				if f.Tasks[i], pos, err = readBinTaskWithCache(data, pos, &cache); err != nil {
 					return shardLogFrame{}, err
 				}
 			}
@@ -1742,23 +4283,32 @@ func decodeShardLogFrame(data []byte) (shardLogFrame, error) {
 	return f, nil
 }
 
-func encodeShardSnapshot(snap shardSnapshot) ([]byte, error) {
+func encodeShardSnapshotInto(buf []byte, snap shardSnapshot) ([]byte, error) {
 	if snap.Version != 1 || snap.Shard < 0 || snap.Shard > 65535 {
 		return nil, ErrCorruptStore
 	}
-	buf := make([]byte, 0, 20+len(snap.Tasks)*96)
+	est := estimatedShardSnapshotSize(snap)
+	if cap(buf) < est {
+		buf = make([]byte, 0, est)
+	} else {
+		buf = buf[:0]
+	}
 	buf = append(buf, shardedBinSnapMagic...)
 	buf = append(buf, byte(snap.Version))
 	buf = binary.BigEndian.AppendUint16(buf, uint16(snap.Shard))
 	buf = binary.BigEndian.AppendUint64(buf, snap.CompactedSeq)
 	buf = binary.AppendUvarint(buf, uint64(len(snap.Tasks)))
-	for _, t := range snap.Tasks {
+	for i := range snap.Tasks {
 		var err error
-		if buf, err = appendBinTask(buf, t); err != nil {
+		if buf, err = appendBinTask(buf, snap.Tasks[i]); err != nil {
 			return nil, err
 		}
 	}
 	return buf, nil
+}
+
+func encodeShardSnapshot(snap shardSnapshot) ([]byte, error) {
+	return encodeShardSnapshotInto(nil, snap)
 }
 
 func decodeShardSnapshot(data []byte) (shardSnapshot, error) {
@@ -1782,8 +4332,9 @@ func decodeShardSnapshot(data []byte) (shardSnapshot, error) {
 	if cnt > 0 {
 		snap.Tasks = make([]ShardedTask, cnt)
 		var err error
+		var cache binDecodeCache
 		for i := uint64(0); i < cnt; i++ {
-			if snap.Tasks[i], pos, err = readBinTask(data, pos); err != nil {
+			if snap.Tasks[i], pos, err = readBinTaskWithCache(data, pos, &cache); err != nil {
 				return shardSnapshot{}, err
 			}
 		}
@@ -1795,17 +4346,17 @@ func decodeShardSnapshot(data []byte) (shardSnapshot, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Backend 1: In-Memory Append-Only Shards
+// Backend 1: In-Memory Append-Only Shards (compact pointer-free binary blobs)
 // ---------------------------------------------------------------------------
 
 type memShardStorage struct {
 	mu            sync.Mutex
 	shardCount    int
 	maxShardBytes int
-	snaps         []*shardSnapshot
-	snapBytes     []int64
-	logs          [][]shardLogFrame
-	logBytes      []int64
+	snaps         [][]byte   // compressed/raw encoded shardSnapshot per shard (noscan)
+	snapBytes     []int64    // exact uncompressed wire bytes for MaxShardBytes accounting
+	logs          [][][]byte // compressed/raw encoded shardLogFrame per shard (noscan)
+	logBytes      []int64    // exact uncompressed wire bytes + shardedFrameHeaderSz
 }
 
 type memoryShardBackend struct {
@@ -1817,9 +4368,9 @@ func newMemoryShardBackend(shardCount, maxShardBytes int) *memoryShardBackend {
 		storage: &memShardStorage{
 			shardCount:    shardCount,
 			maxShardBytes: maxShardBytes,
-			snaps:         make([]*shardSnapshot, shardCount),
+			snaps:         make([][]byte, shardCount),
 			snapBytes:     make([]int64, shardCount),
-			logs:          make([][]shardLogFrame, shardCount),
+			logs:          make([][][]byte, shardCount),
 			logBytes:      make([]int64, shardCount),
 		},
 	}
@@ -1836,21 +4387,78 @@ func (b *memoryShardBackend) Init(shardCount int) (int, error) {
 
 func (b *memoryShardBackend) LoadShard(shard int) (*shardSnapshot, []shardLogFrame, int64, error) {
 	b.storage.mu.Lock()
-	defer b.storage.mu.Unlock()
 	if shard < 0 || shard >= b.storage.shardCount {
+		b.storage.mu.Unlock()
 		return nil, nil, 0, ErrInvalidShardIndex
 	}
-	var snapCopy *shardSnapshot
-	if b.storage.snaps[shard] != nil {
-		cp := *b.storage.snaps[shard]
-		cp.Tasks = make([]ShardedTask, len(b.storage.snaps[shard].Tasks))
-		for i, t := range b.storage.snaps[shard].Tasks {
-			cp.Tasks[i] = cloneShardedTask(t)
-		}
-		snapCopy = &cp
+	snapBlob := b.storage.snaps[shard]
+	var logBlobs [][]byte
+	if len(b.storage.logs[shard]) > 0 {
+		logBlobs = append([][]byte(nil), b.storage.logs[shard]...)
 	}
-	deltas := cloneLogFrames(b.storage.logs[shard])
-	return snapCopy, deltas, b.storage.snapBytes[shard] + b.storage.logBytes[shard], nil
+	totalBytes := b.storage.snapBytes[shard] + b.storage.logBytes[shard]
+	b.storage.mu.Unlock()
+
+	var snapCopy *shardSnapshot
+	if len(snapBlob) > 0 {
+		parsed, err := decodeMemCompactSnapshot(snapBlob)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		snapCopy = &parsed
+	}
+	var deltas []shardLogFrame
+	if len(logBlobs) > 0 {
+		deltas = make([]shardLogFrame, len(logBlobs))
+		for i, blob := range logBlobs {
+			frame, err := decodeMemCompactLogFrame(blob)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			deltas[i] = frame
+		}
+	}
+	return snapCopy, deltas, totalBytes, nil
+}
+
+func (b *memoryShardBackend) loadShardReadOnly(shard int) (*shardSnapshot, []shardLogFrame, int64, error) {
+	return b.LoadShard(shard)
+}
+
+func (b *memoryShardBackend) loadShardCold(shard, shardCount int) (coldShardLoadResult, error) {
+	b.storage.mu.Lock()
+	if shard < 0 || shard >= b.storage.shardCount {
+		b.storage.mu.Unlock()
+		return coldShardLoadResult{}, ErrInvalidShardIndex
+	}
+	snapBlob := b.storage.snaps[shard]
+	var logBlobs [][]byte
+	if len(b.storage.logs[shard]) > 0 {
+		logBlobs = append([][]byte(nil), b.storage.logs[shard]...)
+	}
+	totalBytes := b.storage.snapBytes[shard] + b.storage.logBytes[shard]
+	b.storage.mu.Unlock()
+
+	if len(logBlobs) == 0 {
+		if len(snapBlob) == 0 {
+			return coldShardLoadResult{bytes: totalBytes}, nil
+		}
+		return decodeMemCompactSnapshotCold(snapBlob, shard, shardCount, totalBytes)
+	}
+
+	snap, deltas, byteSize, err := b.LoadShard(shard)
+	if err != nil {
+		return coldShardLoadResult{}, err
+	}
+	return replayShardDataCold(shard, shardCount, snap, deltas, byteSize)
+}
+
+func (b *memoryShardBackend) loadTaskFromShard(shard int, taskID string) (ShardedTask, bool, error) {
+	snap, deltas, _, err := b.LoadShard(shard)
+	if err != nil {
+		return ShardedTask{}, false, err
+	}
+	return extractTaskFromShardData(shard, b.storage.shardCount, taskID, snap, deltas)
 }
 
 func (b *memoryShardBackend) AppendShard(shard int, frame shardLogFrame) (int64, error) {
@@ -1873,11 +4481,31 @@ func (b *memoryShardBackend) AppendBatch(frames []shardLogFrame) ([]int64, error
 	}
 	frameLens := make([]int64, len(frames))
 	for i, frame := range frames {
-		raw, err := encodeShardLogFrame(frame)
+		wireLen, err := exactShardLogFrameWireSize(frame)
 		if err != nil {
 			return nil, err
 		}
-		frameLens[i] = int64(len(raw) + shardedFrameHeaderSz)
+		frameLens[i] = wireLen + shardedFrameHeaderSz
+	}
+
+	// Pre-check projected shard bounds before compact encoding so rejected oversized batches do zero encode work.
+	b.storage.mu.Lock()
+	for i, frame := range frames {
+		projected := b.storage.snapBytes[frame.Shard] + b.storage.logBytes[frame.Shard] + frameLens[i]
+		if projected > int64(b.storage.maxShardBytes) {
+			b.storage.mu.Unlock()
+			return nil, fmt.Errorf("%w: shard %d would exceed %d bytes (%d)", ErrShardTooLarge, frame.Shard, b.storage.maxShardBytes, projected)
+		}
+	}
+	b.storage.mu.Unlock()
+
+	payloads := make([][]byte, len(frames))
+	for i, frame := range frames {
+		enc, err := encodeMemCompactLogFrame(frame)
+		if err != nil {
+			return nil, err
+		}
+		payloads[i] = enc
 	}
 
 	b.storage.mu.Lock()
@@ -1890,7 +4518,7 @@ func (b *memoryShardBackend) AppendBatch(frames []shardLogFrame) ([]int64, error
 	}
 	newSizes := make([]int64, len(frames))
 	for i, frame := range frames {
-		b.storage.logs[frame.Shard] = append(b.storage.logs[frame.Shard], cloneLogFrame(frame))
+		b.storage.logs[frame.Shard] = append(b.storage.logs[frame.Shard], payloads[i])
 		b.storage.logBytes[frame.Shard] += frameLens[i]
 		newSizes[i] = b.storage.snapBytes[frame.Shard] + b.storage.logBytes[frame.Shard]
 	}
@@ -1898,11 +4526,17 @@ func (b *memoryShardBackend) AppendBatch(frames []shardLogFrame) ([]int64, error
 }
 
 func (b *memoryShardBackend) CompactShard(shard int, snap shardSnapshot) (int64, error) {
-	raw, err := encodeShardSnapshot(snap)
+	snapLen, err := exactShardSnapshotWireSize(snap)
 	if err != nil {
 		return 0, err
 	}
-	snapLen := int64(len(raw))
+	if snapLen > int64(b.storage.maxShardBytes) {
+		return 0, fmt.Errorf("%w: compacted shard %d exceeds %d bytes (%d)", ErrShardTooLarge, shard, b.storage.maxShardBytes, snapLen)
+	}
+	payload, err := encodeMemCompactSnapshot(snap)
+	if err != nil {
+		return 0, err
+	}
 
 	b.storage.mu.Lock()
 	defer b.storage.mu.Unlock()
@@ -1912,12 +4546,7 @@ func (b *memoryShardBackend) CompactShard(shard int, snap shardSnapshot) (int64,
 	if snapLen > int64(b.storage.maxShardBytes) {
 		return 0, fmt.Errorf("%w: compacted shard %d exceeds %d bytes (%d)", ErrShardTooLarge, shard, b.storage.maxShardBytes, snapLen)
 	}
-	cp := snap
-	cp.Tasks = make([]ShardedTask, len(snap.Tasks))
-	for i, t := range snap.Tasks {
-		cp.Tasks[i] = cloneShardedTask(t)
-	}
-	b.storage.snaps[shard] = &cp
+	b.storage.snaps[shard] = payload
 	b.storage.snapBytes[shard] = snapLen
 	b.storage.logs[shard] = nil
 	b.storage.logBytes[shard] = 0
@@ -1938,30 +4567,6 @@ func (b *memoryShardBackend) Reopen() (ShardBackend, error) {
 }
 
 func (b *memoryShardBackend) Close() error { return nil }
-
-func cloneLogFrame(f shardLogFrame) shardLogFrame {
-	out := f
-	if f.Tasks != nil {
-		out.Tasks = make([]ShardedTask, len(f.Tasks))
-		for i, t := range f.Tasks {
-			out.Tasks[i] = cloneShardedTask(t)
-		}
-	}
-	out.TaskIDs = slices.Clone(f.TaskIDs)
-	out.Completions = slices.Clone(f.Completions)
-	return out
-}
-
-func cloneLogFrames(frames []shardLogFrame) []shardLogFrame {
-	if len(frames) == 0 {
-		return nil
-	}
-	out := make([]shardLogFrame, len(frames))
-	for i, f := range frames {
-		out[i] = cloneLogFrame(f)
-	}
-	return out
-}
 
 // ---------------------------------------------------------------------------
 // Backend 2: Per-Shard AEAD-Encrypted Append-Only Filesystem Log + Snapshots
@@ -2108,6 +4713,32 @@ func (b *localShardBackend) Init(shardCount int) (int, error) {
 	return shardCount, nil
 }
 
+func appendShard4(dst []byte, shard int) []byte {
+	if shard >= 0 && shard < 10000 {
+		return append(dst,
+			byte('0'+(shard/1000)%10),
+			byte('0'+(shard/100)%10),
+			byte('0'+(shard/10)%10),
+			byte('0'+shard%10),
+		)
+	}
+	return strconv.AppendInt(dst, int64(shard), 10)
+}
+
+func appendShardSnapAAD(dst []byte, shard int) []byte {
+	dst = append(dst, shardedDomainPrefix...)
+	dst = append(dst, "/snap/"...)
+	return appendShard4(dst, shard)
+}
+
+func appendShardLogAAD(dst []byte, shard int, seq uint64) []byte {
+	dst = append(dst, shardedDomainPrefix...)
+	dst = append(dst, "/log/"...)
+	dst = appendShard4(dst, shard)
+	dst = append(dst, '/')
+	return strconv.AppendUint(dst, seq, 10)
+}
+
 func (b *localShardBackend) LoadShard(shard int) (*shardSnapshot, []shardLogFrame, int64, error) {
 	return b.loadShard(shard, true)
 }
@@ -2116,12 +4747,225 @@ func (b *localShardBackend) loadShardReadOnly(shard int) (*shardSnapshot, []shar
 	return b.loadShard(shard, false)
 }
 
+func (b *localShardBackend) loadShardCold(shard, shardCount int) (coldShardLoadResult, error) {
+	if shard < 0 || shard >= b.shardCount {
+		return coldShardLoadResult{}, ErrInvalidShardIndex
+	}
+	b.shardMu[shard].Lock()
+	defer b.shardMu[shard].Unlock()
+
+	var (
+		snapRaw  []byte
+		snapSize int64
+	)
+	snapRaw, err := os.ReadFile(b.snapPath(shard))
+	if err == nil {
+		snapSize = int64(len(snapRaw))
+		if snapSize > int64(b.cfg.MaxShardBytes) {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return coldShardLoadResult{}, err
+	} else {
+		snapRaw = nil
+	}
+
+	var (
+		logRaw  []byte
+		logSize int64
+	)
+	logRaw, err = os.ReadFile(b.logPath(shard))
+	if err == nil {
+		logSize = int64(len(logRaw))
+		if snapSize+logSize > int64(b.cfg.MaxShardBytes) {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		if logSize > 0 && (len(logRaw) < len(shardedLogHeader) || string(logRaw[:len(shardedLogHeader)]) != shardedLogHeader) {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return coldShardLoadResult{}, err
+	} else {
+		logRaw = nil
+	}
+
+	hasLogFrames := len(logRaw) > len(shardedLogHeader)
+	if !hasLogFrames {
+		if len(snapRaw) == 0 {
+			b.snapSizes[shard] = snapSize
+			b.logSizes[shard] = logSize
+			return coldShardLoadResult{bytes: snapSize + logSize}, nil
+		}
+		var aadBuf [64]byte
+		aad := appendShardSnapAAD(aadBuf[:0], shard)
+		plainBuf := getShardBuf(len(snapRaw))
+		defer putShardBuf(plainBuf)
+		plain, derr := b.openAEADInto(*plainBuf, snapRaw, shardedSnapHeader, aad)
+		if derr != nil {
+			return coldShardLoadResult{}, derr
+		}
+		*plainBuf = plain
+		res, cerr := decodeShardSnapshotCold(plain, shard, shardCount, snapSize+logSize)
+		if cerr != nil {
+			return coldShardLoadResult{}, cerr
+		}
+		b.snapSizes[shard] = snapSize
+		b.logSizes[shard] = logSize
+		return res, nil
+	}
+
+	// Snapshot + non-empty log frames: decrypt & replay, then partition into completed/active.
+	plainBuf := getShardBuf(max(len(snapRaw), 4096))
+	defer putShardBuf(plainBuf)
+	var snap *shardSnapshot
+	if len(snapRaw) > 0 {
+		var aadBuf [64]byte
+		aad := appendShardSnapAAD(aadBuf[:0], shard)
+		plain, derr := b.openAEADInto(*plainBuf, snapRaw, shardedSnapHeader, aad)
+		if derr != nil {
+			return coldShardLoadResult{}, derr
+		}
+		*plainBuf = plain
+		parsed, perr := decodeShardSnapshot(plain)
+		if perr != nil || parsed.Version != 1 || parsed.Shard != shard {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		snap = &parsed
+	}
+
+	var deltas []shardLogFrame
+	pos := len(shardedLogHeader)
+	nSize := b.aead.NonceSize()
+	minBody := uint32(8 + nSize + b.aead.Overhead())
+	var aadBuf [64]byte
+	for count := 0; pos < len(logRaw); count++ {
+		if count >= shardedMaxFrameCount || pos+4 > len(logRaw) {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		bodyLen := binary.BigEndian.Uint32(logRaw[pos : pos+4])
+		pos += 4
+		if bodyLen < minBody || int64(bodyLen) > int64(b.cfg.MaxShardBytes) || pos+int(bodyLen) > len(logRaw) {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		body := logRaw[pos : pos+int(bodyLen)]
+		pos += int(bodyLen)
+		seq := binary.BigEndian.Uint64(body[:8])
+		nonce := body[8 : 8+nSize]
+		ct := body[8+nSize:]
+		aad := appendShardLogAAD(aadBuf[:0], shard, seq)
+		plain, derr := b.aead.Open((*plainBuf)[:0], nonce, ct, aad)
+		if derr != nil {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		*plainBuf = plain
+		frame, ferr := decodeShardLogFrame(plain)
+		if ferr != nil || frame.Version != 1 || frame.Shard != shard || frame.Seq != seq {
+			return coldShardLoadResult{}, ErrCorruptStore
+		}
+		deltas = append(deltas, frame)
+	}
+
+	b.snapSizes[shard] = snapSize
+	b.logSizes[shard] = logSize
+	return replayShardDataCold(shard, shardCount, snap, deltas, snapSize+logSize)
+}
+
+func (b *localShardBackend) loadTaskFromShard(shard int, taskID string) (ShardedTask, bool, error) {
+	if shard < 0 || shard >= b.shardCount {
+		return ShardedTask{}, false, ErrInvalidShardIndex
+	}
+	b.shardMu[shard].Lock()
+	defer b.shardMu[shard].Unlock()
+
+	var (
+		current      ShardedTask
+		found        bool
+		compactedSeq uint64
+		hasSnap      bool
+		lastSeq      uint64
+		snapSize     int64
+	)
+	plainBuf := getShardBuf(4096)
+	defer putShardBuf(plainBuf)
+
+	snapRaw, err := os.ReadFile(b.snapPath(shard))
+	if err == nil {
+		snapSize = int64(len(snapRaw))
+		if snapSize > int64(b.cfg.MaxShardBytes) {
+			return ShardedTask{}, false, ErrCorruptStore
+		}
+		var aadBuf [64]byte
+		aad := appendShardSnapAAD(aadBuf[:0], shard)
+		plain, derr := b.openAEADInto(*plainBuf, snapRaw, shardedSnapHeader, aad)
+		if derr != nil {
+			return ShardedTask{}, false, derr
+		}
+		*plainBuf = plain
+		var ferr error
+		current, compactedSeq, found, ferr = findTaskInBinSnapshot(plain, shard, taskID)
+		if ferr != nil {
+			return ShardedTask{}, false, ferr
+		}
+		hasSnap = true
+		lastSeq = compactedSeq
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ShardedTask{}, false, err
+	}
+
+	logRaw, err := os.ReadFile(b.logPath(shard))
+	if err == nil {
+		logSize := int64(len(logRaw))
+		if snapSize+logSize > int64(b.cfg.MaxShardBytes) {
+			return ShardedTask{}, false, ErrCorruptStore
+		}
+		if logSize > 0 {
+			if len(logRaw) < len(shardedLogHeader) || string(logRaw[:len(shardedLogHeader)]) != shardedLogHeader {
+				return ShardedTask{}, false, ErrCorruptStore
+			}
+			pos := len(shardedLogHeader)
+			nSize := b.aead.NonceSize()
+			minBody := uint32(8 + nSize + b.aead.Overhead())
+			var aadBuf [64]byte
+			for count := 0; pos < len(logRaw); count++ {
+				if count >= shardedMaxFrameCount || pos+4 > len(logRaw) {
+					return ShardedTask{}, false, ErrCorruptStore
+				}
+				bodyLen := binary.BigEndian.Uint32(logRaw[pos : pos+4])
+				pos += 4
+				if bodyLen < minBody || int64(bodyLen) > int64(b.cfg.MaxShardBytes) || pos+int(bodyLen) > len(logRaw) {
+					return ShardedTask{}, false, ErrCorruptStore
+				}
+				body := logRaw[pos : pos+int(bodyLen)]
+				pos += int(bodyLen)
+				seq := binary.BigEndian.Uint64(body[:8])
+				nonce := body[8 : 8+nSize]
+				ct := body[8+nSize:]
+				aad := appendShardLogAAD(aadBuf[:0], shard, seq)
+				plain, derr := b.aead.Open((*plainBuf)[:0], nonce, ct, aad)
+				if derr != nil {
+					return ShardedTask{}, false, ErrCorruptStore
+				}
+				*plainBuf = plain
+				if err := applyBinLogFrameToTask(plain, shard, taskID, compactedSeq, hasSnap, &lastSeq, &current, &found); err != nil {
+					return ShardedTask{}, false, err
+				}
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ShardedTask{}, false, err
+	}
+	return current, found, nil
+}
+
 func (b *localShardBackend) loadShard(shard int, recordSizes bool) (*shardSnapshot, []shardLogFrame, int64, error) {
 	if shard < 0 || shard >= b.shardCount {
 		return nil, nil, 0, ErrInvalidShardIndex
 	}
 	b.shardMu[shard].Lock()
 	defer b.shardMu[shard].Unlock()
+
+	plainBuf := getShardBuf(4096)
+	defer putShardBuf(plainBuf)
 
 	var (
 		snap     *shardSnapshot
@@ -2133,10 +4977,13 @@ func (b *localShardBackend) loadShard(shard int, recordSizes bool) (*shardSnapsh
 		if snapSize > int64(b.cfg.MaxShardBytes) {
 			return nil, nil, 0, ErrCorruptStore
 		}
-		plain, derr := b.openAEAD(snapRaw, shardedSnapHeader, []byte(fmt.Sprintf("%s/snap/%04d", shardedDomainPrefix, shard)))
+		var aadBuf [64]byte
+		aad := appendShardSnapAAD(aadBuf[:0], shard)
+		plain, derr := b.openAEADInto(*plainBuf, snapRaw, shardedSnapHeader, aad)
 		if derr != nil {
 			return nil, nil, 0, derr
 		}
+		*plainBuf = plain
 		parsed, perr := decodeShardSnapshot(plain)
 		if perr != nil || parsed.Version != 1 || parsed.Shard != shard {
 			return nil, nil, 0, ErrCorruptStore
@@ -2163,6 +5010,7 @@ func (b *localShardBackend) loadShard(shard int, recordSizes bool) (*shardSnapsh
 			pos := len(shardedLogHeader)
 			nSize := b.aead.NonceSize()
 			minBody := uint32(8 + nSize + b.aead.Overhead())
+			var aadBuf [64]byte
 			for count := 0; pos < len(logRaw); count++ {
 				if count >= shardedMaxFrameCount || pos+4 > len(logRaw) {
 					return nil, nil, 0, ErrCorruptStore
@@ -2177,11 +5025,12 @@ func (b *localShardBackend) loadShard(shard int, recordSizes bool) (*shardSnapsh
 				seq := binary.BigEndian.Uint64(body[:8])
 				nonce := body[8 : 8+nSize]
 				ct := body[8+nSize:]
-				aad := []byte(fmt.Sprintf("%s/log/%04d/%d", shardedDomainPrefix, shard, seq))
-				plain, derr := b.aead.Open(nil, nonce, ct, aad)
+				aad := appendShardLogAAD(aadBuf[:0], shard, seq)
+				plain, derr := b.aead.Open((*plainBuf)[:0], nonce, ct, aad)
 				if derr != nil {
 					return nil, nil, 0, ErrCorruptStore
 				}
+				*plainBuf = plain
 				frame, ferr := decodeShardLogFrame(plain)
 				if ferr != nil || frame.Version != 1 || frame.Shard != shard || frame.Seq != seq {
 					return nil, nil, 0, ErrCorruptStore
@@ -2212,23 +5061,25 @@ func (b *localShardBackend) AppendShard(shard int, frame shardLogFrame) (int64, 
 }
 
 func (b *localShardBackend) sealLogFrameBytes(frame shardLogFrame) ([]byte, error) {
-	plain, err := encodeShardLogFrame(frame)
+	plainBuf := getShardBuf(estimatedShardLogFrameSize(frame))
+	defer putShardBuf(plainBuf)
+	plain, err := encodeShardLogFrameInto(*plainBuf, frame)
 	if err != nil {
 		return nil, err
 	}
+	*plainBuf = plain
 	nSize := b.aead.NonceSize()
-	nonce := make([]byte, nSize)
+	bodyLen := 8 + nSize + len(plain) + b.aead.Overhead()
+	frameBytes := make([]byte, 4+8+nSize, 4+bodyLen)
+	binary.BigEndian.PutUint32(frameBytes[:4], uint32(bodyLen))
+	binary.BigEndian.PutUint64(frameBytes[4:12], frame.Seq)
+	nonce := frameBytes[12 : 12+nSize]
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	aad := []byte(fmt.Sprintf("%s/log/%04d/%d", shardedDomainPrefix, frame.Shard, frame.Seq))
-	ct := b.aead.Seal(nil, nonce, plain, aad)
-	bodyLen := 8 + nSize + len(ct)
-	frameBytes := make([]byte, 4+bodyLen)
-	binary.BigEndian.PutUint32(frameBytes[:4], uint32(bodyLen))
-	binary.BigEndian.PutUint64(frameBytes[4:12], frame.Seq)
-	copy(frameBytes[12:12+nSize], nonce)
-	copy(frameBytes[12+nSize:], ct)
+	var aadBuf [64]byte
+	aad := appendShardLogAAD(aadBuf[:0], frame.Shard, frame.Seq)
+	frameBytes = b.aead.Seal(frameBytes, nonce, plain, aad)
 	return frameBytes, nil
 }
 
@@ -2423,11 +5274,15 @@ func (b *localShardBackend) compactShardNoDirSync(shard int, snap shardSnapshot)
 	if shard < 0 || shard >= b.shardCount {
 		return 0, ErrInvalidShardIndex
 	}
-	plain, err := encodeShardSnapshot(snap)
+	plainBuf := getShardBuf(estimatedShardSnapshotSize(snap))
+	defer putShardBuf(plainBuf)
+	plain, err := encodeShardSnapshotInto(*plainBuf, snap)
 	if err != nil {
 		return 0, err
 	}
-	aad := []byte(fmt.Sprintf("%s/snap/%04d", shardedDomainPrefix, shard))
+	*plainBuf = plain
+	var aadBuf [64]byte
+	aad := appendShardSnapAAD(aadBuf[:0], shard)
 	sealed, err := b.sealAEAD(plain, shardedSnapHeader, aad)
 	if err != nil {
 		return 0, err
@@ -2487,24 +5342,28 @@ func (b *localShardBackend) Close() error {
 }
 
 func (b *localShardBackend) sealAEAD(plain []byte, hdr string, aad []byte) ([]byte, error) {
-	nonce := make([]byte, b.aead.NonceSize())
+	nSize := b.aead.NonceSize()
+	out := make([]byte, len(hdr)+nSize, len(hdr)+nSize+len(plain)+b.aead.Overhead())
+	copy(out, hdr)
+	nonce := out[len(hdr) : len(hdr)+nSize]
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, len(hdr)+len(nonce)+len(plain)+b.aead.Overhead())
-	out = append(out, hdr...)
-	out = append(out, nonce...)
 	out = b.aead.Seal(out, nonce, plain, aad)
 	return out, nil
 }
 
 func (b *localShardBackend) openAEAD(data []byte, hdr string, aad []byte) ([]byte, error) {
+	return b.openAEADInto(nil, data, hdr, aad)
+}
+
+func (b *localShardBackend) openAEADInto(dst, data []byte, hdr string, aad []byte) ([]byte, error) {
 	n := b.aead.NonceSize()
 	if len(data) < len(hdr)+n+b.aead.Overhead() || string(data[:len(hdr)]) != hdr {
 		return nil, ErrCorruptStore
 	}
 	nonce := data[len(hdr) : len(hdr)+n]
-	plain, err := b.aead.Open(nil, nonce, data[len(hdr)+n:], aad)
+	plain, err := b.aead.Open(dst[:0], nonce, data[len(hdr)+n:], aad)
 	if err != nil {
 		return nil, ErrCorruptStore
 	}

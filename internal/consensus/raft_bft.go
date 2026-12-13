@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"sync"
@@ -127,11 +128,11 @@ func (s *AuthoritySigner) SignProposal(p Proposal) (Proposal, error) {
 	if p.ProposerID != s.authorityID {
 		return Proposal{}, fmt.Errorf("%w: proposer %q != signer %q", ErrNotLeader, p.ProposerID, s.authorityID)
 	}
-	leader, err := s.authorities.LeaderForView(p.View)
+	leaderID, err := s.authorities.leaderIDForView(p.View)
 	if err != nil {
 		return Proposal{}, err
 	}
-	if leader.ID != s.authorityID {
+	if leaderID != s.authorityID {
 		return Proposal{}, fmt.Errorf("%w: signer %q is not leader for view %d", ErrNotLeader, s.authorityID, p.View)
 	}
 	if p.View < s.highestView {
@@ -185,11 +186,11 @@ func (s *AuthoritySigner) VotePrepare(p Proposal) (Vote, error) {
 
 	slot := signerSlotKey{view: p.View, height: p.Height}
 	if prev, exists := s.preparedVotes[slot]; exists {
-		prevTarget, err := prev.TargetDigest()
+		prevTarget, err := prev.targetDigestBytes()
 		if err != nil {
 			return Vote{}, err
 		}
-		pTarget, err := p.TargetDigest()
+		pTarget, err := p.targetDigestBytes()
 		if err != nil {
 			return Vote{}, err
 		}
@@ -248,11 +249,11 @@ func (s *AuthoritySigner) VoteCommit(prepareQC QuorumCertificate) (Vote, error) 
 		return Vote{}, fmt.Errorf("%w: prepareQC view %d < signer highest view %d", ErrStaleView, prepareQC.View, s.highestView)
 	}
 	if s.lockedQC != nil && s.lockedQC.Height == prepareQC.Height {
-		lockedVal, err := s.lockedQC.ValueDigest()
+		lockedVal, err := s.lockedQC.valueDigestBytes()
 		if err != nil {
 			return Vote{}, err
 		}
-		qcVal, err := prepareQC.ValueDigest()
+		qcVal, err := prepareQC.valueDigestBytes()
 		if err != nil {
 			return Vote{}, err
 		}
@@ -263,11 +264,11 @@ func (s *AuthoritySigner) VoteCommit(prepareQC QuorumCertificate) (Vote, error) 
 
 	slot := signerSlotKey{view: prepareQC.View, height: prepareQC.Height}
 	if prev, exists := s.commitVotes[slot]; exists {
-		qcHash, err := prepareQC.Hash()
+		qcHash, err := prepareQC.hashBytes()
 		if err != nil {
 			return Vote{}, err
 		}
-		if prev.JustifyQCHash == qcHash {
+		if digestHexEqual(qcHash, prev.JustifyQCHash) {
 			return prev.Clone(), nil
 		}
 		return Vote{}, fmt.Errorf("%w: refusing to double-vote PhaseCommit at (view=%d, height=%d)", ErrEquivocation, prepareQC.View, prepareQC.Height)
@@ -344,11 +345,11 @@ func (s *AuthoritySigner) ObserveCommit(commit EpochCommit) error {
 		return fmt.Errorf("%w: prev commit hash mismatch", ErrPrevCommitMismatch)
 	}
 	if s.lockedQC != nil && s.lockedQC.Height == commit.Height {
-		lockedVal, err := s.lockedQC.ValueDigest()
+		lockedVal, err := s.lockedQC.valueDigestBytes()
 		if err != nil {
 			return err
 		}
-		commitVal, err := commit.ValueDigest()
+		commitVal, err := commit.valueDigestBytes()
 		if err != nil {
 			return err
 		}
@@ -362,6 +363,16 @@ func (s *AuthoritySigner) ObserveCommit(commit EpochCommit) error {
 	if commit.View > s.highestView {
 		s.highestView = commit.View
 	}
+	for k := range s.preparedVotes {
+		if k.height <= s.committedH {
+			delete(s.preparedVotes, k)
+		}
+	}
+	for k := range s.commitVotes {
+		if k.height <= s.committedH {
+			delete(s.commitVotes, k)
+		}
+	}
 	return nil
 }
 
@@ -369,11 +380,11 @@ func (s *AuthoritySigner) checkSafeNodeLocked(p Proposal) error {
 	if s.lockedQC == nil || s.lockedQC.Height != p.Height {
 		return nil
 	}
-	lockedVal, err := s.lockedQC.ValueDigest()
+	lockedVal, err := s.lockedQC.valueDigestBytes()
 	if err != nil {
 		return err
 	}
-	pVal, err := p.ValueDigest()
+	pVal, err := p.valueDigestBytes()
 	if err != nil {
 		return err
 	}
@@ -389,8 +400,8 @@ func (s *AuthoritySigner) checkSafeNodeLocked(p Proposal) error {
 
 type pendingRound struct {
 	proposal      Proposal
-	valueDigest   string
-	prepareTarget string
+	valueDigest   [sha256.Size]byte
+	prepareTarget [sha256.Size]byte
 	prepareVotes  map[string]Vote
 	prepareQC     *QuorumCertificate
 	commitVotes   map[string]Vote
@@ -651,7 +662,7 @@ func (c *Cluster) NextLockedProposal() (Proposal, error) {
 	if c.lockedQC.View >= c.view {
 		return Proposal{}, fmt.Errorf("%w: advance view past lockedQC view %d before re-proposing", ErrStaleView, c.lockedQC.View)
 	}
-	leader, err := c.authorities.LeaderForView(c.view)
+	leaderID, err := c.authorities.leaderIDForView(c.view)
 	if err != nil {
 		return Proposal{}, err
 	}
@@ -666,7 +677,7 @@ func (c *Cluster) NextLockedProposal() (Proposal, error) {
 		PayloadHash:    qcCopy.PayloadHash,
 		TimestampUTC:   qcCopy.TimestampUTC.UTC().Truncate(0),
 		JustifyQC:      &qcCopy,
-		ProposerID:     leader.ID,
+		ProposerID:     leaderID,
 	}, nil
 }
 
@@ -681,7 +692,7 @@ func (c *Cluster) nextProposalLocked(stateRoot, payloadHash string, ts time.Time
 	if err := validateTimestampUTC(utcTS); err != nil {
 		return Proposal{}, fmt.Errorf("%w: %w", ErrInvalidProposal, err)
 	}
-	leader, err := c.authorities.LeaderForView(c.view)
+	leaderID, err := c.authorities.leaderIDForView(c.view)
 	if err != nil {
 		return Proposal{}, err
 	}
@@ -706,7 +717,7 @@ func (c *Cluster) nextProposalLocked(stateRoot, payloadHash string, ts time.Time
 		PayloadHash:    payloadHash,
 		TimestampUTC:   utcTS,
 		JustifyQC:      justify,
-		ProposerID:     leader.ID,
+		ProposerID:     leaderID,
 	}, nil
 }
 
@@ -723,11 +734,11 @@ func (c *Cluster) SubmitProposal(p Proposal) error {
 	if err := VerifyProposalSignature(c.authorities, p); err != nil {
 		return err
 	}
-	target, err := p.TargetDigest()
+	target, err := p.targetDigestBytes()
 	if err != nil {
 		return err
 	}
-	valDigest, err := p.ValueDigest()
+	valDigest, err := p.valueDigestBytes()
 	if err != nil {
 		return err
 	}
@@ -744,12 +755,12 @@ func (c *Cluster) SubmitProposal(p Proposal) error {
 	if p.View != c.view {
 		return fmt.Errorf("%w: proposal view %d != cluster view %d", ErrStaleView, p.View, c.view)
 	}
-	leader, err := c.authorities.LeaderForView(c.view)
+	leaderID, err := c.authorities.leaderIDForView(c.view)
 	if err != nil {
 		return err
 	}
-	if p.ProposerID != leader.ID {
-		return fmt.Errorf("%w: got %q, expected %q for view %d", ErrNotLeader, p.ProposerID, leader.ID, c.view)
+	if p.ProposerID != leaderID {
+		return fmt.Errorf("%w: got %q, expected %q for view %d", ErrNotLeader, p.ProposerID, leaderID, c.view)
 	}
 	if p.Height != c.height+1 {
 		return fmt.Errorf("%w: proposal height %d != expected %d", ErrStaleHeight, p.Height, c.height+1)
@@ -769,7 +780,7 @@ func (c *Cluster) SubmitProposal(p Proposal) error {
 	// HotStuff SafeNode lock rule: if locked on a PrepareQC for this height, the proposal MUST
 	// either carry the identical value OR present a verified JustifyQC from a strictly higher view.
 	if c.lockedQC != nil && c.lockedQC.Height == p.Height {
-		lockedVal, err := c.lockedQC.ValueDigest()
+		lockedVal, err := c.lockedQC.valueDigestBytes()
 		if err != nil {
 			return err
 		}
@@ -819,7 +830,7 @@ func (c *Cluster) SubmitPrepareQC(qc QuorumCertificate) error {
 	if err := VerifyQuorumCertificate(c.authorities, qc); err != nil {
 		return err
 	}
-	qcVal, err := qc.ValueDigest()
+	qcVal, err := qc.valueDigestBytes()
 	if err != nil {
 		return err
 	}
@@ -839,7 +850,7 @@ func (c *Cluster) SubmitPrepareQC(qc QuorumCertificate) error {
 		return fmt.Errorf("%w: prepareQC prev hash mismatch", ErrPrevCommitMismatch)
 	}
 	if c.lockedQC != nil && c.lockedQC.Height == qc.Height {
-		lockedVal, err := c.lockedQC.ValueDigest()
+		lockedVal, err := c.lockedQC.valueDigestBytes()
 		if err != nil {
 			return err
 		}
@@ -875,7 +886,7 @@ func (c *Cluster) SubmitVote(v Vote) (*EpochCommit, error) {
 	if err := VerifyVote(c.authorities, v); err != nil {
 		return nil, err
 	}
-	target, err := v.TargetDigest()
+	target, err := v.targetDigestBytes()
 	if err != nil {
 		return nil, err
 	}
@@ -939,15 +950,15 @@ func (c *Cluster) SubmitVote(v Vote) (*EpochCommit, error) {
 		if c.pending.prepareQC == nil {
 			return nil, ErrMissingPrepareQC
 		}
-		prepHash, err := c.pending.prepareQC.Hash()
+		prepHash, err := c.pending.prepareQC.hashBytes()
 		if err != nil {
 			return nil, err
 		}
-		vVal, err := v.ValueDigest()
+		vVal, err := v.valueDigestBytes()
 		if err != nil {
 			return nil, err
 		}
-		if vVal != c.pending.valueDigest || v.JustifyView != c.pending.prepareQC.View || v.JustifyQCHash != prepHash {
+		if vVal != c.pending.valueDigest || v.JustifyView != c.pending.prepareQC.View || !digestHexEqual(prepHash, v.JustifyQCHash) {
 			return nil, fmt.Errorf("%w: commit vote does not match locked PrepareQC", ErrProposalMismatch)
 		}
 		if _, dup := c.pending.commitVotes[v.VoterID]; dup {
@@ -1043,11 +1054,11 @@ func (c *Cluster) AdvanceViewWithQuorum(newView uint64, votes []ViewChangeVote) 
 				qcCopy := v.LockedQC.Clone()
 				highQC = &qcCopy
 			} else if v.LockedQC.View == highQC.View {
-				vVal, err := v.LockedQC.ValueDigest()
+				vVal, err := v.LockedQC.valueDigestBytes()
 				if err != nil {
 					return AuthorityMember{}, err
 				}
-				hVal, err := highQC.ValueDigest()
+				hVal, err := highQC.valueDigestBytes()
 				if err != nil {
 					return AuthorityMember{}, err
 				}
@@ -1089,10 +1100,7 @@ func (c *Cluster) ApplyEpochCommit(commit EpochCommit) error {
 func (c *Cluster) applyVerifiedEpochCommitLocked(commit EpochCommit) error {
 	// Always record PrepareQC and CommitQC votes in the equivocation detector even if
 	// commit.Height <= c.height (catches Byzantine conflicting commits at already-committed heights).
-	firstEv, _ := c.observeQCVotesLocked(commit.PrepareQC)
-	if ev2, _ := c.observeQCVotesLocked(commit.QC()); firstEv == nil && ev2 != nil {
-		firstEv = ev2
-	}
+	firstEv, _ := c.detector.observeVerifiedEpochCommit(commit)
 
 	if commit.Height != c.height+1 {
 		if firstEv != nil {
@@ -1107,11 +1115,11 @@ func (c *Cluster) applyVerifiedEpochCommitLocked(commit EpochCommit) error {
 		return fmt.Errorf("%w: got %s, expected %s", ErrPrevCommitMismatch, commit.PrevCommitHash, c.headHash)
 	}
 	if c.lockedQC != nil && c.lockedQC.Height == commit.Height {
-		lockedVal, err := c.lockedQC.ValueDigest()
+		lockedVal, err := c.lockedQC.valueDigestBytes()
 		if err != nil {
 			return err
 		}
-		commitVal, err := commit.ValueDigest()
+		commitVal, err := commit.valueDigestBytes()
 		if err != nil {
 			return err
 		}
@@ -1189,7 +1197,7 @@ func (c *Cluster) prepareCommitWithSignersLocked(signers map[string]ed25519.Priv
 
 	prepVotes := make([]Vote, 0, len(signerIDs))
 	for _, id := range signerIDs {
-		member, exists := c.authorities.Lookup(id)
+		member, exists := c.authorities.memberByID(id)
 		if !exists {
 			return EpochCommit{}, Proposal{}, fmt.Errorf("%w: %q", ErrUnknownAuthority, id)
 		}

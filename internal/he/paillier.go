@@ -17,7 +17,9 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"math/bits"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -70,27 +72,219 @@ func gcdUint64(a, b uint64) uint64 {
 	return a
 }
 
-func hasSmallOddPrimeFactor(n *big.Int) bool {
+func modUint64(x *big.Int, d uint64) uint64 {
+	words := x.Bits()
+	if bits.UintSize == 64 {
+		var rem uint64
+		for i := len(words) - 1; i >= 0; i-- {
+			_, rem = bits.Div64(rem, uint64(words[i]), d)
+		}
+		return rem
+	}
 	var mod, rem big.Int
+	mod.SetUint64(d)
+	rem.Rem(x, &mod)
+	return rem.Uint64()
+}
+
+func hasSmallOddPrimeFactor(n *big.Int) bool {
 	for _, prod := range smallPrimeProducts {
-		mod.SetUint64(prod)
-		rem.Rem(n, &mod)
-		if gcdUint64(rem.Uint64(), prod) != 1 {
+		if gcdUint64(modUint64(n, prod), prod) != 1 {
 			return true
 		}
 	}
 	return false
 }
 
-func isCanonicalPositive(b []byte) bool {
-	return len(b) > 0 && b[0] != 0
+var (
+	bigZero                = big.NewInt(0)
+	bigOne                 = big.NewInt(1)
+	bigTwo                 = big.NewInt(2)
+	coprimeDomainBytes     = []byte(coprimeDomain)
+	zkChallengeDomainBytes = []byte(zkChallengeDomain)
+	poolPoisonOnRelease    atomic.Bool
+)
+
+// bigIntPool pools reusable math/big.Int scratch values with strict zero-wipe hygiene.
+var bigIntPool = sync.Pool{
+	New: func() any {
+		return new(big.Int)
+	},
 }
 
-func writeLenFramed(h hash.Hash, b []byte) {
-	var lenBuf [8]byte
-	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
-	h.Write(lenBuf[:])
-	h.Write(b)
+func resetBigIntKeepCap(x *big.Int) {
+	if x == nil {
+		return
+	}
+	b := x.Bits()
+	if cap(b) > 0 {
+		clear(b[:cap(b)])
+	}
+	x.SetInt64(0)
+}
+
+func poisonBigIntForTest(x *big.Int) {
+	if x == nil {
+		return
+	}
+	x.SetUint64(0xdeadbeefcafebabe)
+	b := x.Bits()
+	for i := 0; i < cap(b); i++ {
+		b[:cap(b)][i] = 0xdeadbeefcafebabe
+	}
+	x.Neg(x)
+}
+
+func acquireBigInt() *big.Int {
+	x := bigIntPool.Get().(*big.Int)
+	resetBigIntKeepCap(x)
+	return x
+}
+
+func releaseBigInt(x *big.Int) {
+	if x == nil {
+		return
+	}
+	resetBigIntKeepCap(x)
+	if poolPoisonOnRelease.Load() {
+		poisonBigIntForTest(x)
+	}
+	bigIntPool.Put(x)
+}
+
+type byteBuf struct {
+	b []byte
+}
+
+func (bb *byteBuf) ensure(n int) []byte {
+	if cap(bb.b) < n {
+		bb.b = make([]byte, n)
+	} else {
+		bb.b = bb.b[:n]
+	}
+	return bb.b
+}
+
+var byteBufPool = sync.Pool{
+	New: func() any {
+		return &byteBuf{}
+	},
+}
+
+func acquireByteBuf(size int) *byteBuf {
+	bb := byteBufPool.Get().(*byteBuf)
+	if cap(bb.b) > 0 {
+		clear(bb.b[:cap(bb.b)])
+	}
+	if size > 0 {
+		bb.ensure(size)
+	} else {
+		bb.b = bb.b[:0]
+	}
+	return bb
+}
+
+func releaseByteBuf(bb *byteBuf) {
+	if bb == nil {
+		return
+	}
+	if cap(bb.b) > 0 {
+		s := bb.b[:cap(bb.b)]
+		clear(s)
+		if poolPoisonOnRelease.Load() {
+			for i := range s {
+				s[i] = 0xa5
+			}
+		}
+	}
+	bb.b = bb.b[:0]
+	byteBufPool.Put(bb)
+}
+
+// bigIntBytesInto encodes x > 0 into bb without heap allocation when bb has capacity.
+func bigIntBytesInto(x *big.Int, bb *byteBuf) []byte {
+	if x == nil || x.Sign() == 0 {
+		bb.b = bb.b[:0]
+		return nil
+	}
+	byteLen := (x.BitLen() + 7) / 8
+	out := bb.ensure(byteLen)
+	x.FillBytes(out)
+	return out
+}
+
+type sha256Hasher struct {
+	h       hash.Hash
+	lenBuf  [8]byte
+	idxBuf  [4]byte
+	rootBuf [sha256.Size]byte
+	sumBuf  [sha256.Size]byte
+}
+
+var sha256Pool = sync.Pool{
+	New: func() any {
+		return &sha256Hasher{h: sha256.New()}
+	},
+}
+
+func (hs *sha256Hasher) reset() {
+	hs.h.Reset()
+	clear(hs.lenBuf[:])
+	clear(hs.idxBuf[:])
+	clear(hs.rootBuf[:])
+	clear(hs.sumBuf[:])
+}
+
+func (hs *sha256Hasher) poisonForTest() {
+	hs.h.Write([]byte("poison"))
+	for i := range hs.lenBuf {
+		hs.lenBuf[i] = 0xa5
+	}
+	for i := range hs.idxBuf {
+		hs.idxBuf[i] = 0xa5
+	}
+	for i := range hs.rootBuf {
+		hs.rootBuf[i] = 0xa5
+	}
+	for i := range hs.sumBuf {
+		hs.sumBuf[i] = 0xa5
+	}
+}
+
+func acquireSha256Hasher() *sha256Hasher {
+	hs := sha256Pool.Get().(*sha256Hasher)
+	hs.reset()
+	return hs
+}
+
+func releaseSha256Hasher(hs *sha256Hasher) {
+	if hs == nil {
+		return
+	}
+	hs.reset()
+	if poolPoisonOnRelease.Load() {
+		hs.poisonForTest()
+	}
+	sha256Pool.Put(hs)
+}
+
+func (hs *sha256Hasher) writeLenFramed(b []byte) {
+	binary.BigEndian.PutUint64(hs.lenBuf[:], uint64(len(b)))
+	hs.h.Write(hs.lenBuf[:])
+	hs.h.Write(b)
+}
+
+func (hs *sha256Hasher) writeUint32(v uint32) {
+	binary.BigEndian.PutUint32(hs.idxBuf[:], v)
+	hs.h.Write(hs.idxBuf[:])
+}
+
+func (hs *sha256Hasher) sumTo(dst []byte) []byte {
+	return hs.h.Sum(dst[:0])
+}
+
+func isCanonicalPositive(b []byte) bool {
+	return len(b) > 0 && b[0] != 0
 }
 
 func validatePublicModulus(modulus []byte) (*big.Int, error) {
@@ -124,10 +318,15 @@ func coprimeChallenges(n *big.Int) ([]*big.Int, error) {
 	nBytes := n.Bytes()
 	needBytes := len(nBytes)
 	excess := uint(needBytes*8 - n.BitLen())
-	one := big.NewInt(1)
 
 	ys := make([]*big.Int, coprimeChallengeCount)
-	buf := make([]byte, needBytes)
+	buf := acquireByteBuf(needBytes)
+	defer releaseByteBuf(buf)
+	hs := acquireSha256Hasher()
+	defer releaseSha256Hasher(hs)
+	g := acquireBigInt()
+	defer releaseBigInt(g)
+
 	var meta [12]byte
 	for i := 0; i < coprimeChallengeCount; i++ {
 		binary.BigEndian.PutUint32(meta[0:4], uint32(i))
@@ -136,17 +335,17 @@ func coprimeChallenges(n *big.Int) ([]*big.Int, error) {
 			binary.BigEndian.PutUint32(meta[4:8], ctr)
 			for off, blk := 0, uint32(0); off < needBytes; off, blk = off+sha256.Size, blk+1 {
 				binary.BigEndian.PutUint32(meta[8:12], blk)
-				h := sha256.New()
-				h.Write([]byte(coprimeDomain))
-				writeLenFramed(h, nBytes)
-				h.Write(meta[:])
-				copy(buf[off:], h.Sum(nil))
+				hs.h.Reset()
+				hs.h.Write(coprimeDomainBytes)
+				hs.writeLenFramed(nBytes)
+				hs.h.Write(meta[:])
+				copy(buf.b[off:], hs.sumTo(hs.sumBuf[:0]))
 			}
 			if excess > 0 {
-				buf[0] &= byte(0xff >> excess)
+				buf.b[0] &= byte(0xff >> excess)
 			}
-			cand := new(big.Int).SetBytes(buf)
-			if cand.Cmp(one) > 0 && cand.Cmp(n) < 0 && new(big.Int).GCD(nil, nil, cand, n).Cmp(one) == 0 {
+			cand := new(big.Int).SetBytes(buf.b[:needBytes])
+			if cand.Cmp(bigOne) > 0 && cand.Cmp(n) < 0 && g.GCD(nil, nil, cand, n).Cmp(bigOne) == 0 {
 				found = cand
 				break
 			}
@@ -358,43 +557,50 @@ func (p *Paillier) getPrivateGMR() ([]*big.Int, [][]byte, error) {
 }
 
 func newPaillierPublic(n *big.Int) *Paillier {
-	one := big.NewInt(1)
-	n2 := new(big.Int).Mul(n, n)
-	g := new(big.Int).Add(n, one)
-	// Because g = n + 1, (n + 1)(n^2 - n + 1) = n^3 + 1 == 1 (mod n^2).
-	gInv := new(big.Int).Sub(n2, n)
-	gInv.Add(gInv, one)
-	return &Paillier{
-		n:     n,
-		n2:    n2,
-		g:     g,
-		gInv:  gInv,
-		nLen:  len(n.Bytes()),
-		n2Len: len(n2.Bytes()),
+	pp := newParsedPaillierPublic(n, n.Bytes())
+	return pp.toPaillier()
+}
+
+func (p *Paillier) modulusBytes(bb *byteBuf) []byte {
+	if p.cachedPublic != nil && len(p.cachedPublic.nBytes) > 0 {
+		return p.cachedPublic.nBytes
 	}
+	return bigIntBytesInto(p.n, bb)
 }
 
 // powG computes g^m mod n^2 in O(1) multiplication using (n + 1)^m == 1 + m*n (mod n^2).
 func (p *Paillier) powG(m *big.Int) *big.Int {
-	if m.Sign() == 0 {
-		return big.NewInt(1)
-	}
-	out := new(big.Int).Mul(m, p.n)
-	out.Add(out, big.NewInt(1))
-	out.Mod(out, p.n2)
+	out := new(big.Int)
+	p.powGInto(out, m)
 	return out
+}
+
+func (p *Paillier) powGInto(out, m *big.Int) {
+	if m.Sign() == 0 {
+		out.SetInt64(1)
+		return
+	}
+	out.Mul(m, p.n)
+	out.Add(out, bigOne)
+	out.Mod(out, p.n2)
 }
 
 // powGInv computes g^(-m) mod n^2 in O(1) multiplication using (1 + m*n)^(-1) == 1 - m*n (mod n^2).
 func (p *Paillier) powGInv(m *big.Int) *big.Int {
-	if m.Sign() == 0 {
-		return big.NewInt(1)
-	}
-	mn := new(big.Int).Mul(m, p.n)
-	out := new(big.Int).Sub(p.n2, mn)
-	out.Add(out, big.NewInt(1))
-	out.Mod(out, p.n2)
+	out := new(big.Int)
+	p.powGInvInto(out, m)
 	return out
+}
+
+func (p *Paillier) powGInvInto(out, m *big.Int) {
+	if m.Sign() == 0 {
+		out.SetInt64(1)
+		return
+	}
+	out.Mul(m, p.n)
+	out.Sub(p.n2, out)
+	out.Add(out, bigOne)
+	out.Mod(out, p.n2)
 }
 
 func (p *Paillier) gInverse() *big.Int {
@@ -479,8 +685,56 @@ func lcm(a, b *big.Int) *big.Int {
 // The equality proof relies on cancellation in this group. Nonunits can make
 // both sides of its equation zero without proving anything about a message.
 func unit(value, modulus *big.Int) bool {
-	return value != nil && value.Sign() > 0 && value.Cmp(modulus) < 0 &&
-		new(big.Int).GCD(nil, nil, value, modulus).Cmp(big.NewInt(1)) == 0
+	if value == nil || modulus == nil || value.Sign() <= 0 || value.Cmp(modulus) >= 0 {
+		return false
+	}
+	g := acquireBigInt()
+	ok := g.GCD(nil, nil, value, modulus).Cmp(bigOne) == 0
+	releaseBigInt(g)
+	return ok
+}
+
+// unitN2 checks membership in Z_{n^2}* using the exact equivalence:
+// gcd(x, n^2) == 1 iff gcd(x mod n, n) == 1 (n and n^2 share the same prime factors).
+// Reducing modulo n halves the GCD operand width from 2*k bits to k bits.
+func unitN2(value, n, n2 *big.Int) bool {
+	if value == nil || n == nil || n2 == nil || n.Sign() <= 0 || value.Sign() <= 0 || value.Cmp(n2) >= 0 {
+		return false
+	}
+	rem := acquireBigInt()
+	rem.Rem(value, n)
+	if rem.Sign() == 0 {
+		releaseBigInt(rem)
+		return false
+	}
+	g := acquireBigInt()
+	ok := g.GCD(nil, nil, rem, n).Cmp(bigOne) == 0
+	releaseBigInt(g)
+	releaseBigInt(rem)
+	return ok
+}
+
+func randomUnitInto(dst, modulus *big.Int) error {
+	if dst == nil || modulus == nil || modulus.Cmp(bigOne) <= 0 {
+		return ErrEnc
+	}
+	bitLen := modulus.BitLen()
+	byteLen := (bitLen + 7) / 8
+	excess := uint(byteLen*8 - bitLen)
+	buf := acquireByteBuf(byteLen)
+	defer releaseByteBuf(buf)
+	for {
+		if _, err := io.ReadFull(rand.Reader, buf.b[:byteLen]); err != nil {
+			return err
+		}
+		if excess > 0 {
+			buf.b[0] &= byte(0xff >> excess)
+		}
+		dst.SetBytes(buf.b[:byteLen])
+		if unit(dst, modulus) {
+			return nil
+		}
+	}
 }
 
 func randomUnit(modulus *big.Int) (*big.Int, error) {
@@ -503,38 +757,61 @@ func (p *Paillier) Encrypt(m *big.Int) ([]byte, error) {
 	if m == nil || m.Sign() < 0 || m.Cmp(p.n) >= 0 {
 		return nil, ErrEnc
 	}
-	r, err := randomUnit(p.n)
-	if err != nil {
+	r := acquireBigInt()
+	defer releaseBigInt(r)
+	if err := randomUnitInto(r, p.n); err != nil {
 		return nil, ErrEnc
 	}
 	// c = g^m * r^n mod n^2 = (1 + m*n) * r^n mod n^2
-	gm := p.powG(m)
-	rn := new(big.Int).Exp(r, p.n, p.n2)
-	c := new(big.Int).Mul(gm, rn)
+	gm := acquireBigInt()
+	defer releaseBigInt(gm)
+	p.powGInto(gm, m)
+	rn := acquireBigInt()
+	defer releaseBigInt(rn)
+	rn.Exp(r, p.n, p.n2)
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.Mul(gm, rn)
 	c.Mod(c, p.n2)
 	return c.Bytes(), nil
 }
 
 // ValidCiphertext reports whether c is a canonically encoded unit in Z_{n^2}*.
 func (p *Paillier) ValidCiphertext(c []byte) bool {
-	if p == nil || p.n2 == nil || !isCanonicalPositive(c) {
+	if p == nil || p.n == nil || p.n2 == nil || !isCanonicalPositive(c) {
 		return false
 	}
-	ct := new(big.Int).SetBytes(c)
-	return unit(ct, p.n2)
+	_, n2Len := p.modulusByteLens()
+	if len(c) > n2Len {
+		return false
+	}
+	ct := acquireBigInt()
+	defer releaseBigInt(ct)
+	ct.SetBytes(c)
+	return unitN2(ct, p.n, p.n2)
 }
 
 // Add homomorphically adds two ciphertexts: E(a)*E(b) mod n^2.
 func (p *Paillier) Add(a, b []byte) ([]byte, error) {
-	if p == nil || p.n2 == nil || !isCanonicalPositive(a) || !isCanonicalPositive(b) {
+	if p == nil || p.n == nil || p.n2 == nil || !isCanonicalPositive(a) || !isCanonicalPositive(b) {
 		return nil, ErrAdd
 	}
-	ca := new(big.Int).SetBytes(a)
-	cb := new(big.Int).SetBytes(b)
-	if !unit(ca, p.n2) || !unit(cb, p.n2) {
+	_, n2Len := p.modulusByteLens()
+	if len(a) > n2Len || len(b) > n2Len {
 		return nil, ErrAdd
 	}
-	out := new(big.Int).Mul(ca, cb)
+	ca := acquireBigInt()
+	defer releaseBigInt(ca)
+	ca.SetBytes(a)
+	cb := acquireBigInt()
+	defer releaseBigInt(cb)
+	cb.SetBytes(b)
+	if !unitN2(ca, p.n, p.n2) || !unitN2(cb, p.n, p.n2) {
+		return nil, ErrAdd
+	}
+	out := acquireBigInt()
+	defer releaseBigInt(out)
+	out.Mul(ca, cb)
 	out.Mod(out, p.n2)
 	return out.Bytes(), nil
 }
@@ -544,13 +821,22 @@ func (p *Paillier) Decrypt(c []byte) (*big.Int, error) {
 	if p == nil || p.n == nil || p.n2 == nil || p.lambda == nil || p.mu == nil || !isCanonicalPositive(c) {
 		return nil, ErrDec
 	}
-	ct := new(big.Int).SetBytes(c)
-	if !unit(ct, p.n2) {
+	_, n2Len := p.modulusByteLens()
+	if len(c) > n2Len {
 		return nil, ErrDec
 	}
-	x := new(big.Int).Exp(ct, p.lambda, p.n2)
-	L := new(big.Int).Div(new(big.Int).Sub(x, big.NewInt(1)), p.n)
-	m := new(big.Int).Mul(L, p.mu)
+	ct := acquireBigInt()
+	defer releaseBigInt(ct)
+	ct.SetBytes(c)
+	if !unitN2(ct, p.n, p.n2) {
+		return nil, ErrDec
+	}
+	x := acquireBigInt()
+	defer releaseBigInt(x)
+	x.Exp(ct, p.lambda, p.n2)
+	x.Sub(x, bigOne)
+	x.Div(x, p.n)
+	m := new(big.Int).Mul(x, p.mu)
 	m.Mod(m, p.n)
 	return m, nil
 }
@@ -608,9 +894,15 @@ func (p *Paillier) EncryptWithR(m, r *big.Int) ([]byte, error) {
 	if !unit(r, p.n) {
 		return nil, ErrEnc
 	}
-	gm := p.powG(m)
-	rn := new(big.Int).Exp(r, p.n, p.n2)
-	c := new(big.Int).Mul(gm, rn)
+	gm := acquireBigInt()
+	defer releaseBigInt(gm)
+	p.powGInto(gm, m)
+	rn := acquireBigInt()
+	defer releaseBigInt(rn)
+	rn.Exp(r, p.n, p.n2)
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.Mul(gm, rn)
 	c.Mod(c, p.n2)
 	return c.Bytes(), nil
 }
@@ -661,12 +953,14 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	if p == nil || p.n == nil || p.n2 == nil || p.g == nil || p.lambda == nil || p.n.Sign() <= 0 {
 		return nil, ErrEnc
 	}
-	_, n2Len := p.modulusByteLens()
+	nLen, n2Len := p.modulusByteLens()
 	if !isCanonicalPositive(ct) || len(ct) > n2Len {
 		return nil, ErrEnc
 	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, p.n2) {
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	if !unitN2(c, p.n, p.n2) {
 		return nil, ErrEnc
 	}
 	if m == nil || m.Sign() < 0 || m.Cmp(p.n) >= 0 {
@@ -680,27 +974,40 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 		return nil, ErrEnc
 	}
 	_ = ys
-	ss := make([]*big.Int, eqRounds)
+	var ss [eqRounds]*big.Int
+	defer func() {
+		for _, s := range ss {
+			releaseBigInt(s)
+		}
+	}()
 	for i := 0; i < eqRounds; i++ {
-		s, err := randomUnit(p.n)
-		if err != nil {
+		s := acquireBigInt()
+		if err := randomUnitInto(s, p.n); err != nil {
+			releaseBigInt(s)
 			return nil, ErrEnc
 		}
 		ss[i] = s
 	}
 
-	roots := make([][]byte, coprimeChallengeCount)
-	for i := 0; i < coprimeChallengeCount; i++ {
-		roots[i] = bytes.Clone(cachedRoots[i])
-	}
-	as := make([][]byte, eqRounds)
+	var aBufs [eqRounds]*byteBuf
+	defer func() {
+		for _, bb := range aBufs {
+			releaseByteBuf(bb)
+		}
+	}()
+	var asArr [eqRounds][]byte
+	as := asArr[:]
 	var wg sync.WaitGroup
 	wg.Add(eqRounds)
 	for i := 0; i < eqRounds; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			a := new(big.Int).Exp(ss[idx], p.n, p.n2)
-			as[idx] = a.Bytes()
+			a := acquireBigInt()
+			a.Exp(ss[idx], p.n, p.n2)
+			bb := acquireByteBuf(n2Len)
+			aBufs[idx] = bb
+			as[idx] = bigIntBytesInto(a, bb)
+			releaseBigInt(a)
 		}(i)
 	}
 	wg.Wait()
@@ -711,23 +1018,49 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 		}
 	}
 
-	es := eqChallenges(c.Bytes(), m.Bytes(), as, p.n)
-	zs := make([][]byte, eqRounds)
+	mBuf := acquireByteBuf((m.BitLen() + 7) / 8)
+	defer releaseByteBuf(mBuf)
+	nBuf := acquireByteBuf(nLen)
+	defer releaseByteBuf(nBuf)
+	var es [eqRounds]*big.Int
 	for i := 0; i < eqRounds; i++ {
-		// z_i = s_i * r^(e_i) mod n
-		z := new(big.Int).Exp(r, es[i], p.n)
+		es[i] = acquireBigInt()
+	}
+	defer func() {
+		for _, e := range es {
+			releaseBigInt(e)
+		}
+	}()
+	eqChallengesInto(es[:], ct, bigIntBytesInto(m, mBuf), as, p.modulusBytes(nBuf), p.n)
+
+	var zBufs [eqRounds]*byteBuf
+	defer func() {
+		for _, bb := range zBufs {
+			releaseByteBuf(bb)
+		}
+	}()
+	var zsArr [eqRounds][]byte
+	zs := zsArr[:]
+	z := acquireBigInt()
+	defer releaseBigInt(z)
+	for i := 0; i < eqRounds; i++ {
+		// z_i = s_i * r^(e_i) mod n. Since r and s_i are validated units mod n,
+		// z_i is guaranteed in Z_n*; only bounds check is needed.
+		z.Exp(r, es[i], p.n)
 		z.Mul(z, ss[i])
 		z.Mod(z, p.n)
-		if !unit(z, p.n) {
+		if z.Sign() <= 0 || z.Cmp(p.n) >= 0 {
 			return nil, ErrEnc
 		}
-		zb := z.Bytes()
+		bb := acquireByteBuf(nLen)
+		zBufs[i] = bb
+		zb := bigIntBytesInto(z, bb)
 		if !isCanonicalPositive(zb) {
 			return nil, ErrEnc
 		}
 		zs[i] = zb
 	}
-	out, err := json.Marshal(zkProof{As: as, Zs: zs, R: roots})
+	out, err := json.Marshal(zkProof{As: as, Zs: zs, R: cachedRoots})
 	if err != nil {
 		return nil, ErrEnc
 	}
@@ -760,23 +1093,36 @@ func (p *Paillier) verifyEqual(ct []byte, m *big.Int, proof []byte, parallel boo
 	if err != nil {
 		return false, nil // malformed proof: not an error, just no branch
 	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, p.n2) {
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	if !unitN2(c, p.n, p.n2) {
 		return false, nil
 	}
 	if m == nil || m.Sign() < 0 || m.Cmp(p.n) >= 0 {
 		return false, nil
 	}
-	as := make([]*big.Int, eqRounds)
-	zs := make([]*big.Int, eqRounds)
+	var as, zs [eqRounds]*big.Int
+	defer func() {
+		for _, a := range as {
+			releaseBigInt(a)
+		}
+		for _, z := range zs {
+			releaseBigInt(z)
+		}
+	}()
 	for i := 0; i < eqRounds; i++ {
 		if !isCanonicalPositive(pf.As[i]) || len(pf.As[i]) > n2Len ||
 			!isCanonicalPositive(pf.Zs[i]) || len(pf.Zs[i]) > nLen {
 			return false, nil
 		}
-		a := new(big.Int).SetBytes(pf.As[i])
-		z := new(big.Int).SetBytes(pf.Zs[i])
-		if !unit(a, p.n2) || !unit(z, p.n) {
+		a := acquireBigInt()
+		a.SetBytes(pf.As[i])
+		z := acquireBigInt()
+		z.SetBytes(pf.Zs[i])
+		if !unitN2(a, p.n, p.n2) || !unit(z, p.n) {
+			releaseBigInt(a)
+			releaseBigInt(z)
 			return false, nil
 		}
 		as[i] = a
@@ -786,44 +1132,73 @@ func (p *Paillier) verifyEqual(ct []byte, m *big.Int, proof []byte, parallel boo
 	if err != nil {
 		return false, nil
 	}
-	one := big.NewInt(1)
-	xis := make([]*big.Int, coprimeChallengeCount)
+	var xis [coprimeChallengeCount]*big.Int
+	defer func() {
+		for _, xi := range xis {
+			releaseBigInt(xi)
+		}
+	}()
+	g := acquireBigInt()
+	defer releaseBigInt(g)
 	for i := 0; i < coprimeChallengeCount; i++ {
 		if !isCanonicalPositive(pf.R[i]) || len(pf.R[i]) > nLen {
 			return false, nil
 		}
-		xi := new(big.Int).SetBytes(pf.R[i])
-		if xi.Cmp(one) <= 0 || xi.Cmp(p.n) >= 0 {
-			return false, nil
-		}
-		if new(big.Int).GCD(nil, nil, xi, p.n).Cmp(one) != 0 {
+		xi := acquireBigInt()
+		xi.SetBytes(pf.R[i])
+		if xi.Cmp(bigOne) <= 0 || xi.Cmp(p.n) >= 0 || g.GCD(nil, nil, xi, p.n).Cmp(bigOne) != 0 {
+			releaseBigInt(xi)
 			return false, nil
 		}
 		xis[i] = xi
 	}
 
-	es := eqChallenges(c.Bytes(), m.Bytes(), pf.As, p.n)
+	mBuf := acquireByteBuf((m.BitLen() + 7) / 8)
+	defer releaseByteBuf(mBuf)
+	nBuf := acquireByteBuf(nLen)
+	defer releaseByteBuf(nBuf)
+	var es [eqRounds]*big.Int
+	for i := 0; i < eqRounds; i++ {
+		es[i] = acquireBigInt()
+	}
+	defer func() {
+		for _, e := range es {
+			releaseBigInt(e)
+		}
+	}()
+	eqChallengesInto(es[:], ct, bigIntBytesInto(m, mBuf), pf.As, p.modulusBytes(nBuf), p.n)
+
 	// (ct * g^-m) mod n^2  — ct/g^m is r^n iff ct encrypts m
-	gminv := p.powGInv(m)
-	rn := new(big.Int).Mul(c, gminv)
+	gminv := acquireBigInt()
+	defer releaseBigInt(gminv)
+	p.powGInvInto(gminv, m)
+	rn := acquireBigInt()
+	defer releaseBigInt(rn)
+	rn.Mul(c, gminv)
 	rn.Mod(rn, p.n2)
 
-	checkRound := func(idx int) bool {
-		lhs := new(big.Int).Exp(zs[idx], p.n, p.n2)
-		rhs := new(big.Int).Exp(rn, es[idx], p.n2)
+	checkRoundWith := func(idx int, lhs, rhs *big.Int) bool {
+		lhs.Exp(zs[idx], p.n, p.n2)
+		rhs.Exp(rn, es[idx], p.n2)
 		rhs.Mul(rhs, as[idx])
 		rhs.Mod(rhs, p.n2)
 		return lhs.Cmp(rhs) == 0
 	}
 
 	if !parallel {
+		xiPow := acquireBigInt()
+		defer releaseBigInt(xiPow)
 		for i := 0; i < coprimeChallengeCount; i++ {
-			if new(big.Int).Exp(xis[i], p.n, p.n).Cmp(ys[i]) != 0 {
+			if xiPow.Exp(xis[i], p.n, p.n).Cmp(ys[i]) != 0 {
 				return false, nil
 			}
 		}
+		lhs := acquireBigInt()
+		rhs := acquireBigInt()
+		defer releaseBigInt(lhs)
+		defer releaseBigInt(rhs)
 		for i := 0; i < eqRounds; i++ {
-			if !checkRound(i) {
+			if !checkRoundWith(i, lhs, rhs) {
 				return false, nil
 			}
 		}
@@ -837,17 +1212,23 @@ func (p *Paillier) verifyEqual(ct []byte, m *big.Int, proof []byte, parallel boo
 	for i := 0; i < coprimeChallengeCount; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			if new(big.Int).Exp(xis[idx], p.n, p.n).Cmp(ys[idx]) == 0 {
+			xiPow := acquireBigInt()
+			if xiPow.Exp(xis[idx], p.n, p.n).Cmp(ys[idx]) == 0 {
 				gmrOK[idx] = true
 			}
+			releaseBigInt(xiPow)
 		}(i)
 	}
 	for i := 0; i < eqRounds; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			if checkRound(idx) {
+			lhs := acquireBigInt()
+			rhs := acquireBigInt()
+			if checkRoundWith(idx, lhs, rhs) {
 				roundOK[idx] = true
 			}
+			releaseBigInt(lhs)
+			releaseBigInt(rhs)
 		}(i)
 	}
 	wg.Wait()
@@ -869,30 +1250,38 @@ func (p *Paillier) verifyEqual(ct []byte, m *big.Int, proof []byte, parallel boo
 // challenges from a single joint root binding the modulus, ciphertext, claimed
 // message, and all eqRounds commitments As[0..eqRounds-1] simultaneously.
 func eqChallenges(ct, m []byte, commits [][]byte, mod *big.Int) [eqRounds]*big.Int {
-	h := sha256.New()
-	h.Write([]byte(zkChallengeDomain))
-	writeLenFramed(h, mod.Bytes())
-	writeLenFramed(h, ct)
-	writeLenFramed(h, m)
-	for i := 0; i < eqRounds; i++ {
-		writeLenFramed(h, commits[i])
-	}
-	root := h.Sum(nil)
-
+	var nBufVal byteBuf
 	var out [eqRounds]*big.Int
-	var idxBuf [4]byte
 	for i := 0; i < eqRounds; i++ {
-		binary.BigEndian.PutUint32(idxBuf[:], uint32(i))
-		rh := sha256.New()
-		rh.Write([]byte(zkChallengeDomain))
-		rh.Write(root)
-		rh.Write(idxBuf[:])
-		e := new(big.Int).SetBytes(rh.Sum(nil))
+		out[i] = new(big.Int)
+	}
+	eqChallengesInto(out[:], ct, m, commits, bigIntBytesInto(mod, &nBufVal), mod)
+	return out
+}
+
+func eqChallengesInto(out []*big.Int, ct, m []byte, commits [][]byte, modBytes []byte, mod *big.Int) {
+	hs := acquireSha256Hasher()
+	defer releaseSha256Hasher(hs)
+
+	hs.h.Write(zkChallengeDomainBytes)
+	hs.writeLenFramed(modBytes)
+	hs.writeLenFramed(ct)
+	hs.writeLenFramed(m)
+	for i := 0; i < eqRounds; i++ {
+		hs.writeLenFramed(commits[i])
+	}
+	hs.sumTo(hs.rootBuf[:0])
+
+	for i := 0; i < eqRounds; i++ {
+		hs.h.Reset()
+		hs.h.Write(zkChallengeDomainBytes)
+		hs.h.Write(hs.rootBuf[:])
+		hs.writeUint32(uint32(i))
+		e := out[i]
+		e.SetBytes(hs.sumTo(hs.sumBuf[:0]))
 		e.Mod(e, mod)
 		if e.Sign() == 0 {
 			e.SetInt64(1) // degenerate collision; soundness unaffected
 		}
-		out[i] = e
 	}
-	return out
 }

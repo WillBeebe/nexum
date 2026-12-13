@@ -1,10 +1,12 @@
 package adapter
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,8 +49,9 @@ func TestOutboxMetadataIndexScaleAndCrossHandleSync(t *testing.T) {
 		}
 	}
 
-	// Enqueue 40 items for tenant-a and 40 for tenant-b. Because each Enqueue warms
-	// o1.index on write, enforceBounds must NOT decrypt existing .box files on disk.
+	// Enqueue 40 items for tenant-a and 40 for tenant-b. Because o1 tracks
+	// per-tenant counts in O(1), enforceBounds must NOT decrypt existing .box
+	// files or perform O(N^2) ReadDir/Lstat scans during warm Enqueue.
 	for i := 0; i < 40; i++ {
 		if err := o1.Enqueue(makeItem("tenant-a", fmt.Sprintf("op-a-%03d", i))); err != nil {
 			t.Fatal(err)
@@ -64,8 +67,8 @@ func TestOutboxMetadataIndexScaleAndCrossHandleSync(t *testing.T) {
 	if stAfterEnqueue.AuthDecryptOps != 0 {
 		t.Fatalf("expected 0 redundant AuthDecryptOps during warm Enqueue, got %+v", stAfterEnqueue)
 	}
-	if stAfterEnqueue.IndexHits < 3000 {
-		t.Fatalf("expected O(N^2) stat-only index hits without decrypts, got %+v", stAfterEnqueue)
+	if stAfterEnqueue.IndexHits != 0 || stAfterEnqueue.IndexMisses != 0 {
+		t.Fatalf("expected O(1) bounds tracking without O(N^2) stat scans during Enqueue, got %+v", stAfterEnqueue)
 	}
 
 	// Polling Due for tenant-a must decrypt only tenant-a's 40 due items, NOT tenant-b's 40 items.
@@ -274,6 +277,274 @@ func TestDirectoryLocksRefCountNoLeak(t *testing.T) {
 	if remaining := directoryLockCount(); remaining != 0 {
 		t.Fatalf("directoryLocks leaked %d entries after all locks released", remaining)
 	}
+}
+
+func TestOutboxTrackedCountersCrossHandleAndColdOpen(t *testing.T) {
+	w := newStoreWorld(t)
+	key := testKey(t)
+	dir := filepath.Join(t.TempDir(), "outbox-counters")
+	o1, err := OpenOutbox(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o1.Quota = 2
+	o1.HistoryLimit = 3
+	o1.SetNow(func() time.Time { return w.now })
+
+	makeItem := func(opID string) OutboundItem {
+		t.Helper()
+		op, err := w.store.Prepare(w.contract.ID(), opID, "lock", "checked")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := EncodeOperation(op, nex.Sign(w.buyer, "operation", op), w.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return OutboundItem{
+			Version: Version, Tenant: tenant, AgreementID: w.contract.ID(),
+			OperationID: opID, Kind: KindAgreement, SignedObject: raw,
+			Destination: "authority-1", CreatedAt: w.now,
+		}
+	}
+
+	if err := o1.Enqueue(makeItem("op-1")); err != nil {
+		t.Fatal(err)
+	}
+	// Second handle shares the vault directory and fills remaining pending quota.
+	o2, err := OpenOutbox(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2.Quota = 2
+	o2.HistoryLimit = 3
+	o2.SetNow(func() time.Time { return w.now })
+	if err := o2.Enqueue(makeItem("op-2")); err != nil {
+		t.Fatal(err)
+	}
+	// o1 must observe o2's enqueue and reject op-3 with ErrQuota.
+	if err := o1.Enqueue(makeItem("op-3")); !errors.Is(err, ErrQuota) {
+		t.Fatalf("expected ErrQuota on o1 after o2 filled quota, got %v", err)
+	}
+
+	// Resolving op-1 on o2 frees 1 pending slot while keeping total=2 (< HistoryLimit 3).
+	resp, err := o2.Reconcile(tenant, "op-1", w.inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o2.RecordVerified(tenant, "op-1", resp, w.authPub, SignResponse(w.authority, resp)); err != nil {
+		t.Fatal(err)
+	}
+	if err := o1.Enqueue(makeItem("op-3")); err != nil {
+		t.Fatalf("expected o1.Enqueue to succeed after o2 resolved op-1, got %v", err)
+	}
+
+	// Cold-open handle o3 must initialize counts from disk and enforce HistoryLimit=3.
+	o3, err := OpenOutbox(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o3.Quota = 10
+	o3.HistoryLimit = 3
+	o3.SetNow(func() time.Time { return w.now })
+	if err := o3.Enqueue(makeItem("op-4")); !errors.Is(err, ErrQuota) {
+		t.Fatalf("expected ErrQuota from cold-open HistoryLimit enforcement, got %v", err)
+	}
+}
+
+func TestOutboxReconcileAndCrossProcessNeverAbsorbForeignWrites(t *testing.T) {
+	makeItem := func(t *testing.T, w storeWorld, ten, opID string) OutboundItem {
+		t.Helper()
+		op, err := w.store.Prepare(w.contract.ID(), opID, "lock", "checked")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := EncodeOperation(op, nex.Sign(w.buyer, "operation", op), w.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return OutboundItem{
+			Version: Version, Tenant: ten, AgreementID: w.contract.ID(),
+			OperationID: opID, Kind: KindAgreement, SignedObject: raw,
+			Destination: "authority-1", CreatedAt: w.now,
+		}
+	}
+
+	t.Run("same_process_reconcile_does_not_absorb_foreign_enqueue", func(t *testing.T) {
+		w := newStoreWorld(t)
+		key := testKey(t)
+		dir := filepath.Join(t.TempDir(), "reconcile-absorb")
+
+		a, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Quota, a.HistoryLimit = 2, 10
+		b.Quota, b.HistoryLimit = 2, 10
+		a.SetNow(func() time.Time { return w.now })
+		b.SetNow(func() time.Time { return w.now })
+
+		// 1. A.Enqueue syncs A at epoch e0 -> e1.
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-1")); err != nil {
+			t.Fatal(err)
+		}
+		// 2. B.Enqueue adds op-2 for the same tenant (fills Quota=2).
+		if err := b.Enqueue(makeItem(t, w, tenant, "op-2")); err != nil {
+			t.Fatal(err)
+		}
+		// 3. A.Reconcile writes op-1 without calling ensureSyncedLocked first;
+		// it MUST invalidate A's cached counts instead of absorbing B's op-2.
+		if _, err := a.Reconcile(tenant, "op-1", w.inner); err != nil {
+			t.Fatal(err)
+		}
+		// 4. A.Enqueue for the same tenant MUST observe op-2 and reject with ErrQuota.
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-3")); !errors.Is(err, ErrQuota) {
+			t.Fatalf("expected ErrQuota after B.Enqueue + A.Reconcile, got %v", err)
+		}
+	})
+
+	t.Run("same_process_record_verified_does_not_absorb_history_limit", func(t *testing.T) {
+		w := newStoreWorld(t)
+		key := testKey(t)
+		dir := filepath.Join(t.TempDir(), "verified-absorb")
+
+		a, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Quota, a.HistoryLimit = 10, 2
+		b.Quota, b.HistoryLimit = 10, 2
+		a.SetNow(func() time.Time { return w.now })
+		b.SetNow(func() time.Time { return w.now })
+
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-1")); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := a.Reconcile(tenant, "op-1", w.inner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// B fills HistoryLimit=2 while A holds stale synced state.
+		if err := b.Enqueue(makeItem(t, w, tenant, "op-2")); err != nil {
+			t.Fatal(err)
+		}
+		// A.RecordVerified writes op-1 without ensureSyncedLocked; must not absorb op-2.
+		if err := a.RecordVerified(tenant, "op-1", resp, w.authPub, SignResponse(w.authority, resp)); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-3")); !errors.Is(err, ErrQuota) {
+			t.Fatalf("expected ErrQuota (HistoryLimit=2) after B.Enqueue + A.RecordVerified, got %v", err)
+		}
+	})
+
+	t.Run("cross_process_lock_epoch_prevents_coarse_mtime_and_reconcile_absorption", func(t *testing.T) {
+		w := newStoreWorld(t)
+		key := testKey(t)
+		dir := filepath.Join(t.TempDir(), "cross-proc-absorb")
+
+		a, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Disconnect B's in-process dirEpoch from A to simulate an independent OS
+		// process sharing the same vault directory within the same coarse mtime tick.
+		b.vault.dirEpoch = new(atomic.Uint64)
+		a.Quota, a.HistoryLimit = 2, 10
+		b.Quota, b.HistoryLimit = 2, 10
+		a.SetNow(func() time.Time { return w.now })
+		b.SetNow(func() time.Time { return w.now })
+
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Enqueue(makeItem(t, w, tenant, "op-2")); err != nil {
+			t.Fatal(err)
+		}
+		// Direct cross-process enqueue in same mtime tick must see B's op-2 via outbox.lock.
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-3")); !errors.Is(err, ErrQuota) {
+			t.Fatalf("expected ErrQuota on cross-process Enqueue, got %v", err)
+		}
+
+		// Repeat with A.Reconcile AND A.SealAdmission/ResumeAdmission between B.Enqueue and A.Enqueue.
+		a.Quota, b.Quota = 3, 3
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-3")); err != nil {
+			t.Fatal(err)
+		}
+		// Bump quota to 4; B takes slot 4 in another "process", then A writes via Reconcile and gate.
+		a.Quota, b.Quota = 4, 4
+		if err := b.Enqueue(makeItem(t, w, tenant, "op-4")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Reconcile(tenant, "op-3", w.inner); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.SealAdmission(1); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.ResumeAdmission(2); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-5")); !errors.Is(err, ErrQuota) {
+			t.Fatalf("expected ErrQuota after cross-process Enqueue + Reconcile + gate writes, got %v", err)
+		}
+	})
+
+	t.Run("admission_gate_write_and_lock_reset_fail_closed", func(t *testing.T) {
+		w := newStoreWorld(t)
+		key := testKey(t)
+		dir := filepath.Join(t.TempDir(), "gate-and-lock-reset")
+
+		a, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := OpenOutbox(dir, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.vault.dirEpoch = new(atomic.Uint64)
+		a.Quota, a.HistoryLimit = 2, 10
+		b.Quota, b.HistoryLimit = 2, 10
+		a.SetNow(func() time.Time { return w.now })
+		b.SetNow(func() time.Time { return w.now })
+
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Enqueue(makeItem(t, w, tenant, "op-2")); err != nil {
+			t.Fatal(err)
+		}
+		// Only gate writes (no Reconcile) must still never absorb B's op-2.
+		if err := a.SealAdmission(1); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.ResumeAdmission(2); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-3")); !errors.Is(err, ErrQuota) {
+			t.Fatalf("expected ErrQuota after cross-process Enqueue + gate write, got %v", err)
+		}
+
+		// Truncating outbox.lock must force a rescan and still enforce quota.
+		if err := os.Truncate(filepath.Join(dir, "outbox.lock"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Enqueue(makeItem(t, w, tenant, "op-3")); !errors.Is(err, ErrQuota) {
+			t.Fatalf("expected ErrQuota after outbox.lock truncation, got %v", err)
+		}
+	})
 }
 
 func BenchmarkOutboxEnqueueScale(b *testing.B) {

@@ -1,7 +1,6 @@
 package nex
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -199,8 +198,16 @@ var (
 )
 
 func protocolHash(s string) bool {
-	b, e := hex.DecodeString(s)
-	return e == nil && len(b) == 32 && hex.EncodeToString(b) == s
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 func small(s string) bool { return len(s) > 0 && len(s) <= 4096 && utf8.ValidString(s) }
 
@@ -507,7 +514,152 @@ func (s ProtocolSpec) validate() error {
 	}
 	return nil
 }
+func cloneExecutionAttestationPtr(att *ExecutionAttestation) *ExecutionAttestation {
+	if att == nil {
+		return nil
+	}
+	cp := *att
+	return &cp
+}
+
+func cloneWorkReportPtr(r *WorkReport) *WorkReport {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Evidence = slices.Clone(r.Evidence)
+	cp.Resources = slices.Clone(r.Resources)
+	cp.BreachClaims = slices.Clone(r.BreachClaims)
+	if r.Manifest != nil {
+		m := *r.Manifest
+		m.Inputs = slices.Clone(r.Manifest.Inputs)
+		m.Outputs = slices.Clone(r.Manifest.Outputs)
+		m.Claims = slices.Clone(r.Manifest.Claims)
+		cp.Manifest = &m
+	}
+	cp.Attestation = cloneExecutionAttestationPtr(r.Attestation)
+	return &cp
+}
+
+func cloneWitnessReview(rv WitnessReview) WitnessReview {
+	rv.Attestation = cloneExecutionAttestationPtr(rv.Attestation)
+	return rv
+}
+
+func cloneWitnessReviewPtr(rv *WitnessReview) *WitnessReview {
+	if rv == nil {
+		return nil
+	}
+	cp := cloneWitnessReview(*rv)
+	return &cp
+}
+
+func cloneResolutionPtr(res *Resolution) *Resolution {
+	if res == nil {
+		return nil
+	}
+	cp := *res
+	return &cp
+}
+
+func cloneReturnManifestPtr(ret *ReturnManifest) *ReturnManifest {
+	if ret == nil {
+		return nil
+	}
+	cp := *ret
+	cp.Evidence = slices.Clone(ret.Evidence)
+	cp.Resources = slices.Clone(ret.Resources)
+	cp.SafeAssumptions = slices.Clone(ret.SafeAssumptions)
+	cp.Artifacts = slices.Clone(ret.Artifacts)
+	cp.SuccessorSpecs = slices.Clone(ret.SuccessorSpecs)
+	return &cp
+}
+
+func cloneIncompleteReturn(inc IncompleteReturn) IncompleteReturn {
+	inc.Evidence = slices.Clone(inc.Evidence)
+	inc.Artifacts = slices.Clone(inc.Artifacts)
+	return inc
+}
+
+func cloneIncompleteReturnPtr(inc *IncompleteReturn) *IncompleteReturn {
+	if inc == nil {
+		return nil
+	}
+	cp := cloneIncompleteReturn(*inc)
+	return &cp
+}
+
+func cloneIncompleteStatePtr(inc *IncompleteState) *IncompleteState {
+	if inc == nil {
+		return nil
+	}
+	cp := *inc
+	cp.IncompleteReturn = cloneIncompleteReturn(inc.IncompleteReturn)
+	cp.MissingAdmissions = slices.Clone(inc.MissingAdmissions)
+	cp.MissingWitnesses = slices.Clone(inc.MissingWitnesses)
+	cp.MissingObligations = slices.Clone(inc.MissingObligations)
+	return &cp
+}
+
+func cloneProtocolCommand(c ProtocolCommand) ProtocolCommand {
+	cp := c
+	cp.Report = cloneWorkReportPtr(c.Report)
+	cp.Review = cloneWitnessReviewPtr(c.Review)
+	cp.Resolution = cloneResolutionPtr(c.Resolution)
+	cp.Return = cloneReturnManifestPtr(c.Return)
+	cp.Incomplete = cloneIncompleteReturnPtr(c.Incomplete)
+	return cp
+}
+
+func cloneProtocolEvents(events []ProtocolEvent) []ProtocolEvent {
+	if events == nil {
+		return nil
+	}
+	out := make([]ProtocolEvent, len(events))
+	for i, e := range events {
+		out[i] = ProtocolEvent{
+			Command:     cloneProtocolCommand(e.Command),
+			Signature:   slices.Clone(e.Signature),
+			ReceiptHash: e.ReceiptHash,
+		}
+	}
+	return out
+}
+
+func cloneProtocolView(v ProtocolView) ProtocolView {
+	cp := v
+	cp.Admitted = slices.Clone(v.Admitted)
+	cp.Report = cloneWorkReportPtr(v.Report)
+	if v.Reviews != nil {
+		cp.Reviews = make([]RecordedReview, len(v.Reviews))
+		for i, r := range v.Reviews {
+			cp.Reviews[i] = RecordedReview{
+				Actor:  r.Actor,
+				Review: cloneWitnessReview(r.Review),
+			}
+		}
+	}
+	cp.Resolution = cloneResolutionPtr(v.Resolution)
+	cp.Return = cloneReturnManifestPtr(v.Return)
+	cp.Incomplete = cloneIncompleteStatePtr(v.Incomplete)
+	return cp
+}
+
 func cloneProtocol[T any](v T) T {
+	switch x := any(v).(type) {
+	case ProtocolSpec:
+		return any(cloneProtocolSpec(x)).(T)
+	case ProtocolView:
+		return any(cloneProtocolView(x)).(T)
+	case ProtocolBundle:
+		return any(cloneProtocolBundle(x)).(T)
+	case ProtocolCommand:
+		return any(cloneProtocolCommand(x)).(T)
+	case []ProtocolEvent:
+		return any(cloneProtocolEvents(x)).(T)
+	case TaskHandoff:
+		return any(cloneTaskHandoff(x)).(T)
+	}
 	raw, _ := json.Marshal(v)
 	var out T
 	json.Unmarshal(raw, &out)
@@ -517,7 +669,7 @@ func NewProtocol(spec ProtocolSpec) (*Protocol, error) {
 	if err := spec.validate(); err != nil {
 		return nil, err
 	}
-	spec = cloneProtocol(spec)
+	spec = cloneProtocolSpec(spec)
 	if err := spec.validate(); err != nil {
 		return nil, err
 	}
@@ -527,12 +679,12 @@ func NewProtocol(spec ProtocolSpec) (*Protocol, error) {
 func (p *Protocol) View() ProtocolView {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return cloneProtocol(p.view)
+	return cloneProtocolView(p.view)
 }
 func (p *Protocol) Bundle() ProtocolBundle {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return cloneProtocol(ProtocolBundle{p.spec, p.events})
+	return ProtocolBundle{Spec: cloneProtocolSpec(p.spec), Events: cloneProtocolEvents(p.events)}
 }
 func (p *Protocol) Prepare(actor, grant, scope, action, request string, height uint64) ProtocolCommand {
 	p.mu.Lock()
@@ -722,15 +874,11 @@ func (p *Protocol) Apply(c ProtocolCommand, signature []byte, height uint64) (st
 	if !validProtocolCommandUTF8(c) || !commandShape(c) {
 		return "", ErrProtocolSpec
 	}
-	raw, err := json.Marshal(c)
-	if err != nil || len(raw) > 64<<10 {
-		return "", ErrProtocolSpec
-	}
-	c = cloneProtocol(c)
+	c = cloneProtocolCommand(c)
 	if !validProtocolCommandUTF8(c) || !commandShape(c) {
 		return "", ErrProtocolSpec
 	}
-	raw, err = json.Marshal(c)
+	raw, err := json.Marshal(c)
 	if err != nil || len(raw) > 64<<10 {
 		return "", ErrProtocolSpec
 	}
@@ -768,7 +916,7 @@ func (p *Protocol) Apply(c ProtocolCommand, signature []byte, height uint64) (st
 	if height >= p.spec.ReturnByHeight && c.Action != "incomplete" {
 		return "", ErrProtocolAuthority
 	}
-	v := cloneProtocol(p.view)
+	v := cloneProtocolView(p.view)
 	switch c.Action {
 	case "admit":
 		if v.Phase != "admission" || height >= p.spec.WorkByHeight {

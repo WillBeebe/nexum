@@ -180,22 +180,77 @@ func cloneAccordSpec(s AccordSpec) AccordSpec {
 	out := s
 	if len(s.Participants) > 0 {
 		out.Participants = make([]Public, len(s.Participants))
+		totalKeys := 0
+		for _, p := range s.Participants {
+			totalKeys += len(p.Signing) + len(p.Encryption)
+		}
+		var keySlab []byte
+		if totalKeys > 0 {
+			keySlab = make([]byte, totalKeys)
+		}
+		off := 0
 		for i, p := range s.Participants {
-			out.Participants[i] = clonePublic(p)
+			var cp Public
+			if p.Signing != nil {
+				if n := len(p.Signing); n > 0 {
+					copy(keySlab[off:off+n], p.Signing)
+					cp.Signing = keySlab[off : off+n : off+n]
+					off += n
+				} else {
+					cp.Signing = []byte{}
+				}
+			}
+			if p.Encryption != nil {
+				if n := len(p.Encryption); n > 0 {
+					copy(keySlab[off:off+n], p.Encryption)
+					cp.Encryption = keySlab[off : off+n : off+n]
+					off += n
+				} else {
+					cp.Encryption = []byte{}
+				}
+			}
+			out.Participants[i] = cp
 		}
 	} else {
 		out.Participants = nil
 	}
 	if len(s.Roles) > 0 {
 		out.Roles = make([]AccordRoleGrant, len(s.Roles))
+		totalDR := 0
+		totalPerm := 0
+		for _, g := range s.Roles {
+			totalDR += len(g.DomainRoles)
+			totalPerm += len(g.Permissions)
+		}
+		var drSlab []string
+		if totalDR > 0 {
+			drSlab = make([]string, totalDR)
+		}
+		var permSlab []AccordPermission
+		if totalPerm > 0 {
+			permSlab = make([]AccordPermission, totalPerm)
+		}
+		drOff, permOff := 0, 0
 		for i, g := range s.Roles {
 			cg := g
-			if len(g.DomainRoles) > 0 {
-				cg.DomainRoles = slices.Clone(g.DomainRoles)
+			if n := len(g.DomainRoles); n > 0 {
+				copy(drSlab[drOff:drOff+n], g.DomainRoles)
+				cg.DomainRoles = drSlab[drOff : drOff+n : drOff+n]
+				drOff += n
 			} else {
 				cg.DomainRoles = nil
 			}
-			cg.Permissions = slices.Clone(g.Permissions)
+			if g.Permissions != nil {
+				if n := len(g.Permissions); n > 0 {
+					copy(permSlab[permOff:permOff+n], g.Permissions)
+					cg.Permissions = permSlab[permOff : permOff+n : permOff+n]
+					permOff += n
+				} else {
+					cg.Permissions = []AccordPermission{}
+				}
+			} else {
+				cg.Permissions = nil
+			}
 			out.Roles[i] = cg
 		}
 	} else {
@@ -398,8 +453,25 @@ func cloneAccordView(v AccordView) AccordView {
 	}
 	if len(v.Votes) > 0 {
 		out.Votes = make([]RecordedVote, len(v.Votes))
-		for i, vote := range v.Votes {
-			out.Votes[i] = cloneRecordedVote(vote)
+		totalRoles := 0
+		for i := range v.Votes {
+			totalRoles += len(v.Votes[i].DomainRoles)
+		}
+		var roleSlab []string
+		if totalRoles > 0 {
+			roleSlab = make([]string, totalRoles)
+		}
+		off := 0
+		for i := range v.Votes {
+			rv := v.Votes[i]
+			if n := len(rv.DomainRoles); n > 0 {
+				copy(roleSlab[off:off+n], rv.DomainRoles)
+				rv.DomainRoles = roleSlab[off : off+n : off+n]
+				off += n
+			} else {
+				rv.DomainRoles = nil
+			}
+			out.Votes[i] = rv
 		}
 	} else {
 		out.Votes = nil
@@ -407,8 +479,32 @@ func cloneAccordView(v AccordView) AccordView {
 	out.SealedBallots = cloneRecordedSealedBallots(v.SealedBallots)
 	if len(v.Vetoes) > 0 {
 		out.Vetoes = make([]RecordedVeto, len(v.Vetoes))
-		for i, veto := range v.Vetoes {
-			out.Vetoes[i] = cloneRecordedVeto(veto)
+		totalStrs := 0
+		for i := range v.Vetoes {
+			totalStrs += len(v.Vetoes[i].DomainRoles) + len(v.Vetoes[i].EvidenceIDs)
+		}
+		var strSlab []string
+		if totalStrs > 0 {
+			strSlab = make([]string, totalStrs)
+		}
+		off := 0
+		for i := range v.Vetoes {
+			vt := v.Vetoes[i]
+			if n := len(vt.DomainRoles); n > 0 {
+				copy(strSlab[off:off+n], vt.DomainRoles)
+				vt.DomainRoles = strSlab[off : off+n : off+n]
+				off += n
+			} else {
+				vt.DomainRoles = nil
+			}
+			if n := len(vt.EvidenceIDs); n > 0 {
+				copy(strSlab[off:off+n], vt.EvidenceIDs)
+				vt.EvidenceIDs = strSlab[off : off+n : off+n]
+				off += n
+			} else {
+				vt.EvidenceIDs = nil
+			}
+			out.Vetoes[i] = vt
 		}
 	} else {
 		out.Vetoes = nil

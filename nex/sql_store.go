@@ -324,6 +324,14 @@ func (b *sqlCheckpointBackend) aad(id string) []byte {
 	return []byte(storeHeader + "/sql/" + b.namespace + "/" + id)
 }
 
+func (b *sqlCheckpointBackend) appendAAD(dst []byte, id string) []byte {
+	dst = append(dst, storeHeader...)
+	dst = append(dst, "/sql/"...)
+	dst = append(dst, b.namespace...)
+	dst = append(dst, '/')
+	return append(dst, id...)
+}
+
 func (b *sqlCheckpointBackend) syncDir() error {
 	return nil
 }
@@ -533,6 +541,10 @@ func (tx *sqlCheckpointTx) readRaw(id string) ([]byte, checkpointMeta, error) {
 	return sqlReadRaw(tx.backend, tx.tx, id)
 }
 
+func (tx *sqlCheckpointTx) visitRaw(id string, fn func(data []byte, meta checkpointMeta) error) error {
+	return sqlVisitRaw(tx.backend, tx.tx, id, fn)
+}
+
 func (tx *sqlCheckpointTx) writeRaw(id string, data []byte) error {
 	if tx.readOnly {
 		return errReadOnlySQLTx
@@ -561,6 +573,10 @@ func (tx *sqlDirectTx) stat(id string) (checkpointMeta, error) {
 
 func (tx *sqlDirectTx) readRaw(id string) ([]byte, checkpointMeta, error) {
 	return sqlReadRaw(tx.backend, tx.backend.readExecutor(), id)
+}
+
+func (tx *sqlDirectTx) visitRaw(id string, fn func(data []byte, meta checkpointMeta) error) error {
+	return sqlVisitRaw(tx.backend, tx.backend.readExecutor(), id, fn)
 }
 
 func (tx *sqlDirectTx) writeRaw(id string, data []byte) error {
@@ -640,7 +656,44 @@ func sqlReadRaw(b *sqlCheckpointBackend, exec sqlQueryExecutor, id string) ([]by
 	if version <= 0 {
 		return nil, checkpointMeta{}, ErrCorruptStore
 	}
-	return bytes.Clone(payload), checkpointMeta{exists: true, version: version}, nil
+	// database/sql.convertAssignRows already clones driver []byte when scanning
+	// into *[]byte; returning payload directly avoids a redundant second copy.
+	return payload, checkpointMeta{exists: true, version: version}, nil
+}
+
+// sqlVisitRaw scans the ciphertext payload into sql.RawBytes (zero copy in
+// database/sql) and invokes fn while rows remains open. Callers MUST NOT retain
+// data after fn returns.
+func sqlVisitRaw(b *sqlCheckpointBackend, exec sqlQueryExecutor, id string, fn func([]byte, checkpointMeta) error) error {
+	var query string
+	switch b.dialect {
+	case SQLDialectPostgres:
+		query = "SELECT version, payload FROM nex_checkpoints WHERE namespace = $1 AND id = $2"
+	case SQLDialectSQLite:
+		query = "SELECT version, payload FROM nex_checkpoints WHERE namespace = ? AND id = ?"
+	default:
+		return validateSQLDialect(b.dialect)
+	}
+	rows, err := exec.QueryContext(context.Background(), query, b.namespace, id)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return ErrNotFound
+	}
+	var version int64
+	var payload sql.RawBytes
+	if err := rows.Scan(&version, &payload); err != nil {
+		return err
+	}
+	if version <= 0 {
+		return ErrCorruptStore
+	}
+	return fn(payload, checkpointMeta{exists: true, version: version})
 }
 
 func sqlReadRawBatch(ctx context.Context, b *sqlCheckpointBackend, exec sqlQueryExecutor, ids []string, out map[string]rawCheckpoint) error {
@@ -652,51 +705,53 @@ func sqlReadRawBatch(ctx context.Context, b *sqlCheckpointBackend, exec sqlQuery
 	}
 	args := make([]any, 0, 1+len(ids))
 	args = append(args, b.namespace)
-	var placeholders strings.Builder
-	for i, id := range ids {
-		if i > 0 {
-			placeholders.WriteString(", ")
-		}
-		if b.dialect == SQLDialectPostgres {
-			fmt.Fprintf(&placeholders, "$%d", i+2)
-		} else {
-			placeholders.WriteByte('?')
-		}
-		args = append(args, id)
-	}
-	var query string
+	var qb strings.Builder
 	switch b.dialect {
 	case SQLDialectPostgres:
-		query = "SELECT id, version, payload FROM nex_checkpoints WHERE namespace = $1 AND id IN (" + placeholders.String() + ")"
+		qb.Grow(72 + len(ids)*5)
+		qb.WriteString("SELECT id, version, payload FROM nex_checkpoints WHERE namespace = $1 AND id IN (")
 	case SQLDialectSQLite:
-		query = "SELECT id, version, payload FROM nex_checkpoints WHERE namespace = ? AND id IN (" + placeholders.String() + ")"
+		qb.Grow(72 + len(ids)*3)
+		qb.WriteString("SELECT id, version, payload FROM nex_checkpoints WHERE namespace = ? AND id IN (")
 	default:
 		return validateSQLDialect(b.dialect)
 	}
-	rows, err := exec.QueryContext(ctx, query, args...)
+	for i, id := range ids {
+		if i > 0 {
+			qb.WriteString(", ")
+		}
+		if b.dialect == SQLDialectPostgres {
+			fmt.Fprintf(&qb, "$%d", i+2)
+		} else {
+			qb.WriteByte('?')
+		}
+		args = append(args, id)
+	}
+	qb.WriteByte(')')
+	rows, err := exec.QueryContext(ctx, qb.String(), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
-	chunkSet := make(map[string]bool, len(ids))
+	chunkState := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		chunkSet[id] = true
+		chunkState[id] = false
 	}
-	seenInRows := make(map[string]bool, len(ids))
 	for rows.Next() {
 		var (
 			id      string
 			version int64
-			payload []byte
+			payload sql.RawBytes
 		)
 		if err := rows.Scan(&id, &version, &payload); err != nil {
 			return err
 		}
-		if version <= 0 || !chunkSet[id] || seenInRows[id] {
+		seen, expected := chunkState[id]
+		if version <= 0 || !expected || seen {
 			return ErrCorruptStore
 		}
-		seenInRows[id] = true
+		chunkState[id] = true
 		out[id] = rawCheckpoint{
 			data: bytes.Clone(payload),
 			meta: checkpointMeta{exists: true, version: version},

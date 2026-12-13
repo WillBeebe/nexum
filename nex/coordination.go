@@ -178,13 +178,16 @@ func deriveTaskStatus(state taskCheckpoint, height uint64) string {
 	return "reclaimable"
 }
 
-func (s *CoordinationStore) parseAuthenticatedTaskCheckpoint(goalID, taskID string, plainJSON []byte, meta checkpointMeta) (state taskCheckpoint, fromCache bool, err error) {
+func (s *CoordinationStore) parseAuthenticatedTaskCheckpointOpts(goalID, taskID string, plainJSON []byte, meta checkpointMeta, readOnly bool) (state taskCheckpoint, fromCache bool, err error) {
 	plainDigest := sha256.Sum256(plainJSON)
 	s.mu.Lock()
 	entry, hit := s.cache.get(taskID)
 	s.mu.Unlock()
 	if hit && entry.state.Lease.GoalID == goalID && entry.meta.same(meta) && entry.plainDigest == plainDigest {
 		s.store.cacheHits.Add(1)
+		if readOnly {
+			return entry.state, true, nil
+		}
 		return cloneTaskCheckpoint(entry.state), true, nil
 	}
 	s.store.cacheMisses.Add(1)
@@ -192,12 +195,20 @@ func (s *CoordinationStore) parseAuthenticatedTaskCheckpoint(goalID, taskID stri
 	if json.Unmarshal(plainJSON, &state) != nil || validateTaskCheckpoint(state, goalID, taskID) != nil {
 		return taskCheckpoint{}, false, ErrCorruptStore
 	}
+	cached := state
+	if !readOnly {
+		cached = cloneTaskCheckpoint(state)
+	}
 	s.putTaskCacheLocked(taskID, cachedTaskCheckpoint{
 		meta:        meta,
 		plainDigest: plainDigest,
-		state:       cloneTaskCheckpoint(state),
+		state:       cached,
 	}, len(plainJSON))
 	return state, false, nil
+}
+
+func (s *CoordinationStore) parseAuthenticatedTaskCheckpoint(goalID, taskID string, plainJSON []byte, meta checkpointMeta) (state taskCheckpoint, fromCache bool, err error) {
+	return s.parseAuthenticatedTaskCheckpointOpts(goalID, taskID, plainJSON, meta, false)
 }
 
 // loadAuthenticatedCached authenticates current stored ciphertext bytes under
@@ -206,19 +217,39 @@ func (s *CoordinationStore) parseAuthenticatedTaskCheckpoint(goalID, taskID stri
 // checkpoint identity (file metadata or SQL version) and
 // AES-256-GCM-authenticated plaintext SHA-256 match.
 func (s *CoordinationStore) loadAuthenticatedCached(tx checkpointTx, goalID, taskID string) (state taskCheckpoint, fromCache bool, err error) {
-	plainJSON, meta, err := s.store.readEncryptedWithMeta(tx, taskID)
-	if err != nil {
-		return taskCheckpoint{}, false, err
-	}
-	return s.parseAuthenticatedTaskCheckpoint(goalID, taskID, plainJSON, meta)
+	err = s.store.withDecryptedCheckpoint(tx, taskID, func(plainJSON []byte, meta checkpointMeta) error {
+		var perr error
+		state, fromCache, perr = s.parseAuthenticatedTaskCheckpointOpts(goalID, taskID, plainJSON, meta, false)
+		return perr
+	})
+	return state, fromCache, err
+}
+
+func (s *CoordinationStore) loadAuthenticatedCachedReadOnly(tx checkpointTx, goalID, taskID string) (state taskCheckpoint, fromCache bool, err error) {
+	err = s.store.withDecryptedCheckpoint(tx, taskID, func(plainJSON []byte, meta checkpointMeta) error {
+		var perr error
+		state, fromCache, perr = s.parseAuthenticatedTaskCheckpointOpts(goalID, taskID, plainJSON, meta, true)
+		return perr
+	})
+	return state, fromCache, err
 }
 
 func (s *CoordinationStore) loadAuthenticatedCachedRaw(goalID, taskID string, raw rawCheckpoint) (state taskCheckpoint, fromCache bool, err error) {
-	plainJSON, meta, err := s.store.decryptRawCheckpoint(taskID, raw)
-	if err != nil {
-		return taskCheckpoint{}, false, err
-	}
-	return s.parseAuthenticatedTaskCheckpoint(goalID, taskID, plainJSON, meta)
+	err = s.store.withDecryptedRawCheckpoint(taskID, raw, func(plainJSON []byte, meta checkpointMeta) error {
+		var perr error
+		state, fromCache, perr = s.parseAuthenticatedTaskCheckpointOpts(goalID, taskID, plainJSON, meta, false)
+		return perr
+	})
+	return state, fromCache, err
+}
+
+func (s *CoordinationStore) loadAuthenticatedCachedRawReadOnly(goalID, taskID string, raw rawCheckpoint) (state taskCheckpoint, fromCache bool, err error) {
+	err = s.store.withDecryptedRawCheckpoint(taskID, raw, func(plainJSON []byte, meta checkpointMeta) error {
+		var perr error
+		state, fromCache, perr = s.parseAuthenticatedTaskCheckpointOpts(goalID, taskID, plainJSON, meta, true)
+		return perr
+	})
+	return state, fromCache, err
 }
 
 func (s *CoordinationStore) putTaskCacheLocked(taskID string, entry cachedTaskCheckpoint, plainLen int) {
@@ -325,20 +356,33 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 	if height == 0 {
 		return nil, 0, ErrTaskStale
 	}
-	plan, err := s.goals.View(goalID)
+	revs, revTaskIDs, err := s.goals.discoverPlanSnapshot(goalID)
 	if err != nil {
 		return nil, 0, err
 	}
-	states := make(map[string]taskCheckpoint)
-	gateStates := make(map[string]GateResolution)
+	totalTasks := 0
+	totalGates := 0
+	for _, rev := range revs {
+		totalTasks += len(rev.Tasks)
+		totalGates += len(rev.Gates)
+	}
+	var states map[string]taskCheckpoint
+	var gateStates map[string]GateResolution
 	cacheMissValidations := 0
 	sawCheckpoint := false
-	seen := make(map[string]bool)
-	seenGates := make(map[string]AccordGate)
-	var tasks []TaskSpec
+	seen := make(map[string]bool, totalTasks)
+	var seenGates map[string]AccordGate
+	if totalGates > 0 {
+		seenGates = make(map[string]AccordGate, totalGates)
+	}
+	tasks := make([]TaskSpec, 0, totalTasks)
+	taskIDs := make([]string, 0, totalTasks)
 	var gates []AccordGate
-	for _, rev := range plan.Revisions {
-		for _, g := range rev.Revision.Gates {
+	if totalGates > 0 {
+		gates = make([]AccordGate, 0, totalGates)
+	}
+	for ri, rev := range revs {
+		for _, g := range rev.Gates {
 			if _, dup := seenGates[g.ID]; dup {
 				return nil, 0, ErrCorruptStore
 			}
@@ -348,7 +392,11 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 			seenGates[g.ID] = g
 			gates = append(gates, g)
 		}
-		for _, t := range rev.Revision.Tasks {
+		var memoIDs []string
+		if ri < len(revTaskIDs) {
+			memoIDs = revTaskIDs[ri]
+		}
+		for ti, t := range rev.Tasks {
 			if validateTaskGateDependencies(t.GateDependencies) != nil {
 				return nil, 0, ErrCorruptStore
 			}
@@ -362,33 +410,46 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 					return nil, 0, ErrCorruptStore
 				}
 			}
-			tid := t.ID()
+			var tid string
+			if ti < len(memoIDs) {
+				tid = memoIDs[ti]
+			}
+			if tid == "" {
+				tid = t.ID()
+			}
 			if seen[tid] {
 				continue
 			}
 			seen[tid] = true
 			tasks = append(tasks, t)
+			taskIDs = append(taskIDs, tid)
 		}
 	}
-	allIDs := make([]string, 0, len(tasks)+len(gates))
-	for _, t := range tasks {
-		allIDs = append(allIDs, t.ID())
-	}
-	for _, g := range gates {
-		allIDs = append(allIDs, gateRecordKey(goalID, g.ID))
+	allIDs := make([]string, 0, len(taskIDs)+len(gates))
+	allIDs = append(allIDs, taskIDs...)
+	var gateKeys []string
+	if len(gates) > 0 {
+		gateKeys = make([]string, len(gates))
+		for i, g := range gates {
+			gk := gateRecordKey(goalID, g.ID)
+			gateKeys[i] = gk
+			allIDs = append(allIDs, gk)
+		}
 	}
 	var out []TaskDiscovery
 	handled, err := s.store.withReadOnlySnapshot(allIDs, func(rows map[string]rawCheckpoint) error {
-		states = make(map[string]taskCheckpoint)
-		gateStates = make(map[string]GateResolution)
+		states = make(map[string]taskCheckpoint, len(rows))
+		if len(gates) > 0 {
+			gateStates = make(map[string]GateResolution, len(gates))
+		}
 		cacheMissValidations = 0
 		sawCheckpoint = false
-		out = make([]TaskDiscovery, 0, len(tasks))
-		for _, t := range tasks {
-			tid := t.ID()
+		out = make([]TaskDiscovery, len(tasks))
+		for i, t := range tasks {
+			tid := taskIDs[i]
 			d := TaskDiscovery{Task: t, TaskID: tid, Status: "unclaimed"}
 			if raw, ok := rows[tid]; ok {
-				loaded, fromCache, err := s.loadAuthenticatedCachedRaw(goalID, tid, raw)
+				loaded, fromCache, err := s.loadAuthenticatedCachedRawReadOnly(goalID, tid, raw)
 				if err != nil {
 					return err
 				}
@@ -401,10 +462,10 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 				d.Generation = loaded.Lease.Generation
 				d.LeaseUntilHeight = loaded.Lease.LeaseUntilHeight
 			}
-			out = append(out, d)
+			out[i] = d
 		}
-		for _, g := range gates {
-			gateKey := gateRecordKey(goalID, g.ID)
+		for i, g := range gates {
+			gateKey := gateKeys[i]
 			if raw, ok := rows[gateKey]; ok {
 				loaded, fromCache, err := s.loadGateAuthenticatedCachedRaw(goalID, g.ID, g.AccordID, g.AllowedOptions, raw)
 				if err != nil {
@@ -423,12 +484,16 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 		return nil, cacheMissValidations, err
 	}
 	if !handled {
-		out = make([]TaskDiscovery, 0, len(tasks))
-		for _, t := range tasks {
-			tid := t.ID()
+		states = make(map[string]taskCheckpoint, len(tasks))
+		if len(gates) > 0 {
+			gateStates = make(map[string]GateResolution, len(gates))
+		}
+		out = make([]TaskDiscovery, len(tasks))
+		for i, t := range tasks {
+			tid := taskIDs[i]
 			d := TaskDiscovery{Task: t, TaskID: tid, Status: "unclaimed"}
 			err := s.store.withReadOnly(tid, func(tx checkpointTx) error {
-				loaded, fromCache, err := s.loadAuthenticatedCached(tx, goalID, tid)
+				loaded, fromCache, err := s.loadAuthenticatedCachedReadOnly(tx, goalID, tid)
 				if errors.Is(err, ErrNotFound) {
 					return nil
 				}
@@ -448,10 +513,10 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 			if err != nil {
 				return nil, cacheMissValidations, err
 			}
-			out = append(out, d)
+			out[i] = d
 		}
-		for _, g := range gates {
-			gateKey := gateRecordKey(goalID, g.ID)
+		for i, g := range gates {
+			gateKey := gateKeys[i]
 			err := s.store.withReadOnly(gateKey, func(tx checkpointTx) error {
 				loaded, fromCache, err := s.loadGateAuthenticatedCached(tx, goalID, g.ID, g.AccordID, g.AllowedOptions)
 				if errors.Is(err, ErrNotFound) {

@@ -26,14 +26,15 @@ type boundedCacheStats struct {
 // Zero values are ready to use; defaultMaxEntries is passed lazily into put
 // and setLimits so zero-valued store structs in tests remain bounded.
 type boundedCache[V any] struct {
-	entries    map[string]boundedCacheEntry[V]
-	order      []cacheOrderItem
-	head       int
-	nextSeq    uint64
-	maxEntries int
-	maxBytes   int64
-	totalBytes int64
-	evictions  int64
+	entries     map[string]boundedCacheEntry[V]
+	order       []cacheOrderItem
+	head        int
+	peakEntries int
+	nextSeq     uint64
+	maxEntries  int
+	maxBytes    int64
+	totalBytes  int64
+	evictions   int64
 }
 
 func cacheEntryBytes(plainLen int) int64 {
@@ -90,9 +91,13 @@ func (c *boundedCache[V]) delete(key string) {
 	}
 	c.removeEntry(key, prev.approxBytes)
 	if len(c.entries) == 0 {
+		c.entries = nil
+		c.peakEntries = 0
 		c.order = nil
 		c.head = 0
+		return
 	}
+	c.compactIfNeeded()
 }
 
 func (c *boundedCache[V]) evictOne(skipKey string) bool {
@@ -164,9 +169,6 @@ func (c *boundedCache[V]) put(key string, val V, meta checkpointMeta, approxByte
 	if effMaxBytes > 0 && approxBytes > effMaxBytes {
 		return
 	}
-	if c.entries == nil {
-		c.entries = make(map[string]boundedCacheEntry[V])
-	}
 	for (effMaxEntries > 0 && len(c.entries) >= effMaxEntries) ||
 		(effMaxBytes > 0 && c.totalBytes+approxBytes > effMaxBytes && len(c.entries) > 0) {
 		if !c.evictOne("") {
@@ -174,12 +176,18 @@ func (c *boundedCache[V]) put(key string, val V, meta checkpointMeta, approxByte
 		}
 	}
 	c.compactIfNeeded()
+	if c.entries == nil {
+		c.entries = make(map[string]boundedCacheEntry[V])
+	}
 	c.nextSeq++
 	c.entries[key] = boundedCacheEntry[V]{
 		val:         val,
 		meta:        meta,
 		seq:         c.nextSeq,
 		approxBytes: approxBytes,
+	}
+	if len(c.entries) > c.peakEntries {
+		c.peakEntries = len(c.entries)
 	}
 	c.totalBytes += approxBytes
 	c.order = append(c.order, cacheOrderItem{key: key, seq: c.nextSeq})
@@ -198,6 +206,7 @@ func (c *boundedCache[V]) setLimits(maxEntries int, maxBytes int64, defaultMaxEn
 			c.evictions += int64(len(c.entries))
 		}
 		c.entries = nil
+		c.peakEntries = 0
 		c.order = nil
 		c.head = 0
 		c.totalBytes = 0
@@ -214,19 +223,31 @@ func (c *boundedCache[V]) setLimits(maxEntries int, maxBytes int64, defaultMaxEn
 
 func (c *boundedCache[V]) compactIfNeeded() {
 	if len(c.entries) == 0 {
-		if len(c.order) > 0 || cap(c.order) > 0 || c.head != 0 {
-			c.order = nil
-			c.head = 0
-		}
+		c.entries = nil
+		c.peakEntries = 0
+		c.order = nil
+		c.head = 0
 		return
+	}
+	// Go maps never shrink bucket arrays after deletions; reallocate once live
+	// occupancy falls to <=25% of high-watermark above a small floor.
+	if c.peakEntries >= 64 && len(c.entries) <= c.peakEntries/4 {
+		shrunk := make(map[string]boundedCacheEntry[V], len(c.entries))
+		for k, v := range c.entries {
+			shrunk[k] = v
+		}
+		c.entries = shrunk
+		c.peakEntries = len(shrunk)
 	}
 	if len(c.order) == 0 {
 		return
 	}
-	if c.head < cap(c.order)/2 && len(c.order)-c.head < max(len(c.entries)*2, 64) {
+	shrinkLimit := max(len(c.entries)*4, 256)
+	if c.head < cap(c.order)/2 &&
+		len(c.order)-c.head < max(len(c.entries)*2, 64) &&
+		cap(c.order) <= shrinkLimit {
 		return
 	}
-	shrinkLimit := max(len(c.entries)*4, 256)
 	var compacted []cacheOrderItem
 	if cap(c.order) > shrinkLimit {
 		compacted = make([]cacheOrderItem, 0, max(len(c.entries)*2, 16))

@@ -4,7 +4,6 @@
 package chargeledger
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
@@ -51,10 +50,11 @@ func sorted[T any](m map[string]T) []string {
 	return k
 }
 
-type encoder struct{ bytes.Buffer }
+type encoder struct{ buf []byte }
 
-func (b *encoder) u32(v uint32)  { binary.Write(&b.Buffer, binary.BigEndian, v) }
-func (b *encoder) u64(v uint64)  { binary.Write(&b.Buffer, binary.BigEndian, v) }
-func (b *encoder) hash(v Hash)   { b.Write(v[:]) }
-func (b *encoder) blob(v []byte) { b.u32(uint32(len(v))); b.Write(v) }
-func (b *encoder) str(v string)  { b.blob([]byte(v)) }
+func (b *encoder) u32(v uint32)  { b.buf = binary.BigEndian.AppendUint32(b.buf, v) }
+func (b *encoder) u64(v uint64)  { b.buf = binary.BigEndian.AppendUint64(b.buf, v) }
+func (b *encoder) hash(v Hash)   { b.buf = append(b.buf, v[:]...) }
+func (b *encoder) blob(v []byte) { b.u32(uint32(len(v))); b.buf = append(b.buf, v...) }
+func (b *encoder) str(v string)  { b.u32(uint32(len(v))); b.buf = append(b.buf, v...) }
+func (b *encoder) Bytes() []byte { return b.buf }

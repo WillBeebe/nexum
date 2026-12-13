@@ -2,8 +2,15 @@ package nex
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"hash"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -28,45 +35,370 @@ type accordSnapshot struct {
 	IntegrityDigest string     `json:"integrity_digest"`
 }
 
-func accordEventsDigest(accordID string, events []AccordEvent) string {
-	if len(events) == 0 {
-		events = nil
+type accordByteSpan struct {
+	off uint32
+	len uint32
+}
+
+type accordDigestScratch struct {
+	h        hash.Hash
+	buf      []byte
+	stateBuf []byte
+	sumBuf   [sha256.Size]byte
+	hexBuf   [sha256.Size * 2]byte
+}
+
+var accordDigestPool = sync.Pool{
+	New: func() any {
+		return &accordDigestScratch{
+			h:        sha256.New(),
+			buf:      make([]byte, 0, 4096),
+			stateBuf: make([]byte, 0, 128),
+		}
+	},
+}
+
+func getAccordDigestScratch() *accordDigestScratch {
+	s := accordDigestPool.Get().(*accordDigestScratch)
+	s.h.Reset()
+	s.buf = s.buf[:0]
+	return s
+}
+
+func putAccordDigestScratch(s *accordDigestScratch) {
+	if cap(s.buf) > 64*1024 {
+		s.buf = make([]byte, 0, 4096)
+	} else {
+		s.buf = s.buf[:0]
 	}
-	return Hash(struct {
-		Domain   string        `json:"domain"`
-		AccordID string        `json:"accord_id"`
-		Events   []AccordEvent `json:"events,omitempty"`
-	}{
-		Domain:   AccordEventsHashDomain,
-		AccordID: accordID,
-		Events:   events,
-	})
+	if cap(s.stateBuf) > 1024 {
+		s.stateBuf = make([]byte, 0, 128)
+	} else {
+		s.stateBuf = s.stateBuf[:0]
+	}
+	accordDigestPool.Put(s)
+}
+
+func (s *accordDigestScratch) flushIfLarge() {
+	if len(s.buf) >= 3584 {
+		_, _ = s.h.Write(s.buf)
+		s.buf = s.buf[:0]
+	}
+}
+
+func (s *accordDigestScratch) writeRaw(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if len(s.buf)+len(p) <= cap(s.buf) {
+		s.buf = append(s.buf, p...)
+		s.flushIfLarge()
+		return
+	}
+	if len(s.buf) > 0 {
+		_, _ = s.h.Write(s.buf)
+		s.buf = s.buf[:0]
+	}
+	_, _ = s.h.Write(p)
+}
+
+func (s *accordDigestScratch) sumHex() string {
+	if len(s.buf) > 0 {
+		_, _ = s.h.Write(s.buf)
+		s.buf = s.buf[:0]
+	}
+	sum := s.h.Sum(s.sumBuf[:0])
+	hex.Encode(s.hexBuf[:], sum)
+	return string(s.hexBuf[:])
+}
+
+// appendJSONString appends the exact encoding/json.Marshal representation of s.
+// Pure printable ASCII without JSON/HTML escape characters is appended directly;
+// all other strings delegate to json.Marshal for 100% byte-for-byte parity.
+func appendJSONString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			b, err := json.Marshal(s)
+			if err != nil {
+				panic(err)
+			}
+			return append(dst, b...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	dst = append(dst, '"')
+	return dst
+}
+
+// appendJSONBytes appends the exact encoding/json.Marshal representation of a
+// []byte (null for nil, quoted standard base64 otherwise).
+func appendJSONBytes(dst []byte, b []byte) []byte {
+	if b == nil {
+		return append(dst, "null"...)
+	}
+	dst = append(dst, '"')
+	if n := base64.StdEncoding.EncodedLen(len(b)); n > 0 {
+		off := len(dst)
+		dst = slices.Grow(dst, n+1)[:off+n]
+		base64.StdEncoding.Encode(dst[off:], b)
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+// appendAccordCommandJSON appends the exact encoding/json.Marshal representation
+// of cmd. Public vote commands are serialized directly with zero reflection; all
+// other action types fall back to json.Marshal.
+func appendAccordCommandJSON(dst []byte, cmd AccordCommand) ([]byte, error) {
+	if cmd.Vote != nil && cmd.Vote.Sealed == nil &&
+		cmd.Propose == nil && cmd.Attest == nil && cmd.Veto == nil && cmd.Resolve == nil && cmd.Expire == nil {
+		dst = append(dst, "{\"request_id\":"...)
+		dst = appendJSONString(dst, cmd.RequestID)
+		dst = append(dst, ",\"accord_id\":"...)
+		dst = appendJSONString(dst, cmd.AccordID)
+		dst = append(dst, ",\"head\":"...)
+		dst = appendJSONString(dst, cmd.Head)
+		dst = append(dst, ",\"actor\":"...)
+		dst = appendJSONString(dst, cmd.Actor)
+		dst = append(dst, ",\"grant_id\":"...)
+		dst = appendJSONString(dst, cmd.GrantID)
+		dst = append(dst, ",\"scope\":"...)
+		dst = appendJSONString(dst, cmd.Scope)
+		dst = append(dst, ",\"action\":"...)
+		dst = appendJSONString(dst, cmd.Action)
+		dst = append(dst, ",\"height\":"...)
+		dst = strconv.AppendUint(dst, cmd.Height, 10)
+		dst = append(dst, ",\"vote\":{\"option_id\":"...)
+		dst = appendJSONString(dst, cmd.Vote.OptionID)
+		dst = append(dst, ",\"position\":"...)
+		dst = appendJSONString(dst, string(cmd.Vote.Position))
+		dst = append(dst, ",\"rationale_hash\":"...)
+		dst = appendJSONString(dst, cmd.Vote.RationaleHash)
+		dst = append(dst, '}', '}')
+		return dst, nil
+	}
+	raw, err := json.Marshal(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, raw...), nil
+}
+
+func appendRecordedVoteJSON(dst []byte, rv RecordedVote) []byte {
+	dst = append(dst, "{\"actor\":"...)
+	dst = appendJSONString(dst, rv.Actor)
+	dst = append(dst, ",\"grant_id\":"...)
+	dst = appendJSONString(dst, rv.GrantID)
+	dst = append(dst, ",\"option_id\":"...)
+	dst = appendJSONString(dst, rv.OptionID)
+	dst = append(dst, ",\"position\":"...)
+	dst = appendJSONString(dst, string(rv.Position))
+	dst = append(dst, ",\"weight\":"...)
+	dst = strconv.AppendUint(dst, rv.Weight, 10)
+	if len(rv.DomainRoles) > 0 {
+		dst = append(dst, ",\"domain_roles\":["...)
+		for i, dr := range rv.DomainRoles {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendJSONString(dst, dr)
+		}
+		dst = append(dst, ']')
+	}
+	dst = append(dst, ",\"rationale_hash\":"...)
+	dst = appendJSONString(dst, rv.RationaleHash)
+	dst = append(dst, ",\"height\":"...)
+	dst = strconv.AppendUint(dst, rv.Height, 10)
+	dst = append(dst, ",\"receipt_hash\":"...)
+	dst = appendJSONString(dst, rv.ReceiptHash)
+	dst = append(dst, '}')
+	return dst
+}
+
+func accordSpecIDFromRaw(raw []byte) string {
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+	s.buf = append(s.buf, "{\"domain\":\"accord-spec/v1\",\"spec\":"...)
+	s.writeRaw(raw)
+	s.buf = append(s.buf, '}')
+	return s.sumHex()
+}
+
+func accordReceiptHashRaw(accordID string, cmdRaw, sig []byte) string {
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+	s.buf = append(s.buf, "{\"domain\":\"accord-receipt/v1\",\"accord_id\":"...)
+	s.buf = appendJSONString(s.buf, accordID)
+	s.buf = append(s.buf, ",\"command\":"...)
+	s.writeRaw(cmdRaw)
+	s.buf = append(s.buf, ",\"signature\":"...)
+	s.buf = appendJSONBytes(s.buf, sig)
+	s.buf = append(s.buf, '}')
+	return s.sumHex()
+}
+
+func accordEventsDigest(accordID string, events []AccordEvent) string {
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+	s.buf = append(s.buf, "{\"domain\":\"accord-events/v1\",\"accord_id\":"...)
+	s.buf = appendJSONString(s.buf, accordID)
+	if len(events) > 0 {
+		s.buf = append(s.buf, ",\"events\":["...)
+		for i := range events {
+			if i > 0 {
+				s.buf = append(s.buf, ',')
+			}
+			s.buf = append(s.buf, "{\"command\":"...)
+			var err error
+			s.buf, err = appendAccordCommandJSON(s.buf, events[i].Command)
+			if err != nil {
+				panic(err)
+			}
+			s.flushIfLarge()
+			s.buf = append(s.buf, ",\"signature\":"...)
+			s.buf = appendJSONBytes(s.buf, events[i].Signature)
+			s.buf = append(s.buf, ",\"receipt_hash\":"...)
+			s.buf = appendJSONString(s.buf, events[i].ReceiptHash)
+			s.buf = append(s.buf, '}')
+			s.flushIfLarge()
+		}
+		s.buf = append(s.buf, ']')
+	}
+	s.buf = append(s.buf, '}')
+	return s.sumHex()
 }
 
 func accordSnapshotDigest(snap accordSnapshot) string {
-	return Hash(struct {
-		Domain       string     `json:"domain"`
-		Version      int        `json:"version"`
-		AccordID     string     `json:"accord_id"`
-		EventCount   int        `json:"event_count"`
-		Head         string     `json:"head"`
-		EventsDigest string     `json:"events_digest"`
-		View         AccordView `json:"view"`
-	}{
-		Domain:       AccordSnapshotHashDomain,
-		Version:      snap.Version,
-		AccordID:     snap.AccordID,
-		EventCount:   snap.EventCount,
-		Head:         snap.Head,
-		EventsDigest: snap.EventsDigest,
-		View:         snap.View,
-	})
+	return computeAccordSnapshotDigest(snap, nil, nil, nil, nil, nil, nil)
+}
+
+func computeAccordSnapshotDigest(
+	snap accordSnapshot,
+	optionsJSON, evidenceJSON, sealedJSON, vetoesJSON []byte,
+	voteBuf []byte, voteSpans []accordByteSpan,
+) string {
+	s := getAccordDigestScratch()
+	defer putAccordDigestScratch(s)
+
+	v := snap.View
+	s.buf = append(s.buf, "{\"domain\":\"accord-snapshot/v1\",\"version\":"...)
+	s.buf = strconv.AppendInt(s.buf, int64(snap.Version), 10)
+	s.buf = append(s.buf, ",\"accord_id\":"...)
+	s.buf = appendJSONString(s.buf, snap.AccordID)
+	s.buf = append(s.buf, ",\"event_count\":"...)
+	s.buf = strconv.AppendInt(s.buf, int64(snap.EventCount), 10)
+	s.buf = append(s.buf, ",\"head\":"...)
+	s.buf = appendJSONString(s.buf, snap.Head)
+	s.buf = append(s.buf, ",\"events_digest\":"...)
+	s.buf = appendJSONString(s.buf, snap.EventsDigest)
+	s.buf = append(s.buf, ",\"view\":{\"id\":"...)
+	s.buf = appendJSONString(s.buf, v.ID)
+	s.buf = append(s.buf, ",\"head\":"...)
+	s.buf = appendJSONString(s.buf, v.Head)
+	s.buf = append(s.buf, ",\"phase\":"...)
+	s.buf = appendJSONString(s.buf, string(v.Phase))
+	s.buf = append(s.buf, ",\"height\":"...)
+	s.buf = strconv.AppendUint(s.buf, v.Height, 10)
+	if v.AllowProposals {
+		s.buf = append(s.buf, ",\"allow_proposals\":true"...)
+	}
+	if v.ProposalByHeight != 0 {
+		s.buf = append(s.buf, ",\"proposal_by_height\":"...)
+		s.buf = strconv.AppendUint(s.buf, v.ProposalByHeight, 10)
+	}
+	s.buf = append(s.buf, ",\"vote_by_height\":"...)
+	s.buf = strconv.AppendUint(s.buf, v.VoteByHeight, 10)
+	s.buf = append(s.buf, ",\"resolve_by_height\":"...)
+	s.buf = strconv.AppendUint(s.buf, v.ResolveByHeight, 10)
+	s.flushIfLarge()
+
+	if len(v.Options) > 0 {
+		s.buf = append(s.buf, ",\"options\":"...)
+		if len(optionsJSON) > 0 {
+			s.writeRaw(optionsJSON)
+		} else {
+			b, err := json.Marshal(v.Options)
+			if err != nil {
+				panic(err)
+			}
+			s.writeRaw(b)
+		}
+	}
+	if len(v.Evidence) > 0 {
+		s.buf = append(s.buf, ",\"evidence\":"...)
+		if len(evidenceJSON) > 0 {
+			s.writeRaw(evidenceJSON)
+		} else {
+			b, err := json.Marshal(v.Evidence)
+			if err != nil {
+				panic(err)
+			}
+			s.writeRaw(b)
+		}
+	}
+	if len(v.Votes) > 0 {
+		s.buf = append(s.buf, ",\"votes\":["...)
+		if len(voteSpans) == len(v.Votes) {
+			for i, sp := range voteSpans {
+				if i > 0 {
+					s.buf = append(s.buf, ',')
+				}
+				s.writeRaw(voteBuf[sp.off : sp.off+sp.len])
+			}
+		} else {
+			for i := range v.Votes {
+				if i > 0 {
+					s.buf = append(s.buf, ',')
+				}
+				s.buf = appendRecordedVoteJSON(s.buf, v.Votes[i])
+				s.flushIfLarge()
+			}
+		}
+		s.buf = append(s.buf, ']')
+		s.flushIfLarge()
+	}
+	if len(v.SealedBallots) > 0 {
+		s.buf = append(s.buf, ",\"sealed_ballots\":"...)
+		if len(sealedJSON) > 0 {
+			s.writeRaw(sealedJSON)
+		} else {
+			b, err := json.Marshal(v.SealedBallots)
+			if err != nil {
+				panic(err)
+			}
+			s.writeRaw(b)
+		}
+	}
+	if len(v.Vetoes) > 0 {
+		s.buf = append(s.buf, ",\"vetoes\":"...)
+		if len(vetoesJSON) > 0 {
+			s.writeRaw(vetoesJSON)
+		} else {
+			b, err := json.Marshal(v.Vetoes)
+			if err != nil {
+				panic(err)
+			}
+			s.writeRaw(b)
+		}
+	}
+	if v.Outcome != nil {
+		s.buf = append(s.buf, ",\"outcome\":"...)
+		b, err := json.Marshal(v.Outcome)
+		if err != nil {
+			panic(err)
+		}
+		s.writeRaw(b)
+	}
+	s.buf = append(s.buf, '}', '}')
+	return s.sumHex()
 }
 
 func buildAccordSnapshot(a *Accord) *accordSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	view := cloneAccordView(a.view)
+	view := a.cowViewLocked()
 	snap := &accordSnapshot{
 		Version:      accordSnapshotVersion,
 		AccordID:     view.ID,
@@ -75,7 +407,7 @@ func buildAccordSnapshot(a *Accord) *accordSnapshot {
 		EventsDigest: a.eventsDigestLocked(),
 		View:         view,
 	}
-	snap.IntegrityDigest = accordSnapshotDigest(*snap)
+	snap.IntegrityDigest = a.snapshotDigestLocked(*snap)
 	return snap
 }
 

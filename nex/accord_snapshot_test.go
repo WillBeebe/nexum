@@ -789,3 +789,327 @@ func TestAccordSnapshotSuccessorSpecsValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestAccordOpt2CryptographicParity(t *testing.T) {
+	t.Parallel()
+
+	refEventsDigest := func(accordID string, events []AccordEvent) string {
+		if len(events) == 0 {
+			events = nil
+		}
+		return Hash(struct {
+			Domain   string        `json:"domain"`
+			AccordID string        `json:"accord_id"`
+			Events   []AccordEvent `json:"events,omitempty"`
+		}{
+			Domain:   AccordEventsHashDomain,
+			AccordID: accordID,
+			Events:   events,
+		})
+	}
+	refSnapshotDigest := func(snap accordSnapshot) string {
+		return Hash(struct {
+			Domain       string     `json:"domain"`
+			Version      int        `json:"version"`
+			AccordID     string     `json:"accord_id"`
+			EventCount   int        `json:"event_count"`
+			Head         string     `json:"head"`
+			EventsDigest string     `json:"events_digest"`
+			View         AccordView `json:"view"`
+		}{
+			Domain:       AccordSnapshotHashDomain,
+			Version:      snap.Version,
+			AccordID:     snap.AccordID,
+			EventCount:   snap.EventCount,
+			Head:         snap.Head,
+			EventsDigest: snap.EventsDigest,
+			View:         snap.View,
+		})
+	}
+	refReceiptHash := func(accordID string, cmd AccordCommand, sig []byte) string {
+		return Hash(struct {
+			Domain    string        `json:"domain"`
+			AccordID  string        `json:"accord_id"`
+			Command   AccordCommand `json:"command"`
+			Signature []byte        `json:"signature"`
+		}{AccordReceiptHashDomain, accordID, cmd, sig})
+	}
+
+	// Test HTML/Unicode/escape edge cases in fast JSON string & vote/command encoders.
+	specialVote := RecordedVote{
+		Actor:         Hash("actor-special"),
+		GrantID:       `grant-<"&\u2028>-Ω`,
+		OptionID:      `opt-<a&b>"\`,
+		Position:      BallotApprove,
+		Weight:        42,
+		DomainRoles:   []string{`role<&>"`, "émoji-role", "plain"},
+		RationaleHash: Hash("rat"),
+		Height:        99,
+		ReceiptHash:   Hash("rcpt"),
+	}
+	gotVoteJSON := appendRecordedVoteJSON(nil, specialVote)
+	wantVoteJSON, err := json.Marshal(specialVote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotVoteJSON, wantVoteJSON) {
+		t.Fatalf("appendRecordedVoteJSON mismatch:\ngot:  %s\nwant: %s", gotVoteJSON, wantVoteJSON)
+	}
+	emptyRolesVote := specialVote
+	emptyRolesVote.DomainRoles = []string{}
+	gotEmptyVoteJSON := appendRecordedVoteJSON(nil, emptyRolesVote)
+	wantEmptyVoteJSON, err := json.Marshal(emptyRolesVote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotEmptyVoteJSON, wantEmptyVoteJSON) {
+		t.Fatalf("appendRecordedVoteJSON(empty roles) mismatch:\ngot:  %s\nwant: %s", gotEmptyVoteJSON, wantEmptyVoteJSON)
+	}
+
+	specialCmd := AccordCommand{
+		RequestID: `req-<"&\>-Ω`,
+		AccordID:  Hash("acc"),
+		Head:      Hash("head"),
+		Actor:     Hash("actor"),
+		GrantID:   `grant-"<&>`,
+		Scope:     "scope/test",
+		Action:    "vote",
+		Height:    7,
+		Vote: &VotePayload{
+			OptionID:      `opt-<1>&"2"`,
+			Position:      BallotDissent,
+			RationaleHash: Hash("r"),
+		},
+	}
+	gotCmdJSON, err := appendAccordCommandJSON(nil, specialCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCmdJSON, err := json.Marshal(specialCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotCmdJSON, wantCmdJSON) {
+		t.Fatalf("appendAccordCommandJSON mismatch:\ngot:  %s\nwant: %s", gotCmdJSON, wantCmdJSON)
+	}
+
+	// Full lifecycle parity: proposals, votes (with & without DomainRoles), veto, resolve, expire.
+	fx := newAccordFixture(t)
+	fx.spec.AllowProposals = true
+	fx.spec.ProposalByHeight = 4
+	fx.spec.VoteByHeight = 10
+	fx.spec.ResolveByHeight = 20
+	fx.spec.Options = nil
+	fx.spec.Roles = append(fx.spec.Roles, AccordRoleGrant{
+		ID: "release-propose", Actor: fx.release.pub.ID(), Scope: fx.spec.Scope,
+		Permissions: []AccordPermission{AccordPermitPropose}, ExpiresAtHeight: 4, LimitsHash: Hash("prop"),
+	})
+
+	acc, err := NewAccord(fx.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc.View().ID != fx.spec.ID() {
+		t.Fatalf("NewAccord ID = %s, want spec.ID() = %s", acc.View().ID, fx.spec.ID())
+	}
+
+	checkSnapParity := func(label string) {
+		t.Helper()
+		snap := buildAccordSnapshot(acc)
+		wantEv := refEventsDigest(acc.view.ID, acc.events)
+		if snap.EventsDigest != wantEv {
+			t.Fatalf("%s: EventsDigest = %s, want %s", label, snap.EventsDigest, wantEv)
+		}
+		if got := accordEventsDigest(acc.view.ID, acc.events); got != wantEv {
+			t.Fatalf("%s: accordEventsDigest = %s, want %s", label, got, wantEv)
+		}
+		wantSnap := refSnapshotDigest(*snap)
+		if snap.IntegrityDigest != wantSnap {
+			t.Fatalf("%s: IntegrityDigest = %s, want %s", label, snap.IntegrityDigest, wantSnap)
+		}
+		if got := accordSnapshotDigest(*snap); got != wantSnap {
+			t.Fatalf("%s: accordSnapshotDigest = %s, want %s", label, got, wantSnap)
+		}
+	}
+
+	checkSnapParity("genesis")
+
+	applyChecked := func(label string, actor accordActor, grant, action, reqID string, height uint64, fill func(*AccordCommand)) {
+		t.Helper()
+		cmd := acc.Prepare(actor.pub.ID(), grant, fx.spec.Scope, action, reqID, height)
+		fill(&cmd)
+		sig, err := SignAccordCommand(actor.id, cmd)
+		if err != nil {
+			t.Fatalf("%s SignAccordCommand: %v", label, err)
+		}
+		wantSig := Sign(actor.id, AccordCommandDomain, cmd)
+		if !bytes.Equal(sig, wantSig) {
+			t.Fatalf("%s signature diverged from reference Sign()", label)
+		}
+		rcpt, err := acc.Apply(cmd, sig, height)
+		if err != nil {
+			t.Fatalf("%s Apply: %v", label, err)
+		}
+		wantRcpt := refReceiptHash(acc.view.ID, cmd, sig)
+		if rcpt != wantRcpt {
+			t.Fatalf("%s receipt = %s, want %s", label, rcpt, wantRcpt)
+		}
+		checkSnapParity(label)
+	}
+
+	applyChecked("propose-1", fx.release, "release-propose", "propose", "p1", 2, func(c *AccordCommand) {
+		c.Propose = &ProposePayload{Option: AccordOption{
+			ID: "opt-a", Title: "Option A <alpha&beta>", Priority: 1,
+			Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("act-a")},
+		}}
+	})
+	applyChecked("propose-2", fx.release, "release-propose", "propose", "p2", 3, func(c *AccordCommand) {
+		c.Propose = &ProposePayload{Option: AccordOption{
+			ID: "opt-b", Title: "Option B", Priority: 2,
+			Binding: OptionBinding{Kind: BindingDisposition, Disposition: "hold", ActionHash: Hash("act-b")},
+		}}
+	})
+	applyChecked("vote-1", fx.release, "release-vote", "vote", "v1", 5, func(c *AccordCommand) {
+		c.Vote = &VotePayload{OptionID: "opt-a", Position: BallotApprove, RationaleHash: Hash("r1")}
+	})
+	applyChecked("vote-2", fx.sre, "sre-vote", "vote", "v2", 5, func(c *AccordCommand) {
+		c.Vote = &VotePayload{OptionID: "opt-a", Position: BallotApprove, RationaleHash: Hash("r2")}
+	})
+	applyChecked("vote-3", fx.safety, "safety-vote", "vote", "v3", 6, func(c *AccordCommand) {
+		c.Vote = &VotePayload{OptionID: "opt-a", Position: BallotDissent, RationaleHash: Hash("r3")}
+	})
+	applyChecked("veto-1", fx.safety, "safety-vote", "veto", "vt1", 7, func(c *AccordCommand) {
+		c.Veto = &VetoPayload{OptionID: "opt-b", ReasonHash: Hash("no-b")}
+	})
+	applyChecked("resolve", fx.security, "security-vote", "resolve", "res1", 10, func(c *AccordCommand) {
+		c.Resolve = &ResolvePayload{ReasonHash: Hash("done")}
+	})
+}
+
+func TestAccordCoWSnapshotImmutabilityUnderRace(t *testing.T) {
+	t.Parallel()
+	const numVoters = 24
+	voters := make([]accordActor, numVoters)
+	participants := make([]Public, numVoters)
+	roles := make([]AccordRoleGrant, numVoters)
+	for i := range numVoters {
+		id, err := NewIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, err := id.Public()
+		if err != nil {
+			t.Fatal(err)
+		}
+		voters[i] = accordActor{id: id, pub: pub}
+		participants[i] = pub
+		roles[i] = AccordRoleGrant{
+			ID:              "grant-" + string(rune('a'+i)),
+			Actor:           pub.ID(),
+			Scope:           "cow/test",
+			DomainRoles:     []string{"r-b", "r-a"},
+			Permissions:     []AccordPermission{AccordPermitVote, AccordPermitResolve},
+			Weight:          1,
+			ExpiresAtHeight: 200,
+			LimitsHash:      Hash("lim"),
+		}
+	}
+	spec := AccordSpec{
+		Version:      AccordVersion,
+		Nonce:        "cow-race",
+		Purpose:      "Verify CoW snapshot immutability",
+		Scope:        "cow/test",
+		PolicyHash:   Hash("pol"),
+		Participants: participants,
+		Roles:        roles,
+		Options: []AccordOption{
+			{ID: "opt-a", Title: "A", Priority: 1, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("a")}},
+			{ID: "opt-b", Title: "B", Priority: 2, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "hold", ActionHash: Hash("b")}},
+		},
+		VoteByHeight:    100,
+		ResolveByHeight: 200,
+		Rules: DecisionRules{
+			BallotMode:             BallotSingleChoice,
+			MinParticipationCount:  1,
+			MinParticipationWeight: 1,
+			MinApprovalCount:       1,
+			MinApprovalWeight:      1,
+			Veto:                   VetoPolicy{Mode: VetoDisabled},
+			TieBreak:               TieBreakLowestPriority,
+		},
+		MaxEvents: 64,
+	}
+
+	acc, err := NewAccord(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snaps := make([]*accordSnapshot, 0, numVoters+1)
+	deepRefs := make([]accordSnapshot, 0, numVoters+1)
+
+	snap0 := buildAccordSnapshot(acc)
+	snaps = append(snaps, snap0)
+	deepRefs = append(deepRefs, *cloneAccordSnapshot(snap0))
+
+	var wg sync.WaitGroup
+	for i := range numVoters {
+		h := uint64(i + 1)
+		cmd := acc.Prepare(voters[i].pub.ID(), roles[i].ID, spec.Scope, "vote", "v-"+string(rune('a'+i)), h)
+		cmd.Vote = &VotePayload{OptionID: "opt-a", Position: BallotApprove, RationaleHash: Hash("r")}
+		sig, err := SignAccordCommand(voters[i].id, cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := acc.Apply(cmd, sig, h); err != nil {
+			t.Fatalf("Apply(%d): %v", i, err)
+		}
+		s := buildAccordSnapshot(acc)
+		snaps = append(snaps, s)
+		deepRefs = append(deepRefs, *cloneAccordSnapshot(s))
+
+		// Concurrently read & marshal an earlier snapshot while later Apply() mutates acc.
+		prev := snaps[len(snaps)-2]
+		wg.Add(1)
+		go func(sp *accordSnapshot) {
+			defer wg.Done()
+			if got := accordSnapshotDigest(*sp); got != sp.IntegrityDigest {
+				t.Errorf("concurrent snapshot digest mismatch at EventCount=%d", sp.EventCount)
+			}
+			if _, err := json.Marshal(sp); err != nil {
+				t.Errorf("concurrent json.Marshal failed: %v", err)
+			}
+		}(prev)
+	}
+	wg.Wait()
+
+	// Every historical snapshot must remain byte-for-byte identical to its capture-time clone.
+	for i, s := range snaps {
+		if !reflect.DeepEqual(*s, deepRefs[i]) {
+			t.Fatalf("CoW snapshot[%d] was mutated by subsequent Apply() calls", i)
+		}
+		if got := accordSnapshotDigest(*s); got != s.IntegrityDigest {
+			t.Fatalf("CoW snapshot[%d] digest drifted after subsequent Apply() calls", i)
+		}
+	}
+
+	// BallotSingleChoice second approve by same actor must still be rejected in O(1).
+	dupCmd := acc.Prepare(voters[0].pub.ID(), roles[0].ID, spec.Scope, "vote", "dup-single-choice", 50)
+	dupCmd.Vote = &VotePayload{OptionID: "opt-b", Position: BallotApprove, RationaleHash: Hash("r2")}
+	dupSig, err := SignAccordCommand(voters[0].id, dupCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.Apply(dupCmd, dupSig, 50); !errors.Is(err, ErrAccordEquivocation) {
+		t.Fatalf("BallotSingleChoice second approve err = %v, want ErrAccordEquivocation", err)
+	}
+
+	// Detached View() mutation must never corrupt Accord or AccordStore cache.
+	v := acc.View()
+	v.Votes[0].DomainRoles[0] = "MUTATED"
+	v.Votes[0].OptionID = "MUTATED"
+	v2 := acc.View()
+	if v2.Votes[0].DomainRoles[0] != "r-a" || v2.Votes[0].OptionID != "opt-a" {
+		t.Fatalf("external View() mutation leaked into Accord: %+v", v2.Votes[0])
+	}
+}

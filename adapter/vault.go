@@ -12,17 +12,90 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"unicode/utf8"
+	"weak"
 )
 
 const vaultHeader = "NEXADAPT1"
 const maxRecord = 16 << 20
 
+const (
+	// lockStateMagicU64 encodes "NXOBGEN1" as a big-endian uint64 so cross-process
+	// Outbox coherence checks in outbox.lock require zero heap allocations.
+	lockStateMagicU64 = uint64(0x4e584f4247454e31)
+	lockStateSize     = 24 // 8-byte magic + 8-byte random nonce + 8-byte monotonic gen
+)
+
+type lockState struct {
+	nonce uint64
+	gen   uint64
+	valid bool
+}
+
+type boxFileMeta struct {
+	dev     uint64
+	ino     uint64
+	modSec  int64
+	modNsec int32
+	size    int64
+	valid   bool
+}
+
+func metaFromFileInfo(info os.FileInfo) boxFileMeta {
+	if info == nil {
+		return boxFileMeta{}
+	}
+	mt := info.ModTime()
+	m := boxFileMeta{
+		modSec:  mt.Unix(),
+		modNsec: int32(mt.Nanosecond()),
+		size:    info.Size(),
+		valid:   true,
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		m.dev = uint64(st.Dev)
+		m.ino = uint64(st.Ino)
+	}
+	return m
+}
+
+var (
+	dirEpochMu sync.Mutex
+	dirEpochs  = map[string]weak.Pointer[atomic.Uint64]{}
+)
+
+func getDirEpoch(dir string) *atomic.Uint64 {
+	dirEpochMu.Lock()
+	defer dirEpochMu.Unlock()
+	if wp, ok := dirEpochs[dir]; ok {
+		if ep := wp.Value(); ep != nil {
+			return ep
+		}
+	}
+	ep := new(atomic.Uint64)
+	wp := weak.Make(ep)
+	dirEpochs[dir] = wp
+	runtime.AddCleanup(ep, func(key string) {
+		dirEpochMu.Lock()
+		if cur, ok := dirEpochs[key]; ok && cur == wp {
+			delete(dirEpochs, key)
+		}
+		dirEpochMu.Unlock()
+	}, dir)
+	return ep
+}
+
 type vault struct {
-	dir  string
-	aead cipher.AEAD
+	dir        string
+	aead       cipher.AEAD
+	dirEpoch   *atomic.Uint64
+	activeLock *os.File
+	lockBuf    [lockStateSize]byte
 	// onWrite, when set, observes durability stages and can fail a write.
 	// Production opens leave it nil. Effect tests use it to stop before
 	// dispatch or before a confirmation record becomes durable.
@@ -60,7 +133,7 @@ func openVault(dir string, key []byte) (*vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &vault{dir: absolute, aead: aead}, nil
+	return &vault{dir: absolute, aead: aead, dirEpoch: getDirEpoch(absolute)}, nil
 }
 
 func (v *vault) path(id string) string { return filepath.Join(v.dir, id+".box") }
@@ -100,85 +173,117 @@ func (v *vault) write(id string, record any) error {
 	return v.writeNamed(id+".box", vaultHeader+"/"+id, record)
 }
 
-func (v *vault) stat(id string) (os.FileInfo, error) {
+func (v *vault) statMeta(id string) (boxFileMeta, error) {
 	info, err := os.Lstat(v.path(id))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrNotFound
+		return boxFileMeta{}, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return boxFileMeta{}, err
 	}
-	return info, nil
+	return metaFromFileInfo(info), nil
 }
 
-func (v *vault) writeWithMeta(id string, record any) (os.FileInfo, error) {
-	if err := v.write(id, record); err != nil {
-		return nil, err
-	}
-	return v.stat(id)
-}
-
-func (v *vault) readWithMeta(id string, dest any) (os.FileInfo, error) {
-	info, err := v.stat(id)
+func (v *vault) dirMeta() (boxFileMeta, error) {
+	info, err := os.Lstat(v.dir)
 	if err != nil {
-		return nil, err
+		return boxFileMeta{}, err
 	}
-	if err := v.read(id, dest); err != nil {
-		return nil, err
+	return metaFromFileInfo(info), nil
+}
+
+func (v *vault) writeWithMeta(id string, record any) (boxFileMeta, error) {
+	return v.writeNamedWithMeta(id+".box", vaultHeader+"/"+id, record)
+}
+
+func (v *vault) readWithMeta(id string, dest any) (boxFileMeta, error) {
+	plain, meta, err := v.readNamedBytesWithMeta(id+".box", vaultHeader+"/"+id)
+	if err != nil {
+		return boxFileMeta{}, err
 	}
-	return info, nil
+	defer clear(plain)
+	if json.Unmarshal(plain, dest) != nil {
+		return boxFileMeta{}, ErrCorrupt
+	}
+	return meta, nil
 }
 
 func (v *vault) writeNamed(filename, aad string, record any) error {
+	_, err := v.writeNamedWithMeta(filename, aad, record)
+	return err
+}
+
+func (v *vault) writeNamedWithMeta(filename, aad string, record any) (boxFileMeta, error) {
 	if err := validateVaultFilename(filename); err != nil || aad == "" {
-		return ErrItem
+		return boxFileMeta{}, ErrItem
 	}
 	plain, err := json.Marshal(record)
 	if err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
 	defer clear(plain)
 	nonce := make([]byte, v.aead.NonceSize())
 	if _, err = rand.Read(nonce); err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
 	data := append([]byte(vaultHeader), nonce...)
 	data = v.aead.Seal(data, nonce, plain, []byte(aad))
 	if len(data) > maxRecord {
-		return errors.New("adapter: record too large")
+		return boxFileMeta{}, errors.New("adapter: record too large")
 	}
 	f, err := os.CreateTemp(v.dir, ".pending-")
 	if err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
 	name := f.Name()
 	defer os.Remove(name)
 	defer f.Close()
 	if _, err = f.Write(data); err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
 	// Every stage is checked. A failure before rename leaves the previous
 	// record in place. A failure after rename means durability is uncertain;
 	// callers must not treat the write as success.
 	if err = v.stage("before-sync"); err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
 	if err = f.Sync(); err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
 	if err = v.stage("after-sync"); err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
+	info, err := f.Stat()
+	if err != nil {
+		return boxFileMeta{}, err
+	}
+	meta := metaFromFileInfo(info)
 	if err = f.Close(); err != nil {
-		return err
+		return boxFileMeta{}, err
+	}
+	if strings.HasSuffix(filename, ".box") {
+		// Advance both in-process dirEpoch and cross-process outbox.lock generation
+		// BEFORE os.Rename so even a crash or failure after rename invalidates all
+		// sibling handle and sibling process caches (eliminating coarse-mtime races).
+		if v.dirEpoch != nil {
+			v.dirEpoch.Add(1)
+		}
+		if v.activeLock != nil {
+			if _, err = v.bumpLockStateLocked(); err != nil {
+				return boxFileMeta{}, err
+			}
+		}
 	}
 	if err = os.Rename(name, v.namedPath(filename)); err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
 	if err = v.stage("after-rename"); err != nil {
-		return err
+		return boxFileMeta{}, err
 	}
-	return syncDir(v.dir)
+	if err = syncDir(v.dir); err != nil {
+		return boxFileMeta{}, err
+	}
+	return meta, nil
 }
 
 func (v *vault) stage(name string) error {
@@ -193,33 +298,42 @@ func (v *vault) read(id string, dest any) error {
 }
 
 func (v *vault) readNamedBytes(filename, aad string) ([]byte, error) {
+	plain, _, err := v.readNamedBytesWithMeta(filename, aad)
+	return plain, err
+}
+
+func (v *vault) readNamedBytesWithMeta(filename, aad string) ([]byte, boxFileMeta, error) {
 	if err := validateVaultFilename(filename); err != nil || aad == "" {
-		return nil, ErrItem
+		return nil, boxFileMeta{}, ErrItem
 	}
 	f, err := os.Open(v.namedPath(filename))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrNotFound
+		return nil, boxFileMeta{}, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, boxFileMeta{}, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, boxFileMeta{}, err
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxRecord+1))
 	if err != nil {
-		return nil, err
+		return nil, boxFileMeta{}, err
 	}
 	n := v.aead.NonceSize()
 	if len(data) > maxRecord || len(data) < len(vaultHeader)+n+v.aead.Overhead() {
-		return nil, ErrCorrupt
+		return nil, boxFileMeta{}, ErrCorrupt
 	}
 	if string(data[:len(vaultHeader)]) != vaultHeader {
-		return nil, ErrVersion
+		return nil, boxFileMeta{}, ErrVersion
 	}
 	plain, err := v.aead.Open(nil, data[len(vaultHeader):len(vaultHeader)+n], data[len(vaultHeader)+n:], []byte(aad))
 	if err != nil {
-		return nil, ErrCorrupt
+		return nil, boxFileMeta{}, ErrCorrupt
 	}
-	return plain, nil
+	return plain, metaFromFileInfo(info), nil
 }
 
 func (v *vault) readNamed(filename, aad string, dest any) error {
@@ -529,11 +643,104 @@ func directoryLockCount() int {
 	return len(directoryLocks)
 }
 
+func (v *vault) readLockStateLocked() (lockState, error) {
+	if v.activeLock == nil {
+		return lockState{}, nil
+	}
+	n, err := v.activeLock.ReadAt(v.lockBuf[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return lockState{}, err
+	}
+	if n < lockStateSize {
+		return lockState{}, nil
+	}
+	if binary.BigEndian.Uint64(v.lockBuf[:8]) != lockStateMagicU64 {
+		return lockState{}, nil
+	}
+	nonce := binary.BigEndian.Uint64(v.lockBuf[8:16])
+	gen := binary.BigEndian.Uint64(v.lockBuf[16:24])
+	if gen == 0 {
+		return lockState{}, nil
+	}
+	return lockState{nonce: nonce, gen: gen, valid: true}, nil
+}
+
+func (v *vault) writeLockStateLocked(st lockState) error {
+	if v.activeLock == nil {
+		return nil
+	}
+	binary.BigEndian.PutUint64(v.lockBuf[:8], lockStateMagicU64)
+	binary.BigEndian.PutUint64(v.lockBuf[8:16], st.nonce)
+	binary.BigEndian.PutUint64(v.lockBuf[16:24], st.gen)
+	n, err := v.activeLock.WriteAt(v.lockBuf[:], 0)
+	if err != nil {
+		return err
+	}
+	if n != lockStateSize {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+func (v *vault) newLockStateLocked() (lockState, error) {
+	if _, err := rand.Read(v.lockBuf[8:16]); err != nil {
+		return lockState{}, err
+	}
+	st := lockState{
+		nonce: binary.BigEndian.Uint64(v.lockBuf[8:16]),
+		gen:   1,
+		valid: true,
+	}
+	if err := v.writeLockStateLocked(st); err != nil {
+		return lockState{}, err
+	}
+	return st, nil
+}
+
+func (v *vault) ensureLockStateLocked() (lockState, error) {
+	if v.activeLock == nil {
+		return lockState{}, nil
+	}
+	st, err := v.readLockStateLocked()
+	if err != nil {
+		return lockState{}, err
+	}
+	if st.valid {
+		return st, nil
+	}
+	return v.newLockStateLocked()
+}
+
+func (v *vault) bumpLockStateLocked() (lockState, error) {
+	if v.activeLock == nil {
+		return lockState{}, nil
+	}
+	st, err := v.readLockStateLocked()
+	if err != nil {
+		return lockState{}, err
+	}
+	if !st.valid {
+		return v.newLockStateLocked()
+	}
+	st.gen++
+	if st.gen == 0 {
+		return v.newLockStateLocked()
+	}
+	if err := v.writeLockStateLocked(st); err != nil {
+		return lockState{}, err
+	}
+	return st, nil
+}
+
 func (v *vault) withLock(fn func() error) error {
-	return v.withNamedLock("outbox.lock", fn)
+	return v.withNamedLockTracked("outbox.lock", true, fn)
 }
 
 func (v *vault) withNamedLock(lockName string, fn func() error) error {
+	return v.withNamedLockTracked(lockName, false, fn)
+}
+
+func (v *vault) withNamedLockTracked(lockName string, trackEpoch bool, fn func() error) error {
 	lockPath := filepath.Join(v.dir, lockName)
 	entry := acquireDirLock(lockPath)
 	defer releaseDirLock(lockPath, entry)
@@ -544,6 +751,10 @@ func (v *vault) withNamedLock(lockName string, fn func() error) error {
 	defer f.Close()
 	if err = lockFile(f); err != nil {
 		return err
+	}
+	if trackEpoch {
+		v.activeLock = f
+		defer func() { v.activeLock = nil }()
 	}
 	return fn()
 }

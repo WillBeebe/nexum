@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -797,5 +801,203 @@ func TestEquivocationDetectionAndSlashingProofs(t *testing.T) {
 	badEv.VoteA.Signature[0] ^= 0x01
 	if err := VerifyEquivocation(fx.set, badEv); !errors.Is(err, ErrInvalidEquivocation) {
 		t.Fatalf("expected ErrInvalidEquivocation for tampered slashing proof, got %v", err)
+	}
+}
+
+func TestIncrementalStateRootParityAndRollback(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "authority-log")
+	key := bytes.Repeat([]byte{0x44}, 32)
+
+	fx := makeNexAuthorityFixture(t, 4)
+	cfg := AuthorityClusterConfig{
+		ClusterID:   "inc-root-cluster",
+		Authorities: fx.set,
+		Mode:        QuorumBFT,
+	}
+	log, err := OpenReplicatedAuthorityLog(dir, key, cfg)
+	if err != nil {
+		t.Fatalf("OpenReplicatedAuthorityLog: %v", err)
+	}
+	followerCluster, err := NewAuthorityCluster(cfg)
+	if err != nil {
+		t.Fatalf("NewAuthorityCluster: %v", err)
+	}
+	follower, err := NewReplicatedAuthorityLog(followerCluster)
+	if err != nil {
+		t.Fatalf("NewReplicatedAuthorityLog: %v", err)
+	}
+
+	wantEmptySum := sha256.Sum256([]byte(authorityLogStateDomain + "[]"))
+	wantEmptyRoot := hex.EncodeToString(wantEmptySum[:])
+	if got := log.StateRoot(); got != wantEmptyRoot {
+		t.Fatalf("empty StateRoot = %s, want %s", got, wantEmptyRoot)
+	}
+	if got, err := ComputeCumulativeStateRoot(nil); err != nil || got != wantEmptyRoot {
+		t.Fatalf("ComputeCumulativeStateRoot(nil) = (%s, %v), want %s", got, err, wantEmptyRoot)
+	}
+
+	// Verify ComputeCheckpointPayloadHash parity with json.Marshal + sha256, including SummaryHash.
+	bundle := CheckpointPayload{
+		Domain: CheckpointBundle,
+		Entries: []StateRootEntry{
+			{Domain: CheckpointGoal, ObjectID: Hash("g-01"), Head: Hash("gh-1")},
+			{Domain: CheckpointAccord, ObjectID: Hash("a-01"), Head: Hash("ah-1")},
+			{Domain: CheckpointProtocol, ObjectID: Hash("p-02"), Head: Hash("ph-2")},
+		},
+		SummaryHash: Hash("summary-01"),
+	}
+	gotHash, canon, err := ComputeCheckpointPayloadHash(bundle)
+	if err != nil {
+		t.Fatalf("ComputeCheckpointPayloadHash(bundle): %v", err)
+	}
+	rawCanon, _ := json.Marshal(canon)
+	wantHashSum := sha256.Sum256(append([]byte(authorityLogPayloadDomain), rawCanon...))
+	if wantHash := hex.EncodeToString(wantHashSum[:]); gotHash != wantHash {
+		t.Fatalf("ComputeCheckpointPayloadHash parity mismatch: got %s, want %s", gotHash, wantHash)
+	}
+
+	badHex := "A" + strings.Repeat("0", 63)
+	if _, err := ComputeCumulativeStateRoot([]StateRootEntry{{Domain: CheckpointProtocol, ObjectID: badHex, Head: Hash("h")}}); err == nil {
+		t.Fatalf("expected invalid hex error for uppercase digest")
+	}
+
+	expectedMap := make(map[string]StateRootEntry)
+	assertParity := func(step string) {
+		t.Helper()
+		var flat []StateRootEntry
+		for _, e := range expectedMap {
+			flat = append(flat, e)
+		}
+		wantRoot, err := ComputeCumulativeStateRoot(flat)
+		if err != nil {
+			t.Fatalf("%s ComputeCumulativeStateRoot: %v", step, err)
+		}
+		if got := log.StateRoot(); got != wantRoot {
+			t.Fatalf("%s leader StateRoot mismatch: got %s, want %s", step, got, wantRoot)
+		}
+		if got := follower.StateRoot(); got != wantRoot {
+			t.Fatalf("%s follower StateRoot mismatch: got %s, want %s", step, got, wantRoot)
+		}
+		for _, e := range expectedMap {
+			if h, ok := log.ObjectHead(e.Domain, e.ObjectID); !ok || h != e.Head {
+				t.Fatalf("%s ObjectHead(%s, %s) = (%s, %v), want (%s, true)", step, e.Domain, e.ObjectID, h, ok, e.Head)
+			}
+		}
+		if _, ok := log.ObjectHead(CheckpointProtocol, Hash("absent")); ok {
+			t.Fatalf("%s unexpected ObjectHead hit for absent key", step)
+		}
+	}
+
+	ts := time.Date(2026, 12, 12, 6, 10, 0, 0, time.UTC)
+	steps := []CheckpointPayload{
+		{
+			Domain: CheckpointProtocol,
+			Entries: []StateRootEntry{
+				{Domain: CheckpointProtocol, ObjectID: Hash("obj-m"), Head: Hash("h1")},
+			},
+		},
+		bundle, // inserts multiple interleaved domains + entries
+		{
+			Domain: CheckpointBundle,
+			Entries: []StateRootEntry{
+				{Domain: CheckpointProtocol, ObjectID: Hash("obj-m"), Head: Hash("h2")}, // update existing key
+				{Domain: CheckpointAccord, ObjectID: Hash("a-00"), Head: Hash("ah-0")},  // insert before a-01
+				{Domain: CheckpointGoal, ObjectID: Hash("g-01"), Head: Hash("gh-2")},    // update g-01
+			},
+		},
+	}
+
+	for i, pl := range steps {
+		cp, err := log.CommitCheckpoint(pl, fx.signers, ts.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatalf("CommitCheckpoint(%d): %v", i, err)
+		}
+		if err := follower.ApplyCertifiedCheckpoint(cp); err != nil {
+			t.Fatalf("ApplyCertifiedCheckpoint(%d): %v", i, err)
+		}
+		for _, e := range pl.Entries {
+			expectedMap[string(e.Domain)+":"+e.ObjectID] = e
+		}
+		assertParity(fmt.Sprintf("step-%d", i))
+	}
+
+	// Rollback safety: insufficient signers must not mutate sortedRoots or cachedStateRoot.
+	prevRoot := log.StateRoot()
+	prevCount := len(log.Checkpoints())
+	if _, err := log.CommitCheckpoint(CheckpointPayload{
+		Domain: CheckpointProtocol,
+		Entries: []StateRootEntry{
+			{Domain: CheckpointProtocol, ObjectID: Hash("obj-fail"), Head: Hash("hf")},
+		},
+	}, pickNexSigners(fx.set, fx.signers, 0, 1), ts.Add(10*time.Second)); !errors.Is(err, ErrInsufficientQuorum) {
+		t.Fatalf("expected ErrInsufficientQuorum, got %v", err)
+	}
+	if log.StateRoot() != prevRoot {
+		t.Fatalf("StateRoot mutated after failed CommitCheckpoint")
+	}
+	if _, ok := log.ObjectHead(CheckpointProtocol, Hash("obj-fail")); ok {
+		t.Fatalf("ObjectHead leaked entry after failed CommitCheckpoint")
+	}
+	if len(log.Checkpoints()) != prevCount {
+		t.Fatalf("checkpoint count changed after failed CommitCheckpoint")
+	}
+
+	// Rollback safety on ApplyCertifiedCheckpoint:
+	// (a) unsigned/tampered StateRoot fails VerifyEpochCommit without mutating state,
+	// (b) quorum-signed commit with wrong cumulative StateRoot fails ErrCheckpointMismatch
+	//     after incremental merge without mutating sortedRoots or cachedStateRoot.
+	validNext, err := log.CommitCheckpoint(CheckpointPayload{
+		Domain: CheckpointGoal,
+		Entries: []StateRootEntry{
+			{Domain: CheckpointGoal, ObjectID: Hash("g-99"), Head: Hash("gh-99")},
+		},
+	}, fx.signers, ts.Add(20*time.Second))
+	if err != nil {
+		t.Fatalf("CommitCheckpoint(validNext): %v", err)
+	}
+	tampered := validNext.Clone()
+	tampered.Commit.StateRoot = Hash("tampered-root")
+	if err := follower.ApplyCertifiedCheckpoint(tampered); !errors.Is(err, ErrInvalidEpochCommit) {
+		t.Fatalf("expected ErrInvalidEpochCommit on tampered checkpoint, got %v", err)
+	}
+	if follower.StateRoot() != prevRoot {
+		t.Fatalf("follower StateRoot mutated after rejected tampered checkpoint")
+	}
+	wrongRootCluster, err := NewAuthorityCluster(cfg)
+	if err != nil {
+		t.Fatalf("NewAuthorityCluster(wrongRoot): %v", err)
+	}
+	for _, existing := range follower.Checkpoints() {
+		if err := wrongRootCluster.ApplyEpochCommit(existing.Commit); err != nil {
+			t.Fatalf("wrongRootCluster.ApplyEpochCommit: %v", err)
+		}
+	}
+	badRootCommit, err := wrongRootCluster.PrepareCommitWithSigners(fx.signers, Hash("wrong-cumulative-root"), validNext.Commit.PayloadHash, ts.Add(20*time.Second))
+	if err != nil {
+		t.Fatalf("wrongRootCluster.PrepareCommitWithSigners: %v", err)
+	}
+	if err := follower.ApplyCertifiedCheckpoint(CertifiedCheckpoint{Payload: validNext.Payload, Commit: badRootCommit}); !errors.Is(err, ErrCheckpointMismatch) {
+		t.Fatalf("expected ErrCheckpointMismatch on wrong state root, got %v", err)
+	}
+	if follower.StateRoot() != prevRoot {
+		t.Fatalf("follower StateRoot mutated after ErrCheckpointMismatch rollback")
+	}
+	if err := follower.ApplyCertifiedCheckpoint(validNext); err != nil {
+		t.Fatalf("follower ApplyCertifiedCheckpoint(validNext) after rollback: %v", err)
+	}
+	expectedMap[string(CheckpointGoal)+":"+Hash("g-99")] = StateRootEntry{Domain: CheckpointGoal, ObjectID: Hash("g-99"), Head: Hash("gh-99")}
+	assertParity("post-rollback")
+
+	// Reopen persisted log from disk and confirm recovered StateRoot + ObjectHead + Verify().
+	reopened, err := OpenReplicatedAuthorityLog(dir, key, cfg)
+	if err != nil {
+		t.Fatalf("reopen OpenReplicatedAuthorityLog: %v", err)
+	}
+	if reopened.StateRoot() != log.StateRoot() {
+		t.Fatalf("reopened StateRoot = %s, want %s", reopened.StateRoot(), log.StateRoot())
+	}
+	if err := reopened.Verify(); err != nil {
+		t.Fatalf("reopened.Verify: %v", err)
 	}
 }

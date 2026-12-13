@@ -8,6 +8,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -41,7 +43,59 @@ type Public struct {
 	Encryption []byte `json:"encryption_key"`
 }
 
-func (p Public) ID() string { return digest("identity", p) }
+const (
+	publicIDPrefix = "nex/message/v1/identity\x00{\"signing_key\":"
+	publicIDMiddle = ",\"encryption_key\":"
+)
+
+func (p Public) ID() string {
+	sigLen := 4 // "null"
+	if p.Signing != nil {
+		sigLen = 2 + base64.StdEncoding.EncodedLen(len(p.Signing))
+	}
+	encLen := 4 // "null"
+	if p.Encryption != nil {
+		encLen = 2 + base64.StdEncoding.EncodedLen(len(p.Encryption))
+	}
+	total := len(publicIDPrefix) + sigLen + len(publicIDMiddle) + encLen + 1
+
+	var stackBuf [256]byte
+	var buf []byte
+	if total <= len(stackBuf) {
+		buf = stackBuf[:total]
+	} else {
+		buf = make([]byte, total)
+	}
+
+	pos := copy(buf, publicIDPrefix)
+	if p.Signing == nil {
+		pos += copy(buf[pos:], "null")
+	} else {
+		buf[pos] = '"'
+		pos++
+		base64.StdEncoding.Encode(buf[pos:], p.Signing)
+		pos += base64.StdEncoding.EncodedLen(len(p.Signing))
+		buf[pos] = '"'
+		pos++
+	}
+	pos += copy(buf[pos:], publicIDMiddle)
+	if p.Encryption == nil {
+		pos += copy(buf[pos:], "null")
+	} else {
+		buf[pos] = '"'
+		pos++
+		base64.StdEncoding.Encode(buf[pos:], p.Encryption)
+		pos += base64.StdEncoding.EncodedLen(len(p.Encryption))
+		buf[pos] = '"'
+		pos++
+	}
+	buf[pos] = '}'
+
+	sum := sha256.Sum256(buf)
+	var hexBuf [64]byte
+	hex.Encode(hexBuf[:], sum[:])
+	return string(hexBuf[:])
+}
 
 var x25519LowOrderProbe = func() *ecdh.PrivateKey {
 	var probe [32]byte
@@ -150,7 +204,7 @@ func (i Identity) Public() (Public, error) {
 	}
 	// Detect corrupted private-key files instead of using an inconsistent key.
 	want := ed25519.NewKeyFromSeed(i.Signing[:ed25519.SeedSize])
-	if !equalJSON([]byte(want), i.Signing) {
+	if subtle.ConstantTimeCompare([]byte(want), i.Signing) != 1 {
 		return Public{}, ErrInvalid
 	}
 	k, err := ecdh.X25519().NewPrivateKey(i.Encryption)
@@ -391,10 +445,7 @@ func verify(p Public, domain string, v any, sig []byte) bool {
 	return len(p.Signing) == ed25519.PublicKeySize && ed25519.Verify(p.Signing, wire(domain, v), sig)
 }
 func equalJSON(a, b any) bool { return string(wire("equal", a)) == string(wire("equal", b)) }
-func validID(id string) bool {
-	b, err := hex.DecodeString(id)
-	return err == nil && len(b) == 32 && hex.EncodeToString(b) == id
-}
+func validID(id string) bool  { return validHash(id) }
 
 // validHash accepts exactly a lowercase 64-hex digest, like Record hashes.
 func validHash(h string) bool {

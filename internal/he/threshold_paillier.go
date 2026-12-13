@@ -149,14 +149,12 @@ func getSafePrimeBatches() []safePrimeBatch {
 	return safePrimeBatches
 }
 
+var thresholdShareProofDomainBytes = []byte(ThresholdShareProofDomain)
+
 // wipeBigInt performs a best-effort zeroing of x's backing word slice and value
 // (subject to Go math/big GC allocation and prior copy semantics).
 func wipeBigInt(x *big.Int) {
-	if x == nil {
-		return
-	}
-	clear(x.Bits())
-	x.SetInt64(0)
+	resetBigIntKeepCap(x)
 }
 
 func factorialBig(n int) *big.Int {
@@ -280,9 +278,9 @@ func findSafePrime(pBits int, batches []safePrimeBatch, stop *atomic.Bool) (*big
 	raw := make([]byte, byteLen)
 	sieve := make([]bool, safePrimeSieveWindow)
 
-	one := big.NewInt(1)
-	two := big.NewInt(2)
-	var mod, rem, cand, candMinus1, pCand, pCandMinus1, fermat big.Int
+	one := bigOne
+	two := bigTwo
+	var q0, kBig, cand, candMinus1, pCand, pCandMinus1, fermat big.Int
 
 	for !stop.Load() {
 		if _, err := rand.Read(raw); err != nil {
@@ -292,20 +290,18 @@ func findSafePrime(pBits int, batches []safePrimeBatch, stop *atomic.Bool) (*big
 		if excess > 0 {
 			raw[0] &= byte(0xff >> excess)
 		}
-		q0 := new(big.Int).SetBytes(raw)
+		q0.SetBytes(raw)
 		// Set top two bits = 1 and third bit = 0 so q0 in [3/4, 7/8)*2^bPrime:
 		// adding 2*safePrimeSieveWindow never overflows bPrime bits, and
 		// p = 2*p'+1 >= 3/4 * 2^pBits guarantees (p*q).BitLen() == 2*pBits.
-		q0.SetBit(q0, bPrime-1, 1)
-		q0.SetBit(q0, bPrime-2, 1)
-		q0.SetBit(q0, bPrime-3, 0)
-		q0.SetBit(q0, 0, 1)
+		q0.SetBit(&q0, bPrime-1, 1)
+		q0.SetBit(&q0, bPrime-2, 1)
+		q0.SetBit(&q0, bPrime-3, 0)
+		q0.SetBit(&q0, 0, 1)
 
 		clear(sieve)
 		for _, batch := range batches {
-			mod.SetUint64(batch.prod)
-			rem.Rem(q0, &mod)
-			rBatch := rem.Uint64()
+			rBatch := modUint64(&q0, batch.prod)
 			for idx, r32 := range batch.primes {
 				r := uint64(r32)
 				qMod := rBatch % r
@@ -337,10 +333,11 @@ func findSafePrime(pBits int, batches []safePrimeBatch, stop *atomic.Bool) (*big
 			}
 			if stop.Load() {
 				clear(raw)
-				wipeBigInt(q0)
+				wipeBigInt(&q0)
 				return nil, nil, nil
 			}
-			cand.Add(q0, big.NewInt(int64(2*k)))
+			kBig.SetInt64(int64(2 * k))
+			cand.Add(&q0, &kBig)
 			candMinus1.Sub(&cand, one)
 			// Fast base-2 Fermat screen on p' before full Miller-Rabin + Lucas.
 			if fermat.Exp(two, &candMinus1, &cand).Cmp(one) != 0 {
@@ -359,7 +356,7 @@ func findSafePrime(pBits int, batches []safePrimeBatch, stop *atomic.Bool) (*big
 				continue
 			}
 			clear(raw)
-			wipeBigInt(q0)
+			wipeBigInt(&q0)
 			outP := new(big.Int).Set(&pCand)
 			outPPrime := new(big.Int).Set(&cand)
 			wipeBigInt(&cand)
@@ -369,7 +366,7 @@ func findSafePrime(pBits int, batches []safePrimeBatch, stop *atomic.Bool) (*big
 			wipeBigInt(&fermat)
 			return outP, outPPrime, nil
 		}
-		wipeBigInt(q0)
+		wipeBigInt(&q0)
 	}
 	clear(raw)
 	return nil, nil, nil
@@ -576,6 +573,7 @@ type parsedThresholdPublic struct {
 	vKeys       []*big.Int
 	comms       []*big.Int
 	n2Len       int
+	rBits       int
 }
 
 const maxValidatedThresholdPKCache = 128
@@ -587,24 +585,26 @@ var (
 )
 
 func thresholdPublicFingerprint(pk *ThresholdPublicKey) [sha256.Size]byte {
-	h := sha256.New()
+	hs := acquireSha256Hasher()
+	defer releaseSha256Hasher(hs)
+
 	var meta [8]byte
 	binary.BigEndian.PutUint32(meta[0:4], uint32(pk.Threshold))
 	binary.BigEndian.PutUint32(meta[4:8], uint32(pk.Total))
-	h.Write(meta[:])
-	writeLenFramed(h, pk.N)
-	writeLenFramed(h, pk.V)
+	hs.h.Write(meta[:])
+	hs.writeLenFramed(pk.N)
+	hs.writeLenFramed(pk.V)
 	binary.BigEndian.PutUint32(meta[0:4], uint32(len(pk.VerificationKeys)))
 	binary.BigEndian.PutUint32(meta[4:8], uint32(len(pk.Commitments)))
-	h.Write(meta[:])
+	hs.h.Write(meta[:])
 	for _, vk := range pk.VerificationKeys {
-		writeLenFramed(h, vk)
+		hs.writeLenFramed(vk)
 	}
 	for _, c := range pk.Commitments {
-		writeLenFramed(h, c)
+		hs.writeLenFramed(c)
 	}
 	var out [sha256.Size]byte
-	copy(out[:], h.Sum(nil))
+	copy(out[:], hs.sumTo(hs.sumBuf[:0]))
 	return out
 }
 
@@ -733,6 +733,7 @@ func parseAndValidateThresholdPublic(pk *ThresholdPublicKey) (*parsedThresholdPu
 		vKeys:       vKeys,
 		comms:       comms,
 		n2Len:       n2Len,
+		rBits:       2*n.BitLen() + delta.BitLen() + 256 + thresholdZKStatSecBits,
 	}
 
 	validatedThresholdPKMu.Lock()
@@ -944,24 +945,50 @@ func maxThresholdZKResponseBits(nBits, deltaBits int) int {
 }
 
 func thresholdShareChallenge(index int, nBytes, vBytes, viBytes, cBytes, ciBytes, aBytes, bBytes, contextDigest []byte) *big.Int {
-	h := sha256.New()
-	h.Write([]byte(ThresholdShareProofDomain))
-	var idxBuf [4]byte
-	binary.BigEndian.PutUint32(idxBuf[:], uint32(index))
-	h.Write(idxBuf[:])
-	writeLenFramed(h, nBytes)
-	writeLenFramed(h, vBytes)
-	writeLenFramed(h, viBytes)
-	writeLenFramed(h, cBytes)
-	writeLenFramed(h, ciBytes)
-	writeLenFramed(h, aBytes)
-	writeLenFramed(h, bBytes)
-	writeLenFramed(h, contextDigest)
-	e := new(big.Int).SetBytes(h.Sum(nil))
+	e := new(big.Int)
+	thresholdShareChallengeInto(e, index, nBytes, vBytes, viBytes, cBytes, ciBytes, aBytes, bBytes, contextDigest)
+	return e
+}
+
+func thresholdShareChallengeInto(e *big.Int, index int, nBytes, vBytes, viBytes, cBytes, ciBytes, aBytes, bBytes, contextDigest []byte) {
+	hs := acquireSha256Hasher()
+	defer releaseSha256Hasher(hs)
+
+	hs.h.Write(thresholdShareProofDomainBytes)
+	hs.writeUint32(uint32(index))
+	hs.writeLenFramed(nBytes)
+	hs.writeLenFramed(vBytes)
+	hs.writeLenFramed(viBytes)
+	hs.writeLenFramed(cBytes)
+	hs.writeLenFramed(ciBytes)
+	hs.writeLenFramed(aBytes)
+	hs.writeLenFramed(bBytes)
+	hs.writeLenFramed(contextDigest)
+	e.SetBytes(hs.sumTo(hs.sumBuf[:0]))
 	if e.Sign() == 0 {
 		e.SetInt64(1)
 	}
-	return e
+}
+
+// randomPositivePow2Into samples a uniform integer in [1, 2^bits) into dst
+// using a pooled byte buffer (zero big.Int heap allocations).
+func randomPositivePow2Into(dst *big.Int, bits int) error {
+	byteLen := (bits + 7) / 8
+	excess := uint(byteLen*8 - bits)
+	buf := acquireByteBuf(byteLen)
+	defer releaseByteBuf(buf)
+	for {
+		if _, err := rand.Read(buf.b[:byteLen]); err != nil {
+			return err
+		}
+		if excess > 0 {
+			buf.b[0] &= byte(0xff >> excess)
+		}
+		dst.SetBytes(buf.b[:byteLen])
+		if dst.Sign() > 0 {
+			return nil
+		}
+	}
 }
 
 // ThresholdPartialRequest binds a ciphertext and domain-separated context
@@ -988,69 +1015,78 @@ func (s *ThresholdKeyShare) PartialDecrypt(ct []byte, contextDigest []byte) (*Th
 	if !isCanonicalPositive(ct) || len(ct) > parsed.n2Len {
 		return nil, ErrDec
 	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, parsed.n2) {
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	if !unitN2(c, parsed.n, parsed.n2) {
 		return nil, ErrDec
 	}
 
-	deltaS := new(big.Int).Mul(parsed.delta, s.share)
-	defer wipeBigInt(deltaS)
-	twoDeltaS := new(big.Int).Lsh(deltaS, 1)
-	defer wipeBigInt(twoDeltaS)
+	deltaS := acquireBigInt()
+	defer releaseBigInt(deltaS)
+	deltaS.Mul(parsed.delta, s.share)
+	twoDeltaS := acquireBigInt()
+	defer releaseBigInt(twoDeltaS)
+	twoDeltaS.Lsh(deltaS, 1)
 
 	// Run key-share consistency check and c_i/c^4 preparation concurrently on single calls.
 	var (
 		keyOK bool
-		ci    *big.Int
 		wg    sync.WaitGroup
 	)
+	ci := acquireBigInt()
+	defer releaseBigInt(ci)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		keyOK = new(big.Int).Exp(parsed.v, deltaS, parsed.n2).Cmp(parsed.vKeys[s.Index-1]) == 0
+		check := acquireBigInt()
+		keyOK = check.Exp(parsed.v, deltaS, parsed.n2).Cmp(parsed.vKeys[s.Index-1]) == 0
+		releaseBigInt(check)
 	}()
 	go func() {
 		defer wg.Done()
-		ci = new(big.Int).Exp(c, twoDeltaS, parsed.n2)
+		ci.Exp(c, twoDeltaS, parsed.n2)
 	}()
-	rBits := 2*parsed.n.BitLen() + parsed.delta.BitLen() + 256 + thresholdZKStatSecBits
-	rLimit := new(big.Int).Lsh(big.NewInt(1), uint(rBits))
-	var r *big.Int
-	for {
-		rCand, rErr := rand.Int(rand.Reader, rLimit)
-		if rErr != nil {
-			wg.Wait()
-			return nil, ErrDec
-		}
-		if rCand.Sign() > 0 {
-			r = rCand
-			break
-		}
+	r := acquireBigInt()
+	defer releaseBigInt(r)
+	if rErr := randomPositivePow2Into(r, parsed.rBits); rErr != nil {
+		wg.Wait()
+		return nil, ErrDec
 	}
-	defer wipeBigInt(r)
 	wg.Wait()
 	if !keyOK {
 		return nil, ErrThresholdKeyShare
 	}
 
-	c2 := new(big.Int).Mul(c, c)
+	c2 := acquireBigInt()
+	defer releaseBigInt(c2)
+	c2.Mul(c, c)
 	c2.Mod(c2, parsed.n2)
-	c4 := new(big.Int).Mul(c2, c2)
+	c4 := acquireBigInt()
+	defer releaseBigInt(c4)
+	c4.Mul(c2, c2)
 	c4.Mod(c4, parsed.n2)
 
-	var a, b *big.Int
+	a := acquireBigInt()
+	defer releaseBigInt(a)
+	b := acquireBigInt()
+	defer releaseBigInt(b)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		a = new(big.Int).Exp(c4, r, parsed.n2)
+		a.Exp(c4, r, parsed.n2)
 	}()
 	go func() {
 		defer wg.Done()
-		b = new(big.Int).Exp(parsed.v, r, parsed.n2)
+		b.Exp(parsed.v, r, parsed.n2)
 	}()
 	wg.Wait()
 
-	return s.finalizePartialShare(parsed, deltaS, ct, ci, a, b, r, contextDigest), nil
+	e := acquireBigInt()
+	defer releaseBigInt(e)
+	z := acquireBigInt()
+	defer releaseBigInt(z)
+	return s.finalizePartialShareWith(ct, ci, a, b, r, deltaS, e, z, contextDigest), nil
 }
 
 // PartialDecryptBatch verifies this authority's key share ONCE against s.Public
@@ -1067,9 +1103,13 @@ func (s *ThresholdKeyShare) PartialDecryptBatch(reqs []ThresholdPartialRequest) 
 		return nil, ErrThresholdKeyShare
 	}
 
-	deltaS := new(big.Int).Mul(parsed.delta, s.share)
-	defer wipeBigInt(deltaS)
-	if new(big.Int).Exp(parsed.v, deltaS, parsed.n2).Cmp(parsed.vKeys[s.Index-1]) != 0 {
+	deltaS := acquireBigInt()
+	defer releaseBigInt(deltaS)
+	deltaS.Mul(parsed.delta, s.share)
+	keyCheck := acquireBigInt()
+	keyOK := keyCheck.Exp(parsed.v, deltaS, parsed.n2).Cmp(parsed.vKeys[s.Index-1]) == 0
+	releaseBigInt(keyCheck)
+	if !keyOK {
 		return nil, ErrThresholdKeyShare
 	}
 	if len(reqs) == 0 {
@@ -1077,25 +1117,49 @@ func (s *ThresholdKeyShare) PartialDecryptBatch(reqs []ThresholdPartialRequest) 
 	}
 
 	cVals := make([]*big.Int, len(reqs))
+	defer func() {
+		for _, c := range cVals {
+			releaseBigInt(c)
+		}
+	}()
 	for i, req := range reqs {
 		if !isCanonicalPositive(req.Ciphertext) || len(req.Ciphertext) > parsed.n2Len {
 			return nil, ErrDec
 		}
-		c := new(big.Int).SetBytes(req.Ciphertext)
-		if !unit(c, parsed.n2) {
+		c := acquireBigInt()
+		c.SetBytes(req.Ciphertext)
+		if !unitN2(c, parsed.n, parsed.n2) {
+			releaseBigInt(c)
 			return nil, ErrDec
 		}
 		cVals[i] = c
 	}
 
-	twoDeltaS := new(big.Int).Lsh(deltaS, 1)
-	defer wipeBigInt(twoDeltaS)
-	rBits := 2*parsed.n.BitLen() + parsed.delta.BitLen() + 256 + thresholdZKStatSecBits
-	rLimit := new(big.Int).Lsh(big.NewInt(1), uint(rBits))
+	twoDeltaS := acquireBigInt()
+	defer releaseBigInt(twoDeltaS)
+	twoDeltaS.Lsh(deltaS, 1)
 
 	out := make([]*ThresholdPartialShare, len(reqs))
 	if len(reqs) == 1 {
-		sh, err := s.partialDecryptVerifiedSlot(parsed, deltaS, twoDeltaS, rLimit, cVals[0], reqs[0].Ciphertext, reqs[0].ContextDigest, true)
+		c2 := acquireBigInt()
+		c4 := acquireBigInt()
+		ci := acquireBigInt()
+		a := acquireBigInt()
+		b := acquireBigInt()
+		r := acquireBigInt()
+		e := acquireBigInt()
+		z := acquireBigInt()
+		defer func() {
+			releaseBigInt(c2)
+			releaseBigInt(c4)
+			releaseBigInt(ci)
+			releaseBigInt(a)
+			releaseBigInt(b)
+			releaseBigInt(r)
+			releaseBigInt(e)
+			releaseBigInt(z)
+		}()
+		sh, err := s.partialDecryptVerifiedSlotWith(parsed, deltaS, twoDeltaS, cVals[0], reqs[0].Ciphertext, reqs[0].ContextDigest, true, c2, c4, ci, a, b, r, e, z)
 		if err != nil {
 			return nil, err
 		}
@@ -1118,12 +1182,30 @@ func (s *ThresholdKeyShare) PartialDecryptBatch(reqs []ThresholdPartialRequest) 
 	for w := 0; w < workers; w++ {
 		go func() {
 			defer wg.Done()
+			c2 := acquireBigInt()
+			c4 := acquireBigInt()
+			ci := acquireBigInt()
+			a := acquireBigInt()
+			b := acquireBigInt()
+			r := acquireBigInt()
+			e := acquireBigInt()
+			z := acquireBigInt()
+			defer func() {
+				releaseBigInt(c2)
+				releaseBigInt(c4)
+				releaseBigInt(ci)
+				releaseBigInt(a)
+				releaseBigInt(b)
+				releaseBigInt(r)
+				releaseBigInt(e)
+				releaseBigInt(z)
+			}()
 			for {
 				idx := int(next.Add(1) - 1)
 				if idx >= len(reqs) {
 					return
 				}
-				sh, err := s.partialDecryptVerifiedSlot(parsed, deltaS, twoDeltaS, rLimit, cVals[idx], reqs[idx].Ciphertext, reqs[idx].ContextDigest, false)
+				sh, err := s.partialDecryptVerifiedSlotWith(parsed, deltaS, twoDeltaS, cVals[idx], reqs[idx].Ciphertext, reqs[idx].ContextDigest, false, c2, c4, ci, a, b, r, e, z)
 				if err != nil {
 					failOnce.Do(func() { failErr = err })
 					return
@@ -1139,56 +1221,47 @@ func (s *ThresholdKeyShare) PartialDecryptBatch(reqs []ThresholdPartialRequest) 
 	return out, nil
 }
 
-func (s *ThresholdKeyShare) partialDecryptVerifiedSlot(parsed *parsedThresholdPublic, deltaS, twoDeltaS, rLimit, c *big.Int, ct, contextDigest []byte, parallelExp bool) (*ThresholdPartialShare, error) {
-	var r *big.Int
-	for {
-		rCand, rErr := rand.Int(rand.Reader, rLimit)
-		if rErr != nil {
-			return nil, ErrDec
-		}
-		if rCand.Sign() > 0 {
-			r = rCand
-			break
-		}
+func (s *ThresholdKeyShare) partialDecryptVerifiedSlotWith(parsed *parsedThresholdPublic, deltaS, twoDeltaS, c *big.Int, ct, contextDigest []byte, parallelExp bool, c2, c4, ci, a, b, r, e, z *big.Int) (*ThresholdPartialShare, error) {
+	if rErr := randomPositivePow2Into(r, parsed.rBits); rErr != nil {
+		return nil, ErrDec
 	}
-	defer wipeBigInt(r)
 
-	c2 := new(big.Int).Mul(c, c)
+	c2.Mul(c, c)
 	c2.Mod(c2, parsed.n2)
-	c4 := new(big.Int).Mul(c2, c2)
+	c4.Mul(c2, c2)
 	c4.Mod(c4, parsed.n2)
 
-	var ci, a, b *big.Int
 	if parallelExp {
 		var wg sync.WaitGroup
 		wg.Add(3)
 		go func() {
 			defer wg.Done()
-			ci = new(big.Int).Exp(c, twoDeltaS, parsed.n2)
+			ci.Exp(c, twoDeltaS, parsed.n2)
 		}()
 		go func() {
 			defer wg.Done()
-			a = new(big.Int).Exp(c4, r, parsed.n2)
+			a.Exp(c4, r, parsed.n2)
 		}()
 		go func() {
 			defer wg.Done()
-			b = new(big.Int).Exp(parsed.v, r, parsed.n2)
+			b.Exp(parsed.v, r, parsed.n2)
 		}()
 		wg.Wait()
 	} else {
-		ci = new(big.Int).Exp(c, twoDeltaS, parsed.n2)
-		a = new(big.Int).Exp(c4, r, parsed.n2)
-		b = new(big.Int).Exp(parsed.v, r, parsed.n2)
+		ci.Exp(c, twoDeltaS, parsed.n2)
+		a.Exp(c4, r, parsed.n2)
+		b.Exp(parsed.v, r, parsed.n2)
 	}
-	return s.finalizePartialShare(parsed, deltaS, ct, ci, a, b, r, contextDigest), nil
+	return s.finalizePartialShareWith(ct, ci, a, b, r, deltaS, e, z, contextDigest), nil
 }
 
-func (s *ThresholdKeyShare) finalizePartialShare(parsed *parsedThresholdPublic, deltaS *big.Int, ct []byte, ci, a, b, r *big.Int, contextDigest []byte) *ThresholdPartialShare {
+func (s *ThresholdKeyShare) finalizePartialShareWith(ct []byte, ci, a, b, r, deltaS, e, z *big.Int, contextDigest []byte) *ThresholdPartialShare {
 	ciBytes := ci.Bytes()
 	aBytes := a.Bytes()
 	bBytes := b.Bytes()
 
-	e := thresholdShareChallenge(
+	thresholdShareChallengeInto(
+		e,
 		s.Index,
 		s.Public.N,
 		s.Public.V,
@@ -1201,10 +1274,9 @@ func (s *ThresholdKeyShare) finalizePartialShare(parsed *parsedThresholdPublic, 
 	)
 
 	// z = r + e * Delta * s_i over Z (unreduced).
-	z := new(big.Int).Mul(e, deltaS)
+	z.Mul(e, deltaS)
 	z.Add(z, r)
 	zBytes := z.Bytes()
-	wipeBigInt(z)
 
 	return &ThresholdPartialShare{
 		Index:             s.Index,
@@ -1242,16 +1314,35 @@ func verifyPartialDecryptionParsed(pk *ThresholdPublicKey, parsed *parsedThresho
 	if !isCanonicalPositive(ct) || len(ct) > parsed.n2Len {
 		return ErrThresholdProof
 	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, parsed.n2) {
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	if !unitN2(c, parsed.n, parsed.n2) {
+		return ErrThresholdProof
+	}
+	c2 := acquireBigInt()
+	defer releaseBigInt(c2)
+	c2.Mul(c, c)
+	c2.Mod(c2, parsed.n2)
+	c4 := acquireBigInt()
+	defer releaseBigInt(c4)
+	c4.Mul(c2, c2)
+	c4.Mod(c4, parsed.n2)
+	return verifyPartialDecryptionWithPreparedC(pk, parsed, ct, c4, partial, contextDigest)
+}
+
+func verifyPartialDecryptionWithPreparedC(pk *ThresholdPublicKey, parsed *parsedThresholdPublic, ct []byte, c4 *big.Int, partial ThresholdPartialShare, contextDigest []byte) error {
+	if partial.Index < 1 || partial.Index > pk.Total {
 		return ErrThresholdProof
 	}
 
 	if !isCanonicalPositive(partial.PartialCiphertext) || len(partial.PartialCiphertext) > parsed.n2Len {
 		return ErrThresholdProof
 	}
-	ci := new(big.Int).SetBytes(partial.PartialCiphertext)
-	if !unit(ci, parsed.n2) {
+	ci := acquireBigInt()
+	defer releaseBigInt(ci)
+	ci.SetBytes(partial.PartialCiphertext)
+	if !unitN2(ci, parsed.n, parsed.n2) {
 		return ErrThresholdProof
 	}
 
@@ -1260,10 +1351,16 @@ func verifyPartialDecryptionParsed(pk *ThresholdPublicKey, parsed *parsedThresho
 		!isCanonicalPositive(partial.Proof.Z) {
 		return ErrThresholdProof
 	}
-	a := new(big.Int).SetBytes(partial.Proof.A)
-	b := new(big.Int).SetBytes(partial.Proof.B)
-	z := new(big.Int).SetBytes(partial.Proof.Z)
-	if !unit(a, parsed.n2) || !unit(b, parsed.n2) {
+	a := acquireBigInt()
+	defer releaseBigInt(a)
+	a.SetBytes(partial.Proof.A)
+	b := acquireBigInt()
+	defer releaseBigInt(b)
+	b.SetBytes(partial.Proof.B)
+	z := acquireBigInt()
+	defer releaseBigInt(z)
+	z.SetBytes(partial.Proof.Z)
+	if !unitN2(a, parsed.n, parsed.n2) || !unitN2(b, parsed.n, parsed.n2) {
 		return ErrThresholdProof
 	}
 	if z.Sign() <= 0 || z.BitLen() > maxThresholdZKResponseBits(parsed.n.BitLen(), parsed.delta.BitLen()) {
@@ -1271,7 +1368,10 @@ func verifyPartialDecryptionParsed(pk *ThresholdPublicKey, parsed *parsedThresho
 	}
 
 	vi := parsed.vKeys[partial.Index-1]
-	e := thresholdShareChallenge(
+	e := acquireBigInt()
+	defer releaseBigInt(e)
+	thresholdShareChallengeInto(
+		e,
 		partial.Index,
 		pk.N,
 		pk.V,
@@ -1284,28 +1384,38 @@ func verifyPartialDecryptionParsed(pk *ThresholdPublicKey, parsed *parsedThresho
 	)
 
 	// Equation 1: (c^4)^z == a * (c_i^2)^e (mod N^2).
-	c2 := new(big.Int).Mul(c, c)
-	c2.Mod(c2, parsed.n2)
-	c4 := new(big.Int).Mul(c2, c2)
-	c4.Mod(c4, parsed.n2)
-
-	ci2 := new(big.Int).Mul(ci, ci)
+	ci2 := acquireBigInt()
+	defer releaseBigInt(ci2)
+	ci2.Mul(ci, ci)
 	ci2.Mod(ci2, parsed.n2)
 
-	lhs1 := new(big.Int).Exp(c4, z, parsed.n2)
-	rhs1 := new(big.Int).Exp(ci2, e, parsed.n2)
-	rhs1.Mul(rhs1, a)
-	rhs1.Mod(rhs1, parsed.n2)
-	if subtle.ConstantTimeCompare(lhs1.Bytes(), rhs1.Bytes()) != 1 || lhs1.Cmp(rhs1) != 0 {
+	lhs := acquireBigInt()
+	defer releaseBigInt(lhs)
+	rhs := acquireBigInt()
+	defer releaseBigInt(rhs)
+	buf1 := acquireByteBuf(parsed.n2Len)
+	defer releaseByteBuf(buf1)
+	buf2 := acquireByteBuf(parsed.n2Len)
+	defer releaseByteBuf(buf2)
+
+	lhs.Exp(c4, z, parsed.n2)
+	rhs.Exp(ci2, e, parsed.n2)
+	rhs.Mul(rhs, a)
+	rhs.Mod(rhs, parsed.n2)
+	lhs.FillBytes(buf1.b[:parsed.n2Len])
+	rhs.FillBytes(buf2.b[:parsed.n2Len])
+	if subtle.ConstantTimeCompare(buf1.b[:parsed.n2Len], buf2.b[:parsed.n2Len]) != 1 || lhs.Cmp(rhs) != 0 {
 		return ErrThresholdProof
 	}
 
 	// Equation 2: v^z == b * v_i^e (mod N^2).
-	lhs2 := new(big.Int).Exp(parsed.v, z, parsed.n2)
-	rhs2 := new(big.Int).Exp(vi, e, parsed.n2)
-	rhs2.Mul(rhs2, b)
-	rhs2.Mod(rhs2, parsed.n2)
-	if subtle.ConstantTimeCompare(lhs2.Bytes(), rhs2.Bytes()) != 1 || lhs2.Cmp(rhs2) != 0 {
+	lhs.Exp(parsed.v, z, parsed.n2)
+	rhs.Exp(vi, e, parsed.n2)
+	rhs.Mul(rhs, b)
+	rhs.Mod(rhs, parsed.n2)
+	lhs.FillBytes(buf1.b[:parsed.n2Len])
+	rhs.FillBytes(buf2.b[:parsed.n2Len])
+	if subtle.ConstantTimeCompare(buf1.b[:parsed.n2Len], buf2.b[:parsed.n2Len]) != 1 || lhs.Cmp(rhs) != 0 {
 		return ErrThresholdProof
 	}
 
@@ -1317,18 +1427,26 @@ func verifyPartialDecryptionParsed(pk *ThresholdPublicKey, parsed *parsedThresho
 //	lambda_{0,i}^S = Delta * prod_{j in S \ {i}} (-j) / (i - j)
 func lagrangeCoeff(delta *big.Int, indices []int, target int) (*big.Int, error) {
 	num := new(big.Int).Set(delta)
-	den := big.NewInt(1)
+	den := acquireBigInt()
+	defer releaseBigInt(den)
+	den.SetInt64(1)
+	factor := acquireBigInt()
+	defer releaseBigInt(factor)
 	for _, j := range indices {
 		if j == target {
 			continue
 		}
-		num.Mul(num, big.NewInt(int64(-j)))
-		den.Mul(den, big.NewInt(int64(target-j)))
+		factor.SetInt64(int64(-j))
+		num.Mul(num, factor)
+		factor.SetInt64(int64(target - j))
+		den.Mul(den, factor)
 	}
 	if den.Sign() == 0 {
 		return nil, ErrThresholdDecrypt
 	}
-	q, rem := new(big.Int).QuoRem(num, den, new(big.Int))
+	rem := acquireBigInt()
+	defer releaseBigInt(rem)
+	q, _ := new(big.Int).QuoRem(num, den, rem)
 	if rem.Sign() != 0 {
 		return nil, ErrThresholdDecrypt
 	}
@@ -1353,31 +1471,43 @@ type ThresholdCombineRequest struct {
 }
 
 func validateCombineSubset(parsed *parsedThresholdPublic, pk *ThresholdPublicKey, partials []ThresholdPartialShare) ([]ThresholdPartialShare, []int, error) {
-	seen := make(map[int]struct{}, len(partials))
+	var seen uint64
+	sortedAlready := true
+	prevIdx := 0
 	for _, p := range partials {
 		if p.Index < 1 || p.Index > pk.Total {
 			return nil, nil, ErrThresholdProof
 		}
-		if _, dup := seen[p.Index]; dup {
+		bit := uint64(1) << (p.Index - 1)
+		if seen&bit != 0 {
 			return nil, nil, ErrDuplicateShareIndex
 		}
-		seen[p.Index] = struct{}{}
+		seen |= bit
+		if p.Index <= prevIdx {
+			sortedAlready = false
+		}
+		prevIdx = p.Index
 	}
 	if len(partials) < pk.Threshold {
 		return nil, nil, ErrInsufficientShares
 	}
-	sorted := make([]ThresholdPartialShare, len(partials))
-	copy(sorted, partials)
-	slices.SortFunc(sorted, func(a, b ThresholdPartialShare) int {
-		if a.Index < b.Index {
-			return -1
-		}
-		if a.Index > b.Index {
-			return 1
-		}
-		return 0
-	})
-	subset := sorted[:pk.Threshold]
+	var subset []ThresholdPartialShare
+	if sortedAlready {
+		subset = partials[:pk.Threshold]
+	} else {
+		sorted := make([]ThresholdPartialShare, len(partials))
+		copy(sorted, partials)
+		slices.SortFunc(sorted, func(a, b ThresholdPartialShare) int {
+			if a.Index < b.Index {
+				return -1
+			}
+			if a.Index > b.Index {
+				return 1
+			}
+			return 0
+		})
+		subset = sorted[:pk.Threshold]
+	}
 	indices := make([]int, pk.Threshold)
 	for i, p := range subset {
 		indices[i] = p.Index
@@ -1398,31 +1528,42 @@ func computeLagrangeCoeffs(delta *big.Int, indices []int) ([]*big.Int, error) {
 }
 
 func combinePartialSlotWithLambdas(parsed *parsedThresholdPublic, subset []ThresholdPartialShare, lambdas []*big.Int) (*big.Int, error) {
-	comb := big.NewInt(1)
+	comb := acquireBigInt()
+	defer releaseBigInt(comb)
+	comb.SetInt64(1)
+	ci := acquireBigInt()
+	defer releaseBigInt(ci)
+	ci2 := acquireBigInt()
+	defer releaseBigInt(ci2)
+	term := acquireBigInt()
+	defer releaseBigInt(term)
+	inv := acquireBigInt()
+	defer releaseBigInt(inv)
+	absLambda := acquireBigInt()
+	defer releaseBigInt(absLambda)
+
 	for i, p := range subset {
 		if !isCanonicalPositive(p.PartialCiphertext) || len(p.PartialCiphertext) > parsed.n2Len {
 			return nil, ErrThresholdDecrypt
 		}
-		ci := new(big.Int).SetBytes(p.PartialCiphertext)
+		ci.SetBytes(p.PartialCiphertext)
 		// Squaring c_i here eliminates any order-2 sign factor u (u^2 == 1 mod N^2)
 		// and aligns with the Chaum-Pedersen proof over c_i^2 == c^(4*Delta*s_i).
-		ci2 := new(big.Int).Mul(ci, ci)
+		ci2.Mul(ci, ci)
 		ci2.Mod(ci2, parsed.n2)
 
 		lambda := lambdas[i]
-		var term *big.Int
 		switch lambda.Sign() {
 		case 1:
-			term = new(big.Int).Exp(ci2, lambda, parsed.n2)
+			term.Exp(ci2, lambda, parsed.n2)
 		case -1:
-			inv := new(big.Int).ModInverse(ci2, parsed.n2)
-			if inv == nil {
+			if inv.ModInverse(ci2, parsed.n2) == nil {
 				return nil, ErrThresholdDecrypt
 			}
-			absLambda := new(big.Int).Neg(lambda)
-			term = new(big.Int).Exp(inv, absLambda, parsed.n2)
+			absLambda.Neg(lambda)
+			term.Exp(inv, absLambda, parsed.n2)
 		default:
-			term = big.NewInt(1)
+			term.SetInt64(1)
 		}
 		comb.Mul(comb, term)
 		comb.Mod(comb, parsed.n2)
@@ -1431,9 +1572,14 @@ func combinePartialSlotWithLambdas(parsed *parsedThresholdPublic, subset []Thres
 	if comb.Sign() <= 0 {
 		return nil, ErrThresholdDecrypt
 	}
-	one := big.NewInt(1)
-	num := new(big.Int).Sub(comb, one)
-	lVal, rem := new(big.Int).QuoRem(num, parsed.n, new(big.Int))
+	num := acquireBigInt()
+	defer releaseBigInt(num)
+	num.Sub(comb, bigOne)
+	lVal := acquireBigInt()
+	defer releaseBigInt(lVal)
+	rem := acquireBigInt()
+	defer releaseBigInt(rem)
+	lVal.QuoRem(num, parsed.n, rem)
 	if rem.Sign() != 0 {
 		return nil, ErrThresholdDecrypt
 	}
@@ -1441,13 +1587,17 @@ func combinePartialSlotWithLambdas(parsed *parsedThresholdPublic, subset []Thres
 	thetaInv := parsed.thetaInv
 	if thetaInv == nil {
 		// theta = L((1+N)^(4*Delta^2*d) mod N^2) = 4*Delta^2 mod N.
-		fourDelta2 := new(big.Int).Mul(parsed.delta, parsed.delta)
+		fourDelta2 := acquireBigInt()
+		defer releaseBigInt(fourDelta2)
+		fourDelta2.Mul(parsed.delta, parsed.delta)
 		fourDelta2.Lsh(fourDelta2, 2)
 		fourDelta2.Mod(fourDelta2, parsed.n)
-		thetaInv = new(big.Int).ModInverse(fourDelta2, parsed.n)
-		if thetaInv == nil {
+		thetaInvTmp := acquireBigInt()
+		defer releaseBigInt(thetaInvTmp)
+		if thetaInvTmp.ModInverse(fourDelta2, parsed.n) == nil {
 			return nil, ErrThresholdDecrypt
 		}
+		thetaInv = thetaInvTmp
 	}
 
 	m := new(big.Int).Mul(lVal, thetaInv)
@@ -1463,8 +1613,10 @@ func CombinePartialDecryptions(pk *ThresholdPublicKey, ct []byte, partials []Thr
 	if !isCanonicalPositive(ct) || len(ct) > parsed.n2Len {
 		return nil, ErrThresholdDecrypt
 	}
-	c := new(big.Int).SetBytes(ct)
-	if !unit(c, parsed.n2) {
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c.SetBytes(ct)
+	if !unitN2(c, parsed.n, parsed.n2) {
 		return nil, ErrThresholdDecrypt
 	}
 
@@ -1473,9 +1625,19 @@ func CombinePartialDecryptions(pk *ThresholdPublicKey, ct []byte, partials []Thr
 		return nil, err
 	}
 
+	// Hoist c^2 and c^4 once across all partial share verifications for ct.
+	c2 := acquireBigInt()
+	defer releaseBigInt(c2)
+	c2.Mul(c, c)
+	c2.Mod(c2, parsed.n2)
+	c4 := acquireBigInt()
+	defer releaseBigInt(c4)
+	c4.Mul(c2, c2)
+	c4.Mod(c4, parsed.n2)
+
 	// Verify EVERY supplied partial decryption offline before combining.
 	for _, p := range partials {
-		if err := verifyPartialDecryptionParsed(pk, parsed, ct, p, contextDigest); err != nil {
+		if err := verifyPartialDecryptionWithPreparedC(pk, parsed, ct, c4, p, contextDigest); err != nil {
 			return nil, err
 		}
 	}
@@ -1504,17 +1666,28 @@ func CombinePartialDecryptionsBatch(pk *ThresholdPublicKey, reqs []ThresholdComb
 	type preparedSlot struct {
 		subset  []ThresholdPartialShare
 		lambdas []*big.Int
+		c4      *big.Int
 	}
 	prepared := make([]preparedSlot, len(reqs))
+	defer func() {
+		for _, sl := range prepared {
+			releaseBigInt(sl.c4)
+		}
+	}()
 	var baseIndices []int
 	var baseLambdas []*big.Int
+
+	c := acquireBigInt()
+	defer releaseBigInt(c)
+	c2 := acquireBigInt()
+	defer releaseBigInt(c2)
 
 	for i, req := range reqs {
 		if !isCanonicalPositive(req.Ciphertext) || len(req.Ciphertext) > parsed.n2Len {
 			return nil, ErrThresholdDecrypt
 		}
-		c := new(big.Int).SetBytes(req.Ciphertext)
-		if !unit(c, parsed.n2) {
+		c.SetBytes(req.Ciphertext)
+		if !unitN2(c, parsed.n, parsed.n2) {
 			return nil, ErrThresholdDecrypt
 		}
 		subset, indices, err := validateCombineSubset(parsed, pk, req.Partials)
@@ -1534,7 +1707,15 @@ func CombinePartialDecryptionsBatch(pk *ThresholdPublicKey, reqs []ThresholdComb
 				baseLambdas = lambdas
 			}
 		}
-		prepared[i] = preparedSlot{subset: subset, lambdas: lambdas}
+		var c4 *big.Int
+		if !alreadyVerified {
+			c2.Mul(c, c)
+			c2.Mod(c2, parsed.n2)
+			c4 = acquireBigInt()
+			c4.Mul(c2, c2)
+			c4.Mod(c4, parsed.n2)
+		}
+		prepared[i] = preparedSlot{subset: subset, lambdas: lambdas, c4: c4}
 	}
 
 	if !alreadyVerified {
@@ -1574,7 +1755,7 @@ func CombinePartialDecryptionsBatch(pk *ThresholdPublicKey, reqs []ThresholdComb
 					}
 					it := items[idx]
 					req := reqs[it.slotIdx]
-					if err := verifyPartialDecryptionParsed(pk, parsed, req.Ciphertext, it.partial, req.ContextDigest); err != nil {
+					if err := verifyPartialDecryptionWithPreparedC(pk, parsed, req.Ciphertext, prepared[it.slotIdx].c4, it.partial, req.ContextDigest); err != nil {
 						errOnce.Do(func() { verifyErr = err })
 						return
 					}

@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.2.0
+
+### Signed Packets, Merkle Proofs, & Streams (`nex`)
+
+- **Signed packets & Merkle inclusion proofs (`nex/packet.go`, `nex/packet_merkle.go`, `nex/packet_stream.go`):** Added Nexum v3.2 signed packet framing, Merkle inclusion proofs, and packet streaming primitives (`nex/packet_test.go`, `nex/packet_fuzz_bench_test.go`).
+- **`GradedReview` digest bindings (`nex/protocol_v3.go`, `nex/graded_review_packet_test.go`):** Added optional `assessment_digest` and `assessment_stream_id` fields validated in `validateGradedReviewShape` and covered by Ed25519 signing and verification via `gradedReviewPayload`.
+
+### Memory & Allocation Optimizations (`nex`, `internal/consensus`, `internal/he`, `adapter`, `internal/message`, `chargeledger`)
+
+- **Hot-path store, protocol, and consensus reductions (`nex/sharded_goal_store.go`, `nex/causal_sod.go`, `nex/accord*.go`, `nex/protocol_v3.go`, `nex/authority_cluster.go`, `nex/store.go`, `nex/sql_store.go`, `internal/consensus/cluster.go`, `internal/consensus/raft_bft.go`):** Added `unique.Handle[string]` string interning for pointer-free `noscan` task slots and byte-keyed shard hashing, precomputed review challenge digest lookup (`ComputeReviewChallengeDigestFromDigest`), stack-buffered signing inputs, validated-key verification fast paths (`protocolV3VerifyValidatedPub`), and reduced allocations across Accord, CausalSoD, consensus, outbox/vault adapters, message contracts, and ledger state.
+- **Pooled crypto scratch buffers (`internal/he/paillier.go`, `internal/he/orproof.go`, `internal/he/threshold_paillier.go`, `internal/he/perf_test.go`):** Added reusable `bigIntPool` scratch management with zero-wipe hygiene across Paillier and threshold proof paths.
+- **Regression guardrails (`nex/alloc_budget_test.go`, `nex/fuzz_memopt_test.go`, `nex/opt3_sql_proto_test.go`):** Added hot-path allocation budget tests, memory-optimization fuzz coverage, and SQL/protocol optimization tests.
+
 ## v3.1.0
 
 ### Zero-Lock Reads, Batch `DiscoverGoal`, & SQLite Read Pool (`nex`)

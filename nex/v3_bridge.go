@@ -72,12 +72,11 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 	origHasWorker := make(map[string]bool, len(bundle.Stages)+len(spec.Stages))
 	baseStages := make([]StageArtifactEvent, 0, len(bundle.Stages)+len(spec.Stages))
 	for _, st := range bundle.Stages {
-		stCopy := cloneStageArtifactEvent(st)
-		existingStages[st.StageID] = stCopy
-		if stCopy.WorkerID != "" {
+		existingStages[st.StageID] = st
+		if st.WorkerID != "" {
 			origHasWorker[st.StageID] = true
 		}
-		baseStages = append(baseStages, stCopy)
+		baseStages = append(baseStages, st)
 	}
 
 	specStageByID := make(map[string]StageSpec, len(spec.Stages))
@@ -121,7 +120,7 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 			TaintPropagating: len(st.AllowedWorkers) == 0 && len(parents) > 0,
 		}
 		existingStages[st.ID] = ev
-		baseStages = append(baseStages, cloneStageArtifactEvent(ev))
+		baseStages = append(baseStages, ev)
 	}
 
 	baseIdxByID := make(map[string]int, len(baseStages))
@@ -129,7 +128,7 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 	anyRemediation := false
 	for i, st := range baseStages {
 		baseIdxByID[st.StageID] = i
-		seededStages[i] = cloneStageArtifactEvent(st)
+		seededStages[i] = st
 		if st.RemediationAuth != nil || len(st.BlockingDissenters) > 0 {
 			anyRemediation = true
 		}
@@ -155,16 +154,18 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 		if !allRegistered {
 			continue
 		}
-		seededStages[idx].WorkerID = st.AllowedWorkers[0]
+		seeded := cloneStageArtifactEvent(cur)
+		seeded.WorkerID = st.AllowedWorkers[0]
 		for _, extraW := range st.AllowedWorkers[1:] {
-			if extraW != seededStages[idx].WorkerID && !slices.Contains(seededStages[idx].DelegatorChain, extraW) {
-				seededStages[idx].DelegatorChain = append(seededStages[idx].DelegatorChain, extraW)
+			if extraW != seeded.WorkerID && !slices.Contains(seeded.DelegatorChain, extraW) {
+				seeded.DelegatorChain = append(seeded.DelegatorChain, extraW)
 			}
 		}
+		seededStages[idx] = seeded
 		seededWorkerMask[st.ID] = true
 	}
 
-	compiledSeeded, compiledErr := compileCausalSoD(bundle.Actors, seededStages, bundle.Edges, bundle.Policy)
+	compiledSeeded, compiledErr := compileCausalSoDInternal(bundle.Actors, seededStages, bundle.Edges, bundle.Policy, false)
 	var baseVerifyErr error
 	if compiledErr == nil {
 		baseVerifyErr = compiledSeeded.verifyAll(false)
@@ -262,26 +263,24 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 		c := p.compiledSeeded
 		aIdx := c.actorIdx[action.ActorID]
 		st := c.stages[sIdx]
-		causal := c.causalWriters[sIdx]
-		base := c.baseWriters[sIdx]
 
 		switch normRole {
 		case StageRoleReviewer:
-			if causal[aIdx] {
-				if base[aIdx] {
+			if c.isCausalWriter(sIdx, aIdx) {
+				if c.isBaseWriter(sIdx, aIdx) {
 					return newCausalErr(st.StageID, action.ActorID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation)
 				}
 				return newCausalErr(st.StageID, action.ActorID, StageRoleReviewer, "reviewer shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
 			}
 			if c.policy.RequireCrossFamilyAllStages && !slices.Contains(st.Reviewers, action.ActorID) {
-				if err := c.checkCrossFamily(sIdx, []string{action.ActorID}, false); err != nil {
+				if err := c.checkCrossFamilyActor(sIdx, action.ActorID, false); err != nil {
 					return err
 				}
 			}
 			return nil
 		case StageRoleDecider:
-			if causal[aIdx] {
-				if base[aIdx] {
+			if c.isCausalWriter(sIdx, aIdx) {
+				if c.isBaseWriter(sIdx, aIdx) {
 					return newCausalErr(st.StageID, action.ActorID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation)
 				}
 				return newCausalErr(st.StageID, action.ActorID, StageRoleDecider, "decider shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
@@ -313,7 +312,7 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 				if err := p.applyStageActionToSlice(&stages[sIdx], action.StageID, wID, StageRoleReviewer); err != nil {
 					return err
 				}
-				c, err := compileCausalSoD(p.bundle.Actors, stages, p.bundle.Edges, p.bundle.Policy)
+				c, err := compileCausalSoDInternal(p.bundle.Actors, stages, p.bundle.Edges, p.bundle.Policy, false)
 				if err != nil {
 					return err
 				}
@@ -327,7 +326,7 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 	if err := p.applyStageActionToSlice(&stages[sIdx], action.StageID, action.ActorID, normRole); err != nil {
 		return err
 	}
-	c, err := compileCausalSoD(p.bundle.Actors, stages, p.bundle.Edges, p.bundle.Policy)
+	c, err := compileCausalSoDInternal(p.bundle.Actors, stages, p.bundle.Edges, p.bundle.Policy, false)
 	if err != nil {
 		return err
 	}
