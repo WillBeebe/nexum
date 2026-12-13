@@ -1,6 +1,6 @@
-# Collaboration examples — Nexum v2.4.1
+# Collaboration examples — Nexum v3
 
-Run from the repository root with Go 1.25 or newer:
+Run from the repository root with Go 1.26 or newer:
 
 ```sh
 go run ./examples/work-bounty
@@ -17,7 +17,7 @@ go run ./examples/dag-orchestrator
 go test -race ./examples/...
 ```
 
-All five use the released Nexum client and primitives. Bounty, compute lease
+The first five examples use the released Nexum client and primitives. Bounty, compute lease
 and delegation share the general contract constructor and atomic settlement.
 Knowledge exchange uses encrypted envelopes; collective funding uses encrypted
 aggregation and equality proofs. Their application logic does not need an

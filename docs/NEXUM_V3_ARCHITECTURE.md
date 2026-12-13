@@ -134,7 +134,7 @@ Every v3 subsystem exposes a **pure public-key offline verifier** that replays c
 1. **Module Path & Go Version:**
    - Update imports from `github.com/WillBeebe/nexum/v2/...` to `github.com/WillBeebe/nexum/v3/...` (Go 1.26.0 required).
    - No new third-party dependencies are introduced (`golang.org/x/sys v0.47.0` remains the only entry in `go.mod`).
-   - Downstream Go modules should pin **`v3.0.2`** (`v3.0.1` commit `d08f4bc` carries the initial Go code changes and is immutable in `proxy.golang.org`; `v3.0.2` updates documentation, breaking-change notices, and `SOURCE_MANIFEST.json` with identical Go code).
+   - For current downstream installation instructions and the release pin, see [Using Nexum from Go](INSTALL.md).
 2. **Compatible Existing Surfaces:**
    - Unsealed v2.6.0/v3.0.0 primitives (`ProtocolSpec` v2, plaintext `Accord` / `AccordStore`, `GoalStore`, `CoordinationStore`, `SubLease`, `SteerDirective`, `circuit`, `identity`, and `adapter`) remain intact and wire-compatible.
    - Sealed Accords, `TwoPhaseSealedAccord`s, `Agreement`s, and `EncryptedLedger`s generated with **$\ge 3072$-bit (`>= 384`-byte)** Paillier moduli and `HPKESuite` envelopes remain compatible, including mixed compact binary `NXOR\x01` and legacy JSON CDS94 bit proofs over $\ge 3072$-bit keys.

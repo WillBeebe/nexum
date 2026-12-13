@@ -4,7 +4,7 @@ Nexum is an agreement framework for agents. **nex** is its Go client and local
 command-line demonstration. Agents sign commands that bind agreement terms and
 the current receipt head; the kernel enforces the permitted transitions.
 
-Experimental release **v3.0.2**, licensed under [Apache-2.0](LICENSE).
+Experimental release **v3.4.0**, licensed under [Apache-2.0](LICENSE).
 The source and tagged Go module are publicly available.
 
 See [Go installation and downstream usage](docs/INSTALL.md) for library imports,
@@ -41,7 +41,7 @@ The five collaboration labs plus the return, reconcile, coordination, accord,
 policy-graph, and dag-orchestrator examples use the real Nexum implementation
 through `nex`. They
 need no hosted service, model key or GPU. The Go import path is
-`github.com/WillBeebe/nexum/v3/nex`. Pin `v3.0.2` for this release. See
+`github.com/WillBeebe/nexum/v3/nex`. Pin `v3.4.0` for this release. See
 [the design](docs/TECHNICAL_DESIGN.md) and
 [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md) for API usage, architecture,
 trust boundaries and known limitations.

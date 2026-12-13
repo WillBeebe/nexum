@@ -1,5 +1,22 @@
 # Changelog
 
+## v3.4.0
+
+- Protocol and Accord validation now reports field-specific errors that wrap the original sentinel. Use `errors.Is` when matching errors.
+- The public API adds named disposition constants and `ArtifactRef.Validate`. The [DAG orchestrator example](examples/dag-orchestrator/README.md) shows how to verify handoffs and branch on reviewed work.
+- The durable outbox keeps admission closed after a failed persistence attempt and serializes gate changes.
+
+### Upgrade checks
+
+Review [return manifests](docs/DURABLE_AGREEMENTS.md) before upgrading.
+Accepted work must return the reviewed success digests. Rejected or breached
+work must return the declared failure artifacts. Reserve `hold` and
+`remediate` for Accord bindings.
+
+## v3.3.0
+
+- Added offline verification of boundary proof claims and custody policies. Reviews are bound to the submitted claims and checked for separation of duties.
+
 ## v3.2.0
 
 ### Signed Packets, Merkle Proofs, & Streams (`nex`)
