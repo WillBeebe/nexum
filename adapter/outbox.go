@@ -72,10 +72,17 @@ type Outbox struct {
 	Quota        int
 	HistoryLimit int
 	now          func() time.Time
+	// Serialize admission changes from the initial latch through the vault
+	// write. An overlapping resume must not clear a stop still awaiting I/O.
+	admissionMu sync.Mutex
 	// mu guards the in-process stopped latch and clock callback; admission.gate
 	// persists the admission gate across processes sharing or copying the vault.
 	mu      sync.Mutex
 	stopped bool
+	// stopUnpersisted is set when StopAdmission latched in-process but could
+	// not write the durable gate. While set, a durable gate reading
+	// Stopped=false must not clear the in-process latch (fail closed).
+	stopUnpersisted bool
 	// index caches validated per-box metadata under o.vault.withLock, avoiding
 	// O(N) full-vault AEAD decrypts and multi-megabyte JSON unmarshals on
 	// Enqueue, Due, and Unresolved when .box files are unchanged on disk.
@@ -402,22 +409,55 @@ func (o *Outbox) setStopped(stopped bool) {
 	o.stopped = stopped
 }
 
-func (o *Outbox) StopAdmission() {
-	if o == nil {
+// syncStoppedFromGate adopts the durable gate's Stopped value, except that a
+// stop which failed to persist stays latched until a durable write succeeds.
+func (o *Outbox) syncStoppedFromGate(stopped bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.stopUnpersisted && !stopped {
+		o.stopped = true
 		return
+	}
+	o.stopped = stopped
+}
+
+// setStoppedDurable records a stop/resume that was written to the durable gate.
+func (o *Outbox) setStoppedDurable(stopped bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.stopped = stopped
+	o.stopUnpersisted = false
+}
+
+// StopAdmission stops new Enqueue calls. The in-process latch is always set,
+// even when the durable gate cannot be read or written; in that case the error
+// is returned and the latch stays closed until a later successful
+// StopAdmission, SealAdmission or ResumeAdmission persists the gate.
+func (o *Outbox) StopAdmission() error {
+	if o == nil {
+		return ErrItem
 	}
 	if o.vault == nil {
 		o.setStopped(true)
-		return
+		return nil
 	}
-	_ = o.withLock(func() error {
-		o.setStopped(true)
+	o.admissionMu.Lock()
+	defer o.admissionMu.Unlock()
+	o.mu.Lock()
+	o.stopped = true
+	o.stopUnpersisted = true
+	o.mu.Unlock()
+	return o.withLock(func() error {
 		gate, _, err := o.readAdmissionGateLocked()
 		if err != nil {
 			return err
 		}
 		gate.Stopped = true
-		return o.writeAdmissionGateLocked(gate)
+		if err := o.writeAdmissionGateLocked(gate); err != nil {
+			return err
+		}
+		o.setStoppedDurable(true)
+		return nil
 	})
 }
 
@@ -428,6 +468,8 @@ func (o *Outbox) SealAdmission(generation uint64) error {
 	if o == nil || o.vault == nil {
 		return ErrItem
 	}
+	o.admissionMu.Lock()
+	defer o.admissionMu.Unlock()
 	return o.withLock(func() error {
 		gate, exists, err := o.readAdmissionGateLocked()
 		if err != nil {
@@ -435,7 +477,7 @@ func (o *Outbox) SealAdmission(generation uint64) error {
 		}
 		if generation < gate.Generation {
 			if exists {
-				o.setStopped(gate.Stopped)
+				o.syncStoppedFromGate(gate.Stopped)
 			}
 			return ErrActivation
 		}
@@ -444,7 +486,7 @@ func (o *Outbox) SealAdmission(generation uint64) error {
 		if err := o.writeAdmissionGateLocked(gate); err != nil {
 			return err
 		}
-		o.setStopped(true)
+		o.setStoppedDurable(true)
 		return nil
 	})
 }
@@ -455,6 +497,8 @@ func (o *Outbox) ResumeAdmission(generation uint64) error {
 	if o == nil || o.vault == nil {
 		return ErrItem
 	}
+	o.admissionMu.Lock()
+	defer o.admissionMu.Unlock()
 	return o.withLock(func() error {
 		gate, exists, err := o.readAdmissionGateLocked()
 		if err != nil {
@@ -462,7 +506,7 @@ func (o *Outbox) ResumeAdmission(generation uint64) error {
 		}
 		if generation < gate.Generation {
 			if exists {
-				o.setStopped(gate.Stopped)
+				o.syncStoppedFromGate(gate.Stopped)
 			}
 			return ErrActivation
 		}
@@ -471,7 +515,7 @@ func (o *Outbox) ResumeAdmission(generation uint64) error {
 		if err := o.writeAdmissionGateLocked(gate); err != nil {
 			return err
 		}
-		o.setStopped(false)
+		o.setStoppedDurable(false)
 		return nil
 	})
 }
@@ -492,11 +536,9 @@ func (o *Outbox) AdmissionSealed() (bool, uint64, error) {
 			return err
 		}
 		if exists {
-			o.setStopped(gate.Stopped)
-			sealed = gate.Stopped
-		} else {
-			sealed = o.admissionStopped()
+			o.syncStoppedFromGate(gate.Stopped)
 		}
+		sealed = o.admissionStopped()
 		gen = gate.Generation
 		return nil
 	})
@@ -589,11 +631,9 @@ func (o *Outbox) Enqueue(item OutboundItem) error {
 			return err
 		}
 		if exists {
-			o.setStopped(gate.Stopped)
-			if gate.Stopped {
-				return ErrAdmissionStopped
-			}
-		} else if o.admissionStopped() {
+			o.syncStoppedFromGate(gate.Stopped)
+		}
+		if o.admissionStopped() {
 			return ErrAdmissionStopped
 		}
 		if err := o.ensureSyncedLocked(); err != nil {

@@ -109,7 +109,11 @@
   },
   {
     "path": "adapter/outbox.go",
-    "sha256": "52405843803582896b6641ddda4d58da640b4e3bc12d2f596e70a87d30fb66ed"
+    "sha256": "b44d831abe84b358a554fa02fd74ae4db57d4e323b80abfbcca4c3189947a465"
+  },
+  {
+    "path": "adapter/outbox_stop_failclosed_test.go",
+    "sha256": "07624537c4c65cc3e264ebd5a1295bbbf249744089d3708719e210808521f50d"
   },
   {
     "path": "adapter/outbox_terminal_test.go",
