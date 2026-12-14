@@ -1,17 +1,21 @@
-// Command nex runs a local signed agreement demonstration.
+// Command nex runs signed agreement and offline appeal workflows.
 package main
 
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/WillBeebe/nexum/v3/nex"
 	"os"
 	"time"
+
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 func run() error {
+	if len(os.Args) >= 2 && os.Args[1] == "appeal" {
+		return runAppeal(os.Args[2:], os.Stdin, os.Stdout)
+	}
 	if len(os.Args) != 2 || os.Args[1] != "demo" {
-		return fmt.Errorf("usage: nex demo")
+		return fmt.Errorf("usage: nex demo | nex appeal <spec|verify|authorize>")
 	}
 	buyer, err := nex.NewIdentity()
 	if err != nil {

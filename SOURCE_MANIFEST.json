@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "212d616007522fed8d6d6d409fac11f206b370c2730a3c1c14abb2119338f4eb"
+    "sha256": "62b0cdc8fc8168548015d1140e40107e0a563355dc593023731f51c469804a4c"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -164,8 +164,16 @@
     "sha256": "a63710e8dad2bb522c992c04efb6269d7685cdf68da1c3ba40241f9e8b677ea6"
   },
   {
+    "path": "cmd/nex/appeal.go",
+    "sha256": "4c0cca13beabc51c616d7b241aacbc615f517115e62a1411a86974220ea1aa90"
+  },
+  {
     "path": "cmd/nex/main.go",
-    "sha256": "b0100f8d69991d570d7badceccc7bf996ac5591d6300ac0915db708365146e61"
+    "sha256": "66f0d2fa75d353a244b82e9d2eabf8a2de4faf09ee9bd65f4ff6801be73ac1ad"
+  },
+  {
+    "path": "docs/APPEALS.md",
+    "sha256": "66804e106a2e817526c40077062b6976fbedb4a62339359036f32c02cbc0db98"
   },
   {
     "path": "docs/DURABLE_AGREEMENTS.md",
@@ -173,7 +181,7 @@
   },
   {
     "path": "docs/ECOSYSTEM_ROADMAP.md",
-    "sha256": "7e28854d142c2df3fc47a1190800038b96635f0ed7ff4bdbee445afa42575b08"
+    "sha256": "04071e3783ffe7421ec38ce6e9ee126fd93edd415a148271a8f91034c681c952"
   },
   {
     "path": "docs/INSTALL.md",
@@ -521,7 +529,7 @@
   },
   {
     "path": "nex/accord_authorize.go",
-    "sha256": "49912ef344af9c2cc26df3497954df10a37f2c961b2b4f84cbb4cdb32de28bed"
+    "sha256": "191df0282bea91ceeaefa2963a31f4e34351ae09f81e265328a7662b3d375473"
   },
   {
     "path": "nex/accord_authorize_test.go",
@@ -590,6 +598,14 @@
   {
     "path": "nex/alloc_budget_test.go",
     "sha256": "f08cc85a26edf57fb934639f3fc38b7122e0f46e84739492003cdd21beffecb7"
+  },
+  {
+    "path": "nex/appeal.go",
+    "sha256": "e09c1888cb53e41811460e6e31bd70dd103cd4cddc633b44adc7c9dc9e5825b0"
+  },
+  {
+    "path": "nex/appeal_test.go",
+    "sha256": "88ed279e635b5a92045c8791d8f560fe64f3dc629c53946f7038780793c15076"
   },
   {
     "path": "nex/authority_cluster.go",
@@ -770,6 +786,14 @@
   {
     "path": "nex/protocol_v3_test.go",
     "sha256": "b6b97cd10907dd1ea8eda775dd1c0456d299899bb6f0a048025539ce9b548c2d"
+  },
+  {
+    "path": "nex/required_method.go",
+    "sha256": "a5027a27e52583c4493f2bfac9765b9109255600c1ca8a2c5a72e5f7f91500e1"
+  },
+  {
+    "path": "nex/required_method_test.go",
+    "sha256": "f3e7bffbad00281039fcf5a613a08e369339d6daed329a0b831f066ae4b1aca5"
   },
   {
     "path": "nex/scale_bench_test.go",

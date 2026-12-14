@@ -127,18 +127,25 @@ func AuthorizeDispositionFromAccord(bundle AccordBundle, expectedAccordID, expec
 	if err != nil {
 		return AccordView{}, err
 	}
-	if view.Phase != AccordPhaseDecided || view.Outcome == nil || view.Outcome.WinningBinding == nil ||
-		view.Outcome.WinningBinding.Kind != BindingDisposition {
-		return AccordView{}, ErrAccordBinding
-	}
 	candidate := OptionBinding{
 		Kind:           BindingDisposition,
 		Disposition:    disposition,
 		ActionHash:     actionHash,
 		ParametersHash: parametersHash,
 	}
-	if candidate.Commitment() == "" || candidate.Commitment() != view.Outcome.WinningCommitment {
-		return AccordView{}, ErrAccordBinding
+	if err := authorizeDisposition(view, candidate); err != nil {
+		return AccordView{}, err
 	}
 	return view, nil
+}
+
+func authorizeDisposition(view AccordView, candidate OptionBinding) error {
+	if view.Phase != AccordPhaseDecided || view.Outcome == nil || view.Outcome.WinningBinding == nil ||
+		view.Outcome.WinningBinding.Kind != BindingDisposition || candidate.Kind != BindingDisposition {
+		return ErrAccordBinding
+	}
+	if commitment := candidate.Commitment(); commitment == "" || commitment != view.Outcome.WinningCommitment {
+		return ErrAccordBinding
+	}
+	return nil
 }

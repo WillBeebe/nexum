@@ -49,6 +49,7 @@ Import in Go: `github.com/WillBeebe/nexum/v3/nex` (pin `v3.4.0`). See [Go instal
 
 - **[Nectere](https://github.com/WillBeebe/nectere)** ([nectere.fyi](https://nectere.fyi)) — Embeds Nexum to verify multi-agent swarms, independent witness reviews, and Accords across Antigravity, Claude, Cursor, Codex, and OpenCode.
 - **[Comlink](https://github.com/WillBeebe/comlink-client)** ([comlink.fyi](https://comlink.fyi)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
+- **[Required methods](docs/ECOSYSTEM_ROADMAP.md#verify-a-required-method)** — Verify a signed task's method, policy and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
 - **[Infrastructure for cooperation](docs/ECOSYSTEM_ROADMAP.md)** — The ecosystem roadmap covers three Tier 0 projects (Nexum, Comlink, and Nectere), six established Tier 1 tools (Speculum, Testis, Portus, Vestigium, Concordia, and Legatus), and seven standalone experiments.
 - **[Cooperation drill](docs/ECOSYSTEM_ROADMAP.md#cooperation-demo)** — Pair two identities, check signed results, and resume an interrupted delivery. The **[release runner](scripts/release/README.md)** tests a pinned revision against both consumers and compares two builds of each command.
 

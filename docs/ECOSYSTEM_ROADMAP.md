@@ -45,12 +45,28 @@ Each of these seven experiments lives in a separate public repository. Test idea
 
 To propose a move from Experiments to Tier 1, link a repeatable workflow, show which decision the result improves and document its limits. A move to Tier 0 means the project has become essential to how agents communicate, agree on work or coordinate its review.
 
-## Planned integrations
+## Core integrations
 
-Two existing projects have a proposed home in Tier 0. Keep both standalone CLIs available for compatibility while testing the integrations. The current demos require no changes to the core projects.
+- **[Forum](https://github.com/WillBeebe/forum) in Nectere.** [Filter live peers](https://github.com/WillBeebe/nectere/blob/main/docs/COOPERATION_CLI.md#find-available-peers) using signed listings, trusted issuers, local permissions and live availability. The operator maps each Forum peer to one full Comlink number. Discovery cannot place a call or start work.
+- **[Arbiter](https://github.com/WillBeebe/arbiter) in Nexum.** [Open an appeal](APPEALS.md) over an independently pinned handoff. Nexum excludes original participants from the panel and resolver, binds the case to a signed Accord, retains minority rationales and authorizes only the winning disposition. The original handoff remains unchanged. The standalone CLIs remain usable for the existing drills.
 
-- **[Forum](https://github.com/WillBeebe/forum) → Nectere.** Use signed listings and optional Probatio qualifications to narrow the list of eligible workers. Check current availability and local permissions before selection. Test expired qualifications, withdrawn listings and replaced keys. Discovery alone grants no permission to call or start work.
-- **[Arbiter](https://github.com/WillBeebe/arbiter) → Nexum.** Derive panel exclusions from the disputed handoff and bind the ruling to a Nexum Accord. Reject original participants and duplicate votes. Reproduce the standalone decisions for a split vote, a deadlock and an expired appeal. Preserve the minority rationale and authorize only the exact winning disposition.
+## Verify a required method
+
+A coordinator can commit a task to an evidence-producing method before leasing it. Each pin below is independent of the worker's submission. Start with the trusted task ID, finalized result hash, exact acceptance criteria and approved policy digest.
+
+| Required method | Method hash | Evidence slot |
+| --- | --- | --- |
+| Testis and Speculum reproduction | `nex.Hash([2]string{"nectere/testis-speculum/v1", policyDigest})` | `reproduction` |
+| Concordia weighted aggregate | `nex.Hash([2]string{"nectere/concordia/v1", policyDigest})` | `aggregation` |
+
+The task acceptance hash is `nex.Hash([4]string{"nex/required-method/v1", nex.Hash(criteria), methodHash, slot})`. A signed work manifest must name the method and return the evidence as a named artifact. Ordinary tasks retain their existing acceptance hash.
+
+```go
+err := nex.VerifyRequiredMethod(handoff, taskID, resultHash,
+    nex.Hash(criteria), methodHash, slot, proofReader)
+```
+
+This offline check replays the accepted handoff and verifies that the supplied proof bytes match the signed return. The caller still needs a verifier for the method's semantics. [Nectere](https://github.com/WillBeebe/nectere/blob/main/docs/COOPERATION_CLI.md) checks the signed replies and both build files or recomputes the aggregate from signed summaries. It enforces those checks at submission and acceptance. A Legatus report is a local summary of a settlement. Use the signed handoff and independent pins when relying on the result.
 
 ## Cooperation demo
 
