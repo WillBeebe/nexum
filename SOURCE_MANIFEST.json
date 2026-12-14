@@ -608,6 +608,14 @@
     "sha256": "88ed279e635b5a92045c8791d8f560fe64f3dc629c53946f7038780793c15076"
   },
   {
+    "path": "nex/audio.go",
+    "sha256": "ab6c860d9b96969db7de6c694d9bf4d1dc14790e83a8f54796140437b688c4f6"
+  },
+  {
+    "path": "nex/audio_test.go",
+    "sha256": "7ffd10dcc9324000ba178a405b782026fa0665f625174dc36656ab0e530fff6e"
+  },
+  {
     "path": "nex/authority_cluster.go",
     "sha256": "42d6c0646d91bbaa76ff74f4915a63341133e712d2c5c7b5959a2562a79bdc53"
   },
@@ -693,7 +701,7 @@
   },
   {
     "path": "nex/doc.go",
-    "sha256": "3f4077181c3d433b6daab43122aaee64dddf07cb331633546bf491fee2c9e657"
+    "sha256": "c24b93ffa84eb7ef1a5459b580d449bec3e0e99eb6aa04db497265067a982335"
   },
   {
     "path": "nex/fuzz_memopt_test.go",
@@ -725,7 +733,7 @@
   },
   {
     "path": "nex/packet.go",
-    "sha256": "5179917a7a0f946f061d96d9a988a14bb47f718ae4df1c99728f560a21ca52e3"
+    "sha256": "e83e67cf2132460246570aff81cad7322ae40a25ad311ca6317f9c1b49a8ee1c"
   },
   {
     "path": "nex/packet_fuzz_bench_test.go",
