@@ -1,0 +1,18 @@
+{
+  "session_id": "oc-local-40",
+  "conversation_id": "oc-local-40",
+  "parent_session_id": "",
+  "root_session_id": "",
+  "hook_event_name": "pre-tool-use",
+  "cwd": "/Users/wbeebe/repos/nectere",
+  "workspace_paths": ["/Users/wbeebe/repos/nectere"],
+  "tool_name": "nex_work_report",
+  "tool_use_id": "call_124",
+  "tool_input": {
+    "swarm_id": "swm-20261214-031656-85cdbb24",
+    "task_name": "m28-gemini-3-1-pro-preview",
+    "content": "Nectere coordinates dozens of AI agents in a shared codebase with dynamic graphs, cross-family verification, and multi-machine mesh support.",
+    "summary": "Read README and summarized Nectere in one sentence.",
+    "park": true
+  }
+}

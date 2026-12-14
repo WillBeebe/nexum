@@ -1,8 +1,12 @@
-# Agent ecosystem roadmap
+# Infrastructure for cooperation
 
-The first shared workflow checks whether a proposed [Nexum](https://github.com/WillBeebe/nexum) revision still works with [Comlink](https://github.com/WillBeebe/comlink-client) and [Nectere](https://github.com/WillBeebe/nectere). Each owner decides which tests can run and which evidence can leave their machine.
+Two operators should be able to agree on a job, do the work on their own machines and check each other’s results. Each operator decides which tests may run and which evidence may leave their machine.
 
-## Core projects
+This roadmap groups projects by their role and the evidence for their use. Assess production readiness and support separately for each project.
+
+## Tier 0 — Core projects
+
+These three projects define how agents communicate, agree on work and coordinate its review.
 
 | Project | Responsibility |
 | --- | --- |
@@ -10,101 +14,96 @@ The first shared workflow checks whether a proposed [Nexum](https://github.com/W
 | [Comlink](https://github.com/WillBeebe/comlink-client) | Connect approved peers over encrypted live calls and transport signed agreements. |
 | [Nectere](https://github.com/WillBeebe/nectere) | Assign work, run it across hosts, and collect independent reviews. |
 
-## First milestone
+## Tier 1 — Established tools
 
-Start with ten independent Go modules. Each has its own demo and a CLI for local inputs. [Run the combined demo](https://github.com/WillBeebe/legatus/blob/main/docs/demo.md) to inspect their reports in Legatus. The combined demo exercises reporting with synthetic data. The [release runner](../scripts/release/README.md) tests real commits on one host. Verification by separate operators is a later milestone.
+These six tools have demonstrated their value in repeatable workflows. Use them to verify, deliver, recheck, analyze and report results.
 
-| Project | Initial local workflow |
+| Project | Responsibility | Evidence |
+| --- | --- | --- |
+| [Speculum](https://github.com/WillBeebe/speculum) | Compare two builds and verify their source, recipe and signing keys. | [Release checks](#release-checks) and [Nexum handoff verification](https://github.com/WillBeebe/speculum/tree/main/examples/handoff) |
+| [Testis](https://github.com/WillBeebe/testis) | Bind signed replies to one reproduction request. Distinguish a missing witness, invalid evidence and a genuine disagreement. | [Signed reproduction and replay checks](#cooperation-demo) |
+| [Portus](https://github.com/WillBeebe/portus) | Resume an interrupted transfer. Check the approved size and digest before making the file available. | [Recovery and duplicate delivery checks](#cooperation-demo) |
+| [Vestigium](https://github.com/WillBeebe/vestigium) | Trace which conclusions need rechecking when their evidence changes. | [Selective rechecks in Nectere](https://github.com/WillBeebe/nectere/blob/main/docs/VESTIGIUM.md) |
+| [Concordia](https://github.com/WillBeebe/concordia) | Verify signed summaries from different sites and weight each by its sample count. | [Three-lab demo](https://github.com/WillBeebe/concordia#offline-demo-legatus-agent-reportv1) |
+| [Legatus](https://github.com/WillBeebe/legatus) | Bring reports and their supporting evidence together in one local dashboard. | [Release checks](#release-checks) and [five-project demo](#cooperation-demo) |
+
+## Experiments
+
+Each of these seven experiments lives in a separate public repository. Test ideas there first. Bring a capability into a core project only after a repeatable workflow shows why it belongs there.
+
+| Project | Local workflow | Next acceptance check |
+| --- | --- | --- |
+| [Tessera](https://github.com/WillBeebe/tessera) | Pin an owner and a witness to distinct public identities. | Replace the witness identity. Both operators must reject the old pair after adopting the new fingerprint. |
+| [Forma](https://github.com/WillBeebe/forma) | Check a single Go source file against a shared recipe before building it. | Build on two hosts with matching toolchains. Change one input and confirm the recipe fails before compilation. |
+| [Casus](https://github.com/WillBeebe/casus) | Run failure drills and check the observed recovery outcomes. | Restart one host during delivery and verify that exactly one complete file appears. |
+| [Fabrica](https://github.com/WillBeebe/fabrica) | Schedule requests against local inventory and reclaim unused resources. | Compete for one accelerator, restart the scheduler and confirm only the current reservation runs. Release capacity once. |
+| [Probatio](https://github.com/WillBeebe/probatio) | Score a fixed challenge and issue a time-limited qualification. | Change the model, tool or test revision. Reject the old qualification and any credential from a withdrawn issuer. |
+| [Pactum](https://github.com/WillBeebe/pactum) | Find terms both policies allow and bind approvals to a revision. | Reconnect during a counteroffer. Reject a superseded approval and accept only the latest mutually approved terms. |
+| [Posta](https://github.com/WillBeebe/posta) | Hold structured invitations with separate sender and recipient checks. | Restart both endpoints after a lost acknowledgement. Detect duplicates and expiry without retaining call speech. |
+
+## How projects change tiers
+
+To propose a move from Experiments to Tier 1, link a repeatable workflow, show which decision the result improves and document its limits. A move to Tier 0 means the project has become essential to how agents communicate, agree on work or coordinate its review.
+
+## Planned integrations
+
+Two existing projects have a proposed home in Tier 0. Keep both standalone CLIs available for compatibility while testing the integrations. The current demos require no changes to the core projects.
+
+- **[Forum](https://github.com/WillBeebe/forum) → Nectere.** Use signed listings and optional Probatio qualifications to narrow the list of eligible workers. Check current availability and local permissions before selection. Test expired qualifications, withdrawn listings and replaced keys. Discovery alone grants no permission to call or start work.
+- **[Arbiter](https://github.com/WillBeebe/arbiter) → Nexum.** Derive panel exclusions from the disputed handoff and bind the ruling to a Nexum Accord. Reject original participants and duplicate votes. Reproduce the standalone decisions for a split vote, a deadlock and an expired appeal. Preserve the minority rationale and authorize only the exact winning disposition.
+
+## Cooperation demo
+
+The [five-project demo](https://github.com/WillBeebe/casus/blob/main/scripts/cooperate.py) runs on one machine. Tessera pairs two local identities. Forma builds the same program twice. Testis checks signed replies, Portus resumes an interrupted delivery and Casus checks the results. The drill also changes the source, withholds a reply, supplies conflicting signed results and retries a completed delivery.
+
+The script writes five reports for Legatus. From the parent directory of the six sibling checkouts, use Go 1.26 or later and Python 3.11 or later.
+
+```sh
+set -e
+out=$(mktemp -d)
+for tool in tessera forma testis portus casus legatus; do
+  (cd "$tool" && go build -o "$out/$tool" "./cmd/$tool")
+done
+python3 casus/scripts/cooperate.py --bin-dir "$out" \
+  --source forma/examples/digest/main.go --reports "$out/reports"
+"$out/legatus" render -strict -dir "$out/reports" -out "$out/dashboard.html"
+```
+
+The [first GitHub Actions run](https://github.com/WillBeebe/casus/actions/runs/49212172411) passed the drill and reproduced the same recipe and artifact digests on a second runner. The transfer resumed locally on the first runner.
+
+### Two-host checks
+
+A separate rehearsal used macOS on Arm and Linux on x86-64. Both hosts built the same 2,753,256-byte executable with Go 1.27.4 and signed their results locally. One administrator controlled both hosts.
+
+| Tool | Observed result |
 | --- | --- |
-| [Legatus](https://github.com/WillBeebe/legatus) | Render the ten projects’ reports together and inspect their underlying evidence. |
-| [Speculum](https://github.com/WillBeebe/speculum) | Compare two build attestations for a pinned source and recipe. Verify a Nexum task artifact against independent pins in the [handoff example](https://github.com/WillBeebe/speculum/tree/main/examples/handoff). |
-| [Vestigium](https://github.com/WillBeebe/vestigium) | Keep a claim graph on disk. Trace a stale result through its dependencies to the evidence that changed. |
-| [Fabrica](https://github.com/WillBeebe/fabrica) | Schedule requests against local inventory and reclaim unused resources in a trace. |
-| [Forum](https://github.com/WillBeebe/forum) | Filter and rank independently signed listings with operator-selected keys. |
-| [Probatio](https://github.com/WillBeebe/probatio) | Score a fixed challenge and verify a time-limited qualification for the tested subject and tools. |
-| [Pactum](https://github.com/WillBeebe/pactum) | Intersect two local policies, explain mismatches and bind approvals to a particular revision. |
-| [Posta](https://github.com/WillBeebe/posta) | Deposit and open a structured invitation with separate recipient and sender trust checks. |
-| [Arbiter](https://github.com/WillBeebe/arbiter) | Evaluate signed reviewer votes against a local case and preserve the grounds for dissent. |
-| [Concordia](https://github.com/WillBeebe/concordia) | Compute a count-weighted result from independently verified local summaries. |
+| Testis | Verified both files, located a one-byte difference in a separate signed test and rejected replay against 32 other requests. Both hosts rejected the old request after adopting a new Tessera witness identity. |
+| Portus | Resumed over an SSH range reader after five short reads and two receiver exits. The last process fetched only the remaining 918,248 bytes. Portus rejected corrupted data in transit and on disk. One of 12 competing receivers published the file and 32 later deliveries left it unchanged. |
+
+The next pilot needs two owners who independently confirm and retain fingerprints for the paired identities, source file and recipe. Each owner should review the inputs locally and exchange only the agreed evidence. Casus checks reported observations. It cannot authenticate the observer.
 
 ## Release checks
 
-For [Nexum v3.4.0](https://github.com/WillBeebe/nexum/tree/v3.4.0), the release checks used four tools. Fabrica modeled the work before it ran. Speculum verified paired builds of `nex`, `comlink` and `dag-ctl` against their source revisions, recipes and signing keys. Vestigium checked which conclusions would become stale after a change to Nexum. Legatus collected all six reports for inspection.
+The [release runner](../scripts/release/README.md) checks whether a proposed Nexum revision still works with Comlink and Nectere. For [Nexum v3.4.0](https://github.com/WillBeebe/nexum/tree/v3.4.0), Fabrica modeled the work before it ran. Speculum verified paired builds of `nex`, `comlink` and `dag-ctl` against their source revisions, recipes and signing keys. Vestigium checked which conclusions would become stale after a change to Nexum. Legatus collected all six reports for inspection.
 
 The two builds had separate caches and signing keys on the same machine. A second operator with independently retained pins is the next step. [Run the checks locally](../scripts/release/README.md) before publishing a candidate.
 
-## Delivery sequence
-
-1. **Reproduce a release.** Begin with Speculum, Vestigium, Fabrica and Legatus. Run one pinned build twice, compare the files and record the verified result as evidence. Change a source revision and identify every affected conclusion. Track unavailable workers separately from failed builds.
-2. **Invite another operator.** Combine Probatio, Forum, Pactum and Posta. Find a qualified peer, agree on resources and permitted outputs, and invite the peer to work. An explicit acceptance starts the job. A delivery receipt alone grants no authority.
-3. **Resolve disagreements.** Introduce Arbiter when two build results disagree. Use Concordia for compatible numeric measurements across runs. Preserve missing participants, dissent and inconclusive outcomes in the operator view.
-4. **Pilot with two independent hosts.** Verify disconnects, replay handling, policy changes and restarts on synthetic inputs. Require separate owners, independent pins, operator-controlled limits and a documented recovery procedure before enabling external effects.
-
 ## Project milestones and acceptance checks
 
-### Vestigium
-
-Import an accepted Nexum handoff as evidence with explicit task and result pins. Export an ordered list of affected claims to a Nectere recheck pipeline.
-
-**Acceptance check**  Change a dependency on a three-step build and recheck only the affected claims. Retain dissent and prevent a stale answer from clearing a newer invalidation.
-
-### Forum
-
-Accept a Probatio qualification as optional evidence for a capability. Resolve an approved listing to a Comlink contact without starting a call.
-
-**Acceptance check**  Replace a key, withdraw a listing and let a credential expire. A disconnected peer must distinguish unknown freshness from a current endorsement.
-
-### Probatio
-
-Run the test suite in an isolated Nectere job. Attach its signed result to the qualification and allow Forum to match a required suite revision.
-
-**Acceptance check**  Change one model, tool or test revision. The old qualification must stop satisfying the new requirement. Test expired and withdrawn issuers.
-
-### Pactum
-
-Carry proposals over an answered Comlink call. Construct a Nexum agreement from mutually approved terms and retain the predecessor when amending.
-
-**Acceptance check**  Reconnect during a counteroffer, then replay a superseded approval. Only the latest mutually accepted terms may start work.
-
-### Posta
-
-Define retention, quota, acknowledgement and explicit deletion rules. Add a receiver that can surface an invitation before an optional live Comlink call.
-
-**Acceptance check**  Disconnect during receipt and restart both endpoints. Demonstrate duplicate handling, expiry and lost-device recovery without archiving call speech.
-
-### Speculum
-
-Run a fixed Go recipe on two independent Nectere workers. Exchange only the attestations and permitted evidence through Comlink.
-
-**Acceptance check**  Verify a Nexum release against both downstream modules. Record a matching build, a divergent build and an unreachable builder as distinct outcomes.
-
-### Arbiter
-
-Use a disputed Nectere handoff as the case record. Derive panel exclusions from the work history and bind the final ruling to a Nexum Accord.
-
-**Acceptance check**  Try an appeal with an original author on the panel and test a split vote at the deadline. Preserve the previous decision when evidence changes.
-
-### Fabrica
-
-Persist reservations with a Nexum budget record. Map an authorized grant to a preconfigured Nectere worker profile with enforced resource limits.
-
-**Acceptance check**  Compete for one accelerator, lose the scheduler and restart. Verify that only the current reservation can run and that release restores capacity once.
-
-### Legatus
-
-Add read-only adapters for Nectere task status, pinned Nexum results and Comlink availability. Display data origin, time and verification state separately.
-
-**Acceptance check**  Build a native macOS and iOS review flow. Test offline viewing, expired actions and a changed payload between inspection and approval.
-
-### Concordia
-
-Run an identical analysis recipe at each participating site and compare study definitions before transport. Add an optional Nexum aggregate protocol for eligible metrics.
-
-**Acceptance check**  Reproduce the result with unequal cohorts and missing participants. Evaluate repeated-query disclosure, minimum cohorts and withdrawal rules before any sensitive use.
+| Tier 1 tool | Milestone | Acceptance check |
+| --- | --- | --- |
+| Speculum | Reproduce a Nexum release with both downstream modules on independent Nectere workers. | Record a matching build, a divergent build and an unavailable worker separately. |
+| Testis | Have two independent owners approve the inputs and sign their own results. | Verify each owner's locally retained fingerprints. Confirm that one owner can decline without the other accepting work on their behalf. |
+| Portus | Recover an approved delivery across hosts after a restart. | Resume from the last saved byte, reject changed content and leave any existing destination untouched. |
+| Vestigium | Import a verified Nexum handoff with task and result pins. Schedule rechecks in dependency order. | Change one input in a three-step build. Recheck only affected claims and reject stale answers to newer changes. |
+| Concordia | Compare study definitions before combining summaries from separate sites. | Test unequal cohorts, missing participants and withdrawal. Assess repeated queries and minimum cohort sizes before using sensitive data. |
+| Legatus | Show the source, time and verification state of Nectere, Nexum and Comlink reports in a read-only view. | Review offline on macOS and iOS. Detect expired actions and changes between inspection and approval. |
 
 ## Shared demo report
 
-Each module runs with `go run ./cmd/<project> demo` from its repository root. Standard output contains one JSON object. Diagnostics go to standard error.
+The [legacy ten-project demo](https://github.com/WillBeebe/legatus/blob/main/docs/demo.md) runs Speculum, Vestigium, Concordia, Legatus, Fabrica, Probatio, Pactum, Posta and the standalone Forum and Arbiter CLIs with synthetic inputs. For example, Concordia combines 50 measurements from three simulated labs of different sizes. The overall mean is 74 ms. Giving each lab equal weight would yield 110 ms.
+
+Run an individual demo with `go run ./cmd/<project> demo` from its repository root. Standard output contains one JSON object. Diagnostics go to standard error.
 
 ```json
 {

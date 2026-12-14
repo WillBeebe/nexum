@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "968a51abe24724e174916b1e59ef5c40d5588d242ead3ea1ed604a59e8a00a91"
+    "sha256": "212d616007522fed8d6d6d409fac11f206b370c2730a3c1c14abb2119338f4eb"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -173,7 +173,7 @@
   },
   {
     "path": "docs/ECOSYSTEM_ROADMAP.md",
-    "sha256": "3e583c9e70fcee32bfa1ec0cbf9ac08222e0eb238232f94baa569a70d464d84c"
+    "sha256": "7e28854d142c2df3fc47a1190800038b96635f0ed7ff4bdbee445afa42575b08"
   },
   {
     "path": "docs/INSTALL.md",
@@ -334,6 +334,14 @@
   {
     "path": "identity/storage.go",
     "sha256": "151213893c1dce825fdafd72d4eb5fc8fd927445ccde125be5a0fd9bb1ae29ff"
+  },
+  {
+    "path": "input.json",
+    "sha256": "f97a54db3680a85f5b9d5ee42f63a1027f73d2248522098d7178a5dc85937651"
+  },
+  {
+    "path": "input2.json",
+    "sha256": "ec2a8d00c9aba82595ec469fd07a082379baf6b819517db0ac4eb1b60c0b6006"
   },
   {
     "path": "internal/consensus/cluster.go",
