@@ -64,6 +64,7 @@ const (
 	PacketKindREPLLog    PacketKind = "repl_log"
 	PacketKindTranscript PacketKind = "transcript"
 	PacketKindRelease    PacketKind = "release"
+	PacketKindAudio      PacketKind = "audio"
 )
 
 // Valid reports whether k is a recognized PacketKind enum value.
@@ -76,7 +77,8 @@ func (k PacketKind) Valid() bool {
 		PacketKindBundle,
 		PacketKindREPLLog,
 		PacketKindTranscript,
-		PacketKindRelease:
+		PacketKindRelease,
+		PacketKindAudio:
 		return true
 	default:
 		return false
@@ -127,7 +129,7 @@ func validatePacketKindField(sentinel error, k PacketKind) error {
 		sentinel,
 		"kind",
 		fmt.Sprintf("invalid packet kind %q", k),
-		"use one of: work, review, audit, artifact, bundle, repl_log, transcript, release",
+		"use one of: work, review, audit, artifact, bundle, repl_log, transcript, release, audio",
 	)
 }
 

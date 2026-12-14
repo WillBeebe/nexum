@@ -10,6 +10,14 @@
 // keys and custody remain in the caller's process. This package does not provide
 // durable currency custody, distributed consensus or protection from its host.
 //
+// # Live audio
+//
+// [SignAudioFrame] emits an independently signed [SignedPacket] for each
+// 20 ms of mono PCM. Give each speaker a fresh [AudioTrack] per stream and
+// each listener one [AudioReceiver] per incoming track. This allows overlapping
+// speakers, missing frames and reordered delivery. The transport provides room
+// admission, confidentiality, clock alignment and playout.
+//
 // # Nexum all the way down
 //
 // Every level could use the same underlying agreement primitives.
