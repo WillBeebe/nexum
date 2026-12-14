@@ -693,7 +693,7 @@
   },
   {
     "path": "nex/doc.go",
-    "sha256": "4fc84a59be57351c01beab552cd5746e2e93b8b3b94c3566d6f90bd31efac9ea"
+    "sha256": "3f4077181c3d433b6daab43122aaee64dddf07cb331633546bf491fee2c9e657"
   },
   {
     "path": "nex/fuzz_memopt_test.go",
@@ -858,6 +858,10 @@
   {
     "path": "nex/sublease_test.go",
     "sha256": "91521c82d116726bf29fa57fc008a52767393f39a43b029f9015aced7ac4051e"
+  },
+  {
+    "path": "nex/two_halves_test.go",
+    "sha256": "dd40faa813549f3b239ed0d3349faf12a356d331faa53030acf0588f0cbbc1c9"
   },
   {
     "path": "nex/v210_adversarial_test.go",

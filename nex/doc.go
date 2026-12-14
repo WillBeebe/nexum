@@ -9,4 +9,16 @@
 // Callers supply a trusted clock and separately protected storage key. Identity
 // keys and custody remain in the caller's process. This package does not provide
 // durable currency custody, distributed consensus or protection from its host.
+//
+// # Nexum all the way down
+//
+// Every level could use the same underlying agreement primitives.
+//
+// Every participant maintains local sovereignty.
+//
+// Every relationship is voluntary.
+//
+// Every institution can establish relationships with other institutions.
+//
+// And crucially, the entire planet never needs to agree on anything simultaneously.
 package nex
