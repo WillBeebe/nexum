@@ -42,4 +42,4 @@ jq -e '.options[] | select(.id == "remand_for_rework") | .binding' appeal-accord
 | `remand_for_rework` | `remediate` |
 | `uphold_handoff` | `continue` |
 
-The parity tests cover Arbiter's 2–1 remand, 2–2 deadlock and expired appeal. Run them with `go test ./nex -run '^TestAppeal'`. The standalone `arbiter` CLI still reads its original case files. [Standalone workflows](https://github.com/WillBeebe/arbiter#working-commands)
+Run `go test ./nex -run '^TestAppeal'` for signed 2–1 remand, 2–2 deadlock, expiry and participant exclusion checks. New cases use the Nexum handoff and logical heights described above. Preserve historical rulings with their original verifier and clock rules. Never translate a wall-clock deadline directly into an Accord height.

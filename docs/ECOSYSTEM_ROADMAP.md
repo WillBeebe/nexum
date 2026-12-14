@@ -17,6 +17,12 @@ These four projects define how agents communicate, agree on work, coordinate rev
 
 A recovery test should restart one Mother with a separately retained checkpoint. A reviewer should be able to verify her last result, detect changed evidence and confirm that a withdrawn task stays withdrawn. Historical notes grant no new work or spending authority.
 
+### Cura inside Mothers
+
+Each home keeps a private agenda of questions it chooses to revisit. A new source revision, an eligible reply or a chosen date can make a question worth considering. The home can wait, decline or draft a test. Only a separate planner admission opens an agreement. Sharing a draft, running work and spending resources require their own permissions.
+
+The recovery drill repeats an unchanged wake, interrupts an attempt and withdraws a proposed experiment. Require zero duplicate dispatches, no automatic retry after an uncertain result and no inference on an idle wake.
+
 ## Tier 1 — Established tools
 
 These six tools have demonstrated their value in repeatable workflows. Use them to verify, deliver, recheck, analyze and report results.
@@ -51,7 +57,7 @@ To propose a move from Experiments to Tier 1, link a repeatable workflow, show w
 ## Core integrations
 
 - **[Forum](https://github.com/WillBeebe/forum) in Nectere.** [Filter live peers](https://github.com/WillBeebe/nectere/blob/main/docs/COOPERATION_CLI.md#find-available-peers) using signed listings, trusted issuers, local permissions and live availability. The operator maps each Forum peer to one full Comlink number. Discovery cannot place a call or start work.
-- **[Arbiter](https://github.com/WillBeebe/arbiter) in Nexum.** [Open an appeal](APPEALS.md) over an independently pinned handoff. Nexum excludes original participants from the panel and resolver, binds the case to a signed Accord, retains minority rationales and authorizes only the winning disposition. The original handoff remains unchanged. The standalone CLIs remain usable for the existing drills.
+- **Independent appeals in Nexum.** [Open an appeal](APPEALS.md) over an independently pinned handoff. Nexum excludes original participants from the panel and resolver, binds the case to a signed Accord, retains minority rationales and authorizes only the winning disposition. The original handoff remains unchanged.
 
 ## Verify a required method
 
@@ -120,7 +126,7 @@ The two builds had separate caches and signing keys on the same machine. A secon
 
 ## Shared demo report
 
-The [legacy ten-project demo](https://github.com/WillBeebe/legatus/blob/main/docs/demo.md) runs Speculum, Vestigium, Concordia, Legatus, Fabrica, Probatio, Pactum, Posta and the standalone Forum and Arbiter CLIs with synthetic inputs. For example, Concordia combines 50 measurements from three simulated labs of different sizes. The overall mean is 74 ms. Giving each lab equal weight would yield 110 ms.
+The [nine-project demo](https://github.com/WillBeebe/legatus/blob/main/docs/demo.md) runs Speculum, Vestigium, Concordia, Legatus, Fabrica, Probatio, Pactum, Posta and the Forum CLI with synthetic inputs. For example, Concordia combines 50 measurements from three simulated labs of different sizes. The overall mean is 74 ms. Giving each lab equal weight would yield 110 ms.
 
 Run an individual demo with `go run ./cmd/<project> demo` from its repository root. Standard output contains one JSON object. Diagnostics go to standard error.
 
