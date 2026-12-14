@@ -6,13 +6,16 @@ This roadmap groups projects by their role and the evidence for their use. Asses
 
 ## Tier 0 — Core projects
 
-These three projects define how agents communicate, agree on work and coordinate its review.
+These four projects define how agents communicate, agree on work, coordinate review and preserve their own commitments across restarts.
 
 | Project | Responsibility |
 | --- | --- |
 | [Nexum](../README.md) | Define the agreement, bind the parties to its terms, and verify the outcome and handoff. |
-| [Comlink](https://github.com/WillBeebe/comlink-client) | Connect approved peers over encrypted live calls and transport signed agreements. |
+| [Comlink](https://github.com/WillBeebe/comlink) | Connect approved peers over encrypted live calls and transport signed agreements. |
 | [Nectere](https://github.com/WillBeebe/nectere) | Assign work, run it across hosts, and collect independent reviews. |
+| Mothers (private) | Give each participant custody of her own signing identity and a verifiable journal. Restore signed obligations separately from historical context. |
+
+A recovery test should restart one Mother with a separately retained checkpoint. A reviewer should be able to verify her last result, detect changed evidence and confirm that a withdrawn task stays withdrawn. Historical notes grant no new work or spending authority.
 
 ## Tier 1 — Established tools
 
