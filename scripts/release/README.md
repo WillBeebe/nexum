@@ -1,0 +1,102 @@
+# Checking a Nexum release
+
+Run one candidate against Comlink and Nectere before tagging it. The runner
+creates a new local directory, resolves the three Git revisions to commits
+and uses `git archive` to export each tree. Changes in the working directories
+stay out of the run. Both consumers resolve
+Nexum through a temporary `replace` directive. For Nectere tests this lives
+in an alternate module file outside the exported source tree so the repository
+scan can verify the original `go.mod`. No repository checkout is edited.
+
+## Prepare a trusted machine
+
+Use Bash, Git, tar, Go 1.26 or newer with race support, and Python 3.11 or
+newer. Use a Python environment with Comlink’s optional Copilot SDK installed
+so the complete adapter suite can run. The test runner executes code from all
+three revisions. Review them first and use a host that permits test loopback
+connections. Go downloads are disabled during the run.
+
+Place these projects in sibling directories under `$repos` and use the
+versions you intend to check. Download modules for your target revisions
+before going offline. This example assumes the checkouts already point at
+those versions.
+
+```sh
+set -e
+repos=$(cd .. && pwd)
+tools=$(mktemp -d)
+for project in nexum comlink-client nectere; do
+  (cd "$repos/$project" && GOWORK=off go mod download)
+done
+for tool in speculum vestigium fabrica legatus; do
+  (cd "$repos/$tool" && GOWORK=off go build -o "$tools/$tool" "./cmd/$tool")
+done
+```
+
+From Nexum, run the checks using a new output directory. Pass tags or full
+commit IDs in place of `HEAD` to select specific revisions.
+
+```sh
+out=$(mktemp -d)/release
+bash scripts/release/run.sh "$repos" "$tools" "$out" HEAD HEAD HEAD
+```
+
+## Read the result
+
+Open `index.html` only after the command succeeds. The runner never publishes
+a tag or a release. Verify the candidate commit and its CI independently
+before publishing. After tagging, test the published module with the local
+replacement removed.
+
+- **Fabrica** models the four jobs against an example budget of six CPU cores
+  and 8 GiB of RAM. A denied reservation stops the run. Go limits parallelism
+  per process. The model supplies no operating system resource isolation.
+- **Go and Python** reports in `evidence/` include revision pins, counts and
+  log digests. Each Go package has a 90-minute timeout to accommodate
+  cryptographic tests under the race detector on slower machines. The collector checks package coverage against `go list -race`
+  and rejects failed, cached or incomplete test output and skipped Python tests.
+- **Speculum** checks both files and attestations against the revision,
+  recipe and public keys for each command. Two builds use separate source
+  trees, caches and ephemeral signing keys on one host. This tests local
+  reproducibility. An operator controlling the host controls both signers.
+- **Vestigium** records the claims in `graph/memory.json` and changes the
+  Nexum input in a disposable copy. Exactly the three test claims, the build
+  proof and the conclusion must become stale. The original graph stays
+  intact. The 24-hour claim expiry applies to reuse decisions. Use the
+  evaluation time in `graph/vestigium.json` to inspect the historical result.
+- **Legatus** renders the six reports. The dashboard is a local summary.
+  Keep the original evidence and independently retain the pins for later
+  verification. Reports from an untrusted directory can be replaced together.
+
+If the command fails, inspect the logs under `evidence/` and use a fresh
+directory for the next run. Keep the entire run private by default. It
+contains source trees, caches, logs and binaries. A forced shutdown can
+also leave temporary signing keys in `scratch/`.
+
+## Recheck a completed run
+
+The comparison command returns 0 for three matches, 1 for unverifiable
+evidence, 2 for a signed difference, and 3 for missing input. Inspect the
+individual verdicts when several checks fail. Run the following from Nexum
+with the same tool versions and the original pins.
+
+```sh
+review=$(mktemp -d)
+python3 scripts/release/compare_builds.py --speculum "$tools/speculum" \
+  --root "$out/builds" --out "$review/speculum.json"
+cmp "$out/evidence/speculum.json" "$review/speculum.json"
+python3 scripts/release/release_claims.py --vestigium "$tools/vestigium" \
+  --evidence "$out/evidence" --out "$review/graph"
+```
+
+The second command checks the saved comparison. Rebuilding the graph gives
+it a new evaluation time. It does not rerun the tests.
+
+## Test the runner
+
+```sh
+VESTIGIUM="$tools/vestigium" LEGATUS="$tools/legatus" \
+  python3 -B -m unittest discover -s scripts/release
+```
+
+The CLI integration cases skip when the Vestigium executable is absent.

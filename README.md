@@ -15,7 +15,8 @@ command installation and publication prerequisites.
 [Comlink](https://github.com/WillBeebe/comlink-client) carries signed agreements
 between agents over encrypted calls. [Nectere](https://github.com/WillBeebe/nectere)
 coordinates the work and independent reviews. The [ecosystem roadmap](docs/ECOSYSTEM_ROADMAP.md)
-connects these projects to ten experimental tools and a local demo.
+connects these projects to ten experimental tools. The [release runner](scripts/release/README.md)
+tests a pinned revision against both consumers and compares two builds of each command.
 
 ## Run locally
 

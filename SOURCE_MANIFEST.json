@@ -1,7 +1,7 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "d42a95bd00df7479e7bda696e481af6c3e2d01c1300babcd5f2433a65b022a1e"
+    "sha256": "cb49530ac6a8a4a3c19f41ea391fc9443c4b4fbe8d19faadb225c9adb1498e3f"
   },
   {
     "path": "CHANGELOG.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "a56d0f98df6c5ec29ba5bd1be93f3cc978732c618b13cf78a01c9e0bb16f02b7"
+    "sha256": "6aa123cd6626a13bf3d33b6d5914e7a93968217b505ff33deb146091ff4dca2d"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -173,7 +173,7 @@
   },
   {
     "path": "docs/ECOSYSTEM_ROADMAP.md",
-    "sha256": "0717a498487c03b2326cd2788148bc49679b3775423666feda39138833ddd062"
+    "sha256": "3e583c9e70fcee32bfa1ec0cbf9ac08222e0eb238232f94baa569a70d464d84c"
   },
   {
     "path": "docs/INSTALL.md",
@@ -854,6 +854,38 @@
   {
     "path": "nex/validation_errors_test.go",
     "sha256": "e62927b242d075e27003246fef6955266e825dfc9b6742b2069687ba294141ef"
+  },
+  {
+    "path": "scripts/release/README.md",
+    "sha256": "a0cf86e47484ddcdbcafce23cb9c4dca55d521632baf4826bd2b0263f190fca9"
+  },
+  {
+    "path": "scripts/release/collect.py",
+    "sha256": "5749f43cb047fecf840847a2973d4ddeb1d847cf93914644234da678c4f7fec3"
+  },
+  {
+    "path": "scripts/release/compare_builds.py",
+    "sha256": "414d0d565ccc554e551df4ebe6d251bc711befb127894121514f5618bb9973a9"
+  },
+  {
+    "path": "scripts/release/release_claims.py",
+    "sha256": "11b2b580b817d156f7605c78314628e62c3307bcc7c5555fb1d3fe87a8c11597"
+  },
+  {
+    "path": "scripts/release/run.sh",
+    "sha256": "0603e55555675cf3f83bd68414317cc9b9d33a49a09ec5580be8252d1a92e5a2"
+  },
+  {
+    "path": "scripts/release/test_collect.py",
+    "sha256": "ddabea262ea55aed31de668f70e63a513bc0eff682b007ee131361bd1415e8ec"
+  },
+  {
+    "path": "scripts/release/test_compare_builds.py",
+    "sha256": "43c33fc846b1711e47e55c41990671bc022a7080fa007f9286b094cb23aa211b"
+  },
+  {
+    "path": "scripts/release/test_release_claims.py",
+    "sha256": "46601f81fe5db352f5b285a9d580a31db401fbbbd49ed0c8132d544006d25b70"
   },
   {
     "path": "site/agents.md",

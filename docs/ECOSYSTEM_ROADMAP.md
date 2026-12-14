@@ -1,6 +1,6 @@
 # Agent ecosystem roadmap
 
-The first shared workflow is a release rehearsal. A maintainer wants to know whether a proposed [Nexum](https://github.com/WillBeebe/nexum) revision still works with [Comlink](https://github.com/WillBeebe/comlink-client) and [Nectere](https://github.com/WillBeebe/nectere). Each owner decides which tests can run and which evidence can leave their machine.
+The first shared workflow checks whether a proposed [Nexum](https://github.com/WillBeebe/nexum) revision still works with [Comlink](https://github.com/WillBeebe/comlink-client) and [Nectere](https://github.com/WillBeebe/nectere). Each owner decides which tests can run and which evidence can leave their machine.
 
 ## Core projects
 
@@ -12,7 +12,7 @@ The first shared workflow is a release rehearsal. A maintainer wants to know whe
 
 ## First milestone
 
-Start with ten independent Go modules. Each has its own demo and a CLI for local inputs. [Run the combined demo](https://github.com/WillBeebe/legatus/blob/main/docs/demo.md) to inspect their reports in Legatus. The combined demo exercises reporting with synthetic data. A live cross-host release rehearsal is a later milestone.
+Start with ten independent Go modules. Each has its own demo and a CLI for local inputs. [Run the combined demo](https://github.com/WillBeebe/legatus/blob/main/docs/demo.md) to inspect their reports in Legatus. The combined demo exercises reporting with synthetic data. The [release runner](../scripts/release/README.md) tests real commits on one host. Verification by separate operators is a later milestone.
 
 | Project | Initial local workflow |
 | --- | --- |
@@ -26,6 +26,12 @@ Start with ten independent Go modules. Each has its own demo and a CLI for local
 | [Posta](https://github.com/WillBeebe/posta) | Deposit and open a structured invitation with separate recipient and sender trust checks. |
 | [Arbiter](https://github.com/WillBeebe/arbiter) | Evaluate signed reviewer votes against a local case and preserve the grounds for dissent. |
 | [Concordia](https://github.com/WillBeebe/concordia) | Compute a count-weighted result from independently verified local summaries. |
+
+## Release checks
+
+For [Nexum v3.4.0](https://github.com/WillBeebe/nexum/tree/v3.4.0), the release checks used four tools. Fabrica modeled the work before it ran. Speculum verified paired builds of `nex`, `comlink` and `dag-ctl` against their source revisions, recipes and signing keys. Vestigium checked which conclusions would become stale after a change to Nexum. Legatus collected all six reports for inspection.
+
+The two builds had separate caches and signing keys on the same machine. A second operator with independently retained pins is the next step. [Run the checks locally](../scripts/release/README.md) before publishing a candidate.
 
 ## Delivery sequence
 
@@ -70,7 +76,7 @@ Define retention, quota, acknowledgement and explicit deletion rules. Add a rece
 
 Run a fixed Go recipe on two independent Nectere workers. Exchange only the attestations and permitted evidence through Comlink.
 
-**Acceptance check**  Rehearse a Nexum release against both downstream modules. Record a matching build, a divergent build and an unreachable builder as distinct outcomes.
+**Acceptance check**  Verify a Nexum release against both downstream modules. Record a matching build, a divergent build and an unreachable builder as distinct outcomes.
 
 ### Arbiter
 

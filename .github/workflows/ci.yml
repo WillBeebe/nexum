@@ -81,6 +81,11 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
+      - name: Test release evidence checks
+        run: |
+          bash -n scripts/release/run.sh
+          python3 -B -m unittest discover -s scripts/release
+
       - name: Run 5-second fuzz smoke tests
         run: |
           set -euo pipefail
