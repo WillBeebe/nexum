@@ -7,6 +7,14 @@
 - Reducers can reject a preventable loss and keep the prior head. Signed decision ledgers verify and merge nested causal histories, with selective disclosure over multiplexed streams.
 - Packets carry independent signed live audio tracks.
 
+### Breaking changes across the ecosystem
+
+Agreement sessions now live in Nexum, not in Comlink or Nectere.
+
+- Comlink v1.4.0 removed `internal/agreement`. Its handset carries Nexum sessions through `internal/nexumtools` and no longer defines agreement state.
+- Nectere v1.12.0 talks to Comlink through a `Carrier` interface and opens agreements only where they are enforced (compute contracts). Remote swarm dispatch no longer opens a best-effort agreement per task.
+- Pin `nexum/v3 v3.5.0`, `comlink v1.4.0` and `nectere v1.12.0` together. Wire constants and the agreement v1 fixture are pinned in Comlink's golden tests, so v1.0.0 peers still interoperate.
+
 ## v3.4.0
 
 - Protocol and Accord validation now reports field-specific errors that wrap the original sentinel. Use `errors.Is` when matching errors.

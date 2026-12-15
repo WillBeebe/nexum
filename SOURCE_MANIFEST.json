@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "abd2bfaf2aae36312e69b09fe56bebcef146ed14a53c983f9c6c734dbc5e2cec"
+    "sha256": "bba118df6b7a295f2b0478b942dbe17e54f3db2107289930e44ba5d4cb995eec"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -245,7 +245,7 @@
   },
   {
     "path": "docs/ECOSYSTEM_ROADMAP.md",
-    "sha256": "65034067cd1ce3c7fe103116fc350f5147011e375bb37b5f2406d590ff949e60"
+    "sha256": "59e539a0ad0302bdb2e0cb7be112e5a02991f8b014e964709a985f60b8718f0f"
   },
   {
     "path": "docs/INSTALL.md",

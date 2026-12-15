@@ -10,8 +10,8 @@ The ten core components help operators choose a worker, run a job and check whet
 
 | Project | What it does | Where to see it |
 | --- | --- | --- |
-| [Nexum](../README.md) | Records the agreed terms and verifies the signed result and handoff. | [Required evidence](#verify-a-required-method) |
-| [Comlink](https://github.com/WillBeebe/comlink) | Connects approved peers over encrypted calls and carries signed agreements. | [Signed agreements](https://github.com/WillBeebe/comlink/tree/main/internal/agreement) |
+| [Nexum](../README.md) | Records the agreed terms, runs bilateral agreement sessions and verifies the signed result and handoff. | [Agreement sessions](../session/doc.go) |
+| [Comlink](https://github.com/WillBeebe/comlink) | Connects approved peers over encrypted calls. It carries Nexum agreement sessions but does not define them. | [Endpoint library](https://github.com/WillBeebe/comlink/tree/main/handset) |
 | [Nectere](https://github.com/WillBeebe/nectere) | Assigns work across hosts and collects independent reviews. | [First local task](https://github.com/WillBeebe/nectere/blob/main/docs/first-swarm.md) |
 | [Fides](https://github.com/WillBeebe/nectere/blob/main/docs/FIDES.md) | Checks a worker’s disclosed history, including dissent and appeals, against records the reviewer kept independently. | [Cross-swarm history checks](https://github.com/WillBeebe/nectere/blob/main/fides/portability_test.go) |
 | [Fabrica](https://github.com/WillBeebe/fabrica) | Reserves available compute, checks the budget and returns capacity when work ends. | [Reservation and restart checks](https://github.com/WillBeebe/nectere/tree/main/cmd/nectere-compute#check-restart-recovery) |
