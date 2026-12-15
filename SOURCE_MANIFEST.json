@@ -537,11 +537,11 @@
   },
   {
     "path": "lineage/README.md",
-    "sha256": "7faa181a4f0f03ba4c2275d6489bbe4553f8fab970e9fd71553d77aa2747dca9"
+    "sha256": "7dd59be0d933a87accac38c1363d92e781006a6992a318e9b1144ab12e45fec8"
   },
   {
     "path": "lineage/disclosure.go",
-    "sha256": "a4aef438fe48ccd95851f55c2742341c392a1fa35250e8077a9b8e3dba3d2248"
+    "sha256": "089fe9022f558ce7b3c16a4b91f8188238ef7a167f3dbbd0fb4cad9c79cc205e"
   },
   {
     "path": "lineage/lineage.go",
@@ -549,7 +549,7 @@
   },
   {
     "path": "lineage/lineage_test.go",
-    "sha256": "2cc54aa7e5611320ab556b5d000249433d2d9da8042c86192efc199bf7b0294b"
+    "sha256": "661b399fb8c5a296afc3fad66ec02f36aada9fa40b6987385d9799c89dae3186"
   },
   {
     "path": "nex/accord.go",
