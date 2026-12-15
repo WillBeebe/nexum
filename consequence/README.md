@@ -39,6 +39,10 @@ Independent signers can share the journal key without sharing either signing key
 
 Every operation that derives state replays the preceding history. The reducer must be pure and validate every state, action and evidence payload. A reducer may refuse an action or reject questionable evidence by returning an error. No result is published by this library.
 
+## Release one outcome
+
+`Disclose(spec, steps, head, initial, key, reduce)` replays the pinned history, then returns the complete final state and its salt. Keep private notes out of the reducer output if you intend to publish that state. Earlier openings, evidence, action bodies and the journal key stay private unless explicitly copied into the state. A recipient calls `VerifyDisclosure(spec, steps, head, disclosure)` with independently trusted pins. This proves that the disclosed bytes match the observer's signed commitment. Checking the hidden inputs still requires private replay. An empty history has no signed outcome to disclose.
+
 ## Verification boundaries
 
 * `Verify(spec, steps, head)` checks public identities, signatures, sealed payload commitments, exact links, ordering and the final pin. It releases no plaintext. The graph exposes signer IDs, policy and initial commitments, lengths, ordering and the number of steps.
