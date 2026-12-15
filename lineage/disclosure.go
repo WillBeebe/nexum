@@ -41,7 +41,8 @@ func (o Origin) Publish(key nex.Identity, private *decision.Graph, e Event, audi
 }
 
 // VerifyShared checks the disclosed chain against its externally pinned tip.
-// It verifies the selected signed commitments, not the undisclosed ancestors.
+// A private predecessor, including the empty genesis predecessor, may appear
+// once in the disclosed sources. Unseen private ancestry remains unverified.
 // A private reviewer can additionally require Source.ID() in a restored graph.
 func (o Origin) VerifyShared(pin, head, audience string, proofs []Disclosure) (*decision.Graph, error) {
 	if o.Verify(pin) != nil || audience == "" || !validSummary(audience) || len(proofs) > decision.MaxNodes {
@@ -52,6 +53,7 @@ func (o Origin) VerifyShared(pin, head, audience string, proofs []Disclosure) (*
 		return nil, err
 	}
 	var nodes []decision.Node
+	seenPrevious := make(map[string]bool, len(proofs))
 	prev := ""
 	for _, d := range proofs {
 		r := d.Source.Record
@@ -62,6 +64,12 @@ func (o Origin) VerifyShared(pin, head, audience string, proofs []Disclosure) (*
 		if err := d.Source.Verify(o.Authority); err != nil {
 			return nil, err
 		}
+		// A linear publication chain can still expose a replay or a fork
+		// of the private log, even when the predecessor itself is hidden.
+		if seenPrevious[r.Previous] {
+			return nil, ErrInvalid
+		}
+		seenPrevious[r.Previous] = true
 		nodes = append(nodes, d.Publication)
 		prev = d.Publication.ID()
 	}

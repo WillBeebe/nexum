@@ -11,7 +11,7 @@ A name, a phone number and a model can all change. An origin binds a new random 
 
 ## Share one statement
 
-`Publish` requires a separate issuer signature on an audience-specific ledger. A summary must already have been committed when the private event was made. Each audience has its own chain. `VerifyShared` checks the private signature, the disclosed summary against its commitment, the publication signature, audience, parent closure of the shared ledger and the independently pinned public tip. A holder of the private graph can check exact inclusion of the source ID.
+`Publish` requires a separate issuer signature on an audience-specific ledger. A summary must already have been committed when the private event was made. Each audience has its own chain. `VerifyShared` checks the private signature, the disclosed summary against its commitment, the publication signature, audience, parent closure of the shared ledger and the independently pinned public tip. Each disclosed source must have a distinct private predecessor within that audience chain. This rejects a repeated source, two competing first decisions or two successors of the same hidden decision. Retry a delivery by resending the existing publication. A holder of the private graph can check exact inclusion of the source ID.
 
 The proof reveals the issuer, summary, opaque scope and dependency IDs. Repeated disclosures can be linked. It withholds the original body and its random salt. Public readers cannot infer the truth of a claim, check unseen private ancestors or determine whether a newer event exists. Anyone who can read a disclosure can repeat it. Encrypt the transfer and minimize metadata. Publishing is a separate consent decision.
 

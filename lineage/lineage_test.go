@@ -135,3 +135,64 @@ func TestCurrentRoute(t *testing.T) {
 		t.Fatal("registry withdrawal ignored")
 	}
 }
+
+func TestSharedRejectsRepeatedPrivatePredecessors(t *testing.T) {
+	key, err := nex.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(previous, summary string) Event {
+		t.Helper()
+		e, err := o.Record(key, previous, nex.Hash("scope"), nil, []byte("private"), summary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	// Each private branch restores independently. The two signatures on the
+	// audience chain do not establish that both sources belong to one branch.
+	publish := func(previous string, branch ...Event) Disclosure {
+		t.Helper()
+		tip := branch[len(branch)-1]
+		g, err := o.Restore(o.ID(), tip.Node.ID(), branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := o.Publish(key, g, tip, "peer", previous, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	a := record("", "first")
+	b := record(a.Node.ID(), "second")
+	c := record(b.Node.ID(), "third")
+	first := publish("", a)
+	second := publish("", a, b)
+	for _, tc := range []struct {
+		name   string
+		start  Disclosure
+		branch []Event
+	}{
+		{"replay", second, []Event{a, b}},
+		{"competing genesis", first, []Event{record("", "other first")}},
+		{"hidden predecessor fork", second, []Event{a, record(a.Node.ID(), "other second")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// One unrelated publication separates the conflicting pair.
+			middle := publish(tc.start.Publication.ID(), a, b, c)
+			proofs := []Disclosure{tc.start, middle}
+			if _, err := o.VerifyShared(o.ID(), middle.Publication.ID(), "peer", proofs); err != nil {
+				t.Fatal(err)
+			}
+			last := publish(middle.Publication.ID(), tc.branch...)
+			if g, err := o.VerifyShared(o.ID(), last.Publication.ID(), "peer", append(proofs, last)); err != ErrInvalid || g != nil {
+				t.Fatal("accepted a conflicting source or replay", err)
+			}
+		})
+	}
+}
