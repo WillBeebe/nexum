@@ -4,7 +4,57 @@ An editor can ask another editor to check a page. Sending the request leaves the
 
 Import `github.com/WillBeebe/nexum/v3/delegation`. Each assignment uses two [Nexum identities](../nex) and a separate [decision ledger](../decision). Both parties can verify the full history offline with public keys. Neither has to share a private key.
 
-## Choose a transition
+## Negotiate before doing the work
+
+Use an `Agreement` when either party needs to negotiate the scope or distinguish delivery from confirmation. The principal remains responsible for the task. The invitation and counteroffer each commit to specific terms. Accepting either cites that exact proposal. Either party can decline a proposal addressed to them.
+
+| After | Who can respond | Permitted action |
+|---|---|---|
+| No moves | Principal | `Invite` |
+| `Invite` | Partner | `Accept`, `Counter` or `Decline` |
+| `Invite` | Principal | `Close` an unanswered invitation |
+| `Counter` | Principal | `Accept` or `Decline` |
+| `Accept` | Partner | `Deliver` or `Withdraw` |
+| `Deliver` | Principal | `Confirm` or `Dispute` |
+| `Decline`, `Withdraw` or `Dispute` | Principal | `Solo` to record personal fulfillment or `Close` to abandon the attempt |
+
+Only `Confirm` records bilateral completion. `Solo` and `Close` also end the exchange. Neither shows that the partner completed the work. A refusal creates no debt or reputation penalty in this protocol. A principal cannot override an accepted commitment with a forced settlement.
+
+For example, the second editor might offer to review a single page instead of the entire issue. Both editors pin the same unique nonce and public identities. The principal signs the initial offer.
+
+```go
+a := delegation.Agreement{Principal: editor, Partner: reviewer, Nonce: nonce}
+invitation, err := delegation.SignMove(a, nil, "", editorKey,
+    delegation.Invite, nex.Hash(offerBytes))
+if err != nil {
+    return err
+}
+```
+
+The reviewer checks the signature, pinned invitation ID and message. After considering the terms, the reviewer may sign a counteroffer.
+
+```go
+moves := []delegation.Move{invitation}
+if err := delegation.VerifyMoves(a, moves, pinnedInvitationID); err != nil {
+    return err
+}
+if invitation.Action != delegation.Invite || invitation.Body != nex.Hash(offerBytes) {
+    return delegation.ErrInvalid
+}
+counter, err := delegation.SignMove(a, moves, pinnedInvitationID, reviewerKey,
+    delegation.Counter, nex.Hash(counterBytes))
+if err != nil {
+    return err
+}
+```
+
+Use a fresh lowercase SHA-256 digest for the nonce. Each move commits to a message digest in `Body`. Agree on the byte encoding in advance and salt private or predictable messages. Keep openings confidential. Check the applicable terms, artifact and evidence in the application before signing. Signatures attest to the decisions recorded by each party. They cannot evaluate the quality of work.
+
+Persist each accepted move and the new tip under an exclusive write lock or compare-and-swap. After restart, verify the ordered moves and retained head with `VerifyMoves`. The chain has at most six moves. Each cites its author's previous move and, if the other party spoke last, the peer's exact tip. Retain only one admitted branch when replies compete. A new negotiation needs a new nonce.
+
+## Request work in one step
+
+Use `Spec`, `Step` and `Sign` for a simple request with no separate acceptance or evaluation phase. This original receipt format has its own ledger and verification rules.
 
 | Current state | Signer | Action | Evidence | Result |
 |---|---|---|---|---|
