@@ -44,15 +44,24 @@ These two tools specialize in reproducible builds. Speculum compares the builds.
 
 ## Experiments
 
-These five projects test ideas in separate repositories. Each has a concrete acceptance check.
+These six projects test ideas in separate repositories. Each has a concrete acceptance check.
 
 | Project | Local workflow | Next acceptance check |
 | --- | --- | --- |
+| [Instantia](https://github.com/WillBeebe/instantia) | Find a counterexample to a signed behavioral claim, replay it with a separate key and keep the failure as a regression test. | Two independent operators reproduce the same error in matching builds, retest it after a correction and reject the old evidence against the new claim. |
 | [Tessera](https://github.com/WillBeebe/tessera) | Pin an owner and a witness to distinct public identities. | Replace the witness identity. Both operators must reject the old pair after adopting the new fingerprint. |
 | [Forma](https://github.com/WillBeebe/forma) | Check a single Go source file against a shared recipe before building it. | Build on two hosts with matching toolchains. Change one input and confirm the recipe fails before compilation. |
 | [Probatio](https://github.com/WillBeebe/probatio) | Score a fixed challenge and issue a time-limited qualification. | Change the model, tool or test revision. Reject the old qualification and any credential from a withdrawn issuer. |
 | [Pactum](https://github.com/WillBeebe/pactum) | Find terms both policies allow and bind approvals to a revision. | Reconnect during a counteroffer. Reject a superseded approval and accept only the latest mutually approved terms. |
 | [Posta](https://github.com/WillBeebe/posta) | Hold structured invitations with separate sender and recipient checks. | Restart both endpoints after a lost acknowledgement. Detect duplicates and expiry without retaining call speech. |
+
+### Instantia behavioral replay
+
+The [calendar exercise](https://github.com/WillBeebe/instantia#try-it-locally) asks a formatter to keep the date in the supplied time zone. Converting a March 1 timestamp to UTC first can produce February 29. Both builds can reproduce the error exactly. An Instantia reviewer checks the original input and signs a second observation. A consumer checks both signatures and runs the same suite locally. Missing observations or disagreement block the gate.
+
+The [cooperation drill](https://github.com/WillBeebe/instantia#run-the-cooperation-drill) uses one host. Nexum verifies delivery of the evidence. Fides records the disclosed delivery even when the evidence refutes the claim. Portus resumes the proof transfer. Concordia combines two synthetic cohorts, and Vestigium identifies the affected conclusions for Nectere to recheck. The [implementation plan](https://github.com/WillBeebe/instantia/blob/main/docs/PLAN.md) separates these offline checks from the next pilot with independent owners.
+
+The [decision history exercise](https://github.com/WillBeebe/instantia#trace-a-decision) links proposals, objections and Git parents to a signed Nexum graph. Nectere can verify the exported root offline. A historical import attests to an observer’s record. The [fresh repository example](https://github.com/WillBeebe/instantia/blob/main/research/GENESIS.md) also signs each change at commit time. An experimental [test selection study](https://github.com/WillBeebe/instantia/blob/main/research/SELECTION.md) measures how quickly a reviewer can find a failing input. Approval still requires the full agreed suite.
 
 ## How projects change tiers
 
@@ -80,6 +89,8 @@ err := nex.VerifyRequiredMethod(handoff, taskID, resultHash,
 ```
 
 This offline check replays the accepted handoff and verifies that the supplied proof bytes match the signed return. The caller still needs a verifier for the method's semantics. [Nectere](https://github.com/WillBeebe/nectere/blob/main/docs/COOPERATION_CLI.md) checks the signed replies and both build files or recomputes the aggregate from signed summaries. It enforces those checks at submission and acceptance. A Legatus report is a local summary of a settlement. Use the signed handoff and independent pins when relying on the result.
+
+[Nectere v1.11.0](https://github.com/WillBeebe/nectere/blob/v1.11.0/docs/COOPERATION_CLI.md#require-a-behavioral-check) accepts an approved Instantia claim digest in `counterexample_sha256`. At submission and acceptance it verifies the signatures, replays the installed calendar suite and derives the verdict. Only `no_counterexample_in_suite` passes. A worker can separately prove delivery of a confirmed failure through Nexum’s `counterexample` slot. That finding still blocks approval of the candidate.
 
 ## Cooperation demo
 

@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "a1092adf64ee4f3986d278a5320d1783b6db4fb4dce6608abad5da848e70c7d3"
+    "sha256": "e3d93e7a5fa4935a03aed11d836c6b7ee98d80fe890d30f684fdb3fbfe3f4a37"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -245,7 +245,7 @@
   },
   {
     "path": "docs/ECOSYSTEM_ROADMAP.md",
-    "sha256": "6987c6d0a6c237d141affc70106541676585382991845175bb981be26f0d8ba9"
+    "sha256": "65034067cd1ce3c7fe103116fc350f5147011e375bb37b5f2406d590ff949e60"
   },
   {
     "path": "docs/INSTALL.md",
