@@ -39,6 +39,12 @@ Independent signers can share the journal key without sharing either signing key
 
 Every operation that derives state replays the preceding history. The reducer must be pure and validate every state, action and evidence payload. A reducer may refuse an action or reject questionable evidence by returning an error. No result is published by this library.
 
+## Reject a needless loss
+
+A reducer can call `CheckTradeoff(chosen, costs)` before accepting an allocation. Compute the feasible options and each option’s costs from the pinned rules and authenticated inputs. The caller supplies one row per option and one nonnegative integer per consequence, with smaller values preferred. For example, give each affected group a column for unserved requests and another for permanent losses. Include all relevant duties and the chosen time horizon. Keep a right to decline separate from the allocation options.
+
+If another option improves at least one column and worsens none, the function returns the first such index and `ErrDominated`. Return the error from the reducer to leave the old head in place. A real conflict between duties passes through for deliberation. This check cannot decide which duty matters more, detect an omitted cost, or prove why an agent chose a particular option. Pin the guard and its cost model as part of the policy.
+
 ## Release one outcome
 
 `Disclose(spec, steps, head, initial, key, reduce)` replays the pinned history, then returns the complete final state and its salt. Keep private notes out of the reducer output if you intend to publish that state. Earlier openings, evidence, action bodies and the journal key stay private unless explicitly copied into the state. A recipient calls `VerifyDisclosure(spec, steps, head, disclosure)` with independently trusted pins. This proves that the disclosed bytes match the observer's signed commitment. Checking the hidden inputs still requires private replay. An empty history has no signed outcome to disclose.

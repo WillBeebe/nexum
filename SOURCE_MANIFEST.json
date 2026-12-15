@@ -173,7 +173,7 @@
   },
   {
     "path": "consequence/README.md",
-    "sha256": "fc2dc223f786dd1c90c6aa9a56408eb99b502cf46bb6fd1bf0cc5d9e5fa5bf59"
+    "sha256": "d0a82fa0aa2fe4ea6a79faf2dd9037e3194af387f97e401d67a307bdf97af047"
   },
   {
     "path": "consequence/consequence.go",
@@ -190,6 +190,14 @@
   {
     "path": "consequence/disclose_test.go",
     "sha256": "c2dfc1a86d5a291da6a38e39d555c5eac3b13a338f8062557ac79af493f749f4"
+  },
+  {
+    "path": "consequence/tradeoff.go",
+    "sha256": "b83e1156218aca1f7a3e961f83bf50e95aaadc97ca3e8c71a5fc92f9cf4cf20e"
+  },
+  {
+    "path": "consequence/tradeoff_test.go",
+    "sha256": "37c722d8af78245bb19f9efea26eb80c8905b23469e982c2f8fbc76b3034b157"
   },
   {
     "path": "decision/README.md",
