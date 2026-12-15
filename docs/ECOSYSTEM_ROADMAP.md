@@ -61,6 +61,8 @@ The [calendar exercise](https://github.com/WillBeebe/instantia#try-it-locally) a
 
 The [cooperation drill](https://github.com/WillBeebe/instantia#run-the-cooperation-drill) uses one host. Nexum verifies delivery of the evidence. Fides records the disclosed delivery even when the evidence refutes the claim. Portus resumes the proof transfer. Concordia combines two synthetic cohorts, and Vestigium identifies the affected conclusions for Nectere to recheck. The [implementation plan](https://github.com/WillBeebe/instantia/blob/main/docs/PLAN.md) separates these offline checks from the next pilot with independent owners.
 
+The [decision history exercise](https://github.com/WillBeebe/instantia#trace-a-decision) links proposals, objections and Git parents to a signed Nexum graph. Nectere can verify the exported root offline. A historical import attests to an observer’s record. The [fresh repository example](https://github.com/WillBeebe/instantia/blob/main/research/GENESIS.md) also signs each change at commit time. An experimental [test selection study](https://github.com/WillBeebe/instantia/blob/main/research/SELECTION.md) measures how quickly a reviewer can find a failing input. Approval still requires the full agreed suite.
+
 ## How projects change tiers
 
 To propose a move from Experiments to Tier 1, link a repeatable workflow, show which decision the result improves and document its limits. A Tier 0 component has an ongoing responsibility across the ecosystem. Document which workflows depend on it, what happens when it fails and how operators check recovery.
@@ -88,7 +90,7 @@ err := nex.VerifyRequiredMethod(handoff, taskID, resultHash,
 
 This offline check replays the accepted handoff and verifies that the supplied proof bytes match the signed return. The caller still needs a verifier for the method's semantics. [Nectere](https://github.com/WillBeebe/nectere/blob/main/docs/COOPERATION_CLI.md) checks the signed replies and both build files or recomputes the aggregate from signed summaries. It enforces those checks at submission and acceptance. A Legatus report is a local summary of a settlement. Use the signed handoff and independent pins when relying on the result.
 
-The [Instantia experiment](#instantia-behavioral-replay) uses a separate Nexum delivery task with the `counterexample` slot. Its current [Nectere gate](https://github.com/WillBeebe/instantia/blob/main/examples/nectere/README.md) runs as a lease worker. A native swarm method for behavioral acceptance remains a proposal.
+[Nectere v1.11.0](https://github.com/WillBeebe/nectere/blob/v1.11.0/docs/COOPERATION_CLI.md#require-a-behavioral-check) accepts an approved Instantia claim digest in `counterexample_sha256`. At submission and acceptance it verifies the signatures, replays the installed calendar suite and derives the verdict. Only `no_counterexample_in_suite` passes. A worker can separately prove delivery of a confirmed failure through Nexum’s `counterexample` slot. That finding still blocks approval of the candidate.
 
 ## Cooperation demo
 
