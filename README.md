@@ -6,7 +6,7 @@
 
 Nexum is a Go library (`github.com/WillBeebe/nexum/v3/nex`) and local CLI (`nex`) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, work deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies before state can advance.
 
-Experimental release **v3.4.0** · **[Apache-2.0](LICENSE)** · **Go 1.26+** · **Single external dependency** (`golang.org/x/sys`).
+Experimental release **v3.5.0** · **[Apache-2.0](LICENSE)** · **Go 1.26+** · **Single external dependency** (`golang.org/x/sys`).
 
 ---
 
@@ -48,7 +48,7 @@ go run ./examples/return-handoff     # Explicit return & incomplete closeout
 go run ./examples/reconcile-handoff  # Cross-peer receipt reconciliation
 ```
 
-Import in Go: `github.com/WillBeebe/nexum/v3/nex` (pin `v3.4.0`). See [Go installation and downstream usage](docs/INSTALL.md), [durable agreements](docs/DURABLE_AGREEMENTS.md), [technical design](docs/TECHNICAL_DESIGN.md), and [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md).
+Import in Go: `github.com/WillBeebe/nexum/v3/nex` (pin `v3.5.0`). See [Go installation and downstream usage](docs/INSTALL.md), [durable agreements](docs/DURABLE_AGREEMENTS.md), [technical design](docs/TECHNICAL_DESIGN.md), and [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md).
 
 ## Used In the Agent Ecosystem
 

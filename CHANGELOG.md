@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.5.0
+
+- Added the `session` package: bilateral agreement sessions, signed envelopes, Accord handoff and peer sync, moved from Comlink's `internal/agreement` so Comlink and Nectere share one implementation.
+- Bilateral offers, counters, refusals, delivery and independent confirmation are signed, and delegation liability stays with the principal until a signed completion.
+- Reducers can reject a preventable loss and keep the prior head. Signed decision ledgers verify and merge nested causal histories, with selective disclosure over multiplexed streams.
+- Packets carry independent signed live audio tracks.
+
 ## v3.4.0
 
 - Protocol and Accord validation now reports field-specific errors that wrap the original sentinel. Use `errors.Is` when matching errors.
