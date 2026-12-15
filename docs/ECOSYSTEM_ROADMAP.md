@@ -23,6 +23,12 @@ Each home keeps a private agenda of questions it chooses to revisit. A new sourc
 
 The recovery drill repeats an unchanged wake, interrupts an attempt and withdraws a proposed experiment. Require zero duplicate dispatches, no automatic retry after an uncertain result and no inference on an idle wake.
 
+### Restart and dispatch recovery in Nectere
+
+Nectere owns daemon restart reconciliation, coordinator wakes and transport re-attachment above Nexum's durable stores. A failed or interrupted remote dispatch must record a non-self-authored hazard that wakes the coordinator and blocks parking until read, while leaving any uncertain lease held for reconciliation rather than retrying blindly.
+
+The recovery check restarts the daemon while a remote dispatch is in flight, while a local worker holds an active lease and while the Comlink endpoint is temporarily unreachable. Confirm that the coordinator is woken for failed or interrupted dispatches, an unreachable Comlink endpoint retries in the background with bounded backoff without retrying permanent configuration errors, and idle or held swarms stay quiet across restarts.
+
 ## Tier 1 — Established tools
 
 These six tools have demonstrated their value in repeatable workflows. Use them to verify, deliver, recheck, analyze and report results.
