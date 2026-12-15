@@ -25,7 +25,7 @@ those versions.
 set -e
 repos=$(cd .. && pwd)
 tools=$(mktemp -d)
-for project in nexum comlink-client nectere; do
+for project in nexum comlink nectere; do
   (cd "$repos/$project" && GOWORK=off go mod download)
 done
 for tool in speculum vestigium fabrica legatus; do

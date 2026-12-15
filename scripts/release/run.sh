@@ -43,12 +43,12 @@ resolve_revision() {
   git -C "$repos/$1" rev-parse --verify --end-of-options "$2^{commit}" > "evidence/$1.sha"
 }
 resolve_revision nexum "$4"
-resolve_revision comlink-client "$5"
+resolve_revision comlink "$5"
 resolve_revision nectere "$6"
 
 prepare_sources() {
   local dir=$1 mod
-  for mod in nexum comlink-client nectere; do
+  for mod in nexum comlink nectere; do
     mkdir -p "$dir/$mod"
     git -C "$repos/$mod" archive "$(cat "$base/evidence/$mod.sha")" | tar -xf - -C "$dir/$mod"
     if [[ "$mod" != nexum ]]; then
@@ -70,7 +70,7 @@ prepare_sources "$base/check"
 project() {
   case "$1" in
     nex) echo nexum ;;
-    comlink) echo comlink-client ;;
+    comlink) echo comlink ;;
     dag-ctl) echo nectere ;;
     *) return 1 ;;
   esac
@@ -114,7 +114,7 @@ run_tests() (
     if [[ "$project_name" == nectere ]]; then modfile=../nectere.mod; fi
     go vet -modfile="$modfile" ./... > "$prefix.vet" 2>&1
     echo 0 > "$prefix.vet.exit"
-    if [[ "$project_name" == comlink-client ]]; then
+    if [[ "$project_name" == comlink ]]; then
       PYTHONPATH=python python3 -W error::ResourceWarning -m unittest discover -s tests > "$prefix.python" 2>&1
       echo 0 > "$prefix.python.exit"
     fi
@@ -128,7 +128,7 @@ run_tests() (
 build_pair_member a & a=$!
 build_pair_member b & b=$!
 run_tests nexum & core=$!
-run_tests comlink-client nectere & downstream=$!
+run_tests comlink nectere & downstream=$!
 failed=0
 for pid in "$a" "$b" "$core" "$downstream"; do
   wait "$pid" || failed=1
@@ -141,5 +141,5 @@ fi
 python3 "$here/compare_builds.py" --root builds --speculum "$tools/speculum" --out evidence/speculum.json >/dev/null
 python3 "$here/release_claims.py" --vestigium "$tools/vestigium" --evidence evidence --out graph
 "$tools/legatus" render -strict -title 'Nexum release checks' -out index.html \
-  evidence/{nexum,comlink-client,nectere,speculum,fabrica}.json graph/vestigium.json
+  evidence/{nexum,comlink,nectere,speculum,fabrica}.json graph/vestigium.json
 echo "$base/index.html"

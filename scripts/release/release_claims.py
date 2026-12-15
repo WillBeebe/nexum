@@ -28,20 +28,20 @@ SUBPROCESS_TIMEOUT_S = 30
 GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-SOURCE_PROJECTS = ("nexum", "comlink-client", "nectere")
-REPORT_PROJECTS = ("speculum", "nexum", "comlink-client", "nectere", "fabrica")
+SOURCE_PROJECTS = ("nexum", "comlink", "nectere")
+REPORT_PROJECTS = ("speculum", "nexum", "comlink", "nectere", "fabrica")
 ENVELOPE_KEYS = frozenset({"schema", "project", "status", "summary", "result"})
 
 NEXUM_CLAIM_ID = "source-nexum"
 CONCLUSION_CLAIM_ID = "release-conclusion"
 EXPECTED_DIRECT_AFFECTED_IDS = frozenset(
-    {"test-nexum", "test-comlink-client", "test-nectere", "build-proof-speculum"}
+    {"test-nexum", "test-comlink", "test-nectere", "build-proof-speculum"}
 )
 EXPECTED_AFFECTED_IDS = EXPECTED_DIRECT_AFFECTED_IDS | {CONCLUSION_CLAIM_ID}
-EXPECTED_UNAFFECTED_IDS = frozenset({"source-comlink-client", "source-nectere", "capacity-fabrica"})
+EXPECTED_UNAFFECTED_IDS = frozenset({"source-comlink", "source-nectere", "capacity-fabrica"})
 EXPECTED_CONCLUSION_ANCESTORS = EXPECTED_DIRECT_AFFECTED_IDS | {
     "source-nexum",
-    "source-comlink-client",
+    "source-comlink",
     "source-nectere",
 }
 
@@ -173,7 +173,7 @@ def check_results(project: str, result: dict[str, Any], pins: dict[str, str]) ->
         _require(
             bool(SHA256_RE.fullmatch(str(result.get("test_log_sha256")))), f"{project}: missing test digest"
         )
-        if project == "comlink-client":
+        if project == "comlink":
             _require(_eq_int(result.get("python_exit"), 0), "Python tests failed")
             n = result.get("python_tests")
             _require(type(n) is int and n > 0, "no Python tests")
@@ -190,7 +190,7 @@ def check_results(project: str, result: dict[str, Any], pins: dict[str, str]) ->
         return
     builds = result.get("binaries")
     _require(result.get("verdict") == "reproduced" and isinstance(builds, dict), "builds did not reproduce")
-    for binary, repo in (("nex", "nexum"), ("comlink", "comlink-client"), ("dag-ctl", "nectere")):
+    for binary, repo in (("nex", "nexum"), ("comlink", "comlink"), ("dag-ctl", "nectere")):
         build = builds.get(binary)
         _require(
             isinstance(build, dict) and build.get("source_revision") == pins[repo],
@@ -247,7 +247,7 @@ def load_evidence_bundle(evidence_dir: Path) -> EvidenceBundle:
                 "source_revisions": {k: source_shas[k] for k in sorted(source_shas)},
                 "required_reports": {
                     f"{p}.json": file_digests[f"{p}.json"]
-                    for p in ("comlink-client", "nectere", "nexum", "speculum")
+                    for p in ("comlink", "nectere", "nexum", "speculum")
                 },
             },
             sort_keys=True,
@@ -265,9 +265,9 @@ def load_evidence_bundle(evidence_dir: Path) -> EvidenceBundle:
             1.0,
         ),
         ClaimSpec(
-            "source-comlink-client",
-            f"Pinned comlink-client source revision {source_shas['comlink-client']}",
-            file_digests["comlink-client.sha"],
+            "source-comlink",
+            f"Pinned comlink source revision {source_shas['comlink']}",
+            file_digests["comlink.sha"],
             "release-gate",
             (),
             1.0,
@@ -297,11 +297,11 @@ def load_evidence_bundle(evidence_dir: Path) -> EvidenceBundle:
             0.95,
         ),
         ClaimSpec(
-            "test-comlink-client",
-            "Comlink-client test report passed against pinned comlink-client and nexum revisions (status=ok)",
-            file_digests["comlink-client.json"],
-            "comlink-client",
-            ("source-comlink-client", "source-nexum"),
+            "test-comlink",
+            "Comlink test report passed against pinned comlink and nexum revisions (status=ok)",
+            file_digests["comlink.json"],
+            "comlink",
+            ("source-comlink", "source-nexum"),
             0.95,
         ),
         ClaimSpec(
@@ -317,7 +317,7 @@ def load_evidence_bundle(evidence_dir: Path) -> EvidenceBundle:
             "Speculum reproducible build proof passed across all pinned source revisions (status=ok)",
             file_digests["speculum.json"],
             "speculum",
-            ("source-comlink-client", "source-nectere", "source-nexum"),
+            ("source-comlink", "source-nectere", "source-nexum"),
             0.98,
         ),
         ClaimSpec(
@@ -325,7 +325,7 @@ def load_evidence_bundle(evidence_dir: Path) -> EvidenceBundle:
             "Release tests and build comparisons passed for the pinned revisions",
             conclusion_digest,
             "release-gate",
-            ("build-proof-speculum", "test-comlink-client", "test-nectere", "test-nexum"),
+            ("build-proof-speculum", "test-comlink", "test-nectere", "test-nexum"),
             0.95,
         ),
     )

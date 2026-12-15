@@ -1,14 +1,14 @@
 # Nexum: run a real agreement
 
 The collaboration applications live in
-https://github.com/WillBeebe/comlink-client. They import the Nexum framework
+https://github.com/WillBeebe/comlink. They import the Nexum framework
 through its public Go client: `github.com/WillBeebe/nexum/v2/nex`.
 
 
 ## First useful result
 
 Requires Go 1.25 or newer. The examples currently pin Nexum v2.4.0. Read `examples/COLLABORATION.md` for setup.
-From the comlink-client checkout:
+From the comlink checkout:
 
 ```sh
 cd examples

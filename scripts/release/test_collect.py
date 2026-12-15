@@ -36,7 +36,7 @@ class CollectTests(unittest.TestCase):
         self.addCleanup(mock.stop)
 
     def write(self, suffix, text):
-        (self.evidence / f"comlink-client.{suffix}").write_text(text)
+        (self.evidence / f"comlink.{suffix}").write_text(text)
 
     def go(self, args, **kwargs):
         if args[1] == "version":
@@ -47,7 +47,7 @@ class CollectTests(unittest.TestCase):
         return "app\napp/docs\n"
 
     def collect(self):
-        return collect.report(self.base, "comlink-client")
+        return collect.report(self.base, "comlink")
 
     def test_package_counts_and_pins(self):
         result = self.collect()["result"]
@@ -73,7 +73,7 @@ class CollectTests(unittest.TestCase):
             ("python", "Ran 3 tests in 0.1s\n\nOK (skipped=2)\n"),
         ]:
             with self.subTest(suffix=suffix, replacement=replacement):
-                before = (self.evidence / f"comlink-client.{suffix}").read_text()
+                before = (self.evidence / f"comlink.{suffix}").read_text()
                 self.write(suffix, replacement)
                 try:
                     with self.assertRaises(collect.GateError):

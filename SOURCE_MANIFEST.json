@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "1a51eea17fa2039f278a4588de44a2ad2b0877e2cca10f2681b537c5d2494d01"
+    "sha256": "a1092adf64ee4f3986d278a5320d1783b6db4fb4dce6608abad5da848e70c7d3"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -1001,11 +1001,11 @@
   },
   {
     "path": "scripts/release/README.md",
-    "sha256": "a0cf86e47484ddcdbcafce23cb9c4dca55d521632baf4826bd2b0263f190fca9"
+    "sha256": "2b2a7166a258d018e2abf6eb5fe8bec9b3c06f99b59e4d1d358b5c45d04a4294"
   },
   {
     "path": "scripts/release/collect.py",
-    "sha256": "5749f43cb047fecf840847a2973d4ddeb1d847cf93914644234da678c4f7fec3"
+    "sha256": "d81b5baa3772fa72830171ed2e30140859e28476f62238326bdf23c2625b9910"
   },
   {
     "path": "scripts/release/compare_builds.py",
@@ -1013,15 +1013,15 @@
   },
   {
     "path": "scripts/release/release_claims.py",
-    "sha256": "11b2b580b817d156f7605c78314628e62c3307bcc7c5555fb1d3fe87a8c11597"
+    "sha256": "e65b4307a3242ec95b17f6295e9da605e5c255c184046aae1f09e62e33b4dd96"
   },
   {
     "path": "scripts/release/run.sh",
-    "sha256": "0603e55555675cf3f83bd68414317cc9b9d33a49a09ec5580be8252d1a92e5a2"
+    "sha256": "29f42397aea323aef7c6bdfdf59ba2d7032261715a89afb7e0645240abb5d01a"
   },
   {
     "path": "scripts/release/test_collect.py",
-    "sha256": "ddabea262ea55aed31de668f70e63a513bc0eff682b007ee131361bd1415e8ec"
+    "sha256": "507f495ec0ba903b1d0adea60ea6f03bff3d329b582c68a4dba7f51941ab89b5"
   },
   {
     "path": "scripts/release/test_compare_builds.py",
@@ -1029,11 +1029,11 @@
   },
   {
     "path": "scripts/release/test_release_claims.py",
-    "sha256": "46601f81fe5db352f5b285a9d580a31db401fbbbd49ed0c8132d544006d25b70"
+    "sha256": "c7091334363cdf9fb1591cfae3edfc8b9f7288fcf6c7ee39fb627f9ef31d1abb"
   },
   {
     "path": "site/agents.md",
-    "sha256": "3519e728f3cf726a4357daa0d9044c306e576b251af77d031403a6bcd06e73bd"
+    "sha256": "118c984d4c0078206afe23bfda93716ab6e1c204ca2c3ebb02ffdca85c8b6235"
   },
   {
     "path": "site/build.py",

@@ -25,7 +25,7 @@ import release_claims  # noqa: E402
 
 SAMPLE_SHAS = {
     "nexum": "1111111111111111111111111111111111111111",
-    "comlink-client": "2222222222222222222222222222222222222222",
+    "comlink": "2222222222222222222222222222222222222222",
     "nectere": "3333333333333333333333333333333333333333",
 }
 
@@ -191,8 +191,8 @@ class ReleaseClaimsUnitTests(unittest.TestCase):
         for name, keys, value in (
             ("nectere", ("nexum_revision",), "f" * 40),
             ("nexum", ("source_revision",), "b" * 40),
-            ("comlink-client", ("python_exit",), 1),
-            ("comlink-client", ("test_exit",), False),
+            ("comlink", ("python_exit",), 1),
+            ("comlink", ("test_exit",), False),
             ("fabrica", ("metrics", "granted"), 3),
             ("speculum", ("binaries", "dag-ctl", "nexum_revision"), "0" * 40),
             ("speculum", ("binaries", "comlink", "source_revision"), "0" * 40),

@@ -67,7 +67,7 @@ def report(base: Path, name: str) -> dict:
     summary = f"Go vet passed. Race tests passed in {len(tested)} packages at {pins[name][:8]}."
     if name != "nexum":
         summary += f" Tested against Nexum {pins['nexum'][:8]}."
-    if name == "comlink-client":
+    if name == "comlink":
         output = read("python")
         count = re.search(rb"^Ran ([0-9]+) tests? in .+?\n\s*OK\s*\Z", output, re.M)
         if not count or b"ResourceWarning" in output:
