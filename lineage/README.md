@@ -15,6 +15,14 @@ A name, a phone number and a model can all change. An origin binds a new random 
 
 The proof reveals the issuer, summary, opaque scope and dependency IDs. Repeated disclosures can be linked. It withholds the original body and its random salt. Public readers cannot infer the truth of a claim, check unseen private ancestors or determine whether a newer event exists. Anyone who can read a disclosure can repeat it. Encrypt the transfer and minimize metadata. Publishing is a separate consent decision.
 
+## Transport an approved history
+
+Call `origin.PackShared(key, subject, head, audience, approved, now)` with one audience's complete, nonempty publication chain in order. The issuer checks the signing identity and verifies the chain before packing. Keep the resulting `PacketBook` and authenticate its directory ID separately. Use an encrypted transport for sensitive disclosures.
+
+On the receiving end, supply the trusted author, origin ID, publication head, audience and directory ID to `book.Read(author, subject, head, audience, manifest)`. The result includes the verified publication graph and a reading in publication order. `reading.Sources[i]` identifies the private node cited by `reading.Statements[i]`. Sources are omitted from reading JSON. Retain the signed book to let another reader verify the evidence. A trusted latest head is necessary to detect an older, otherwise valid book.
+
+The wire format uses exactly two signed `audit` streams in [packetmux](../packetmux). The `origin` payload is Go `json.Marshal` of an `Origin`, and `decisions` is Go `json.Marshal` of a nonempty `[]Disclosure`. Preserve those payload bytes. The reader rejects ambiguous fields, alternative encodings, incomplete transfers and failed pins before releasing any statements. The packetmux transfer limits apply.
+
 ## Resolve a live endpoint
 
 Use `Origin.Reference()` as the subject of an identity binding. Build the endpoint from a verified native credential. Collect independent signatures with `identity.Draft` and `Countersign`. `VerifyRoute` checks issuer, subject, audience, expiry, current registry head and current endpoint ownership through a verifier-controlled resolver. No ledger node grants access or appoints a new authority. Rotate endpoint bindings with the identity package. Loss of the issuing key still requires a separately designed recovery policy.
