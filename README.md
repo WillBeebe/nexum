@@ -12,6 +12,7 @@ Experimental release **v3.4.0** · **[Apache-2.0](LICENSE)** · **Go 1.26+** · 
 
 ## What Nexum Gives Your Agent Runtime
 
+- **[Decision ledger](decision/README.md)** — Sign each choice, cite decisions across nested workflows and merge verified replica histories offline.
 - **Verified handoffs (`ProtocolVersionV2` & `ProtocolSpecV3`):** Generation-fenced task leases, SHA-256 content-addressed evidence manifests, hash-chained `StreamingWorkReport` checkpoints, graded `WitnessReview`s, and explicit `incomplete` closeouts—backed by `CausalSoDGraph` separation so workers cannot grade their own lineage.
 - **Evidence-gated group decisions (`Accord`):** Multi-role weighted voting, evidence-cited vetoes, preserved dissent, 3072-bit Paillier sealed ballots (CDS94 OR-proofs + GMR aggregate tally proofs), and non-custodial `(t,n)`-Threshold Paillier DKG with Chaum-Pedersen partial decryptions.
 - **Signed packets, Merkle streams & Blind Effect Custody (`v3.2`–`v3.4`):** Typed signed packets and Merkle-verified packet streams (`nex/packet*`), plus offline-verifiable `BoundaryProofClaim` and `CustodyPolicy` primitives for enforcing effect custody at process boundaries.
