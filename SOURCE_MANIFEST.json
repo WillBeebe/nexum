@@ -1032,6 +1032,46 @@
     "sha256": "c7091334363cdf9fb1591cfae3edfc8b9f7288fcf6c7ee39fb627f9ef31d1abb"
   },
   {
+    "path": "session/accord_handoff.go",
+    "sha256": "fdb05ee5d1c0c2865cdd9aeeb905a4809c1a5d2e4c09e82440c21f2982f9e299"
+  },
+  {
+    "path": "session/doc.go",
+    "sha256": "63d01a4d28f3c32104ca380025c66e9c6b0011baaeda89d0242b8ee7c3964ec7"
+  },
+  {
+    "path": "session/envelope.go",
+    "sha256": "2ec5d1e52ee2701c4e0a05ab3e5f4f05825a760f526c0581c1d46727679f7790"
+  },
+  {
+    "path": "session/peersync.go",
+    "sha256": "071c92a5d882e060129c4d00411aea9d8549ae0d82ce2ea3a290de7186a9f4c2"
+  },
+  {
+    "path": "session/session.go",
+    "sha256": "f9637ce90bbbfb439e7e2a76d5e805df1a6389040c7524177adbee49454af5a0"
+  },
+  {
+    "path": "session/session_test.go",
+    "sha256": "8787d1e3ee1753988447064e55f37e20f245b4b923436d0932ead85f9ab525e4"
+  },
+  {
+    "path": "session/spec.go",
+    "sha256": "6544f6b29fb25835422fb79daf5f57791ae54663ebaf3d947c36db0c59249ea5"
+  },
+  {
+    "path": "session/v3.go",
+    "sha256": "9ec86617197f5f721bf46cdcd9fd61b253ccefcdcf68f3b7c95fb1efc63f8eff"
+  },
+  {
+    "path": "session/v3_stale_live_test.go",
+    "sha256": "1d3aca12fd671d89fde487348bdd8a718a95092dc6b765046ebac21766c44c44"
+  },
+  {
+    "path": "session/v3_test.go",
+    "sha256": "b2c04ca84f93eb7e0c1bebeb402575f733479e8135ee634fcf7fd6d40191e5a4"
+  },
+  {
     "path": "site/agents.md",
     "sha256": "118c984d4c0078206afe23bfda93716ab6e1c204ca2c3ebb02ffdca85c8b6235"
   },
