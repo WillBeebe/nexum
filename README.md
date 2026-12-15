@@ -12,6 +12,7 @@ Experimental release **v3.4.0** · **[Apache-2.0](LICENSE)** · **Go 1.26+** · 
 
 ## What Nexum Gives Your Agent Runtime
 
+- **[Delegation](delegation/README.md)** — Ask for help, verify a refusal and keep the principal responsible until someone signs a completion with evidence.
 - **[Consequences](consequence/README.md)** — Link a signed action to separately signed evidence. Encrypt the bodies and replay the resulting state before the next decision.
 - **[Decision ledger](decision/README.md)** — Sign each choice, cite decisions across nested workflows and merge verified replica histories offline.
 - **Verified handoffs (`ProtocolVersionV2` & `ProtocolSpecV3`):** Generation-fenced task leases, SHA-256 content-addressed evidence manifests, hash-chained `StreamingWorkReport` checkpoints, graded `WitnessReview`s, and explicit `incomplete` closeouts—backed by `CausalSoDGraph` separation so workers cannot grade their own lineage.

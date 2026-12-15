@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "b2cf4d71c1090aecbb902e4ff9912a4bce25e22f9fd7c922edf06023cd31380e"
+    "sha256": "7d3bb8be32369fb96d2cfc101bb2a7bb83e60f6b7dd130101affad2eaa5d0b9e"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -214,6 +214,18 @@
   {
     "path": "decision/graph_test.go",
     "sha256": "15df5b2ed0b32822b72f60b3abf87fb075ec24c6b399dce49b3a6855115c1ae0"
+  },
+  {
+    "path": "delegation/README.md",
+    "sha256": "6beafb6f31244b847ab861b33942f263837a1ea326bdcd8ada5877361374676c"
+  },
+  {
+    "path": "delegation/delegation.go",
+    "sha256": "ed2d82e16ca1d93759b7230fe8ce61edda3929c8022ba8046d733becd0089b8f"
+  },
+  {
+    "path": "delegation/delegation_test.go",
+    "sha256": "4643d5cf7915f92b80b229603a0c9d30cef21a6d0b43224770d00709ca57981b"
   },
   {
     "path": "docs/APPEALS.md",
