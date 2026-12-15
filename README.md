@@ -18,6 +18,8 @@ Experimental release **v3.4.0** · **[Apache-2.0](LICENSE)** · **Go 1.26+** · 
 - **Signed packets, Merkle streams & Blind Effect Custody (`v3.2`–`v3.4`):** Typed signed packets and Merkle-verified packet streams (`nex/packet*`), plus offline-verifiable `BoundaryProofClaim` and `CustodyPolicy` primitives for enforcing effect custody at process boundaries.
 - **Durable local & SQL coordination:** Dynamic DAG scheduling (`GoalPlan`, `ShardedGoalStore` at 100k+ tasks, `AccordGate` conditional nodes), hierarchical Ed25519 resource budgets (`chargeledger`), encrypted local filesystem or SQLite/PostgreSQL checkpoint stores (`OpenStore` / `OpenSQL*Store`), RFC 9180 HPKE content keys, and fenced failover coordinators (`adapter`).
 
+A [lineage](lineage) can retain a stable subject while a live endpoint changes. [Multiplexed packet streams](packetmux) deliver several signed histories together and withhold the output until the complete set verifies.
+
 ## Run Locally in 10 Seconds
 
 Requires Go 1.26 or newer. No hosted service, model key, or GPU required:
