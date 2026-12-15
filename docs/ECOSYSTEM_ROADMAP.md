@@ -6,13 +6,26 @@ This roadmap groups projects by their role and the evidence for their use. Asses
 
 ## Tier 0 — Core projects
 
-These three projects define how agents communicate, agree on work and coordinate its review.
+The ten core components help operators choose a worker, run a job and check whether the result still holds. Nectere includes Nexum and Fides. You can run a local task in your coding host without installing any other project on this list.
 
-| Project | Responsibility |
-| --- | --- |
-| [Nexum](../README.md) | Define the agreement, bind the parties to its terms, and verify the outcome and handoff. |
-| [Comlink](https://github.com/WillBeebe/comlink) | Connect approved peers over encrypted live calls and transport signed agreements. |
-| [Nectere](https://github.com/WillBeebe/nectere) | Assign work, run it across hosts, and collect independent reviews. |
+| Project | What it does | Where to see it |
+| --- | --- | --- |
+| [Nexum](../README.md) | Records the agreed terms and verifies the signed result and handoff. | [Required evidence](#verify-a-required-method) |
+| [Comlink](https://github.com/WillBeebe/comlink) | Connects approved peers over encrypted calls and carries signed agreements. | [Signed agreements](https://github.com/WillBeebe/comlink/tree/main/internal/agreement) |
+| [Nectere](https://github.com/WillBeebe/nectere) | Assigns work across hosts and collects independent reviews. | [First local task](https://github.com/WillBeebe/nectere/blob/main/docs/first-swarm.md) |
+| [Fides](https://github.com/WillBeebe/nectere/blob/main/docs/FIDES.md) | Checks a worker’s disclosed history, including dissent and appeals, against records the reviewer kept independently. | [Cross-swarm history checks](https://github.com/WillBeebe/nectere/blob/main/fides/portability_test.go) |
+| [Fabrica](https://github.com/WillBeebe/fabrica) | Reserves available compute, checks the budget and returns capacity when work ends. | [Reservation and restart checks](https://github.com/WillBeebe/nectere/tree/main/cmd/nectere-compute#check-restart-recovery) |
+| [Portus](https://github.com/WillBeebe/portus) | Resumes an interrupted delivery and checks the approved size and digest before publishing the file. | [Two-host transfer](#two-host-checks) |
+| [Concordia](https://github.com/WillBeebe/concordia) | Verifies signed summaries from multiple sites and weights each by its sample count. | [Combined measurements](https://github.com/WillBeebe/nectere/blob/main/docs/COOPERATION_CLI.md#combine-measurements) |
+| [Vestigium](https://github.com/WillBeebe/vestigium) | Identifies which conclusions need rechecking after evidence changes or expires. | [Selective rechecks](https://github.com/WillBeebe/nectere/blob/main/docs/VESTIGIUM.md) |
+| [Casus](https://github.com/WillBeebe/casus) | Exercises failures and compares the observed recovery with the expected outcome. | [Interrupted delivery drill](#cooperation-demo) |
+| [Legatus](https://github.com/WillBeebe/legatus) | Collects reports and their sources in one local dashboard for review. | [Release checks](#release-checks) |
+
+### How the core works together
+
+- **Choosing a worker.** Fides can show whether a worker has delivered similar work and where reviewers disagreed. Its coverage depends on the records available. The operator still decides whether to offer work. Fabrica checks whether the host can reserve the resources.
+- **Rechecking a measurement.** The next joint check for Concordia and Vestigium starts with two studies. Correct one lab’s signed summary in the first study. Only the affected aggregate and its dependent conclusions should need a fresh calculation. The second study should stay current.
+- **Recovering a delivery.** In the [cooperation demo](#cooperation-demo), Casus interrupts a Portus transfer and checks the retry. Legatus displays the five reports together so the operator can inspect the recovery. Keep the signed evidence for independent verification.
 
 ### Restart and dispatch recovery in Nectere
 
@@ -22,34 +35,28 @@ The recovery check restarts the daemon while a remote dispatch is in flight, whi
 
 ## Tier 1 — Established tools
 
-These six tools have demonstrated their value in repeatable workflows. Use them to verify, deliver, recheck, analyze and report results.
+These two tools specialize in reproducible builds. Speculum compares the builds. Testis checks that each reply answers the same request.
 
 | Project | Responsibility | Evidence |
 | --- | --- | --- |
 | [Speculum](https://github.com/WillBeebe/speculum) | Compare two builds and verify their source, recipe and signing keys. | [Release checks](#release-checks) and [Nexum handoff verification](https://github.com/WillBeebe/speculum/tree/main/examples/handoff) |
 | [Testis](https://github.com/WillBeebe/testis) | Bind signed replies to one reproduction request. Distinguish a missing witness, invalid evidence and a genuine disagreement. | [Signed reproduction and replay checks](#cooperation-demo) |
-| [Portus](https://github.com/WillBeebe/portus) | Resume an interrupted transfer. Check the approved size and digest before making the file available. | [Recovery and duplicate delivery checks](#cooperation-demo) |
-| [Vestigium](https://github.com/WillBeebe/vestigium) | Trace which conclusions need rechecking when their evidence changes. | [Selective rechecks in Nectere](https://github.com/WillBeebe/nectere/blob/main/docs/VESTIGIUM.md) |
-| [Concordia](https://github.com/WillBeebe/concordia) | Verify signed summaries from different sites and weight each by its sample count. | [Three-lab demo](https://github.com/WillBeebe/concordia#offline-demo-legatus-agent-reportv1) |
-| [Legatus](https://github.com/WillBeebe/legatus) | Bring reports and their supporting evidence together in one local dashboard. | [Release checks](#release-checks) and [five-project demo](#cooperation-demo) |
 
 ## Experiments
 
-Each of these seven experiments lives in a separate public repository. Test ideas there first. Bring a capability into a core project only after a repeatable workflow shows why it belongs there.
+These five projects test ideas in separate repositories. Each has a concrete acceptance check.
 
 | Project | Local workflow | Next acceptance check |
 | --- | --- | --- |
 | [Tessera](https://github.com/WillBeebe/tessera) | Pin an owner and a witness to distinct public identities. | Replace the witness identity. Both operators must reject the old pair after adopting the new fingerprint. |
 | [Forma](https://github.com/WillBeebe/forma) | Check a single Go source file against a shared recipe before building it. | Build on two hosts with matching toolchains. Change one input and confirm the recipe fails before compilation. |
-| [Casus](https://github.com/WillBeebe/casus) | Run failure drills and check the observed recovery outcomes. | Restart one host during delivery and verify that exactly one complete file appears. |
-| [Fabrica](https://github.com/WillBeebe/fabrica) | Schedule requests against local inventory and reclaim unused resources. | Compete for one accelerator, restart the scheduler and confirm only the current reservation runs. Release capacity once. |
 | [Probatio](https://github.com/WillBeebe/probatio) | Score a fixed challenge and issue a time-limited qualification. | Change the model, tool or test revision. Reject the old qualification and any credential from a withdrawn issuer. |
 | [Pactum](https://github.com/WillBeebe/pactum) | Find terms both policies allow and bind approvals to a revision. | Reconnect during a counteroffer. Reject a superseded approval and accept only the latest mutually approved terms. |
 | [Posta](https://github.com/WillBeebe/posta) | Hold structured invitations with separate sender and recipient checks. | Restart both endpoints after a lost acknowledgement. Detect duplicates and expiry without retaining call speech. |
 
 ## How projects change tiers
 
-To propose a move from Experiments to Tier 1, link a repeatable workflow, show which decision the result improves and document its limits. A move to Tier 0 means the project has become essential to how agents communicate, agree on work or coordinate its review.
+To propose a move from Experiments to Tier 1, link a repeatable workflow, show which decision the result improves and document its limits. A Tier 0 component has an ongoing responsibility across the ecosystem. Document which workflows depend on it, what happens when it fails and how operators check recovery.
 
 ## Core integrations
 
@@ -112,10 +119,13 @@ The two builds had separate caches and signing keys on the same machine. A secon
 
 ## Project milestones and acceptance checks
 
-| Tier 1 tool | Milestone | Acceptance check |
+| Project | Milestone | Acceptance check |
 | --- | --- | --- |
 | Speculum | Reproduce a Nexum release with both downstream modules on independent Nectere workers. | Record a matching build, a divergent build and an unavailable worker separately. |
 | Testis | Have two independent owners approve the inputs and sign their own results. | Verify each owner's locally retained fingerprints. Confirm that one owner can decline without the other accepting work on their behalf. |
+| Fides | Verify a worker’s disclosed history with a second operator. | Check that the same pinned history preserves dissent. Omit one attested handoff and require verification to fail for that scope. |
+| Fabrica | Recover a contested accelerator reservation after a provider restart. | Have two workers compete for one slot. Drop the grant reply and restart the provider. Confirm only the current reservation can start and capacity returns exactly once. |
+| Casus | Rehearse a receiver restart during delivery across independently operated hosts. | Observe one complete file after recovery. Retry the delivery and confirm the published bytes remain unchanged. |
 | Portus | Recover an approved delivery across hosts after a restart. | Resume from the last saved byte, reject changed content and leave any existing destination untouched. |
 | Vestigium | Import a verified Nexum handoff with task and result pins. Schedule rechecks in dependency order. | Change one input in a three-step build. Recheck only affected claims and reject stale answers to newer changes. |
 | Concordia | Compare study definitions before combining summaries from separate sites. | Test unequal cohorts, missing participants and withdrawal. Assess repeated queries and minimum cohort sizes before using sensitive data. |
