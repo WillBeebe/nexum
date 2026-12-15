@@ -56,6 +56,7 @@ Import in Go: `github.com/WillBeebe/nexum/v3/nex` (pin `v3.4.0`). See [Go instal
 - **[Comlink](https://github.com/WillBeebe/comlink-client)** ([comlink.fyi](https://comlink.fyi)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
 - **[Required methods](docs/ECOSYSTEM_ROADMAP.md#verify-a-required-method)** — Verify a signed task's method, policy and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
 - **[Infrastructure for cooperation](docs/ECOSYSTEM_ROADMAP.md)** — See how the ten core components work together, where Speculum and Testis check reproducible builds, and which experiments are ready to try.
+- **[Instantia experiment](docs/ECOSYSTEM_ROADMAP.md#instantia-behavioral-replay)** — Reproduce a behavioral counterexample and verify the evidence after two builds agree.
 - **[Cooperation drill](docs/ECOSYSTEM_ROADMAP.md#cooperation-demo)** — Pair two identities, check signed results, and resume an interrupted delivery. The **[release runner](scripts/release/README.md)** tests a pinned revision against both consumers and compares two builds of each command.
 
 ## Boundaries & Honest Limits
