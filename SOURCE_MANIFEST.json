@@ -5,7 +5,7 @@
   },
   {
     "path": "CHANGELOG.md",
-    "sha256": "bba118df6b7a295f2b0478b942dbe17e54f3db2107289930e44ba5d4cb995eec"
+    "sha256": "d28d5c01fdb6fc972ff8fad563d263eb6d8c120453d762e5a5f0af9a2ea982b9"
   },
   {
     "path": "CONTRIBUTING.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "d5e7ac7d48b9e5ea61ac9fad430d2e09d4632a6a95e09ad0a0e3fa230cde3adf"
+    "sha256": "10f0f33446d4e9fb9475eb6df6a927b846ffb21104d2c711189cf4f7e5cd214e"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -406,6 +406,30 @@
   {
     "path": "identity/storage.go",
     "sha256": "151213893c1dce825fdafd72d4eb5fc8fd927445ccde125be5a0fd9bb1ae29ff"
+  },
+  {
+    "path": "initiative/README.md",
+    "sha256": "0a18b907f83147c2aabf177c2869c32eac0b06926d31bbe5f4ed187d627513b5"
+  },
+  {
+    "path": "initiative/agenda.go",
+    "sha256": "1b8bdb17f35e872ba7104d7b687b27c9dae5fa43871ab4090b56e3a641a1d67f"
+  },
+  {
+    "path": "initiative/agenda_test.go",
+    "sha256": "01b87c4cc310fdcfc5aea3c3b92e642bd939a9053816e8d44cd87eaea529140f"
+  },
+  {
+    "path": "initiative/obligation.go",
+    "sha256": "eaf6db2ab4a1dddf45f59b5c1a1735f1f9b73ad57e99ee20062f9413c558fa28"
+  },
+  {
+    "path": "initiative/trigger.go",
+    "sha256": "e7dfc0a610c441ea0f96a85b2b0ccfb9ebbb8b8ab342b4c13063458944100a01"
+  },
+  {
+    "path": "initiative/trigger_test.go",
+    "sha256": "7a116ce9fad547850e64f5c2b17803b66cd68e5c600d470b1158968e5f8d715b"
   },
   {
     "path": "input.json",
@@ -986,6 +1010,54 @@
   {
     "path": "nex/validation_errors_test.go",
     "sha256": "e62927b242d075e27003246fef6955266e825dfc9b6742b2069687ba294141ef"
+  },
+  {
+    "path": "obligation/ACCOUNT.md",
+    "sha256": "f6b95857be86eded3bc75dabaa34043de7d06f449cab954670bd81c3f150b1a8"
+  },
+  {
+    "path": "obligation/README.md",
+    "sha256": "0197347618455c7ace3d622537c2c5dbe89202142e5300764be0f5e227e3cee5"
+  },
+  {
+    "path": "obligation/account.go",
+    "sha256": "602e9512de4aab3017d84bb95d4a1ece5a824b11506f9879bf5a8a737d88ca99"
+  },
+  {
+    "path": "obligation/account_test.go",
+    "sha256": "5b16e01aeac3709aa189fda312dd25bb2bc35f82fd470962909f3c9bd6250b0d"
+  },
+  {
+    "path": "obligation/actions.go",
+    "sha256": "ee19691e2cb59bae60290ab1fe50393377ad5fc25448cddb5c2e3bd792aeb886"
+  },
+  {
+    "path": "obligation/assessment.go",
+    "sha256": "ddca74c181718ff3c67f961cd739768a1ce7395db7c191f25c5fd2bf621dea13"
+  },
+  {
+    "path": "obligation/ledger.go",
+    "sha256": "d3e77c262bc470ec5bae677fb0cc252c13d6e907c99dc2252f25c25cf1c55e6a"
+  },
+  {
+    "path": "obligation/ledger_test.go",
+    "sha256": "a8f81d307669cd2cda9851c116d7bc44853b2bbe4b144d39b874e7cec8f54d85"
+  },
+  {
+    "path": "obligation/lock_other.go",
+    "sha256": "cc3f55261f3f35530464563412495a179bed819ad8d5f6af9fa7cf89df2acbd1"
+  },
+  {
+    "path": "obligation/lock_unix.go",
+    "sha256": "2814b73740c64e1d7410d8138cae12062a0733adfc5c93284ad5252ee60c2f6b"
+  },
+  {
+    "path": "obligation/store.go",
+    "sha256": "dec4aca123709dfa44a2c4a2c366065ea7e8cbf9f8162063822f23aee0022e8a"
+  },
+  {
+    "path": "obligation/store_test.go",
+    "sha256": "fce2b913a21a58965421807441c9ba45cbfd0498da287aebe30f19850f7143a6"
   },
   {
     "path": "packetmux/README.md",

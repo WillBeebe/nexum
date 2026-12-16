@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added `obligation` for signed responsibility, consent to transfer, independent assessment, lost capacity and verified repair. A durable local store supports Linux and macOS.
+- Added `obligation.ReplayAccount` for authenticated personal journals with independent personal and helper turns.
+- Added `initiative` for private questions, one-use opportunities and owner-approved release into a shared ledger.
+
 ## v3.5.0
 
 - Added the `session` package: bilateral agreement sessions, signed envelopes, Accord handoff and peer sync, moved from Comlink's `internal/agreement` so Comlink and Nectere share one implementation.
