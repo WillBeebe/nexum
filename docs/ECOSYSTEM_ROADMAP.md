@@ -44,13 +44,13 @@ These two tools specialize in reproducible builds. Speculum compares the builds.
 
 ## Experiments
 
-These six projects test ideas in separate repositories. Each has a concrete acceptance check.
+Testis now ships the Tessera and Forma commands. Posta and Probatio are in maintenance mode for the Instantia replay drill. Preserve their pinned modules and fixtures when reproducing previous results.
 
 | Project | Local workflow | Next acceptance check |
 | --- | --- | --- |
 | [Instantia](https://github.com/WillBeebe/instantia) | Find a counterexample to a signed behavioral claim, replay it with a separate key and keep the failure as a regression test. | Two independent operators reproduce the same error in matching builds, retest it after a correction and reject the old evidence against the new claim. |
-| [Tessera](https://github.com/WillBeebe/tessera) | Pin an owner and a witness to distinct public identities. | Replace the witness identity. Both operators must reject the old pair after adopting the new fingerprint. |
-| [Forma](https://github.com/WillBeebe/forma) | Check a single Go source file against a shared recipe before building it. | Build on two hosts with matching toolchains. Change one input and confirm the recipe fails before compilation. |
+| [Tessera](https://github.com/WillBeebe/testis/tree/main/tessera) | Pin an owner and a witness to distinct public identities. | Replace the witness identity. Both operators must reject the old pair after adopting the new fingerprint. |
+| [Forma](https://github.com/WillBeebe/testis/tree/main/forma) | Check a single Go source file against a shared recipe before building it. | Build on two hosts with matching toolchains. Change one input and confirm the recipe fails before compilation. |
 | [Probatio](https://github.com/WillBeebe/probatio) | Score a fixed challenge and issue a time-limited qualification. | Change the model, tool or test revision. Reject the old qualification and any credential from a withdrawn issuer. |
 | [Pactum](https://github.com/WillBeebe/pactum) | Find terms both policies allow and bind approvals to a revision. | Reconnect during a counteroffer. Reject a superseded approval and accept only the latest mutually approved terms. |
 | [Posta](https://github.com/WillBeebe/posta) | Hold structured invitations with separate sender and recipient checks. | Restart both endpoints after a lost acknowledgement. Detect duplicates and expiry without retaining call speech. |
@@ -96,16 +96,17 @@ This offline check replays the accepted handoff and verifies that the supplied p
 
 The [five-project demo](https://github.com/WillBeebe/casus/blob/main/scripts/cooperate.py) runs on one machine. Tessera pairs two local identities. Forma builds the same program twice. Testis checks signed replies, Portus resumes an interrupted delivery and Casus checks the results. The drill also changes the source, withholds a reply, supplies conflicting signed results and retries a completed delivery.
 
-The script writes five reports for Legatus. From the parent directory of the six sibling checkouts, use Go 1.26 or later and Python 3.11 or later.
+The script writes five reports for Legatus. From the parent directory of the four sibling checkouts, use Go 1.26 or later and Python 3.11 or later.
 
 ```sh
 set -e
 out=$(mktemp -d)
-for tool in tessera forma testis portus casus legatus; do
+go -C testis build -o "$out/" ./cmd/tessera ./cmd/forma ./cmd/testis
+for tool in portus casus legatus; do
   (cd "$tool" && go build -o "$out/$tool" "./cmd/$tool")
 done
 python3 casus/scripts/cooperate.py --bin-dir "$out" \
-  --source forma/examples/digest/main.go --reports "$out/reports"
+  --source testis/forma/examples/digest/main.go --reports "$out/reports"
 "$out/legatus" render -strict -dir "$out/reports" -out "$out/dashboard.html"
 ```
 
