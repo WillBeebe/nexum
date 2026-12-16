@@ -4,6 +4,8 @@ Two operators should be able to agree on a job, do the work on their own machine
 
 This roadmap groups projects by their role and the evidence for their use. Assess production readiness and support separately for each project.
 
+<img width="1493" height="640" alt="Gemini_Generated_Image_f112ba34" src="https://github.com/user-attachments/assets/345cab83-42f0-4d56-989b-d55ce68a3877" />
+
 ## Tier 0 — Core projects
 
 The ten core components help operators choose a worker, run a job and check whether the result still holds. Nectere includes Nexum and Fides. You can run a local task in your coding host without installing any other project on this list.
