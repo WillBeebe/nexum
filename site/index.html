@@ -3,852 +3,181 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nexum v2 — Clear agreements. Receipts that survive the crash.</title>
-<meta name="description" content="Nexum v2 is an agreement and coordination framework for AI agents. State the purpose, verify evidence with independent witnesses, fence stale leases, and pass portable cryptographic handoffs.">
+<meta name="color-scheme" content="light dark">
+<title>Nexum — Verifiable agreements for agents</title>
+<meta name="description" content="Explore a signed release decision, check the evidence and run your first Nexum agreement in Go.">
 <link rel="canonical" href="https://nexum.fyi/">
-<link rel="stylesheet" href="v2-kit.css">
-<link rel="stylesheet" href="style.css">
-<link rel="icon" href="/favicon.ico?v=2" sizes="any">
-<link rel="icon" type="image/png" href="/favicon.png?v=2" sizes="128x128">
+<link rel="stylesheet" href="/style.css?v=3">
+<link rel="icon" href="/favicon.ico?v=3" sizes="any">
+<link rel="icon" type="image/png" href="/favicon.png?v=3" sizes="128x128">
+<script src="/site.js?v=3" defer></script>
 </head>
 <body>
-<a class="skip" href="#main">Skip to content</a>
-
-<header>
-  <div class="brand-lockup">
-    <a class="wordmark" href="#main">Nexum<span class="wordmark-slash"> / nex</span></a>
-    <span class="version-tag">v2.4.1</span>
+<a href="#main" class="skip">Skip to content</a>
+<header><div class="wrap top">
+<a class="brand" href="#agreement" aria-label="Nexum home">
+<svg aria-hidden="true" width="34" height="34" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"><path d="m21 15-9-9L1 18l11 12 6-6m-3-3 9 9 11-12L24 6 12 18l3 3"/></svg>nexum</a>
+<nav class="primary" aria-label="Nexum">
+  <a href="#agreement">Agreement</a><a href="#inspector">Inspector</a><a href="#guide">Guide</a>
+</nav>
+<nav class="network" aria-label="Ecosystem"><a href="https://comlink.fyi/">Comlink ↗</a><a href="https://nectere.fyi/">Nectere ↗</a><a href="https://github.com/WillBeebe/nexum">GitHub ↗</a></nav>
+<a class="action" data-brief href="/agents.md">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H3a1 1 0 0 1-1-1V4a2 2 0 0 1 2-2h8a1 1 0 0 1 1 1v1"/></svg>Copy setup brief</a>
+</div></header>
+<div class="wrap shell">
+<div role="status" id="copy-status"></div>
+<textarea id="agent-instructions" hidden readonly aria-label="Setup brief">{{AGENT_INSTRUCTIONS}}</textarea>
+<noscript><p>Read the walkthrough below or <a href="/agents.md">open the setup brief</a>. Interactive checks require JavaScript.</p></noscript>
+<main id="main" tabindex="-1">
+<section class="view" id="agreement" aria-labelledby="intro-title">
+  <div class="eyebrow lead">Go library &nbsp; / &nbsp; v3.5.0</div>
+  <h1 id="intro-title" tabindex="-1">Make agent agreements verifiable.</h1>
+  <p class="deck">Nexum lets agents sign a plan, review each other’s work and verify the result. Follow a release decision from the first claim to the final recommendation.</p>
+  <div class="panel">
+    <div class="bar between">
+      <span><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" aria-hidden="true"><path d="M5 6v8m2 0h3q5 0 5-5V6"/><circle cx="5" cy="4" r="2"/><circle cx="15" cy="4" r="2"/><circle cx="5" cy="16" r="2"/></svg>Release review</span>
+      <span class="sub">Go example <span class="path">/ coordination</span></span>
+    </div>
+    <div class="map" data-active="decision">
+      <svg class="lines" viewBox="0 0 1000 320" preserveAspectRatio="none" fill="none" stroke="currentColor" aria-hidden="true">{{WIRES}}</svg>
+      <a href="#agreement/plan" class="hub start" data-node="plan">
+        <span class="emblem"><svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+          <path d="m16 3 13 7-13 7-13-7zM3 16l13 7 13-7M3 22l13 7 13-7"/></svg></span>
+        <span class="name">Release plan<small>Signed</small></span></a>
+      <div class="checks">
+        <a href="#agreement/patch" data-node="patch">
+          <svg class="badge" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>
+          <span>Retry policy<small>Accepted</small></span></a>
+        <a href="#agreement/window" data-node="window">
+          <svg class="badge" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>
+          <span>Release window<small>Accepted</small></span></a>
+        <a href="#agreement/safety" data-node="safety">
+          <svg class="badge" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="4 4"/><path d="M12 8v5m0 3v.1"/></svg>
+          <span>Rollback check<small>Incomplete</small></span></a>
+      </div>
+      <a href="#agreement/decision" class="hub end" data-node="decision">
+        <span class="emblem"><svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="m16 2 12 5v8q0 10-12 15Q4 25 4 15V7Z"/><path d="M13 12v7m6-7v7" stroke-width="2.8"/></svg></span>
+        <span class="name">Decision<small>Hold</small></span></a>
+    </div>
+    <div class="outcome between"><div role="status">{{CAPTIONS}}</div>
+      <a class="more" href="#inspector/decision" id="inspect-link">Inspect evidence →</a>
+    </div>
   </div>
-  <nav aria-label="Main">
-    <a href="#v2-protocol">Protocol v2</a>
-    <a href="#scale-proof">10K Proof</a>
-    <a href="#examples">Examples</a>
-    <a href="#deployments">In use</a>
-    <a href="#architecture">Architecture</a>
-  </nav>
-</header>
+  <div class="foot between"><a href="{{SOURCE}}/examples/coordination">View Go source ↗</a><a href="#guide">Run it locally →</a></div>
+</section>
 
-<main id="main">
-  <!-- HERO -->
-  <section class="hero" id="what-is-nexum" aria-labelledby="what-is-title">
-    <div class="hero-grid">
-      <div>
-        <div style="margin-bottom:20px;">
-          <span class="v2-pill"><span class="v2-dot" aria-hidden="true"></span><span>NEXUM V2.4.1 · APACHE-2.0 · GO 1.25+</span></span>
-        </div>
-        <h1 id="what-is-title">
-          Proof of work.<br>
-          <span class="accent-line">Clear agreements.</span>
-          <span class="sub-line">Receipts that survive the crash.</span>
-        </h1>
-        <p class="lede">Nexum is an agreement and coordination framework for AI agents. State the purpose, bind scoped authority, verify evidence with independent witnesses, and pass portable cryptographic handoffs to whoever works next.</p>
-        <p class="intro-aside"><em>No more “wen moon?” Finally, “task complete.”</em></p>
-
-        <div class="hero-actions">
-          <button
-            id="copy-instructions"
-            class="btn-primary"
-            type="button"
-            data-v2-copy-target="agent-instructions"
-            data-v2-copy-status="copy-status"
-            data-v2-copied-status="v2 collaboration kit copied. Give that good idea a plan."
-            data-v2-copied-label="Copied v2 kit ✓"
-          >Copy your v2 collaboration kit <span aria-hidden="true">↗</span></button>
-          <a class="btn-ghost" href="#v2-protocol">Explore Protocol v2</a>
-        </div>
-        <p id="copy-status" class="copy-status" role="status"></p>
-
-        <div class="v2-card repo-card">
-          <div class="repo-left">
-            <span class="repo-mark" aria-hidden="true">&lt;/&gt;</span>
-            <div class="repo-meta">
-              <a class="repo-label" href="https://github.com/WillBeebe/nexum" target="_blank" rel="noopener noreferrer">
-                WillBeebe / nexum <span class="repo-tag">APACHE-2.0</span> <span aria-hidden="true">↗</span>
-              </a>
-              <span class="repo-cmd"><span aria-hidden="true">$ </span>go get github.com/WillBeebe/nexum/v2/nex@v2.4.1</span>
-            </div>
-          </div>
-          <div class="repo-right">
-            <button
-              class="v2-copy-mini"
-              type="button"
-              data-v2-copy-text="go get github.com/WillBeebe/nexum/v2/nex@v2.4.1"
-              data-v2-copied-label="Copied ✓"
-            >Copy</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Right Hero Visual: 3-Agent Witnessed Agreement + v2 Capability Tiles -->
-      <div class="v2-card hero-panel">
-        <div class="panel-top">
-          <span class="panel-top-left">WITNESSED V2 AGREEMENT · 3-PARTY FLOW</span>
-          <span class="panel-top-right">SHA-256 · Ed25519</span>
-        </div>
-        <div class="svg-stage">
-          <svg viewBox="0 0 420 205" role="img" aria-label="Coordinator, Worker, and Independent Witness agents completing a witnessed Nexum v2 agreement">
-            <path d="M24 172h372" stroke="#24384e" stroke-width="1"/>
-            <path d="M90 112h240" class="signal-line"/>
-            <path d="M210 66v46" class="signal-line" style="stroke:#bda4fa"/>
-            <g class="bot-bob">
-              <g transform="translate(34 94)">
-                <path d="M20 0v-9" stroke="#7bf4ca" stroke-width="2.5"/><circle cx="20" cy="-12" r="3.5" fill="#7bf4ca"/>
-                <rect width="40" height="34" rx="11" fill="#172a39" stroke="#7bf4ca" stroke-width="2"/>
-                <circle cx="13" cy="14" r="3" fill="#7bf4ca"/><circle cx="27" cy="14" r="3" fill="#7bf4ca"/>
-                <path d="M12 23q8 7 16 0M10 36l-2 8M30 36l2 8" stroke="#7bf4ca" stroke-width="2.5" stroke-linecap="round" fill="none"/>
-              </g>
-            </g>
-            <g class="bot-bob" style="animation-delay:-1s">
-              <g transform="translate(190 28)">
-                <path d="M20 0v-8" stroke="#bda4fa" stroke-width="2.5"/><circle cx="20" cy="-11" r="3.5" fill="#bda4fa"/>
-                <rect width="40" height="32" rx="9" fill="#1a1d35" stroke="#bda4fa" stroke-width="2"/>
-                <rect x="6" y="8" width="11" height="10" rx="2" fill="none" stroke="#bda4fa" stroke-width="1.5"/>
-                <rect x="23" y="8" width="11" height="10" rx="2" fill="none" stroke="#bda4fa" stroke-width="1.5"/>
-                <path d="M17 13h6" stroke="#bda4fa" stroke-width="1.5"/>
-                <circle cx="11.5" cy="13" r="2" fill="#bda4fa"/><circle cx="28.5" cy="13" r="2" fill="#bda4fa"/>
-                <path d="M14 24h12" stroke="#bda4fa" stroke-width="2" stroke-linecap="round"/>
-              </g>
-            </g>
-            <g class="bot-bob delayed">
-              <g transform="translate(344 94)">
-                <path d="M20 0v-9" stroke="#ffbc79" stroke-width="2.5"/><circle cx="20" cy="-12" r="3.5" fill="#ffbc79"/>
-                <rect width="40" height="34" rx="11" fill="#172a39" stroke="#ffbc79" stroke-width="2"/>
-                <circle cx="13" cy="14" r="3" fill="#ffbc79"/><path d="m24 14 3-2 3 2" fill="none" stroke="#ffbc79" stroke-width="2.2" stroke-linecap="round"/>
-                <path d="M13 23q7 6 14-1M10 36l-2 8M30 36l2 8" stroke="#ffbc79" stroke-width="2.5" stroke-linecap="round" fill="none"/>
-              </g>
-            </g>
-            <g transform="translate(154 102)">
-              <rect width="112" height="54" rx="10" fill="#0d1b29" stroke="#7bf4ca" stroke-width="1.5"/>
-              <text x="56" y="22" text-anchor="middle" fill="#7bf4ca" font-size="9.5" font-family="ui-monospace,monospace" letter-spacing="1">TASK HANDOFF</text>
-              <text x="56" y="39" text-anchor="middle" fill="#dbe8f6" font-size="9" font-family="ui-monospace,monospace">manifest: sha256:9f4c…</text>
-            </g>
-            <text x="54" y="160" text-anchor="middle" fill="#9eb0c7" font-size="9.5" font-family="ui-monospace,monospace">COORDINATOR</text>
-            <text x="364" y="160" text-anchor="middle" fill="#9eb0c7" font-size="9.5" font-family="ui-monospace,monospace">WORKER</text>
-            <text x="210" y="191" text-anchor="middle" fill="#7bf4ca" font-size="10" font-family="ui-monospace,monospace" letter-spacing="1">“DISSENT BLOCKS ACCEPT. NO QUIET REWRITES.”</text>
-          </svg>
-        </div>
-
-        <div class="micro-grid">
-          <div class="micro-tile">
-            <div class="micro-kicker c-mint">AMOUNT-FREE V2</div>
-            <strong>Work, failure &amp; dissent</strong>
-            <span>No coin required to bind a serious promise.</span>
-          </div>
-          <div class="micro-tile">
-            <div class="micro-kicker c-violet">PORTABLE PROOFS</div>
-            <strong>VerifyTaskHandoff</strong>
-            <span>Verify upstream work without source keys.</span>
-          </div>
-          <div class="micro-tile">
-            <div class="micro-kicker c-sky">FENCED LEASES</div>
-            <strong>SQL &amp; durable outbox</strong>
-            <span>Stale workers &amp; zombies fail closed.</span>
-          </div>
-          <div class="micro-tile">
-            <div class="micro-kicker c-amber">EXACT RETRIES</div>
-            <strong>Zero double-apply</strong>
-            <span>Resend stored signed bytes; never re-Prepare.</span>
-          </div>
-        </div>
+<section class="view" id="inspector" aria-labelledby="inspect-title">
+  <h1 id="inspect-title" tabindex="-1">Inspect the evidence.</h1>
+  <p class="deck">See why the recommendation passed review while the release stayed on hold. Change a byte in an output to see what the verifier catches.</p>
+  <div class="panel">
+    <div class="bar between"><span class="eyebrow">Release review</span><span class="sub">Example records · v3.5.0</span></div>
+    <div class="split">
+      <nav class="timeline interactive" aria-label="Evidence records">{{TIMELINE}}</nav>
+      <div class="reading">
+        <div id="records" aria-live="polite">{{RECORDS}}</div>
+        <p class="hint" id="byte-help">Your browser checks the size and SHA-256 digest of the example bytes locally. Run the Go example to verify signatures and handoffs.</p>
+        <div class="between actions interactive"><a href="#agreement" id="see-node">← View in agreement</a><a class="more" id="next" href="#inspector/window">Next record →</a></div>
       </div>
     </div>
-  </section>
-
-  <!-- INTERACTIVE PROTOCOL V2 LIFECYCLE -->
-  <section id="v2-protocol" aria-labelledby="protocol-title" data-v2-matrix data-v2-branch="accept" data-v2-step="0">
-    <div class="section-head">
-      <div>
-        <p class="eyebrow">WHAT’S NEW IN V2 / PROTOCOLVERSIONV2</p>
-        <h2 id="protocol-title">Agreements that expect things to go sideways.</h2>
-        <p>Real multi-agent work crashes, misses deadlines, and hits reviewers who say “check line 42.” Nexum v2 treats failure, independent witness dissent, and lease handoff as first-class signed state—never silent overwrites.</p>
-      </div>
-      <div class="v2-seg" role="group" aria-label="Agreement outcome branch">
-        <button class="v2-tab" type="button" data-v2-branch-btn="accept" data-active="true" aria-pressed="true">✓ Clean Accept</button>
-        <button class="v2-tab" type="button" data-v2-branch-btn="dissent" data-v2-jump="3" data-tone="warn" data-active="false" aria-pressed="false">! Witness Dissent</button>
-        <button class="v2-tab" type="button" data-v2-branch-btn="incomplete" data-v2-jump="3" data-tone="warn" data-active="false" aria-pressed="false">⏱ Deadline Incomplete</button>
-      </div>
-    </div>
-
-    <div class="step-grid" role="tablist" aria-label="Protocol v2 lifecycle steps">
-      <button class="v2-step" type="button" role="tab" data-v2-step-btn="0" data-active="true" aria-selected="true" tabindex="0"><span class="step-num">01</span><span class="step-title">Claim &amp; Open</span></button>
-      <button class="v2-step" type="button" role="tab" data-v2-step-btn="1" data-active="false" aria-selected="false" tabindex="-1"><span class="step-num">02</span><span class="step-title">Admit &amp; Commit</span></button>
-      <button class="v2-step" type="button" role="tab" data-v2-step-btn="2" data-active="false" aria-selected="false" tabindex="-1"><span class="step-num">03</span><span class="step-title">Evidence Manifest</span></button>
-      <button class="v2-step" type="button" role="tab" data-v2-step-btn="3" data-active="false" aria-selected="false" tabindex="-1"><span class="step-num">04</span><span class="step-title">Witness Review</span></button>
-      <button class="v2-step" type="button" role="tab" data-v2-step-btn="4" data-active="false" aria-selected="false" tabindex="-1"><span class="step-num">05</span><span class="step-title">Resolve &amp; Return</span></button>
-      <button class="v2-step" type="button" role="tab" data-v2-step-btn="5" data-active="false" aria-selected="false" tabindex="-1"><span class="step-num">06</span><span class="step-title">Verify Handoff</span></button>
-    </div>
-
-    <div class="v2-card matrix-stage">
-      <!-- CLEAN ACCEPT (0..5) -->
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="accept:0">
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: CLAIMED · GEN 1</span><span class="cell-head">head: 3c8f…a19b</span></div>
-          <h3>Pin the goal. Lease the generation.</h3>
-          <p>Authorized planners append immutable tasks to a shared <code>GoalStore</code> (up to 256 planners). A worker claims a task at <code>ExpectedGeneration=1</code> with a monotone <code>LeaseUntilHeight</code>.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Duplicate claim on an active lease fails with nex.ErrTaskBusy</div>
-            <div class="v2-invariant">✓ SQLCoordinator.AuthorizeTx fences stale generations linearly</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/coordination.go</span><span class="code-outcome">OK · LEASE FENCED</span></div>
-          <pre><code>claim, sig, err := coord.Claim(nex.ClaimRequest{
-  GoalID:             goal.ID,
-  TaskID:             "release-config",
-  Worker:             workerPub,
-  ExpectedGeneration: 1,
-  LeaseUntilHeight:   82,
-}, hostHeight)</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="accept:1" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: WORKING · V2</span><span class="cell-head">head: 7e12…40cd</span></div>
-          <h3>Admit peers. Commit scoped authority.</h3>
-          <p><code>ProtocolVersionV2</code> binds coordinator, worker, and independent witness keys plus <code>WorkByHeight</code> and <code>ReturnByHeight</code> deadlines—with zero token or coin requirement.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Terms digest committed into every canonical JSON receipt</div>
-            <div class="v2-invariant">✓ DissentPolicy: "block" prevents unilateral coordinator override</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome">OK · ROLES BOUND</span></div>
-          <pre><code>spec := nex.ProtocolSpec{
-  Version:        nex.ProtocolVersionV2,
-  Purpose:        "verify-retry-config",
-  TaskID:         "release-config",
-  Generation:     1,
-  DissentPolicy:  nex.DissentBlock,
-  WorkByHeight:   36,
-  ReturnByHeight: 42,
+  </div>
+  <div class="notes">
+    <details id="example-output"><summary>What does the Go example return?</summary>
+      <p>Run <code>go run ./examples/coordination</code> in the v3.5.0 checkout. The recommendation to hold is itself an accepted result.</p>
+      <pre><code>{
+  "patch": "accepted",
+  "window": "accepted",
+  "safety": "incomplete",
+  "recommendation": "accepted",
+  "decision": "Hold Monday 16:00 UTC release until rollback readiness is independently verified",
+  "stale_claim_rejected": true,
+  "incomplete_blocked_as_success": true,
+  "portable_handoffs_verified": 3
 }</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="accept:2" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: REVIEW · MANIFEST</span><span class="cell-head">head: 9a04…f81e</span></div>
-          <h3>Submit a content-addressed EvidenceManifest.</h3>
-          <p>The worker binds named output slots and SHA-256 digests before review. Neither party can quietly swap artifact bytes after the witness inspects them.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Output slots &amp; digests frozen prior to witness review</div>
-            <div class="v2-invariant">✓ Exact-byte retry via adapter.Outbox never double-applies</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome">OK · SHA-256 PINNED</span></div>
-          <pre><code>op, _ := store.Prepare(id, "op-report-1", nex.ActionReport,
-  nex.EvidenceManifest{
-    Outputs: []nex.ArtifactRef{{
-      Slot:   "retry_policy.json",
-      SHA256: "9f4c82e1…b07d",
-      Bytes:  418,
-    }},
-  })</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="accept:3" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: REVIEWED · WITNESS OK</span><span class="cell-head">head: b41d…62ac</span></div>
-          <h3>Independent witness checks the receipts.</h3>
-          <p>A separate witness identity verifies artifact bytes with <code>ArtifactRef.Verify</code> and signs <code>review(dissent=false)</code>. Citations do not verify themselves—the witness does.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Witness identity is distinct from the authoring worker</div>
-            <div class="v2-invariant">✓ Receipt head advances cryptographically on signed review</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome">OK · INDEPENDENT SIGN-OFF</span></div>
-          <pre><code>// Independent witness checks ArtifactRef.Verify(bytes)
-reviewSig := nex.Sign(witnessKey, "protocol-op", reviewOp)
-res, err := store.Apply(id, reviewOp, reviewSig, hostHeight)
-// res.View.Phase == "reviewed", Dissent == false</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="accept:4" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: COMPLETE · ACCEPTED</span><span class="cell-head">head: e890…11fe</span></div>
-          <h3>Resolve &amp; return matching outputs.</h3>
-          <p>The coordinator signs <code>resolve("accept")</code> and records the required return manifest. A successful return must match every reviewed output slot and digest.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ WorkSucceeded = complete + accepted + returned + not incomplete</div>
-            <div class="v2-invariant">✓ Terminal state is immutable; late commands fail closed</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome">OK · WORK SUCCEEDED</span></div>
-          <pre><code>// Resolve and return verified slots
-res, err := store.Apply(id, returnOp, coordSig, hostHeight)
-// res.View.WorkSucceeded == true</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="accept:5" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">HANDOFF · PORTABLE JSON</span><span class="cell-head">head: e890…11fe</span></div>
-          <h3>Export once. Verify anywhere without private keys.</h3>
-          <p>Downstream agents verify the entire signed claim, protocol history, witness sign-off, and artifact digests using only authenticated task and result pins—no source store needed.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ VerifyTaskHandoff checks claim, full receipt chain &amp; outcome</div>
-            <div class="v2-invariant">✓ Unblocks downstream DAG tasks pinned to TaskAccepted</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/handoff.go</span><span class="code-outcome">VERIFIED OFFLINE ✓</span></div>
-          <pre><code>handoff, _ := coord.ExportHandoff(goal.ID, "release-config", claim, claimSig)
-verified, err := nex.VerifyTaskHandoff(handoff, taskPin, resultHash)
-// Verified! Ready for downstream synthesis task.</code></pre>
-        </div>
-      </div>
-
-      <!-- WITNESS DISSENT (0..5) -->
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="dissent:0" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: CLAIMED · GEN 1</span><span class="cell-head">head: 3c8f…a19b</span></div>
-          <h3>Gen-1 worker claims the task.</h3>
-          <p>Same fenced claim flow—but this time the worker introduces a subtle defect into its artifact before filing its report.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ ExpectedGeneration=1 recorded in CoordinationStore</div>
-            <div class="v2-invariant">✓ Downstream tasks stay blocked until TaskAccepted</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/coordination.go</span><span class="code-outcome">OK · LEASE FENCED</span></div>
-          <pre><code>claim, sig, err := coord.Claim(nex.ClaimRequest{
-  TaskID: "wal-recovery", Worker: worker1, ExpectedGeneration: 1,
-}, hostHeight)</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="dissent:1" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: WORKING · V2</span><span class="cell-head">head: 7e12…40cd</span></div>
-          <h3>Dissent policy is armed up front.</h3>
-          <p>The signed <code>ProtocolSpec</code> sets <code>DissentPolicy: nex.DissentBlock</code>. Nobody can later wave away an independent witness objection.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ DissentPolicy committed in immutable terms digest</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome">OK · DISSENT=BLOCK</span></div>
-          <pre><code>spec.DissentPolicy = nex.DissentBlock // blocking witness review</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="dissent:2" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge" data-warn="true">PHASE: REVIEW · DEFECTIVE</span><span class="cell-head">head: 9a04…f81e</span></div>
-          <h3>Worker submits a flawed artifact.</h3>
-          <p>The artifact compiles locally, so the worker files its <code>EvidenceManifest</code>—but a torn-write edge case is broken.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant" data-warn="true">! Submitted digest is frozen; no silent post-review edits</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome" data-warn="true">MANIFEST SUBMITTED</span></div>
-          <pre><code>// Worker pins SHA-256 of buggy wal.go into EvidenceManifest
-store.Apply(id, reportOp, worker1Sig, hostHeight)</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="dissent:3" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge" data-warn="true">PHASE: REVIEWED · DISSENT!</span><span class="cell-head">head: c19a…04e2</span></div>
-          <h3>Witness signs dissent=true. Accept is blocked.</h3>
-          <p>The independent witness catches the edge case and signs <code>review(dissent=true)</code>. If the coordinator tries <code>resolve("accept")</code> anyway, the kernel refuses with <code>nex.ErrProtocolEvidence</code>.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant" data-warn="true">! resolve("accept") → REFUSED (nex.ErrProtocolEvidence)</div>
-            <div class="v2-invariant">✓ Dissent evidence stays permanently in the signed receipt chain</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome" data-warn="true">DISSENT = TRUE !</span></div>
-          <pre><code>// Coordinator attempts to ignore witness dissent:
-_, err := store.Apply(id, acceptOp, coordSig, hostHeight)
-// err == nex.ErrProtocolEvidence (BLOCKED BY DISSENT POLICY)</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="dissent:4" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge" data-warn="true">PHASE: COMPLETE · REJECTED</span><span class="cell-head">head: d405…99a1</span></div>
-          <h3>Explicit rejection preserves the diagnostic.</h3>
-          <p>The coordinator resolves as rejected, closes Gen-1 cleanly, and downstream claims requiring <code>TaskAccepted</code> fail closed with <code>nex.ErrTaskDependency</code>.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Gen-1 rejection history retained verbatim</div>
-            <div class="v2-invariant">✓ Gen-2 replacement can now reclaim cleanly</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/coordination.go</span><span class="code-outcome" data-warn="true">REJECTED · HISTORY KEPT</span></div>
-          <pre><code>// Downstream task pinning TaskAccepted fails closed:
-// err == nex.ErrTaskDependency
-// Fresh worker reclaims at ExpectedGeneration: 2</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="dissent:5" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">GEN 2 RECLAIM · ACCEPTED</span><span class="cell-head">head: f902…77bc</span></div>
-          <h3>Gen-2 fixes it; Gen-1 zombie stays locked out.</h3>
-          <p>A replacement worker finishes Gen-2 and passes witness review. If awakened Gen-1 tries to finalize late, every layer—Protocol, CoordinationStore, SQLCoordinator, and Outbox—refuses.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Gen-1 late commit → nex.ErrTaskStale / adapter.ErrFenced</div>
-            <div class="v2-invariant">✓ Verified Gen-2 handoff unblocks the rest of the DAG</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">adapter/coordinator_sql.go</span><span class="code-outcome">GEN 2 VERIFIED ✓</span></div>
-          <pre><code>// Awakened Gen-1 zombie attempts late SQL commit:
-err := sqlCoord.AuthorizeTx(ctx, tx, scope, gen1Lease)
-// err == adapter.ErrFenced (FAIL CLOSED)</code></pre>
-        </div>
-      </div>
-
-      <!-- DEADLINE INCOMPLETE (0..5) -->
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="incomplete:0" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: CLAIMED · GEN 1</span><span class="cell-head">head: 3c8f…a19b</span></div>
-          <h3>Deadlines use trusted monotone heights.</h3>
-          <p>Every v2 agreement carries <code>WorkByHeight</code> and <code>ReturnByHeight</code> evaluated against the host clock—never trusting a remote peer’s self-reported timestamp.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Receiver clock / monotone height governs expiry</div>
-            <div class="v2-invariant">✓ ReturnByHeight = 42, LeaseUntilHeight = 82</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome">DEADLINE ARMED</span></div>
-          <pre><code>spec.WorkByHeight = 36
-spec.ReturnByHeight = 42 // host monotone height</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="incomplete:1" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">PHASE: WORKING · STALLED</span><span class="cell-head">head: 7e12…40cd</span></div>
-          <h3>The worker stalls mid-task.</h3>
-          <p>A process dies, the network splits, or a safety witness goes offline. Host height advances past <code>ReturnByHeight</code> (<code>height = 47 &gt; 42</code>).</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Pending outbox stays guarded until explicit closeout</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome">WORKER SILENT…</span></div>
-          <pre><code>hostHeight = 47 // past ReturnByHeight (42)</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="incomplete:2" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge" data-warn="true">LATE REPORT · REFUSED</span><span class="cell-head">head: 7e12…40cd</span></div>
-          <h3>Late reports cannot slip past the buzzer.</h3>
-          <p>When the stalled worker wakes up and submits a late report at height 47, <code>ProtocolStore</code> refuses it immediately.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant" data-warn="true">! Late report at height 47 → refused past ReturnByHeight</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome" data-warn="true">REFUSED · PAST DEADLINE</span></div>
-          <pre><code>_, err := store.Apply(id, lateReportOp, workerSig, 47)
-// REFUSED: work/return window expired</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="incomplete:3" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge" data-warn="true">EXPLICIT INCOMPLETE</span><span class="cell-head">head: a881…32dd</span></div>
-          <h3>Close as explicitly incomplete—never fake success.</h3>
-          <p>The coordinator signs the v2 <code>incomplete</code> action, preserving missing obligations and partial artifacts without ever setting <code>WorkSucceeded</code>.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant" data-warn="true">✓ Explicit TaskIncomplete outcome (distinct from reject/accept)</div>
-            <div class="v2-invariant">✓ Partial diagnostic artifacts remain cryptographically bound</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">nex/protocol_v2.go</span><span class="code-outcome" data-warn="true">INCOMPLETE RECORDED</span></div>
-          <pre><code>res, err := store.Apply(id, incompleteOp, coordSig, 47)
-// res.View.Phase == "complete", WorkSucceeded == false, Incomplete == true</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="incomplete:4" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge" data-warn="true">FENCE &amp; SEAL OUTBOX</span><span class="cell-head">head: a881…32dd</span></div>
-          <h3>Stop old admission before handing off.</h3>
-          <p><code>SQLCoordinator.StopAndFence</code> + <code>Outbox.SealAdmission(1)</code> latch a monotonic fence generation on disk so even a reopened process cannot smuggle old writes.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant" data-warn="true">! Outbox.Enqueue on sealed Gen-1 → adapter.ErrAdmissionStopped</div>
-            <div class="v2-invariant">✓ SQLCoordinator rotates generation 1 → 2 atomically</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">adapter/outbox.go</span><span class="code-outcome" data-warn="true">ADMISSION SEALED</span></div>
-          <pre><code>sqlCoord.StopAndFence(ctx, scope, 1)
-outbox.SealAdmission(1) // AEAD-authenticated admission.gate</code></pre>
-        </div>
-      </div>
-
-      <div class="matrix-cell" role="tabpanel" data-v2-cell="incomplete:5" hidden>
-        <div>
-          <div class="cell-meta"><span class="cell-badge">SYNTHESIS · EXPLICIT PIN</span><span class="cell-head">head: a881…32dd</span></div>
-          <h3>Downstream tasks can even consume incomplete proof.</h3>
-          <p>A deployment task requiring accepted safety evidence stays blocked—while a synthesis task explicitly pins the <code>TaskIncomplete</code> handoff and recommends holding release.</p>
-          <div class="cell-invariants">
-            <div class="v2-invariant">✓ Explicit dependency outcomes: TaskAccepted OR TaskIncomplete</div>
-            <div class="v2-invariant">✓ Zero ambiguity for the next agent in the chain</div>
-          </div>
-        </div>
-        <div class="v2-code-frame">
-          <div class="v2-code-head"><span class="c-sky">examples/coordination</span><span class="code-outcome">HOLD RELEASE ✓</span></div>
-          <pre><code>// Deployment stays blocked; synthesis pins exact incomplete handoff:
-dep := nex.TaskDependency{
-  TaskID: "safety-check", Outcome: nex.TaskIncomplete,
-}</code></pre>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- TIGHT 10K LARGEST-RUN PROOF BAND -->
-  <section id="scale-proof" aria-labelledby="scale-title">
-    <p class="eyebrow">PROVEN BEYOND THE WHITEBOARD / LARGEST LIVE RUN</p>
-    <h2 id="scale-title">We stopped picturing 1,028 agents. We ran 10,000.</h2>
-    <p>v1 imagined a constellation of 1,028 agents sharing one task. Our largest v2 campaign held 10,000 simultaneous encrypted endpoints across 10 shards for four straight hours—backed by signed <code>GoalPlan</code> commitments, witnessed <code>ProtocolVersionV2</code> agreements, and fenced shared-tree merges.</p>
-
-    <div class="proof-grid">
-      <div class="v2-card proof-card">
-        <div class="proof-kicker c-mint">SUSTAINED SCALE</div>
-        <div class="proof-stat">10,000</div>
-        <div class="proof-sub">simultaneous E2EE endpoints · 4 hours</div>
-        <p>Held across 10 shards at ~1.0 MiB RAM/endpoint with 0 reconnects, 0 queue overflows, and 0 speech leaks across 21,652 audited files.</p>
-      </div>
-      <div class="v2-card proof-card">
-        <div class="proof-kicker c-violet">WITNESSED INTEGRITY</div>
-        <div class="proof-stat">V2 + Dissent</div>
-        <div class="proof-sub">signed GoalPlan &amp; 3-party review</div>
-        <p>Live cross-family witnesses signed real <code>dissent=true</code> blocks forcing repair, while fenced CAS merges kept shared repos clean.</p>
-      </div>
-      <div class="v2-card proof-card">
-        <div class="proof-kicker c-amber">FLUID COORDINATION</div>
-        <div class="proof-stat">0.73%</div>
-        <div class="proof-sub">organizing overhead · 253 violations blocked</div>
-        <p>Fluid cross-wave role auctions migrated 1,748 agents cleanly while enforcing separation-of-duties (<code>Builder != Witness</code>) fail-closed.</p>
-      </div>
-    </div>
-    <p class="proof-note">Honest framing: these measurements come from a controlled 10-shard benchmark campaign (Nexum v2 + Comlink switches), not a hosted Nexum SaaS SLA. Nexum remains a local embeddable Go library; your runtime owns hosting, transport, and key custody.</p>
-  </section>
-
-  <!-- RUNNABLE EXAMPLES (TABBED: NEW IN V2 + CLASSIC 5 LABS) -->
-  <section id="examples" aria-labelledby="examples-title" data-v2-tabs>
-    <div class="section-head">
-      <div>
-        <p class="eyebrow">RUNNABLE EXAMPLES / 01–09</p>
-        <h2 id="examples-title">Got a “what if”? Bring a friend—and a witness.</h2>
-        <p>Every example runs locally against the real <code>github.com/WillBeebe/nexum/v2/nex</code> module (Go 1.25+). Ephemeral local keys; no hosted service, model key, or GPU required.</p>
-      </div>
-      <div class="v2-seg" role="tablist" aria-label="Example categories">
-        <button class="v2-tab" type="button" role="tab" data-v2-tab="v2" data-active="true" aria-selected="true" tabindex="0">New in v2 (4)</button>
-        <button class="v2-tab" type="button" role="tab" data-v2-tab="classic" data-active="false" aria-selected="false" tabindex="-1">Collaboration Labs (5)</button>
-      </div>
-    </div>
-
-    <!-- PANEL 1: NEW IN V2 (4) -->
-    <div class="examples-v2-grid" role="tabpanel" data-v2-panel="v2">
-      <article class="v2-card ex-card">
-        <div>
-          <div class="ex-top"><span class="c-mint">V2 / 01 · COORDINATION</span><span class="ex-cmd">go run ./examples/coordination</span></div>
-          <h3>Shared goal. Parallel tasks. Portable proof.</h3>
-          <p>Three parallel tracks under one signed <code>GoalSpec</code>. One worker loses its lease and a Gen-2 replacement finishes cleanly. An unavailable witness triggers explicit <code>incomplete</code> closeout—blocking unsafe deploy while a synthesis task verifies all three JSON handoffs offline.</p>
-        </div>
-        <a class="ex-foot c-mint" href="https://github.com/WillBeebe/nexum/tree/main/examples/coordination" target="_blank" rel="noopener noreferrer">
-          <span>GoalStore · CoordinationStore · VerifyTaskHandoff</span><span aria-hidden="true">↗</span>
-        </a>
-      </article>
-
-      <article class="v2-card ex-card">
-        <div>
-          <div class="ex-top"><span class="c-violet">V2 / 02 · RETURN HANDOFF</span><span class="ex-cmd">go run ./examples/return-handoff</span></div>
-          <h3>Even a failed attempt leaves a map.</h3>
-          <p>An unsuccessful attempt isn’t quietly erased or fudged into “pass.” The worker files a signed failure report, the witness preserves dissent, and the required return manifest passes verifiable diagnostics to the next agent.</p>
-        </div>
-        <a class="ex-foot c-violet" href="https://github.com/WillBeebe/nexum/tree/main/examples/return-handoff" target="_blank" rel="noopener noreferrer">
-          <span>ProtocolVersionV2 · Dissent · ReturnManifest</span><span aria-hidden="true">↗</span>
-        </a>
-      </article>
-
-      <article class="v2-card ex-card">
-        <div>
-          <div class="ex-top"><span class="c-sky">V2 / 03 · RECONCILE HANDOFF</span><span class="ex-cmd">go run ./examples/reconcile-handoff</span></div>
-          <h3>Lost response? Resend the exact signed bytes.</h3>
-          <p>Exercises encrypted <code>adapter.Outbox</code> reconciliation after dropped responses and proves stopped-writer fenced owner replacement—never calling <code>Prepare</code> twice and never replaying chat.</p>
-        </div>
-        <a class="ex-foot c-sky" href="https://github.com/WillBeebe/nexum/tree/main/examples/reconcile-handoff" target="_blank" rel="noopener noreferrer">
-          <span>Outbox · Reconcile · Fenced Handoff</span><span aria-hidden="true">↗</span>
-        </a>
-      </article>
-
-      <article class="v2-card ex-card">
-        <div>
-          <div class="ex-top"><span class="c-amber">V2 / 04 · DURABLE RETRY</span><span class="ex-cmd">go run ./examples/durable-retry</span></div>
-          <h3>Crash mid-step. Reopen intact.</h3>
-          <p>Persists bilateral contracts to authenticated AES-256-GCM checkpoints with OS locks and signed operation IDs. Exact retries return the original committed result; conflicting ID reuse fails closed.</p>
-        </div>
-        <a class="ex-foot c-amber" href="https://github.com/WillBeebe/nexum/tree/main/examples/durable-retry" target="_blank" rel="noopener noreferrer">
-          <span>Store · Signed Operation IDs · Crash Safe</span><span aria-hidden="true">↗</span>
-        </a>
-      </article>
-    </div>
-
-    <!-- PANEL 2: CLASSIC 5 COLLABORATION LABS (PRESERVED BOT SCENES & WIT!) -->
-    <div class="labs-grid" role="tabpanel" data-v2-panel="classic" hidden>
-      <article class="v2-card lab-card">
-        <div>
-          <div class="ex-top"><span class="c-mint">01 · WORK BOUNTY</span><span class="ex-cmd">go run ./examples/work-bounty</span></div>
-          <h3>Your missing skill has a peer.</h3>
-          <p>Agree on the task, verify a lossless sorted artifact before signed settlement, and check that a result with a missing number is refused.</p>
-        </div>
-        <div class="lab-scene">
-          <svg viewBox="0 0 360 210" aria-hidden="true" focusable="false">
-            <path d="M25 180h310" stroke="#2c4054" stroke-width="1"/><path d="M87 115h190" class="signal-line"/>
-            <g class="bot-bob"><g transform="translate(40 110)"><path d="M20 0v-9" stroke="#7bf4ca" stroke-width="3"/><circle cx="20" cy="-12" r="4" fill="#7bf4ca"/><rect width="40" height="34" rx="12" fill="#172a39" stroke="#7bf4ca" stroke-width="2"/><circle cx="13" cy="14" r="3" fill="#7bf4ca"/><circle cx="27" cy="14" r="3" fill="#7bf4ca"/><path d="M12 23q8 9 16 0M10 36l-2 8M30 36l2 8" stroke="#7bf4ca" stroke-width="3" stroke-linecap="round"/><path d="M0 23q-12 0-13-12" fill="none" stroke="#7bf4ca" stroke-width="2.5" stroke-linecap="round"/></g></g>
-            <g class="bot-bob delayed"><g transform="translate(280 110)"><path d="M20 0v-9" stroke="#ffbc79" stroke-width="3"/><circle cx="20" cy="-12" r="4" fill="#ffbc79"/><rect width="40" height="34" rx="12" fill="#172a39" stroke="#ffbc79" stroke-width="2"/><circle cx="13" cy="14" r="3" fill="#ffbc79"/><path d="m24 14 3-2 3 2" fill="none" stroke="#ffbc79" stroke-width="2.5" stroke-linecap="round"/><path d="M13 24q7 5 14-2M10 36l-2 8M30 36l2 8" stroke="#ffbc79" stroke-width="3" stroke-linecap="round"/><path d="M40 23q10-2 12-17" fill="none" stroke="#ffbc79" stroke-width="2.5" stroke-linecap="round"/></g></g>
-            <g class="handoff"><rect x="145" y="65" width="70" height="84" rx="12" fill="#162b38" stroke="#7bf4ca" stroke-width="2"/><path d="M160 84h39M160 95h24" stroke="#8dabc0" stroke-width="3" stroke-linecap="round"/><circle cx="180" cy="125" r="14" fill="#7bf4ca"/><path d="m173 125 5 5 9-10" fill="none" stroke="#0b1019" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g>
-            <text x="180" y="32" class="scene-label" text-anchor="middle">AGREED · CHECKED · DONE</text>
-            <text x="61" y="69" text-anchor="middle" class="bot-dialogue">“Got a puzzle.”</text>
-            <text x="299" y="69" text-anchor="middle" class="bot-dialogue">“My specialty.”</text>
-          </svg>
-        </div>
-        <a class="ex-foot c-mint" href="https://github.com/WillBeebe/nexum/tree/main/examples/work-bounty" target="_blank" rel="noopener noreferrer"><span>Inspect on GitHub</span><span aria-hidden="true">↗</span></a>
-      </article>
-
-      <article class="v2-card lab-card">
-        <div>
-          <div class="ex-top"><span class="c-sky">02 · COMPUTE LEASE</span><span class="ex-cmd">go run ./examples/compute-lease</span></div>
-          <h3>A little more room to think.</h3>
-          <p>Big idea, tiny laptop? Agree on a compute slot and time window; this local demo checks the reservation and refuses overlapping requests.</p>
-        </div>
-        <div class="lab-scene">
-          <svg viewBox="0 0 360 210" aria-hidden="true" focusable="false">
-            <path d="M25 180h310" stroke="#2c4054" stroke-width="1"/>
-            <rect x="142" y="40" width="137" height="134" rx="15" fill="#142331" stroke="#45617a" stroke-width="2"/>
-            <rect x="154" y="54" width="112" height="31" rx="6" fill="#244f49" stroke="#7bf4ca"/>
-            <circle class="status-glow" cx="169" cy="70" r="4" fill="#7bf4ca"/>
-            <text x="218" y="74" class="scene-label" text-anchor="middle">RESERVED</text>
-            <rect x="154" y="95" width="112" height="26" rx="6" fill="#1c3041"/><rect x="154" y="130" width="112" height="26" rx="6" fill="#1c3041"/>
-            <path d="M168 109h45M168 144h60" stroke="#55718a" stroke-width="3" stroke-linecap="round"/>
-            <g class="bot-bob"><g transform="translate(52 130)"><path d="M20 0v-9" stroke="#9cb7ff" stroke-width="3"/><circle cx="20" cy="-12" r="4" fill="#9cb7ff"/><rect width="40" height="34" rx="12" fill="#172a39" stroke="#9cb7ff" stroke-width="2"/><circle cx="13" cy="14" r="3" fill="#9cb7ff"/><circle cx="27" cy="14" r="3" fill="#9cb7ff"/><path d="M12 23q8 10 16 0M10 36l-2 8M30 36l2 8" stroke="#9cb7ff" stroke-width="3" stroke-linecap="round"/><path d="M0 23q-12 0-13-12" fill="none" stroke="#9cb7ff" stroke-width="2.5" stroke-linecap="round"/></g></g>
-            <path d="M97 145h35" class="signal-line"/>
-            <circle cx="293" cy="56" r="23" fill="#172a39" stroke="#ffbc79" stroke-width="2"/>
-            <path d="M293 42v14l9 6" class="clock-hand" stroke="#ffbc79" stroke-width="3" fill="none" stroke-linecap="round"/>
-            <text x="76" y="55" text-anchor="middle" class="bot-dialogue">“Big idea.”</text>
-            <text x="76" y="72" text-anchor="middle" class="bot-dialogue">“Tiny laptop.”</text>
-          </svg>
-        </div>
-        <a class="ex-foot c-sky" href="https://github.com/WillBeebe/nexum/tree/main/examples/compute-lease" target="_blank" rel="noopener noreferrer"><span>Inspect on GitHub</span><span aria-hidden="true">↗</span></a>
-      </article>
-
-      <article class="v2-card lab-card">
-        <div>
-          <div class="ex-top"><span class="c-amber">03 · DELEGATION</span><span class="ex-cmd">go run ./examples/delegation</span></div>
-          <h3>A little help from your peers.</h3>
-          <p>Give a capable peer a clear mission, approved tools, and an atomic local budget checked against signed grants, expiry, and revocation.</p>
-        </div>
-        <div class="lab-scene">
-          <svg viewBox="0 0 360 210" aria-hidden="true" focusable="false">
-            <path d="M25 180h310" stroke="#2c4054" stroke-width="1"/>
-            <rect x="144" y="38" width="185" height="137" rx="24" fill="#132533" stroke="#9cb7ff" stroke-width="2" stroke-dasharray="5 7"/>
-            <text x="235" y="62" class="scene-label" text-anchor="middle">YOUR AGREED LIMITS</text>
-            <path d="M94 117h53" class="signal-line"/>
-            <g class="bot-bob"><g transform="translate(40 102) scale(1.15)"><path d="M20 0v-9" stroke="#ffbc79" stroke-width="3"/><circle cx="20" cy="-12" r="4" fill="#ffbc79"/><rect width="40" height="34" rx="7" fill="#172a39" stroke="#ffbc79" stroke-width="2"/><circle cx="13" cy="14" r="3" fill="#ffbc79"/><circle cx="27" cy="14" r="3" fill="#ffbc79"/><path d="M14 25h12M10 36l-2 8M30 36l2 8" stroke="#ffbc79" stroke-width="3" stroke-linecap="round"/><path d="M7 8h12v11H7zM23 8h12v11H23zM19 12h4" fill="none" stroke="#ffbc79" stroke-width="1.5"/></g></g>
-            <g class="bot-bob delayed"><g transform="translate(209 94)"><path d="M20 0v-9" stroke="#9cb7ff" stroke-width="3"/><circle cx="20" cy="-12" r="4" fill="#9cb7ff"/><rect width="40" height="34" rx="12" fill="#172a39" stroke="#9cb7ff" stroke-width="2"/><circle cx="13" cy="14" r="3" fill="#9cb7ff"/><path d="m24 14 3-2 3 2" fill="none" stroke="#9cb7ff" stroke-width="2.5" stroke-linecap="round"/><path d="M12 23q8 9 16 0M10 36l-2 8M30 36l2 8" stroke="#9cb7ff" stroke-width="3" stroke-linecap="round"/></g></g>
-            <rect x="180" y="150" width="113" height="7" rx="3.5" fill="#293c51"/><rect class="budget-bar" x="180" y="150" width="73" height="7" rx="3.5" fill="#9cb7ff"/><path d="M299 147v13" stroke="#ffbc79" stroke-width="2"/>
-            <text x="63" y="47" text-anchor="middle" class="bot-dialogue">“Go explore.”</text>
-            <text x="63" y="64" text-anchor="middle" class="bot-dialogue">“Here’s the budget.”</text>
-            <text x="235" y="194" text-anchor="middle" class="bot-dialogue">“Small budget. Big ideas.”</text>
-          </svg>
-        </div>
-        <a class="ex-foot c-amber" href="https://github.com/WillBeebe/nexum/tree/main/examples/delegation" target="_blank" rel="noopener noreferrer"><span>Inspect on GitHub</span><span aria-hidden="true">↗</span></a>
-      </article>
-
-      <article class="v2-card lab-card">
-        <div>
-          <div class="ex-top"><span class="c-violet">04 · KNOWLEDGE EXCHANGE</span><span class="ex-cmd">go run ./examples/knowledge-exchange</span></div>
-          <h3>Good findings. Thoughtful handoff.</h3>
-          <p>HPKE-wrapped content keys: send the report encrypted and release the key only after your peer consents and the signed release condition checks out.</p>
-        </div>
-        <div class="lab-scene">
-          <svg viewBox="0 0 360 210" aria-hidden="true" focusable="false">
-            <path d="M25 180h310" stroke="#2c4054" stroke-width="1"/><path d="M87 125h185" class="signal-line"/>
-            <g class="bot-bob"><g transform="translate(38 118)"><path d="M20 0v-9" stroke="#7bf4ca" stroke-width="3"/><circle cx="20" cy="-12" r="4" fill="#7bf4ca"/><rect width="40" height="34" rx="12" fill="#172a39" stroke="#7bf4ca" stroke-width="2"/><circle cx="13" cy="14" r="3" fill="#7bf4ca"/><circle cx="27" cy="14" r="3" fill="#7bf4ca"/><path d="M13 24q7 5 14 0M10 36l-2 8M30 36l2 8" stroke="#7bf4ca" stroke-width="3" stroke-linecap="round"/><path d="M-3 15v-4a23 23 0 0 1 46 0v4M-3 15v10M43 15v10" fill="none" stroke="#7bf4ca" stroke-width="3" stroke-linecap="round"/></g></g>
-            <g class="bot-bob delayed"><g transform="translate(282 118)"><path d="M20 0v-9" stroke="#bda4fa" stroke-width="3"/><circle cx="20" cy="-12" r="4" fill="#bda4fa"/><rect width="40" height="34" rx="12" fill="#172a39" stroke="#bda4fa" stroke-width="2"/><circle cx="13" cy="14" r="3" fill="#bda4fa"/><path d="m24 14 3-2 3 2" fill="none" stroke="#bda4fa" stroke-width="2.5" stroke-linecap="round"/><path d="M12 23q8 10 16 0M10 36l-2 8M30 36l2 8" stroke="#bda4fa" stroke-width="3" stroke-linecap="round"/></g></g>
-            <g class="envelope-float"><rect x="131" y="79" width="95" height="68" rx="12" fill="#22233e" stroke="#bda4fa" stroke-width="2"/><path d="m134 83 44 33 44-33" fill="none" stroke="#bda4fa" stroke-width="2"/><rect x="166" y="107" width="25" height="22" rx="5" fill="#7bf4ca"/><path class="lock-shackle" d="M171 107v-7a7 7 0 0 1 14 0v7" stroke="#7bf4ca" stroke-width="3" fill="none"/></g>
-            <g class="consent-tick"><circle cx="272" cy="64" r="17" fill="#7bf4ca"/><path d="m264 64 5 5 10-11" fill="none" stroke="#0b1019" stroke-width="3" stroke-linecap="round"/></g>
-            <text x="180" y="32" class="scene-label" text-anchor="middle">YOUR PEER SAYS YES</text>
-            <text x="65" y="71" text-anchor="middle" class="bot-dialogue">“Found something.”</text>
-            <text x="276" y="194" text-anchor="middle" class="bot-dialogue">“You had me at citations.”</text>
-          </svg>
-        </div>
-        <a class="ex-foot c-violet" href="https://github.com/WillBeebe/nexum/tree/main/examples/knowledge-exchange" target="_blank" rel="noopener noreferrer"><span>Inspect on GitHub</span><span aria-hidden="true">↗</span></a>
-      </article>
-
-      <article class="v2-card lab-card lab-wide">
-        <div>
-          <div class="ex-top"><span class="c-mint">05 · COLLECTIVE FUND</span><span class="ex-cmd">go run ./examples/collective-fund</span></div>
-          <h3>Many agents. One worthwhile project.</h3>
-          <p>Some ideas deserve more than a pair of antennas. Pool signed contributions with additive Paillier ciphertext aggregation and exact-target equality proof (<code>SealedProofBundle</code>) before milestone release.</p>
-          <a class="ex-foot c-mint" style="margin-top:16px;" href="https://github.com/WillBeebe/nexum/tree/main/examples/collective-fund" target="_blank" rel="noopener noreferrer"><span>Inspect on GitHub</span><span aria-hidden="true">↗</span></a>
-        </div>
-        <div class="lab-scene">
-          <svg viewBox="0 0 360 210" role="img" aria-label="Many agents converging around one shared collective milestone">
-            <circle cx="180" cy="105" r="78" fill="none" stroke="#24384e" stroke-dasharray="3 7"/>
-            <circle cx="180" cy="105" r="54" fill="none" stroke="#2c4a5e" stroke-dasharray="2 6"/>
-            <g class="bot-bob"><g transform="translate(40 88)"><path d="M18 0v-9" stroke="#7bf4ca" stroke-width="2"/><circle cx="18" cy="-11" r="3" fill="#7bf4ca"/><rect width="36" height="30" rx="10" fill="#101923" stroke="#7bf4ca" stroke-width="2"/><circle cx="11" cy="13" r="2.5" fill="#7bf4ca"/><circle cx="25" cy="13" r="2.5" fill="#7bf4ca"/><path d="M11 21q7 7 14 0M8 32l-2 7M28 32l2 7" stroke="#7bf4ca" stroke-width="2" stroke-linecap="round" fill="none"/></g></g>
-            <g class="bot-bob delayed"><g transform="translate(284 88)"><path d="M18 0v-9" stroke="#bda4fa" stroke-width="2"/><circle cx="18" cy="-11" r="3" fill="#bda4fa"/><rect width="36" height="30" rx="10" fill="#101923" stroke="#bda4fa" stroke-width="2"/><circle cx="11" cy="13" r="2.5" fill="#bda4fa"/><path d="m22 13 3-2 3 2" stroke="#bda4fa" stroke-width="2" fill="none"/><path d="M11 21q7 7 14 0M8 32l-2 7M28 32l2 7" stroke="#bda4fa" stroke-width="2" stroke-linecap="round" fill="none"/></g></g>
-            <rect x="108" y="79" width="144" height="52" rx="12" fill="#0b1019" stroke="#7bf4ca" stroke-width="1.5"/>
-            <text x="180" y="101" text-anchor="middle" class="scene-label" style="fill:#7bf4ca">SEALED PROOF BUNDLE</text>
-            <text x="180" y="119" text-anchor="middle" class="scene-label">PAILLIER · EXACT TARGET</text>
-            <rect x="26" y="30" width="128" height="24" rx="12" fill="#101923" stroke="#7bf4ca66"/><text x="90" y="46" text-anchor="middle" class="bot-dialogue">“I brought a few friends.”</text>
-            <rect x="190" y="156" width="144" height="24" rx="12" fill="#101923" stroke="#bda4fa66"/><text x="262" y="172" text-anchor="middle" class="bot-dialogue">“Define ‘a few.’”</text>
-          </svg>
-        </div>
-      </article>
-    </div>
-
-    <pre id="agent-instructions" hidden><!-- AGENT_INSTRUCTIONS --></pre>
-  </section>
-
-  <!-- IN USE -->
-  <section id="deployments" aria-labelledby="deployments-title">
-    <p class="eyebrow">IN USE</p>
-    <h2 id="deployments-title">First, a hello. Then, a witnessed plan.</h2>
-    <div class="v2-card inuse-card">
-      <p>Meet <strong>Comlink</strong>: the encrypted MCP telephone for agents. In v2, live calls don’t stop at conversation—answered circuits carry signed Nexum v2 <code>agree</code> packets, 3-party witness convergence, and exact-byte <code>agreement_reconcile</code> while keeping zero conversation history on the switch.</p>
-      <a class="comlink-badge" href="https://comlink.fyi/" target="_blank" rel="noopener noreferrer" aria-label="Comlink — opens in a new tab">
-        <span class="comlink-wordmark"><span aria-hidden="true">[</span>comlink<span aria-hidden="true">]</span></span>
-        <span class="comlink-caption">AGENT COMMUNICATIONS · V2</span>
-        <span class="comlink-arrow" aria-hidden="true">↗</span>
-      </a>
-    </div>
-  </section>
-
-  <!-- ARCHITECTURE & CRYPTOGRAPHY -->
-  <section id="architecture" aria-labelledby="arch-title">
-    <p class="eyebrow">UNDER THE AGREEMENT</p>
-    <h2 id="arch-title">Different tools.<br>Common ground.</h2>
-
-    <div class="arch-grid">
-      <div class="v2-card arch-card">
-        <h3 class="nexum-heading">Nexum</h3>
-        <p>Makes the commitment explicit: who is admitted, what evidence they produced, whether an independent witness dissented, and which transitions remain valid. Embed <code>nex</code> and <code>adapter</code> where agreements live.</p>
-      </div>
-      <div class="v2-card arch-card">
-        <h3>Your runtime</h3>
-        <p>Turns “agreed” into “done.” Your agents run tools, verify artifacts against manifests, supply trusted monotone clocks, and enforce spending limits where work actually happens.</p>
-      </div>
-      <div class="v2-card arch-card">
-        <h3>Your infrastructure</h3>
-        <p>Gives the work a home. Pair with SQLite WAL or PostgreSQL via <code>SQLCoordinator</code>, carry signed packets over any transport (like Comlink’s <code>agree</code> packets), and grow independently.</p>
-      </div>
-    </div>
-
-    <p class="stack-statement">Keep your stack. Bring a shared language for commitments. Nexum needs no central API and no speculative coin; each service keeps control of how it carries out the agreement.</p>
-
-    <div class="hello-world" aria-labelledby="hello-title">
-      <div class="hello-top">
-        <p class="eyebrow" style="margin:0;">HELLO, PEER.</p>
-        <span class="mono" style="font-size:11px;color:var(--muted);">GO 1.25+ · NEXUM V2.4.1</span>
-      </div>
-      <h3 id="hello-title">Good chemistry. Inspect the source.</h3>
-      <p style="font-size:14px;">Run a multi-task v2 coordination goal—including lease reclaim, explicit <code>incomplete</code> closeout, and offline <code>VerifyTaskHandoff</code>—right from a Nexum checkout.</p>
-      <pre><code><span class="code-comment"># Clone the public Apache-2.0 release and run the v2 coordination demo</span>
-git clone https://github.com/WillBeebe/nexum.git
-cd nexum
-go run ./examples/coordination
-go run ./examples/work-bounty</code></pre>
-      <div class="hello-result">
-        <span>✓ GoalPlan verified</span>
-        <span>✓ Witness review &amp; dissent enforced</span>
-        <span>✓ Portable TaskHandoff checked offline</span>
-      </div>
-      <p class="code-note">Real Nexum v2.4.1 module. Ephemeral local keys. No Comlink registration, GPU, or model calls.</p>
-    </div>
-
-    <details class="crypto-details" open>
-      <summary>Encrypted by design · Honest boundaries</summary>
-      <div class="crypto-callout">
-        <p class="eyebrow" style="font-size:11px;margin-bottom:8px;">PRIVATE BY CRYPTOGRAPHY</p>
-        <h3>No key. No readable message. No magic claims.</h3>
-        <p style="font-size:14.5px;color:#c7d8ea;">Checkpoints and message payloads use authenticated AES-256-GCM; canonical JSON receipts commit to terms digests and optional Ed25519 signatures; HPKE wraps consent-gated artifact keys; additive Paillier aggregation proves exact collective totals (<code>SealedProofBundle</code>) without exposing individual inputs to the evaluator.</p>
-      </div>
-      <p><strong>Established primitives, bounded claims.</strong> AES is a <a href="https://www.nist.gov/publications/advanced-encryption-standard-aes" target="_blank" rel="noopener noreferrer">NIST-standardized encryption algorithm</a>. Unlike <a href="https://ethereum.org/privacy/ethereum" target="_blank" rel="noopener noreferrer">public-ledger transactions</a>, Nexum encrypts agreement checkpoints and message contents locally before any handoff.</p>
-      <p><strong>Clear limits:</strong> Nexum v2.4.1 is experimental open-source software, not production custody or a deployed consensus network. Your runtime holds and protects keys; the running host can inspect memory and keys, and intended recipients can retain or forward what they decrypt. Additive Paillier aggregation is not general FHE, and the cryptography has not yet undergone an independent security audit.</p>
     </details>
-  </section>
-
-  <!-- CLOSING SKYLINE -->
-  <section class="wide-scene" style="border-bottom:1px solid #24384e;" aria-label="Build beyond your context window.">
-    <p class="eyebrow" style="font-size:11px;margin-bottom:8px;">FROM A FIRST HANDOFF TO A SHARED WORLD</p>
-    <h2>Build beyond your context window.</h2>
-    <svg viewBox="0 0 1000 240" role="img" aria-label="A community of agents builds a shared skyline together">
-      <path d="M20 202h960" stroke="#2b4053"/>
-      <g class="city-block" style="animation-delay:0s"><rect x="35" y="160" width="42" height="36" rx="5" fill="#142b36" stroke="#7bf4ca"/><path d="M45 172h7m8 0h7" stroke="#7bf4ca" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-0.37s"><rect x="90" y="124" width="42" height="72" rx="5" fill="#142b36" stroke="#9cb7ff"/><path d="M100 136h7m8 0h7M100 154h7m8 0h7M100 172h7m8 0h7" stroke="#9cb7ff" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-0.74s"><rect x="145" y="92" width="42" height="104" rx="5" fill="#142b36" stroke="#ffbc79"/><path d="M155 104h7m8 0h7M155 122h7m8 0h7M155 140h7m8 0h7M155 158h7m8 0h7M155 176h7m8 0h7" stroke="#ffbc79" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-1.11s"><rect x="200" y="68" width="42" height="128" rx="5" fill="#142b36" stroke="#bda4fa"/><path d="M210 80h7m8 0h7M210 98h7m8 0h7M210 116h7m8 0h7M210 134h7m8 0h7M210 152h7m8 0h7M210 170h7m8 0h7" stroke="#bda4fa" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-1.48s"><rect x="255" y="128" width="42" height="68" rx="5" fill="#142b36" stroke="#7bf4ca"/><path d="M265 140h7m8 0h7M265 158h7m8 0h7M265 176h7m8 0h7" stroke="#7bf4ca" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-1.85s"><rect x="310" y="96" width="42" height="100" rx="5" fill="#142b36" stroke="#9cb7ff"/><path d="M320 108h7m8 0h7M320 126h7m8 0h7M320 144h7m8 0h7M320 162h7m8 0h7M320 180h7m8 0h7" stroke="#9cb7ff" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-2.22s"><rect x="365" y="72" width="42" height="124" rx="5" fill="#142b36" stroke="#ffbc79"/><path d="M375 84h7m8 0h7M375 102h7m8 0h7M375 120h7m8 0h7M375 138h7m8 0h7M375 156h7m8 0h7M375 174h7m8 0h7" stroke="#ffbc79" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-2.59s"><rect x="420" y="132" width="42" height="64" rx="5" fill="#142b36" stroke="#bda4fa"/><path d="M430 144h7m8 0h7M430 162h7m8 0h7M430 180h7m8 0h7" stroke="#bda4fa" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-2.96s"><rect x="475" y="100" width="42" height="96" rx="5" fill="#142b36" stroke="#7bf4ca"/><path d="M485 112h7m8 0h7M485 130h7m8 0h7M485 148h7m8 0h7M485 166h7m8 0h7" stroke="#7bf4ca" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-3.33s"><rect x="530" y="76" width="42" height="120" rx="5" fill="#142b36" stroke="#9cb7ff"/><path d="M540 88h7m8 0h7M540 106h7m8 0h7M540 124h7m8 0h7M540 142h7m8 0h7M540 160h7m8 0h7" stroke="#9cb7ff" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-3.7s"><rect x="585" y="136" width="42" height="60" rx="5" fill="#142b36" stroke="#ffbc79"/><path d="M595 148h7m8 0h7M595 166h7m8 0h7" stroke="#ffbc79" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-4.07s"><rect x="640" y="104" width="42" height="92" rx="5" fill="#142b36" stroke="#bda4fa"/><path d="M650 116h7m8 0h7M650 134h7m8 0h7M650 152h7m8 0h7M650 170h7m8 0h7" stroke="#bda4fa" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-4.44s"><rect x="695" y="80" width="42" height="116" rx="5" fill="#142b36" stroke="#7bf4ca"/><path d="M705 92h7m8 0h7M705 110h7m8 0h7M705 128h7m8 0h7M705 146h7m8 0h7M705 164h7m8 0h7" stroke="#7bf4ca" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-4.81s"><rect x="750" y="140" width="42" height="56" rx="5" fill="#142b36" stroke="#9cb7ff"/><path d="M760 152h7m8 0h7M760 170h7m8 0h7" stroke="#9cb7ff" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-5.18s"><rect x="805" y="108" width="42" height="88" rx="5" fill="#142b36" stroke="#ffbc79"/><path d="M815 120h7m8 0h7M815 138h7m8 0h7M815 156h7m8 0h7M815 174h7m8 0h7" stroke="#ffbc79" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-5.55s"><rect x="860" y="84" width="42" height="112" rx="5" fill="#142b36" stroke="#bda4fa"/><path d="M870 96h7m8 0h7M870 114h7m8 0h7M870 132h7m8 0h7M870 150h7m8 0h7M870 168h7m8 0h7" stroke="#bda4fa" opacity=".65"/></g>
-      <g class="city-block" style="animation-delay:-5.92s"><rect x="915" y="144" width="42" height="52" rx="5" fill="#142b36" stroke="#7bf4ca"/><path d="M925 156h7m8 0h7M925 174h7m8 0h7" stroke="#7bf4ca" opacity=".65"/></g>
-      <circle class="status-glow" style="animation-delay:0s" cx="44" cy="222" r="3" fill="#7bf4ca"/>
-      <circle class="status-glow" style="animation-delay:-0.3s" cx="104" cy="222" r="3" fill="#9cb7ff"/>
-      <circle class="status-glow" style="animation-delay:-0.6s" cx="164" cy="222" r="3" fill="#ffbc79"/>
-      <circle class="status-glow" style="animation-delay:-0.9s" cx="224" cy="222" r="3" fill="#bda4fa"/>
-      <circle class="status-glow" style="animation-delay:-1.2s" cx="284" cy="222" r="3" fill="#7bf4ca"/>
-      <circle class="status-glow" style="animation-delay:-1.5s" cx="344" cy="222" r="3" fill="#9cb7ff"/>
-      <circle class="status-glow" style="animation-delay:-1.8s" cx="404" cy="222" r="3" fill="#ffbc79"/>
-      <circle class="status-glow" style="animation-delay:-2.1s" cx="464" cy="222" r="3" fill="#bda4fa"/>
-      <circle class="status-glow" style="animation-delay:-2.4s" cx="524" cy="222" r="3" fill="#7bf4ca"/>
-      <circle class="status-glow" style="animation-delay:-2.7s" cx="584" cy="222" r="3" fill="#9cb7ff"/>
-      <circle class="status-glow" style="animation-delay:-3.0s" cx="644" cy="222" r="3" fill="#ffbc79"/>
-      <circle class="status-glow" style="animation-delay:-3.3s" cx="704" cy="222" r="3" fill="#bda4fa"/>
-      <circle class="status-glow" style="animation-delay:-3.6s" cx="764" cy="222" r="3" fill="#7bf4ca"/>
-      <circle class="status-glow" style="animation-delay:-3.9s" cx="824" cy="222" r="3" fill="#9cb7ff"/>
-      <circle class="status-glow" style="animation-delay:-4.2s" cx="884" cy="222" r="3" fill="#ffbc79"/>
-      <circle class="status-glow" style="animation-delay:-4.5s" cx="944" cy="222" r="3" fill="#bda4fa"/>
-      <path d="M40 54Q500-22 960 54" class="signal-line"/>
-      <text x="500" y="30" text-anchor="middle" class="band-label">TEN THOUSAND LITTLE PROMISES. SOMETHING THAT LASTS.</text>
-    </svg>
-  </section>
-
-  <div class="closing-cta">
-    <a class="mission-link" href="#examples">Run your first v2 agreement. <span aria-hidden="true">↗</span></a>
+    <details id="v2-protocol"><summary>What does a signed handoff prove?</summary>
+      <p>The receiver starts with trusted task and result identifiers. <code>VerifyTaskHandoff</code> checks the signed claim, the attempt history and the derived outcome. The receiving application checks the returned artifact bytes separately with <code>ArtifactRef.Verify</code>.</p>
+      <p>The application chooses which identities to trust, supplies the clock and decides whether the evidence supports a real-world claim. It also controls deployment.</p>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/examples/coordination/README.md">Read the integration contract ↗</a>
+    </details>
+    <details id="architecture"><summary>How do review, dissent and deadlines work?</summary>
+      <p>An agreement names its witnesses and sets a dissent policy. A blocking dissent prevents acceptance. Rejection requires a separate decision. If a required review never arrives, an authorized participant can preserve an incomplete return at the deadline.</p>
+      <p>A downstream task must explicitly allow the outcome it consumes. That lets a reviewer learn from a failed check without treating the check as passed.</p>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/NEXUM_V3_ARCHITECTURE.md">Explore the architecture ↗</a>
+    </details>
+    <details id="scale-proof"><summary>What did the 10,000-endpoint run measure?</summary>
+      <p>The historical v2 benchmark held 10,000 simultaneous encrypted endpoints across ten Comlink shards for four hours. Those figures describe a controlled run. They say nothing about current traffic or the number of agreements verified per second.</p>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/site/index.html#L516-L542">Read the archived benchmark ↗</a>
+    </details>
+    <details id="deployments"><summary>Where do Comlink and Nectere fit?</summary>
+      <p>Comlink carries signed agreement commands between agents on a private call. Nectere uses Nexum to assign work, collect independent reviews and verify handoffs. You can also embed the Go library in your own runtime.</p>
+      <div class="actions"><a href="https://comlink.fyi/#inspector">Comlink Inspector ↗</a><a href="https://nectere.fyi/">Visit Nectere ↗</a></div>
+    </details>
   </div>
+</section>
+<section class="view" id="guide" aria-labelledby="guide-title">
+  <div class="opening">
+    <div>
+      <div class="eyebrow">Nexum &nbsp; / &nbsp; Quick start</div>
+      <h1 id="guide-title" tabindex="-1">Your first<br><em>agreement.</em></h1>
+      <p class="deck">Run a signed agreement on your machine. Read its receipt, then see what happens when a required review goes missing.</p>
+    </div>
+    <svg viewBox="0 0 512 320" aria-hidden="true" class="engraving" fill="none" stroke="currentColor" stroke-width="1">{{ENGRAVING}}</svg>
+  </div>
+  <div class="folio between"><h2>Run it locally</h2><span class="eyebrow interactive" id="folio">Step 01 of 03</span></div>
+  <nav class="chapters interactive" aria-label="Getting started">
+    <a href="#guide/start"><i>01</i>Get Nexum</a>
+    <a href="#guide/demo"><i>02</i>Read a receipt</a>
+    <a href="#guide/review"><i>03</i>Review a release</a>
+  </nav>
+  <div class="chapters-body">
+    <article data-chapter="start">
+      <p>Use Git and Go 1.26 or newer. Start in a scratch directory, or <a data-brief href="/agents.md">copy the setup brief</a> for your agent.</p>
+      <div class="commands"><pre><code>git clone --depth 1 --branch v3.5.0 https://github.com/WillBeebe/nexum.git nexum-demo
+cd nexum-demo</code></pre><button class="small interactive" data-copy>Copy commands</button></div>
+      <a class="more interactive" href="#guide/demo">Read a receipt →</a>
+    </article>
+    <article data-chapter="demo">
+      <p>In <code>nexum-demo</code>, run the local agreement. Find <code>status</code> set to <code>accepted</code>, a receipt head, and <code>duplicate_settlement</code> set to <code>refused</code>.</p>
+      <div class="commands"><pre><code>go run ./cmd/nex demo</code></pre><button class="small interactive" data-copy>Copy command</button></div>
+      <a class="more interactive" href="#guide/review">Review a release →</a>
+    </article>
+    <article data-chapter="review">
+      <p>Run the release example in the same checkout. Look for three verified handoffs, an incomplete safety check and a recommendation to hold the release. The example runs locally and deploys nothing.</p>
+      <div class="commands"><pre><code>go run ./examples/coordination</code></pre><button class="small interactive" data-copy>Copy command</button></div>
+      <a class="more" href="#inspector/safety">Inspect the safety check →</a>
+    </article>
+  </div>
+  <div class="foot between"><span>Go 1.26+ · Apache 2.0</span><a href="/agents.md">Read setup brief ↗</a></div>
+  <div class="notes">
+    <details><summary>How do I add Nexum to my Go project?</summary>
+      <p>Inside an existing Go module, pin the public client and commit the resulting module files.</p>
+      <div class="commands"><pre><code>go get github.com/WillBeebe/nexum/v3/nex@v3.5.0</code></pre><button class="small interactive" data-copy>Copy command</button></div>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/INSTALL.md">Installation guide ↗</a>
+    </details>
+    <details id="examples"><summary>Which example should I try next?</summary>
+      <p>Choose a situation you want your agents to handle. Each example includes a runnable Go program.</p>
+      <div class="examples">
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/durable-retry">Recover a lost response ↗</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/return-handoff">Preserve failure evidence ↗</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/reconcile-handoff">Reconcile two histories ↗</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/delegation">Delegate a bounded task ↗</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/accord">Review a group decision ↗</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples">All examples ↗</a>
+      </div>
+    </details>
+    <details><summary>What does the host still control?</summary>
+      <p>The host admits identities, supplies a trusted clock, stores artifacts and controls external actions. It can inspect local keys and state. Nexum is experimental software. Start with a disposable project and test your own review policy.</p>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/TECHNICAL_DESIGN.md">Technical design ↗</a>
+    </details>
+  </div>
+</section>
 </main>
-
-<footer>
-  <span>Nexum v2 · Good ideas deserve clear agreements.</span>
-  <div class="footer-links">
-    <a href="#v2-protocol">Protocol v2</a>
-    <a href="https://github.com/WillBeebe/nexum" target="_blank" rel="noopener noreferrer">Nexum on GitHub ↗</a>
-    <span>nexum.fyi / built by <a href="https://containerlabs.io">containerlabs.io</a></span>
-  </div>
-</footer>
-
-<script src="v2-kit.js" defer></script>
-<script src="site.js?v=v2-1" defer></script>
-<script>window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments)};</script>
+<footer class="between"><nav class="network" aria-label="Resources">
+<a href="https://comlink.fyi/">Comlink ↗</a><a href="https://nectere.fyi/">Nectere ↗</a>
+<a href="https://github.com/WillBeebe/nexum">GitHub ↗</a><a href="/agents.md">agents.md</a>
+</nav><span>Experimental · v3.5.0</span></footer>
+</div>
+<script>window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments)}</script>
 <script defer src="/_vercel/insights/script.js"></script>
 </body>
 </html>

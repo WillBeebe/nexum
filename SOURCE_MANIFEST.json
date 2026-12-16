@@ -1,7 +1,7 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "cb49530ac6a8a4a3c19f41ea391fc9443c4b4fbe8d19faadb225c9adb1498e3f"
+    "sha256": "0d635d9c320852112b540eb885653106db59165f137342b06204e9da97c3b1fc"
   },
   {
     "path": "CHANGELOG.md",
@@ -1144,40 +1144,40 @@
     "sha256": "b2c04ca84f93eb7e0c1bebeb402575f733479e8135ee634fcf7fd6d40191e5a4"
   },
   {
+    "path": "site/.gitignore",
+    "sha256": "61b63432d839d8082ec7314aa6f275ce15b6e81604ae6953ba4d3c00d57ed3f1"
+  },
+  {
     "path": "site/agents.md",
-    "sha256": "118c984d4c0078206afe23bfda93716ab6e1c204ca2c3ebb02ffdca85c8b6235"
+    "sha256": "3b37331568ceda1140f4d9a989b6d37a1994c7ee4fda12815d15800b8aec83c8"
   },
   {
     "path": "site/build.py",
-    "sha256": "b95303732b1363ff232bee47d531e2a0481c25a07c276ef64f537dff8268475d"
+    "sha256": "1ff92e8d6f49242e0493624dd0339384b948b81f536763692f47e77d73505e7e"
   },
   {
     "path": "site/favicon.ico",
-    "sha256": "83655fcdd1ea35d4f46cbce5127515bb4401144a8026b044d3806b1934d4a753"
+    "sha256": "b4f7b08b251d41ad577db8ae3b3ab8bed54f663bd2a7b2d5d1f3165c65dbe5f4"
   },
   {
     "path": "site/favicon.png",
-    "sha256": "ffc32fcc2377f14489b7011b74b8dff62f2d78bc284f84d95092480545c333c1"
+    "sha256": "5f27411c5050d9301cb0307e0c210ffac8986a216ec58329a2303d874a357db6"
   },
   {
     "path": "site/index.html",
-    "sha256": "6d9f246fa788c6afef8d9c98666599488d2841d7d324ccdc4962d4c87ef88ff6"
+    "sha256": "6a9b29807c2649f6c774789fcf4c913c2b776c9842908b91521607bd8ead2ed0"
   },
   {
     "path": "site/site.js",
-    "sha256": "4a6b11d78a6882432735716bef2f390e68b2313d69dc0bd69239259b0e4f8672"
+    "sha256": "d18ec3088652befbac1f5b1365c2fb0a424261c9525e30c289ab7f221e70c0a8"
   },
   {
     "path": "site/style.css",
-    "sha256": "59c8a8ed62e0f2a27cf74efa092c890e86eb31b07d841b469ae44a1db47821e2"
+    "sha256": "b4c525cbada14ee11716558e9ddb9a720d0683d450e25609614205783f9e6687"
   },
   {
-    "path": "site/v2-kit.css",
-    "sha256": "b906f8fbc5890f2818eb2524d5d1aa0406a2adece226958e4c21b63836b6c49a"
-  },
-  {
-    "path": "site/v2-kit.js",
-    "sha256": "4a0a9177bf6cf6bc577a6211ac79f375780401f191ba8676e2c8bfae8a4f6464"
+    "path": "site/test_site.py",
+    "sha256": "2bd8988be56094223dd416c2129ad03b1418a688553c1c9dedd6d62f99f59e1b"
   },
   {
     "path": "site/vercel.json",
