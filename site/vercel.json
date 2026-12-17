@@ -6,7 +6,8 @@
   "outputDirectory": ".",
   "redirects": [
     {"source": "/nectere", "destination": "https://nectere.fyi/", "permanent": true},
-    {"source": "/nectere/:path*", "destination": "https://nectere.fyi/:path*", "permanent": true}
+    {"source": "/nectere/:path*", "destination": "https://nectere.fyi/:path*", "permanent": true},
+    {"source": "/roadmap", "destination": "https://catena.fyi/#collection/roadmap", "permanent": true}
   ],
   "headers": [
     {"source": "/(.*)", "headers": [

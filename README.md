@@ -17,8 +17,10 @@
   <a href="docs/DURABLE_AGREEMENTS.md">Durable Agreements</a> ·
   <a href="docs/TECHNICAL_DESIGN.md">Technical Design</a> ·
   <a href="docs/APPEALS.md">Appeals</a> ·
+  <a href="docs/REQUIRED_METHODS.md">Required Methods</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="docs/ECOSYSTEM_ROADMAP.md">Ecosystem Roadmap</a> ·
+  <a href="https://catena.fyi">Catena</a> ·
+  <a href="https://github.com/WillBeebe/catena/blob/main/ROADMAP.md">Roadmap</a> ·
   <a href="site/agents.md">Agent Brief</a>
 </p>
 
@@ -132,16 +134,18 @@ go run ./examples/reconcile-handoff  # Cross-peer receipt reconciliation
 
 ## Ecosystem
 
+Nexum is the core agreement and verification kernel of **[Catena](https://catena.fyi)** ([repo](https://github.com/WillBeebe/catena) · [roadmap](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md)), the umbrella ecosystem for verifiable multi-agent cooperation:
+
 - **[Comlink](https://comlink.fyi)** ([repo](https://github.com/WillBeebe/comlink)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
 - **[Fari](https://fari.fyi)** ([repo](https://github.com/WillBeebe/fari)) — Compact, grammar-checked protocol and bounded language for signed machine dialogue built on Nexum decision graphs.
 - **[Nectere](https://nectere.fyi)** ([repo](https://github.com/WillBeebe/nectere)) — Embeds Nexum to verify multi-agent swarms, independent witness reviews, and Accords across Antigravity, Claude, Cursor, Codex, and OpenCode.
 
 ### Cooperation Infrastructure & Experiments
 
-- **[Required methods](docs/ECOSYSTEM_ROADMAP.md#verify-a-required-method)** — Verify a signed task's method, policy, and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
-- **[Infrastructure for cooperation](docs/ECOSYSTEM_ROADMAP.md)** — See how the ten core components work together, where Speculum and Testis check reproducible builds, and which experiments are ready to try.
-- **[Instantia experiment](docs/ECOSYSTEM_ROADMAP.md#instantia-behavioral-replay)** — Reproduce a behavioral counterexample and verify the evidence after two builds agree.
-- **[Cooperation drill](docs/ECOSYSTEM_ROADMAP.md#cooperation-demo)** — Pair two identities, check signed results, and resume an interrupted delivery. The [release runner](scripts/release/README.md) tests a pinned revision against consumers and compares two builds of each command.
+- **[Required methods](docs/REQUIRED_METHODS.md)** — Verify a signed task's method, policy, and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
+- **[Catena roadmap](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md)** — See how the core components work together, where Speculum and Testis check reproducible builds, and which experiments are ready to try.
+- **[Instantia experiment](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md#instantia-behavioral-replay)** — Reproduce a behavioral counterexample and verify the evidence after two builds agree.
+- **[Cooperation drill](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md#cooperation-demo)** — Pair two identities, check signed results, and resume an interrupted delivery. The [release runner](scripts/release/README.md) tests a pinned revision against consumers and compares two builds of each command.
 
 ## Boundaries & Honest Limits
 

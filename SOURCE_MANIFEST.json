@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "28ccf7b033c5272f4286a9839649739790bf18974855b0e5b0452351f28943a0"
+    "sha256": "4aa1143408d9c51ac456be26ddc7150b70a1df11b72fb8adbe4d9afbeebc8632"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -257,7 +257,7 @@
   },
   {
     "path": "docs/ECOSYSTEM_ROADMAP.md",
-    "sha256": "09033a4630d6b2db2bde8a623a659e8199048a45fea366fc56ad15730014e718"
+    "sha256": "555e56c14a105327df1a160742e7229522b3a35f2845c6d72a074af0849c3e54"
   },
   {
     "path": "docs/INSTALL.md",
@@ -266,6 +266,10 @@
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
     "sha256": "50fab9dfd615de4ce5351b70a8a3d19afba6484e4d0a692de5d56931704e8cca"
+  },
+  {
+    "path": "docs/REQUIRED_METHODS.md",
+    "sha256": "3def6fe31a873a27dda3b49a52e58f04c00b0188133df4f3124b66785146c643"
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
@@ -1161,7 +1165,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "3b37331568ceda1140f4d9a989b6d37a1994c7ee4fda12815d15800b8aec83c8"
+    "sha256": "aa16acd081de27166c1ede8e0b77302ba7f835baf6f5ef5775ac2627d7aa83c2"
   },
   {
     "path": "site/build.py",
@@ -1177,7 +1181,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "d52155864baa3d2ef88a09aef9d131627c710f846b0109071932ae116b725b1f"
+    "sha256": "8b89b4c3216b614003160bb23cdbd008db51bd25cfe6d4a590b0c4e6bb7b9442"
   },
   {
     "path": "site/site.js",
@@ -1193,7 +1197,7 @@
   },
   {
     "path": "site/vercel.json",
-    "sha256": "16474ce25c9c1233750e7667c0bcd5b9e49dc5a831ff491a451bda198185bd95"
+    "sha256": "853daf8beb0e7eeaeffe8b3cf9ef26937cd86d4f09a93ca3c5e20a4d59da9dc1"
   },
   {
     "path": "third_party/golang.org/x/sys@v0.47.0/LICENSE",
