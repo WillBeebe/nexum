@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "3dce270f9dff7a38b2e0d23ea9c22070daae739f1f989151eb32ef219052138d"
+    "sha256": "28ccf7b033c5272f4286a9839649739790bf18974855b0e5b0452351f28943a0"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -142,6 +142,18 @@
   {
     "path": "adapter/vault.go",
     "sha256": "81ecde45fbcd8810e1335e7bf693e9f926d99dcf98f2160338697de92eec7248"
+  },
+  {
+    "path": "assets/logo.svg",
+    "sha256": "0bf0d12956fa4e231e7bafb36dd594541d4fa2a127fd88714dd0ca27318b79f8"
+  },
+  {
+    "path": "assets/stack-dark.svg",
+    "sha256": "6c4f10de5e260cd5aba053292278dc2cec373acbd8791c5d490bf576a297df79"
+  },
+  {
+    "path": "assets/stack-light.svg",
+    "sha256": "465fead3f8189e56f98bb01631037277706dad7bae191a6eac575789e21657c3"
   },
   {
     "path": "chargeledger/ledger_test.go",

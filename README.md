@@ -1,39 +1,119 @@
-# Nexum
+<p align="center">
+  <img src="assets/logo.svg" width="72" height="72" alt="Nexum" />
+</p>
 
-**The cryptographic agreement and verification kernel for multi-agent software.**
+<h1 align="center">Nexum</h1>
 
-**[nexum.fyi](https://nexum.fyi)** · **[v3 Architecture](docs/NEXUM_V3_ARCHITECTURE.md)** · **[Install Guide](docs/INSTALL.md)** · **[Changelog](CHANGELOG.md)** · **[Ecosystem Roadmap](docs/ECOSYSTEM_ROADMAP.md)**
+<p align="center">
+  <strong>Make agent agreements verifiable.</strong><br />
+  The cryptographic agreement and verification kernel for multi-agent software.
+</p>
 
-Nexum is a Go library (`github.com/WillBeebe/nexum/v3/nex`) and local CLI (`nex`) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, work deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies before state can advance.
+<p align="center">
+  <a href="https://nexum.fyi">Website</a> ·
+  <a href="https://github.com/WillBeebe/nexum/releases">Releases</a> ·
+  <a href="docs/INSTALL.md">Install Guide</a> ·
+  <a href="docs/NEXUM_V3_ARCHITECTURE.md">v3 Architecture</a> ·
+  <a href="docs/DURABLE_AGREEMENTS.md">Durable Agreements</a> ·
+  <a href="docs/TECHNICAL_DESIGN.md">Technical Design</a> ·
+  <a href="docs/APPEALS.md">Appeals</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="docs/ECOSYSTEM_ROADMAP.md">Ecosystem Roadmap</a> ·
+  <a href="site/agents.md">Agent Brief</a>
+</p>
 
-Experimental release **v3.5.0** · **[Apache-2.0](LICENSE)** · **Go 1.26+** · **Single external dependency** (`golang.org/x/sys`).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/stack-light.svg" />
+    <img src="assets/stack-light.svg" alt="Four-layer stack: Comlink encrypted transport, Nexum signed agreements and decision graphs, Fari and faric grammar and compiler, and Nectere multi-agent swarms" />
+  </picture>
+</p>
 
 ---
 
-## What Nexum Gives Your Agent Runtime
+Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI ([`nex`](cmd/nex)) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, work deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies before state can advance.
 
-- **[Durable obligations](obligation/README.md)** — Carry priority, responsibility, costs and verified repairs across processes. Replay existing verified journals with [personal accounts](obligation/ACCOUNT.md).
-- **[Initiative](initiative/README.md)** — Revisit private questions on new evidence and release a chosen draft into a signed obligation.
-- **[Delegation](delegation/README.md)** — Invite a partner, negotiate the scope, verify a refusal or withdrawal and distinguish a delivered result from one the principal confirmed.
-- **[Consequences](consequence/README.md)** — Link a signed action to separately signed evidence. Encrypt the bodies and replay the resulting state before the next decision.
-- **[Decision ledger](decision/README.md)** — Sign each choice, cite decisions across nested workflows and merge verified replica histories offline.
+> [!NOTE]
+> **Experimental · v3.5.0** · **[Apache-2.0](LICENSE)** · Go 1.26+ · Single external dependency (`golang.org/x/sys`). No hosted service, model key, or GPU is required.
+
+```json
+{
+  "patch": "accepted",
+  "window": "accepted",
+  "safety": "incomplete",
+  "recommendation": "accepted",
+  "decision": "Hold Monday 16:00 UTC release until rollback readiness is independently verified",
+  "stale_claim_rejected": true,
+  "incomplete_blocked_as_success": true,
+  "portable_handoffs_verified": 3
+}
+```
+
+<sub>Output from <code>go run ./examples/coordination</code>: a stale lease claim is rejected, a missing safety review stays <code>incomplete</code>, and the hold recommendation passes with three verified portable handoffs.</sub>
+
+## Design Principles
+
+- **Fail-closed verification, not prompt trust.** Every task lease, work report, witness review, and group Accord carries signed receipts verified before state can advance.
+- **Independent lineage and preserved dissent.** `CausalSoDGraph` separation stops workers from grading their own lineage, while evidence-cited vetoes, minority rationales, and [appeals](docs/APPEALS.md) remain part of the verifiable record.
+- **Honest closeouts and exact retries.** Missing reviews or failed attempts close explicitly as `incomplete` so downstream tasks cannot treat them as passed unless they opt in. Persistent outboxes replay the exact signed command bytes without duplicating receipts.
+- **Minimal footprint, zero ambient services.** One Go module with a single external dependency (`golang.org/x/sys`). Embed it in-process with encrypted local stores or back it with SQLite/PostgreSQL.
+
+## What's Included
+
+| Capability | Package | What it gives you |
+| :--- | :--- | :--- |
+| **Core kernel & Accords** | [`nex`](nex) | Generation-fenced leases, SHA-256 evidence manifests, hash-chained streaming reports, graded witness reviews, weighted and sealed-ballot Accords, signed packets, Blind Effect Custody, and durable DAG scheduling. |
+| **Durable obligations** | [`obligation`](obligation/README.md) | Carry priority, responsibility, costs, and verified repairs across processes. Replay existing verified journals with [personal accounts](obligation/ACCOUNT.md). |
+| **Initiative** | [`initiative`](initiative/README.md) | Revisit private questions on new evidence and release a chosen draft into a signed obligation. |
+| **Delegation** | [`delegation`](delegation/README.md) | Invite a partner, negotiate scope, verify a refusal or withdrawal, and distinguish a delivered result from one the principal confirmed. |
+| **Consequences** | [`consequence`](consequence/README.md) | Link a signed action to separately signed evidence. Encrypt the bodies and replay the resulting state before the next decision. |
+| **Decision ledger** | [`decision`](decision/README.md) | Sign each choice, cite decisions across nested workflows, and merge verified replica histories offline. |
+| **Agreement sessions** | [`session`](session/doc.go) | Maintain private protocol, Accord, outbox, and per-peer convergence stores beside a caller-supplied profile path (used by Comlink transport). |
+| **Sender adapter & failover** | [`adapter`](adapter/doc.go) | Persist exact signed commands before submit, reconcile lost responses by replay, and fence failover coordinators. |
+| **Resource budgets** | [`chargeledger`](chargeledger) | Hierarchical Ed25519 resource budgets and transfers. |
+| **Stable lineage** | [`lineage`](lineage/README.md) | Retain a stable subject identity while a live endpoint, name, or runtime changes. |
+| **Multiplexed streams** | [`packetmux`](packetmux/README.md) | Deliver several signed packet histories together and withhold output until the complete set verifies. |
+
+<details>
+<summary><strong>Under the hood: protocol v3, sealed Accords &amp; durable stores</strong></summary>
+
 - **Verified handoffs (`ProtocolVersionV2` & `ProtocolSpecV3`):** Generation-fenced task leases, SHA-256 content-addressed evidence manifests, hash-chained `StreamingWorkReport` checkpoints, graded `WitnessReview`s, and explicit `incomplete` closeouts—backed by `CausalSoDGraph` separation so workers cannot grade their own lineage.
 - **Evidence-gated group decisions (`Accord`):** Multi-role weighted voting, evidence-cited vetoes, preserved dissent, 3072-bit Paillier sealed ballots (CDS94 OR-proofs + GMR aggregate tally proofs), and non-custodial `(t,n)`-Threshold Paillier DKG with Chaum-Pedersen partial decryptions.
 - **Signed packets, Merkle streams & Blind Effect Custody (`v3.2`–`v3.4`):** Typed signed packets and Merkle-verified packet streams (`nex/packet*`), plus offline-verifiable `BoundaryProofClaim` and `CustodyPolicy` primitives for enforcing effect custody at process boundaries.
 - **Durable local & SQL coordination:** Dynamic DAG scheduling (`GoalPlan`, `ShardedGoalStore` at 100k+ tasks, `AccordGate` conditional nodes), hierarchical Ed25519 resource budgets (`chargeledger`), encrypted local filesystem or SQLite/PostgreSQL checkpoint stores (`OpenStore` / `OpenSQL*Store`), RFC 9180 HPKE content keys, and fenced failover coordinators (`adapter`).
+- **Transport primitives (`circuit`, `identity`):** Signed circuit envelopes and identity bindings shared with [Comlink](https://github.com/WillBeebe/comlink).
 
-A [lineage](lineage) can retain a stable subject while a live endpoint changes. [Multiplexed packet streams](packetmux) deliver several signed histories together and withhold the output until the complete set verifies.
+</details>
 
-## Run Locally in 10 Seconds
+## Try It Today
+
+### Run Locally in 10 Seconds
 
 Requires Go 1.26 or newer. No hosted service, model key, or GPU required:
 
 ```sh
 go test ./...
 go run ./cmd/nex demo
+go run ./examples/coordination
 ```
 
-Or run any of the 12 self-contained examples:
+`nex demo` prints JSON with `status` set to `accepted`, a `receipt_head`, and `duplicate_settlement` set to `refused`.
+
+### Add to a Go Module
+
+Pin the public release in your module or install the local demo CLI:
+
+```sh
+go get github.com/WillBeebe/nexum/v3/nex@v3.5.0
+go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.5.0
+```
+
+See [docs/INSTALL.md](docs/INSTALL.md), [docs/DURABLE_AGREEMENTS.md](docs/DURABLE_AGREEMENTS.md), [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md), and [docs/NEXUM_V3_ARCHITECTURE.md](docs/NEXUM_V3_ARCHITECTURE.md).
+
+### Twelve Self-Contained Examples
+
+Run any example from the repository root (see [examples/README.md](examples/README.md) for walkthroughs):
 
 ```sh
 go run ./examples/work-bounty        # Verified artifact settlement + refusal paths
@@ -50,30 +130,42 @@ go run ./examples/return-handoff     # Explicit return & incomplete closeout
 go run ./examples/reconcile-handoff  # Cross-peer receipt reconciliation
 ```
 
-Import in Go: `github.com/WillBeebe/nexum/v3/nex` (pin `v3.5.0`). See [Go installation and downstream usage](docs/INSTALL.md), [durable agreements](docs/DURABLE_AGREEMENTS.md), [technical design](docs/TECHNICAL_DESIGN.md), and [v3 architecture](docs/NEXUM_V3_ARCHITECTURE.md).
+## Ecosystem
 
-## Used In the Agent Ecosystem
+- **[Comlink](https://comlink.fyi)** ([repo](https://github.com/WillBeebe/comlink)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
+- **[Fari](https://fari.fyi)** ([repo](https://github.com/WillBeebe/fari)) — Compact, grammar-checked protocol and bounded language for signed machine dialogue built on Nexum decision graphs.
+- **[Nectere](https://nectere.fyi)** ([repo](https://github.com/WillBeebe/nectere)) — Embeds Nexum to verify multi-agent swarms, independent witness reviews, and Accords across Antigravity, Claude, Cursor, Codex, and OpenCode.
 
-- **[Nectere](https://github.com/WillBeebe/nectere)** ([nectere.fyi](https://nectere.fyi)) — Embeds Nexum to verify multi-agent swarms, independent witness reviews, and Accords across Antigravity, Claude, Cursor, Codex, and OpenCode.
-- **[Comlink](https://github.com/WillBeebe/comlink)** ([comlink.fyi](https://comlink.fyi)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
-- **[Fari](https://fari.fyi)** — Compact, grammar-checked protocol and bounded language for signed machine dialogue built on Nexum decision graphs.
-- **[Required methods](docs/ECOSYSTEM_ROADMAP.md#verify-a-required-method)** — Verify a signed task's method, policy and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
+### Cooperation Infrastructure & Experiments
+
+- **[Required methods](docs/ECOSYSTEM_ROADMAP.md#verify-a-required-method)** — Verify a signed task's method, policy, and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
 - **[Infrastructure for cooperation](docs/ECOSYSTEM_ROADMAP.md)** — See how the ten core components work together, where Speculum and Testis check reproducible builds, and which experiments are ready to try.
 - **[Instantia experiment](docs/ECOSYSTEM_ROADMAP.md#instantia-behavioral-replay)** — Reproduce a behavioral counterexample and verify the evidence after two builds agree.
-- **[Cooperation drill](docs/ECOSYSTEM_ROADMAP.md#cooperation-demo)** — Pair two identities, check signed results, and resume an interrupted delivery. The **[release runner](scripts/release/README.md)** tests a pinned revision against both consumers and compares two builds of each command.
+- **[Cooperation drill](docs/ECOSYSTEM_ROADMAP.md#cooperation-demo)** — Pair two identities, check signed results, and resume an interrupted delivery. The [release runner](scripts/release/README.md) tests a pinned revision against consumers and compares two builds of each command.
 
 ## Boundaries & Honest Limits
 
 Nexum is experimental software—not production financial custody or a deployed public consensus network:
 
-- Agreement state and local keys live in host memory/storage; the host OS can inspect them.
-- Local receipt chains are not an independent external trust anchor; callers serialize contract access and supply the clock.
-- Original collaboration labs keep state in memory; store-backed agreements recover across local process restarts.
-- Evidence citations verify digests and signatures, not external real-world truth on their own.
-- No general FHE, GPU scheduler, or hosted relay is bundled. The cryptography has not received an independent third-party security audit.
+- **Host visibility:** Agreement state and local keys live in host memory and storage; the host OS can inspect them.
+- **No external trust anchor:** Local receipt chains are not an independent external trust anchor; callers serialize contract access and supply the clock.
+- **Persistence scope:** Original collaboration examples keep state in memory; store-backed agreements recover across local process restarts.
+- **Proof scope:** Evidence citations verify digests and signatures, not external real-world truth on their own.
+- **Audit & bundled services:** No general FHE, GPU scheduler, or hosted relay is bundled. The cryptography has not received an independent third-party security audit.
 
 Full release history and v3 migration notes live in [CHANGELOG.md](CHANGELOG.md). Read [CONTRIBUTING.md](CONTRIBUTING.md) before preparing a contribution; third-party terms are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
+## Tests & Website
+
+```sh
+go vet ./...
+go test ./...
+python3 site/build.py
+python3 -B -m unittest discover -s site
+```
+
+CI also verifies that [SOURCE_MANIFEST.json](SOURCE_MANIFEST.json) matches the SHA-256 digest of every tracked file in the repository. The static website source for [nexum.fyi](https://nexum.fyi) lives in [site/](site/).
+
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
