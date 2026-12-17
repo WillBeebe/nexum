@@ -56,6 +56,7 @@ Import in Go: `github.com/WillBeebe/nexum/v3/nex` (pin `v3.5.0`). See [Go instal
 
 - **[Nectere](https://github.com/WillBeebe/nectere)** ([nectere.fyi](https://nectere.fyi)) — Embeds Nexum to verify multi-agent swarms, independent witness reviews, and Accords across Antigravity, Claude, Cursor, Codex, and OpenCode.
 - **[Comlink](https://github.com/WillBeebe/comlink)** ([comlink.fyi](https://comlink.fyi)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
+- **[Fari](https://fari.fyi)** — Compact, grammar-checked protocol and bounded language for signed machine dialogue built on Nexum decision graphs.
 - **[Required methods](docs/ECOSYSTEM_ROADMAP.md#verify-a-required-method)** — Verify a signed task's method, policy and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
 - **[Infrastructure for cooperation](docs/ECOSYSTEM_ROADMAP.md)** — See how the ten core components work together, where Speculum and Testis check reproducible builds, and which experiments are ready to try.
 - **[Instantia experiment](docs/ECOSYSTEM_ROADMAP.md#instantia-behavioral-replay)** — Reproduce a behavioral counterexample and verify the evidence after two builds agree.
