@@ -38,22 +38,9 @@ func Open(dir string, s Spec) (*Store, error) {
 	if _, err := begin(s); err != nil {
 		return nil, err
 	}
-	if dir == "" {
-		return nil, ErrInvalid
-	}
-	dir, err := filepath.Abs(dir)
+	dir, err := storeDir(dir, true)
 	if err != nil {
 		return nil, err
-	}
-	if err = os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
-		return nil, err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, ErrInvalid
 	}
 	// Flush even on a retry after an uncertain mkdir.
 	parent, err := os.Open(filepath.Dir(dir))
@@ -91,6 +78,54 @@ func Open(dir string, s Spec) (*Store, error) {
 		return nil, err
 	}
 	return st, nil
+}
+
+func storeDir(dir string, create bool) (string, error) {
+	if dir == "" {
+		return "", ErrInvalid
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if create {
+		if err = os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+			return "", err
+		}
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", ErrInvalid
+	}
+	return dir, nil
+}
+
+// ReadSnapshot verifies an existing journal against the caller's pinned spec
+// and head in one locked replay. It never initializes a store. The caller owns
+// both results and must verify again after changing or reloading the entries.
+func (s Spec) ReadSnapshot(dir, head string) ([]Entry, State, error) {
+	dir, err := storeDir(dir, false)
+	if err != nil {
+		return nil, State{}, err
+	}
+	st := &Store{dir: dir, spec: s}
+	var entries []Entry
+	var state State
+	err = st.locked(func(_ *os.File) error {
+		v, r, err := st.verified()
+		if err != nil {
+			return err
+		}
+		if v.Head != head {
+			return ErrStale
+		}
+		entries, state = v.Entries, r.State
+		return nil
+	})
+	return entries, state, err
 }
 
 func (st *Store) path() string { return filepath.Join(st.dir, snapshotName) }
@@ -176,6 +211,66 @@ func (st *Store) Load() ([]Entry, string, error) {
 		return nil, "", err
 	}
 	return v.Entries, v.Head, nil
+}
+
+// ApplySuffix admits the signed range (base, head] against an independently
+// approved Spec.ID(). An empty base denotes genesis. A retry may overlap the
+// local tail exactly. The directory lock spans verification and durable commit.
+func (st *Store) ApplySuffix(ledger, base, head string, entries []Entry) error {
+	if len(entries) == 0 || base == head || ledger != st.spec.ID() {
+		return ErrInvalid
+	}
+	return st.locked(func(d *os.File) error {
+		v, r, err := st.verified()
+		if err != nil {
+			return err
+		}
+		start := len(v.Entries)
+		if base == "" {
+			start = 0
+		} else if base != v.Head {
+			// Only a base within the incoming range can cover the local tail.
+			for start > 0 && v.Entries[start-1].ID() != base {
+				start--
+				if len(v.Entries)-start > len(entries) {
+					return ErrStale
+				}
+			}
+			if start == 0 {
+				return ErrStale
+			}
+		}
+		if len(entries) > decision.MaxNodes-start {
+			return decision.ErrLimit
+		}
+		overlap := len(v.Entries) - start
+		if overlap > len(entries) {
+			return ErrStale
+		}
+		for i, local := range v.Entries[start:] {
+			if local.ID() != entries[i].ID() {
+				return ErrStale
+			}
+			// ID covers the signed node. The action is supplied separately.
+			if local.Action != entries[i].Action {
+				return ErrInvalid
+			}
+		}
+		for _, e := range entries[overlap:] {
+			if err := r.add(e); err != nil {
+				return err
+			}
+		}
+		if r.Head != head {
+			return ErrStale
+		}
+		if overlap == len(entries) {
+			return d.Sync()
+		}
+		v.Entries = append(v.Entries, entries[overlap:]...)
+		v.Head = head
+		return st.write(d, v)
+	})
 }
 
 // CompareAndSwap admits a full extension, or an exact duplicate. A different

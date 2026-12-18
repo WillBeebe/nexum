@@ -1033,7 +1033,7 @@
   },
   {
     "path": "obligation/README.md",
-    "sha256": "0197347618455c7ace3d622537c2c5dbe89202142e5300764be0f5e227e3cee5"
+    "sha256": "a3bf49d8bb6a0098856164794bd9b1f93d75d042acf8cdc50454d6510e2b130e"
   },
   {
     "path": "obligation/account.go",
@@ -1069,11 +1069,11 @@
   },
   {
     "path": "obligation/store.go",
-    "sha256": "dec4aca123709dfa44a2c4a2c366065ea7e8cbf9f8162063822f23aee0022e8a"
+    "sha256": "f08bf9a0c4945628bb0dc6f244e096d9d3a2ccc3e17cb02cdb012f4929a95f85"
   },
   {
     "path": "obligation/store_test.go",
-    "sha256": "fce2b913a21a58965421807441c9ba45cbfd0498da287aebe30f19850f7143a6"
+    "sha256": "e386864a7f7901bfb770d79b76cfda6debb26cbc9d80af8f98d7ba1007e897ac"
   },
   {
     "path": "packetmux/README.md",
