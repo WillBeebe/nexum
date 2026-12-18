@@ -105,6 +105,18 @@ head before retrying. An exact retry checks and syncs the admitted prefix.
 An independent checkpoint is essential to detect restoration or deletion of
 the whole directory.
 
+To inspect an existing journal, call `spec.ReadSnapshot(dir, approvedHead)`.
+It returns the entries and projected state from one locked replay. A missing
+journal stays missing. Keep the approved spec and head independent of the
+snapshot. Reverify the entries after storage or transport.
+
+For replication, call `store.ApplySuffix(spec.ID(), base, head, entries)`
+with independently approved checkpoints. The entries cover the range
+after `base` through `head`. An empty base means genesis. Under the same
+lock, Nexum verifies the existing prefix, checks any overlap against the
+exact signed nodes and actions, then verifies only the new entries. An
+exact retry still syncs the directory. A fork or rewind returns `ErrStale`.
+
 Replay is linear in the journal length. Append replays and rewrites the
 snapshot. Limits are 65,536 decisions, 4,096 authors and 128 MiB on disk.
 Plan a new scoped agreement before reaching a limit. Never truncate an
