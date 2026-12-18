@@ -31,6 +31,7 @@ const (
 const (
 	maxCausalSoDActorIDLen = 256
 	maxCausalSoDFieldLen   = 512
+	maxActorLatentTaintIDs = 64
 )
 
 var (
@@ -43,6 +44,13 @@ var (
 	// taint leakage violation where a writer-tainted or forked identity acts in an
 	// independent oversight role.
 	ErrForkTaintViolation = errors.New("nex: fork-root KV-prefix taint violation")
+
+	// ErrLatentTaintViolation reports a latent-state (KV-cache / quantized hidden-state)
+	// taint leakage violation where an actor sharing a LatentTaintID equivalence class
+	// with CausalWriters acts in an independent oversight role or as a fresh remediation
+	// reviewer. Violations also wrap ErrCausalSoDViolation and ErrForkTaintViolation so
+	// existing fail-closed oversight guards reject latent-tainted actors.
+	ErrLatentTaintViolation = errors.New("nex: latent-state taint violation")
 
 	// ErrDissentSeizeViolation reports an Anti-Dissent-to-Seize-Remediation
 	// violation where a dissenting witness unilaterally seizes remediation,
@@ -117,6 +125,7 @@ type ActorIdentity struct {
 	ConvID           string            `json:"conv_id,omitempty"`
 	ForkSourceConvID string            `json:"fork_source_conv_id,omitempty"`
 	ForkRootConvID   string            `json:"fork_root_conv_id,omitempty"`
+	LatentTaintIDs   []string          `json:"latent_taint_ids,omitempty"`
 	IsCoordinator    bool              `json:"is_coordinator,omitempty"`
 }
 
@@ -209,6 +218,14 @@ func validateActorIdentity(a ActorIdentity) error {
 		!validCausalOptField(a.ForkSourceConvID) || !validCausalOptField(a.ForkRootConvID) {
 		return newCausalErr("", a.ID, "", "invalid actor metadata field", ErrCausalSoDViolation)
 	}
+	if len(a.LatentTaintIDs) > maxActorLatentTaintIDs {
+		return newCausalErr("", a.ID, "", fmt.Sprintf("too many latent taint IDs (%d > %d)", len(a.LatentTaintIDs), maxActorLatentTaintIDs), ErrCausalSoDViolation, ErrLatentTaintViolation)
+	}
+	for _, tid := range a.LatentTaintIDs {
+		if !validCausalID(tid) {
+			return newCausalErr("", a.ID, "", "invalid latent taint ID", ErrCausalSoDViolation, ErrLatentTaintViolation)
+		}
+	}
 	return nil
 }
 
@@ -216,6 +233,9 @@ func cloneActorIdentity(a ActorIdentity) ActorIdentity {
 	out := a
 	if len(a.PubKey) > 0 {
 		out.PubKey = append(ed25519.PublicKey(nil), a.PubKey...)
+	}
+	if len(a.LatentTaintIDs) > 0 {
+		out.LatentTaintIDs = slices.Clone(a.LatentTaintIDs)
 	}
 	return out
 }
@@ -676,6 +696,10 @@ func isActorForked(a ActorIdentity) bool {
 	return false
 }
 
+func isActorLatentTainted(a ActorIdentity) bool {
+	return len(a.LatentTaintIDs) > 0
+}
+
 // compiledCausalSoD is an immutable O(|E|*|P|) evaluation snapshot over a
 // stage DAG, SubLease edges, and fork-taint equivalence classes.
 type compiledCausalSoD struct {
@@ -684,6 +708,8 @@ type compiledCausalSoD struct {
 	actorPubs       map[string]ed25519.PublicKey
 	coordPubs       map[string]ed25519.PublicKey
 	actorClass      []int
+	forkOnlyClass   []int // nil unless at least one actor carries LatentTaintIDs
+	latentOnlyClass []int // nil unless at least one actor carries LatentTaintIDs
 	classMembers    [][]int
 	stages          []StageArtifactEvent
 	stageIdx        map[string]int
@@ -759,21 +785,38 @@ func compileCausalSoDInternal(actors []ActorIdentity, stages []StageArtifactEven
 		c.policy = policy
 	}
 
+	anyLatent := false
+	for _, a := range actors {
+		if len(a.LatentTaintIDs) > 0 {
+			anyLatent = true
+			break
+		}
+	}
+
 	seenKeys := make(map[string]string, numActors)
 	convNodes := make(map[string]int, numActors*2)
 	uf := newForkUnionFind(numActors * 4)
+	var forkUF, latentUF *forkUnionFind
+	var forkNodes, latentNodes map[string]int
+	nextForkNode, nextLatentNode := numActors, numActors
+	if anyLatent {
+		forkUF = newForkUnionFind(numActors * 4)
+		latentUF = newForkUnionFind(numActors * 2)
+		forkNodes = make(map[string]int, numActors*2)
+		latentNodes = make(map[string]int, numActors)
+	}
 	nextConvNode := numActors
-	getConvNode := func(convID string) int {
-		if idx, ok := convNodes[convID]; ok {
+	getNode := func(target *forkUnionFind, nodes map[string]int, next *int, key string) int {
+		if idx, ok := nodes[key]; ok {
 			return idx
 		}
-		idx := nextConvNode
-		nextConvNode++
-		if idx >= len(uf.parent) {
-			uf.parent = append(uf.parent, idx)
-			uf.rank = append(uf.rank, 0)
+		idx := *next
+		*next++
+		if idx >= len(target.parent) {
+			target.parent = append(target.parent, idx)
+			target.rank = append(target.rank, 0)
 		}
-		convNodes[convID] = idx
+		nodes[key] = idx
 		return idx
 	}
 
@@ -805,17 +848,34 @@ func compileCausalSoDInternal(actors []ActorIdentity, stages []StageArtifactEven
 		c.actorIdx[a.ID] = i
 
 		if a.ConvID != "" {
-			uf.union(i, getConvNode(a.ConvID))
+			uf.union(i, getNode(uf, convNodes, &nextConvNode, "c:"+a.ConvID))
+			if anyLatent {
+				forkUF.union(i, getNode(forkUF, forkNodes, &nextForkNode, a.ConvID))
+			}
 		}
 		if a.ForkSourceConvID != "" {
-			uf.union(i, getConvNode(a.ForkSourceConvID))
+			uf.union(i, getNode(uf, convNodes, &nextConvNode, "c:"+a.ForkSourceConvID))
+			if anyLatent {
+				forkUF.union(i, getNode(forkUF, forkNodes, &nextForkNode, a.ForkSourceConvID))
+			}
 		}
 		if a.ForkRootConvID != "" {
-			uf.union(i, getConvNode(a.ForkRootConvID))
+			uf.union(i, getNode(uf, convNodes, &nextConvNode, "c:"+a.ForkRootConvID))
+			if anyLatent {
+				forkUF.union(i, getNode(forkUF, forkNodes, &nextForkNode, a.ForkRootConvID))
+			}
+		}
+		for _, tid := range a.LatentTaintIDs {
+			uf.union(i, getNode(uf, convNodes, &nextConvNode, "l:"+tid))
+			latentUF.union(i, getNode(latentUF, latentNodes, &nextLatentNode, tid))
 		}
 	}
 
 	rootToClass := make(map[int]int, numActors)
+	if anyLatent {
+		c.forkOnlyClass = make([]int, numActors)
+		c.latentOnlyClass = make([]int, numActors)
+	}
 	for i := 0; i < numActors; i++ {
 		r := uf.find(i)
 		cls, ok := rootToClass[r]
@@ -826,6 +886,10 @@ func compileCausalSoDInternal(actors []ActorIdentity, stages []StageArtifactEven
 		}
 		c.actorClass[i] = cls
 		c.classMembers[cls] = append(c.classMembers[cls], i)
+		if anyLatent {
+			c.forkOnlyClass[i] = forkUF.find(i)
+			c.latentOnlyClass[i] = latentUF.find(i)
+		}
 	}
 
 	numStages := len(stages)
@@ -1143,6 +1207,24 @@ func sharesParentStage(a, b StageArtifactEvent) bool {
 	return false
 }
 
+func (c *compiledCausalSoD) taintClassErr(stageID, actorID, role, label string, sIdx, aIdx int) error {
+	if len(c.forkOnlyClass) > 0 {
+		fCls := c.forkOnlyClass[aIdx]
+		base := c.row(c.baseWriters, sIdx)
+		forkLinked := false
+		for _, mIdx := range c.classMembers[c.actorClass[aIdx]] {
+			if bitsetGet(base, mIdx) && c.forkOnlyClass[mIdx] == fCls {
+				forkLinked = true
+				break
+			}
+		}
+		if !forkLinked {
+			return newCausalErr(stageID, actorID, role, label+" shares latent-state taint lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation, ErrLatentTaintViolation)
+		}
+	}
+	return newCausalErr(stageID, actorID, role, label+" shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+}
+
 func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 	if !c.hasAnyRemOrDis {
 		for _, sIdx := range c.topoOrder {
@@ -1156,7 +1238,7 @@ func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 					if bitsetGet(base, aIdx) {
 						return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation)
 					}
-					return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+					return c.taintClassErr(st.StageID, rID, StageRoleReviewer, "reviewer", sIdx, aIdx)
 				}
 			}
 			for _, dID := range st.Deciders {
@@ -1165,7 +1247,7 @@ func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 					if bitsetGet(base, aIdx) {
 						return newCausalErr(st.StageID, dID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation)
 					}
-					return newCausalErr(st.StageID, dID, StageRoleDecider, "decider shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+					return c.taintClassErr(st.StageID, dID, StageRoleDecider, "decider", sIdx, aIdx)
 				}
 			}
 			if c.policy.RequireCrossFamilyAllStages {
@@ -1281,7 +1363,7 @@ func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 				if bitsetGet(base, aIdx) {
 					return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation)
 				}
-				return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+				return c.taintClassErr(st.StageID, rID, StageRoleReviewer, "reviewer", sIdx, aIdx)
 			}
 		}
 		for _, dID := range st.Deciders {
@@ -1290,7 +1372,7 @@ func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 				if bitsetGet(base, aIdx) {
 					return newCausalErr(st.StageID, dID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation)
 				}
-				return newCausalErr(st.StageID, dID, StageRoleDecider, "decider shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+				return c.taintClassErr(st.StageID, dID, StageRoleDecider, "decider", sIdx, aIdx)
 			}
 		}
 		for _, disID := range st.BlockingDissenters {
@@ -1299,7 +1381,7 @@ func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 				if bitsetGet(base, aIdx) {
 					return newCausalErr(st.StageID, disID, StageRoleReviewer, "blocking dissenter cannot be in CausalWriters(stage)", ErrCausalSoDViolation)
 				}
-				return newCausalErr(st.StageID, disID, StageRoleReviewer, "blocking dissenter shares fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+				return c.taintClassErr(st.StageID, disID, StageRoleReviewer, "blocking dissenter", sIdx, aIdx)
 			}
 		}
 
@@ -1598,10 +1680,16 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q participated in prior stage %s review/dissent", rID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 		if bannedClasses[c.actorClass[rIdx]] {
+			if isActorLatentTainted(rActor) {
+				return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q shares latent/fork taint with remediator or prior stage %s reviewers", rID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation, ErrLatentTaintViolation)
+			}
 			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q shares fork taint with remediator or prior stage %s reviewers", rID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation)
 		}
 		if isActorForked(rActor) {
 			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q is not an unforked identity", rID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation)
+		}
+		if isActorLatentTainted(rActor) {
+			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q carries latent-state taint and is not a fresh identity", rID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation, ErrLatentTaintViolation)
 		}
 	}
 
@@ -1906,7 +1994,7 @@ func (g *CausalSoDGraph) CausalWriters(stageID string) ([]string, error) {
 }
 
 // AreForkTainted reports whether actorA and actorB belong to the same
-// ForkRootConvID / ForkSourceConvID KV-prefix taint equivalence class.
+// ForkRootConvID / ForkSourceConvID / LatentTaintID equivalence class.
 func (g *CausalSoDGraph) AreForkTainted(actorA, actorB string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1920,6 +2008,65 @@ func (g *CausalSoDGraph) AreForkTainted(actorA, actorB string) bool {
 		return false
 	}
 	return c.actorClass[idxA] == c.actorClass[idxB]
+}
+
+// RecordLatentTaint attaches taintID to both registered actors (idempotently),
+// placing them in the same latent-state taint equivalence class without checking
+// downstream invariants prematurely (use Validate or AdmitStageAction to enforce).
+func (g *CausalSoDGraph) RecordLatentTaint(actorA, actorB, taintID string) error {
+	if !validCausalID(taintID) {
+		return newCausalErr("", actorA, "", "invalid latent taint ID", ErrCausalSoDViolation, ErrLatentTaintViolation)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.initLocked()
+	a, okA := g.actors[actorA]
+	if !okA {
+		return newCausalErr("", actorA, "", "unregistered actor in latent taint record", ErrCausalSoDViolation, ErrLatentTaintViolation)
+	}
+	b, okB := g.actors[actorB]
+	if !okB {
+		return newCausalErr("", actorB, "", "unregistered actor in latent taint record", ErrCausalSoDViolation, ErrLatentTaintViolation)
+	}
+	addA := !slices.Contains(a.LatentTaintIDs, taintID)
+	addB := actorA != actorB && !slices.Contains(b.LatentTaintIDs, taintID)
+	if addA && len(a.LatentTaintIDs) >= maxActorLatentTaintIDs {
+		return newCausalErr("", actorA, "", fmt.Sprintf("latent taint ID limit reached (%d)", maxActorLatentTaintIDs), ErrCausalSoDViolation, ErrLatentTaintViolation)
+	}
+	if addB && len(b.LatentTaintIDs) >= maxActorLatentTaintIDs {
+		return newCausalErr("", actorB, "", fmt.Sprintf("latent taint ID limit reached (%d)", maxActorLatentTaintIDs), ErrCausalSoDViolation, ErrLatentTaintViolation)
+	}
+	if addA {
+		a.LatentTaintIDs = append(slices.Clone(a.LatentTaintIDs), taintID)
+		g.actors[actorA] = a
+		g.dirty = true
+	}
+	if addB {
+		b.LatentTaintIDs = append(slices.Clone(b.LatentTaintIDs), taintID)
+		g.actors[actorB] = b
+		g.dirty = true
+	}
+	return nil
+}
+
+// AreLatentTainted reports whether actorA and actorB are linked directly or
+// transitively via shared LatentTaintIDs (excluding plain conversation forks).
+func (g *CausalSoDGraph) AreLatentTainted(actorA, actorB string) bool {
+	if actorA == actorB {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, err := g.ensureCompiledLocked()
+	if err != nil || len(c.latentOnlyClass) == 0 {
+		return false
+	}
+	idxA, okA := c.actorIdx[actorA]
+	idxB, okB := c.actorIdx[actorB]
+	if !okA || !okB {
+		return false
+	}
+	return c.latentOnlyClass[idxA] == c.latentOnlyClass[idxB]
 }
 
 // AuthorizeRemediationTransition verifies auth against fromStageID, attaches
@@ -2154,7 +2301,7 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 			if c.isBaseWriter(sIdx, aIdx) {
 				return newCausalErr(stageID, actorID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation), true
 			}
-			return newCausalErr(stageID, actorID, StageRoleReviewer, "reviewer shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation), true
+			return c.taintClassErr(stageID, actorID, StageRoleReviewer, "reviewer", sIdx, aIdx), true
 		}
 		if c.policy.RequireCrossFamilyAllStages {
 			if err := c.checkCrossFamilyActor(sIdx, actorID, false); err != nil {
@@ -2175,7 +2322,7 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 			if c.isBaseWriter(sIdx, aIdx) {
 				return newCausalErr(stageID, actorID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation), true
 			}
-			return newCausalErr(stageID, actorID, StageRoleDecider, "decider shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation), true
+			return c.taintClassErr(stageID, actorID, StageRoleDecider, "decider", sIdx, aIdx), true
 		}
 		if !slices.Contains(orig.Deciders, actorID) {
 			updated := cloneStageArtifactEvent(orig)
@@ -2221,12 +2368,18 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 						if mIdx == aIdx {
 							return newCausalErr(tst.StageID, c.actors[mIdx].ID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation), true
 						}
+						if len(c.forkOnlyClass) > 0 && c.forkOnlyClass[mIdx] != c.forkOnlyClass[aIdx] {
+							return newCausalErr(tst.StageID, c.actors[mIdx].ID, StageRoleReviewer, "reviewer shares latent-state taint lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation, ErrLatentTaintViolation), true
+						}
 						return newCausalErr(tst.StageID, c.actors[mIdx].ID, StageRoleReviewer, "reviewer shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation), true
 					}
 					for _, dID := range tst.Deciders {
 						if c.actorIdx[dID] == mIdx {
 							if mIdx == aIdx {
 								return newCausalErr(tst.StageID, dID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation), true
+							}
+							if len(c.forkOnlyClass) > 0 && c.forkOnlyClass[mIdx] != c.forkOnlyClass[aIdx] {
+								return newCausalErr(tst.StageID, dID, StageRoleDecider, "decider shares latent-state taint lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation, ErrLatentTaintViolation), true
 							}
 							return newCausalErr(tst.StageID, dID, StageRoleDecider, "decider shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation), true
 						}

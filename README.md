@@ -76,6 +76,7 @@ Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI
 | **Resource budgets** | [`chargeledger`](chargeledger) | Hierarchical Ed25519 resource budgets and transfers. |
 | **Stable lineage** | [`lineage`](lineage/README.md) | Retain a stable subject identity while a live endpoint, name, or runtime changes. |
 | **Multiplexed streams** | [`packetmux`](packetmux/README.md) | Deliver several signed packet histories together and withhold output until the complete set verifies. |
+| **Codifiable events** | [`event`](event) | Sign, validate, and verify hash-chained codifiable observations, convert agreement receipts into sanitized records, and fan envelopes out over an in-process bus. |
 
 <details>
 <summary><strong>Under the hood: protocol v3, sealed Accords &amp; durable stores</strong></summary>

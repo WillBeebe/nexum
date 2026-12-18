@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "4aa1143408d9c51ac456be26ddc7150b70a1df11b72fb8adbe4d9afbeebc8632"
+    "sha256": "ef7e4f4d141d6bab84e6e334512ca7d7fa78f4d7f074f61c4555deac000bed85"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -274,6 +274,14 @@
   {
     "path": "docs/TECHNICAL_DESIGN.md",
     "sha256": "648f1679b3a8cfa09168acec855b7cd200b46588c4063d37ba2e10391521fcc6"
+  },
+  {
+    "path": "event/event.go",
+    "sha256": "855b1062bdc3db6086009691974f25d3f94d268bedf9b7b18fe535253a5d11b9"
+  },
+  {
+    "path": "event/event_test.go",
+    "sha256": "540fb54e4d15531e915901aa2840158f607b8c05b8f0e63536a7220ae6b61ea0"
   },
   {
     "path": "examples/README.md",
@@ -761,7 +769,7 @@
   },
   {
     "path": "nex/causal_sod.go",
-    "sha256": "bceb19390f72175a6ff2c2d16cae3b8d65d83a535177178d49d75a22f2c98b5f"
+    "sha256": "10eed75c4e4084e94f7e05eed53c927dcfbed54b2f42cd811e230b02cc7d630a"
   },
   {
     "path": "nex/causal_sod_test.go",
