@@ -772,6 +772,10 @@
     "sha256": "10eed75c4e4084e94f7e05eed53c927dcfbed54b2f42cd811e230b02cc7d630a"
   },
   {
+    "path": "nex/causal_sod_latent_test.go",
+    "sha256": "f9c9a3f3d82af32d6caf9d5ce6b505593f38e869dee92121b65d46f380e42787"
+  },
+  {
     "path": "nex/causal_sod_test.go",
     "sha256": "6f3b8c7878a1e5dc60a7e912f1b3fe05526681885086288b35e464d9100b0f35"
   },
@@ -949,7 +953,15 @@
   },
   {
     "path": "nex/sharded_goal_store.go",
-    "sha256": "87b002d0b406e0bc96961db33429c626c1b48d36a3b1dcb05c1033648f94f875"
+    "sha256": "0c5c8e565532078a7af66014ab1f9caf89a9557ea3caf85c5d3b25f5a53d95c6"
+  },
+  {
+    "path": "nex/sharded_goal_store_mem.go",
+    "sha256": "27108108c85f21e51433cdb48a3822e66b8a17316592cc294c9408a5acd0f6a5"
+  },
+  {
+    "path": "nex/sharded_goal_store_queue.go",
+    "sha256": "01bd4bb7cc4faa6417cd0b9dc8a2eb9d7abb89383480c81f1569348e35f776be"
   },
   {
     "path": "nex/sharded_goal_store_test.go",
