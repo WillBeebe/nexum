@@ -15,3 +15,7 @@ The first Go run may download dependencies. This release uses the public Go modu
 Check that the demo prints JSON with `mode` set to `local demonstration`, a receipt head, and `duplicate_settlement` set to `refused`. The coordination example simulates release planning, rejects a stale finalization, records incomplete safety evidence, and recommends holding the release until rollback readiness is independently verified. Investigate any command error or unexpected result before adapting the examples.
 
 For integration, use `github.com/WillBeebe/nexum/v3/nex` and read `docs/INSTALL.md` and `examples/coordination/README.md` in the checkout. For the broader ecosystem, roadmap, and sibling tools, see Catena (`https://catena.fyi`, agent brief at `https://catena.fyi/agents.md`). Verify signed handoffs against independently obtained task and result pins, and check artifact bytes against their recorded digests before use. The application supplies identity admission, artifact storage, review of real-world evidence, a trusted clock, and enforcement of external effects. The host can inspect local keys and state. Nexum is experimental, and its cryptography has yet to receive an independent third-party security audit.
+
+## Related research
+
+[Cogitamus](https://cogitamus.fyi/) asks whether messages from two teachers can help a frozen listener make better decisions on new tasks. [Cogito](https://cogitamus.fyi/#cogito) studies how one model chooses which question to ask before deciding.

@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "ef7e4f4d141d6bab84e6e334512ca7d7fa78f4d7f074f61c4555deac000bed85"
+    "sha256": "8369ada456a748bf791d64e7695d696c4fd3555f6d6f8de18660679b991d7605"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -1185,7 +1185,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "aa16acd081de27166c1ede8e0b77302ba7f835baf6f5ef5775ac2627d7aa83c2"
+    "sha256": "d7ba8b38477ca7e22a034235fe55cb0edb6bfd65469d0e6612984d7565722a5a"
   },
   {
     "path": "site/build.py",
@@ -1201,7 +1201,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "98f21e4cc7da8ce2f83f94f4f7feda73f726d4a1722efe10f21476a6c6baba96"
+    "sha256": "9a32b8f842e0c2c024ad79c6e74a4ee72392f5af61f440421cb1ec9d45f71102"
   },
   {
     "path": "site/site.js",
@@ -1209,7 +1209,7 @@
   },
   {
     "path": "site/style.css",
-    "sha256": "b4c525cbada14ee11716558e9ddb9a720d0683d450e25609614205783f9e6687"
+    "sha256": "ae0f04d71eff63f1c4dd50161babd4cf3d4c541ffdb18c8291a80e011cbec76a"
   },
   {
     "path": "site/test_site.py",

@@ -146,6 +146,7 @@ Nexum is the core agreement and verification kernel of **[Catena](https://catena
 - **[Required methods](docs/REQUIRED_METHODS.md)** — Verify a signed task's method, policy, and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
 - **[Catena roadmap](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md)** — See how the core components work together, where Speculum and Testis check reproducible builds, and which experiments are ready to try.
 - **[Instantia experiment](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md#instantia-behavioral-replay)** — Reproduce a behavioral counterexample and verify the evidence after two builds agree.
+- **[Cogitamus research](https://cogitamus.fyi/)** — Can two teachers help a frozen listener solve unfamiliar tasks? The companion study, [Cogito](https://cogitamus.fyi/#cogito), asks how one model chooses what to learn before making a decision.
 - **[Cooperation drill](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md#cooperation-demo)** — Pair two identities, check signed results, and resume an interrupted delivery. The [release runner](scripts/release/README.md) tests a pinned revision against consumers and compares two builds of each command.
 
 ## Boundaries & Honest Limits

@@ -217,6 +217,9 @@ footer {
   padding: 22px 0 26px;
   flex-wrap: wrap;
 }
+footer .network {
+  flex-wrap: wrap;
+}
 .view {
   padding-top: clamp(26px, 4vw, 56px);
 }
