@@ -1,7 +1,7 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "0d635d9c320852112b540eb885653106db59165f137342b06204e9da97c3b1fc"
+    "sha256": "05cf06e87e3757188aacbc18492a0a2691564841ddeed6c8e29239c952a90b61"
   },
   {
     "path": "CHANGELOG.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "8369ada456a748bf791d64e7695d696c4fd3555f6d6f8de18660679b991d7605"
+    "sha256": "bd1a842b9f234e6e68b7a585a7ceaa94456390da13b6b72f21ec77153d9f0a9d"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -149,11 +149,11 @@
   },
   {
     "path": "assets/stack-dark.svg",
-    "sha256": "6c4f10de5e260cd5aba053292278dc2cec373acbd8791c5d490bf576a297df79"
+    "sha256": "18972038372c94700d469969aa3fa35ab0c996abf3fa4585f2b99bfa77c10cf7"
   },
   {
     "path": "assets/stack-light.svg",
-    "sha256": "465fead3f8189e56f98bb01631037277706dad7bae191a6eac575789e21657c3"
+    "sha256": "f61bdd442432be69b3cc6bdba0d9f564b6cc0620b3137c783cf7ab1284c799c4"
   },
   {
     "path": "chargeledger/ledger_test.go",
@@ -1108,6 +1108,10 @@
     "sha256": "0df6953050b66b8597234a162f37fb3c432a41bd29d5f8c1e78d121571b6b3d0"
   },
   {
+    "path": "scripts/check_public_site.py",
+    "sha256": "5eda23f5b1c79f9b5ef4ddb85a11eca47f33de866ec5b835d4467e1a357e20be"
+  },
+  {
     "path": "scripts/release/README.md",
     "sha256": "2b2a7166a258d018e2abf6eb5fe8bec9b3c06f99b59e4d1d358b5c45d04a4294"
   },
@@ -1185,11 +1189,23 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "d7ba8b38477ca7e22a034235fe55cb0edb6bfd65469d0e6612984d7565722a5a"
+    "sha256": "a56a32335fc05e5903dc90943e31c1f0e4cc5443e4cb048f9b6ab2c4d950370f"
+  },
+  {
+    "path": "site/blueprint.css",
+    "sha256": "c8580c73b7188338cfee693b0ffe3b56bc453378cafdc957725075629d38a017"
   },
   {
     "path": "site/build.py",
-    "sha256": "1ff92e8d6f49242e0493624dd0339384b948b81f536763692f47e77d73505e7e"
+    "sha256": "181be51cbac4b2dd07e81bf40f9c31da5bacf2a1b44c55de15b75de8d2e1f49a"
+  },
+  {
+    "path": "site/ecosystem.js",
+    "sha256": "fd13526b21f5ccaab9c558562d3045ffb7c1a361ba20dec53ca9a08b0da45869"
+  },
+  {
+    "path": "site/engineering.html",
+    "sha256": "5e34b2647ac23ae902ecd0b897b1afc72f16fe1bebde889057b430780ca5b7fd"
   },
   {
     "path": "site/favicon.ico",
@@ -1201,19 +1217,27 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "9a32b8f842e0c2c024ad79c6e74a4ee72392f5af61f440421cb1ec9d45f71102"
+    "sha256": "8e96144436e2fd7023b9006aa1ab09f8b40309b3a68677318db83d4478ed6d08"
+  },
+  {
+    "path": "site/shell.css",
+    "sha256": "8943397cbf55878141227fb446da8695ef466334a35fd2c41ccd59c6e2af0cc7"
   },
   {
     "path": "site/site.js",
-    "sha256": "d18ec3088652befbac1f5b1365c2fb0a424261c9525e30c289ab7f221e70c0a8"
+    "sha256": "f55f203b8fa7bc8161a9bd469a1488c6286b2cd75bb55d3baf79023429cb450c"
   },
   {
     "path": "site/style.css",
-    "sha256": "ae0f04d71eff63f1c4dd50161babd4cf3d4c541ffdb18c8291a80e011cbec76a"
+    "sha256": "717c7852b0e6862c5d4923022948f11c10a0a053b1d9d2edc8cb07b2f7ef829b"
   },
   {
     "path": "site/test_site.py",
-    "sha256": "2bd8988be56094223dd416c2129ad03b1418a688553c1c9dedd6d62f99f59e1b"
+    "sha256": "7c046380634278918e37d519eb0e79c27f13476f3fd154d6c497e48a89548f06"
+  },
+  {
+    "path": "site/tokens.css",
+    "sha256": "25facae7a77ff657e4bad161ae062217c7bffb9658810e706fe90f0fda29fb1b"
   },
   {
     "path": "site/vercel.json",

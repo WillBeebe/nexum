@@ -1,38 +1,68 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark light">
 <title>Nexum — Verifiable agreements for agents</title>
-<meta name="description" content="Explore a signed release decision, check the evidence and run your first Nexum agreement in Go.">
+<meta name="description" content="Explore a signed release decision, inspect SHA-256 evidence, open the interactive engineering blueprints, and run your first Nexum agreement in Go.">
 <link rel="canonical" href="https://nexum.fyi/">
-<link rel="stylesheet" href="/style.css?v=3">
-<link rel="icon" href="/favicon.ico?v=3" sizes="any">
-<link rel="icon" type="image/png" href="/favicon.png?v=3" sizes="128x128">
-<script src="/site.js?v=3" defer></script>
+<link rel="stylesheet" href="./style.css?v=4">
+<link rel="icon" href="./favicon.ico?v=3" sizes="any">
+<link rel="icon" type="image/png" href="./favicon.png?v=3" sizes="128x128">
+<script src="./site.js?v=4" defer></script>
 </head>
 <body>
 <a href="#main" class="skip">Skip to content</a>
-<header><div class="wrap top">
-<a class="brand" href="#agreement" aria-label="Nexum home">
-<svg aria-hidden="true" width="34" height="34" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"><path d="m21 15-9-9L1 18l11 12 6-6m-3-3 9 9 11-12L24 6 12 18l3 3"/></svg>nexum</a>
-<nav class="primary" aria-label="Nexum">
-  <a href="#agreement">Agreement</a><a href="#inspector">Inspector</a><a href="#guide">Guide</a>
-</nav>
-<nav class="network" aria-label="Ecosystem"><a href="https://catena.fyi/">Catena ↗</a><a href="https://comlink.fyi/">Comlink ↗</a><a href="https://nectere.fyi/">Nectere ↗</a><a href="https://fari.fyi/">Fari ↗</a><a href="https://github.com/WillBeebe/nexum">GitHub ↗</a></nav>
-<a class="action" data-brief href="/agents.md">
-<svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H3a1 1 0 0 1-1-1V4a2 2 0 0 1 2-2h8a1 1 0 0 1 1 1v1"/></svg>Copy setup brief</a>
-</div></header>
+<header>
+  <div class="wrap top">
+    <a class="brand" href="#agreement" aria-label="Nexum home">
+      <svg aria-hidden="true" width="28" height="28" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"><path d="m21 15-9-9L1 18l11 12 6-6m-3-3 9 9 11-12L24 6 12 18l3 3"/></svg>
+      <span class="layer-num" aria-hidden="true">02</span>
+      <span>nexum</span>
+      <span class="brand-ver">v3.5.0</span>
+    </a>
+    <nav class="network" aria-label="Catena ecosystem">
+      <a href="https://catena.fyi/"><span class="eco-dot eco-dot-catena" aria-hidden="true"></span>Catena</a>
+      <a href="https://comlink.fyi/"><span class="eco-dot eco-dot-comlink" aria-hidden="true"></span>Comlink</a>
+      <a href="./" class="is-active" aria-current="page"><span class="eco-dot eco-dot-nexum" aria-hidden="true"></span>Nexum</a>
+      <a href="https://fari.fyi/"><span class="eco-dot eco-dot-fari" aria-hidden="true"></span>Fari</a>
+      <a href="https://nectere.fyi/"><span class="eco-dot eco-dot-nectere" aria-hidden="true"></span>Nectere</a>
+    </nav>
+    <div class="top-actions">
+      <button type="button" class="ctrl-btn interactive" id="theme-toggle" aria-pressed="false">Light mode</button>
+      <a class="action" data-brief href="./agents.md">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H3a1 1 0 0 1-1-1V4a2 2 0 0 1 2-2h8a1 1 0 0 1 1 1v1"/></svg>Copy setup brief</a>
+    </div>
+  </div>
+  <div class="subbar">
+    <div class="wrap subbar-in">
+      <nav class="primary" aria-label="Nexum">
+        <a href="#agreement">Agreement</a>
+        <a href="#inspector">Inspector</a>
+        <a href="#guide">Guide</a>
+        <a class="eng-nav" href="./engineering.html">Engineering Blueprints &rarr;</a>
+      </nav>
+      <a class="sub-gh" href="https://github.com/WillBeebe/nexum">GitHub &nearr;</a>
+    </div>
+  </div>
+</header>
 <div class="wrap shell">
 <div role="status" id="copy-status"></div>
 <textarea id="agent-instructions" hidden readonly aria-label="Setup brief">{{AGENT_INSTRUCTIONS}}</textarea>
-<noscript><p>Read the walkthrough below or <a href="/agents.md">open the setup brief</a>. Interactive checks require JavaScript.</p></noscript>
+<noscript><p class="noscript-note">Read the walkthrough below, <a href="./engineering.html">open the engineering blueprints</a>, or <a href="./agents.md">open the setup brief</a>. Interactive checks require JavaScript.</p></noscript>
 <main id="main" tabindex="-1">
 <section class="view" id="agreement" aria-labelledby="intro-title">
-  <div class="eyebrow lead">Go library &nbsp; / &nbsp; v3.5.0</div>
-  <h1 id="intro-title" tabindex="-1">Make agent agreements verifiable.</h1>
-  <p class="deck">Nexum lets agents sign a plan, review each other’s work and verify the result. Follow a release decision from the first claim to the final recommendation.</p>
+  <div class="hero-card">
+    <div class="eyebrow lead">Layer 02 &nbsp;/&nbsp; Go library v3.5.0 &nbsp;/&nbsp; 1 external dep</div>
+    <h1 id="intro-title" tabindex="-1">Make agent agreements verifiable.</h1>
+    <p class="deck">Nexum lets agents sign a plan, review each other’s work and verify the result. Follow a release decision from the first claim to the final recommendation.</p>
+    <div class="hero-actions">
+      <a class="btn-eng" href="./engineering.html">Open Engineering Blueprints &rarr;</a>
+      <a class="btn-ghost" href="#inspector">Inspect evidence</a>
+      <a class="btn-ghost" href="#guide">Run locally (v3.5.0)</a>
+    </div>
+  </div>
   <div class="panel">
     <div class="bar between">
       <span><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" aria-hidden="true"><path d="M5 6v8m2 0h3q5 0 5-5V6"/><circle cx="5" cy="4" r="2"/><circle cx="15" cy="4" r="2"/><circle cx="5" cy="16" r="2"/></svg>Release review</span>
@@ -60,10 +90,25 @@
         <span class="name">Decision<small>Hold</small></span></a>
     </div>
     <div class="outcome between"><div role="status">{{CAPTIONS}}</div>
-      <a class="more" href="#inspector/decision" id="inspect-link">Inspect evidence →</a>
+      <a class="more" href="#inspector/decision" id="inspect-link">Inspect evidence &rarr;</a>
     </div>
   </div>
-  <div class="foot between"><a href="{{SOURCE}}/examples/coordination">View Go source ↗</a><a href="#guide">Run it locally →</a></div>
+  <section class="bp-promo" aria-labelledby="bp-promo-title">
+    <div class="bp-promo-main">
+      <div class="eyebrow">Architectural Schematics &nbsp;/&nbsp; 4 Interactive Plates</div>
+      <h2 id="bp-promo-title">Inspect the Nexum kernel blueprints</h2>
+      <p>Switch between Cyanotype, Vellum, Mechanics, and Slate CAD plates for generation-fenced leases, separation-of-duties and trusted-dealer Paillier Accords, ProtocolSpecV3, <code>packetmux</code>, Raft/HotStuff consensus, and the 1-dependency offline handoff verifier.</p>
+      <div class="bp-promo-pills">
+        <a href="./engineering.html#stepper">Handoff &amp; Tamper Lab</a>
+        <a href="./engineering.html#dwg-01">CAT-NEX-001 · Commitment Graph</a>
+        <a href="./engineering.html#dwg-02">CAT-NEX-002 · SoD &amp; Accords</a>
+        <a href="./engineering.html#dwg-03">CAT-NEX-003 · V3 &amp; Consensus</a>
+        <a href="./engineering.html#dwg-04">CAT-NEX-004 · Offline Verifier</a>
+      </div>
+    </div>
+    <a class="btn-eng" href="./engineering.html">Open Engineering &rarr;</a>
+  </section>
+  <div class="foot between"><a href="{{SOURCE}}/examples/coordination">View Go source &nearr;</a><a href="./engineering.html">Engineering blueprints &rarr;</a><a href="#guide">Run it locally &rarr;</a></div>
 </section>
 
 <section class="view" id="inspector" aria-labelledby="inspect-title">
@@ -76,7 +121,7 @@
       <div class="reading">
         <div id="records" aria-live="polite">{{RECORDS}}</div>
         <p class="hint" id="byte-help">Your browser checks the size and SHA-256 digest of the example bytes locally. Run the Go example to verify signatures and handoffs.</p>
-        <div class="between actions interactive"><a href="#agreement" id="see-node">← View in agreement</a><a class="more" id="next" href="#inspector/window">Next record →</a></div>
+        <div class="between actions interactive"><a href="#agreement" id="see-node">&larr; View in agreement</a><a class="more" id="next" href="#inspector/window">Next record &rarr;</a></div>
       </div>
     </div>
   </div>
@@ -97,28 +142,28 @@
     <details id="v2-protocol"><summary>What does a signed handoff prove?</summary>
       <p>The receiver starts with trusted task and result identifiers. <code>VerifyTaskHandoff</code> checks the signed claim, the attempt history and the derived outcome. The receiving application checks the returned artifact bytes separately with <code>ArtifactRef.Verify</code>.</p>
       <p>The application chooses which identities to trust, supplies the clock and decides whether the evidence supports a real-world claim. It also controls deployment.</p>
-      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/examples/coordination/README.md">Read the integration contract ↗</a>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/examples/coordination/README.md">Read the integration contract &nearr;</a>
     </details>
     <details id="architecture"><summary>How do review, dissent and deadlines work?</summary>
       <p>An agreement names its witnesses and sets a dissent policy. A blocking dissent prevents acceptance. Rejection requires a separate decision. If a required review never arrives, an authorized participant can preserve an incomplete return at the deadline.</p>
       <p>A downstream task must explicitly allow the outcome it consumes. That lets a reviewer learn from a failed check without treating the check as passed.</p>
-      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/NEXUM_V3_ARCHITECTURE.md">Explore the architecture ↗</a>
+      <div class="actions"><a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/NEXUM_V3_ARCHITECTURE.md">Explore the architecture &nearr;</a><a href="./engineering.html">Open engineering blueprints &rarr;</a></div>
     </details>
     <details id="scale-proof"><summary>What did the 10,000-endpoint run measure?</summary>
       <p>The historical v2 benchmark held 10,000 simultaneous encrypted endpoints across ten Comlink shards for four hours. Those figures describe a controlled run. They say nothing about current traffic or the number of agreements verified per second.</p>
-      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/site/index.html#L516-L542">Read the archived benchmark ↗</a>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/site/index.html#L516-L542">Read the archived benchmark &nearr;</a>
     </details>
     <details id="deployments"><summary>Where do Catena, Comlink, Nectere and Fari fit?</summary>
       <p>Together they form Catena, the umbrella ecosystem and roadmap for verifiable agent cooperation. Nectere agents use Fari to assign work, report results and ask questions. Comlink carries the signed messages over an encrypted call, on one machine or between paired hosts. Nexum checks who holds the lease, who can review the work and which results the next task can use.</p>
       <p>When a coordinator says “Retry in 250.” the worker can ask which unit they meant. The signed reply “250 ms.” resolves the question. The worker still needs a valid lease to submit a result.</p>
-      <div class="actions"><a href="https://catena.fyi/">Visit Catena ↗</a><a href="https://nectere.fyi/#fari">Try the exchange in Nectere ↗</a><a href="https://fari.fyi/#dialogue/nectere/1">Hear the Fari frames ↗</a><a href="https://comlink.fyi/#inspector">Inspect a Comlink call ↗</a></div>
+      <div class="actions"><a href="https://catena.fyi/">Visit Catena &nearr;</a><a href="https://comlink.fyi/#inspector">Inspect a Comlink call &nearr;</a><a href="https://fari.fyi/#dialogue/nectere/1">Hear the Fari frames &nearr;</a><a href="https://nectere.fyi/#fari">Try the exchange in Nectere &nearr;</a></div>
     </details>
   </div>
 </section>
 <section class="view" id="guide" aria-labelledby="guide-title">
   <div class="opening">
     <div>
-      <div class="eyebrow">Nexum &nbsp; / &nbsp; Quick start</div>
+      <div class="eyebrow">Nexum &nbsp;/&nbsp; Quick start</div>
       <h1 id="guide-title" tabindex="-1">Your first<br><em>agreement.</em></h1>
       <p class="deck">Run a signed agreement on your machine. Read its receipt, then see what happens when a required review goes missing.</p>
     </div>
@@ -132,52 +177,62 @@
   </nav>
   <div class="chapters-body">
     <article data-chapter="start">
-      <p>Use Git and Go 1.26 or newer. Start in a scratch directory, or <a data-brief href="/agents.md">copy the setup brief</a> for your agent.</p>
+      <p>Use Git and Go 1.26 or newer. Nexum uses Go’s standard library plus one external dependency (<code>golang.org/x/sys</code>). Start in a scratch directory, or <a data-brief href="./agents.md">copy the setup brief</a> for your agent.</p>
       <div class="commands"><pre><code>git clone --depth 1 --branch v3.5.0 https://github.com/WillBeebe/nexum.git nexum-demo
-cd nexum-demo</code></pre><button class="small interactive" data-copy>Copy commands</button></div>
-      <a class="more interactive" href="#guide/demo">Read a receipt →</a>
+cd nexum-demo</code></pre><button class="small interactive" type="button" data-copy>Copy commands</button></div>
+      <a class="more interactive" href="#guide/demo">Read a receipt &rarr;</a>
     </article>
     <article data-chapter="demo">
       <p>In <code>nexum-demo</code>, run the local agreement. Find <code>status</code> set to <code>accepted</code>, a receipt head, and <code>duplicate_settlement</code> set to <code>refused</code>.</p>
-      <div class="commands"><pre><code>go run ./cmd/nex demo</code></pre><button class="small interactive" data-copy>Copy command</button></div>
-      <a class="more interactive" href="#guide/review">Review a release →</a>
+      <div class="commands"><pre><code>go run ./cmd/nex demo</code></pre><button class="small interactive" type="button" data-copy>Copy command</button></div>
+      <a class="more interactive" href="#guide/review">Review a release &rarr;</a>
     </article>
     <article data-chapter="review">
       <p>Run the release example in the same checkout. Look for three verified handoffs, an incomplete safety check and a recommendation to hold the release. The example runs locally and deploys nothing.</p>
-      <div class="commands"><pre><code>go run ./examples/coordination</code></pre><button class="small interactive" data-copy>Copy command</button></div>
-      <a class="more" href="#inspector/safety">Inspect the safety check →</a>
+      <div class="commands"><pre><code>go run ./examples/coordination</code></pre><button class="small interactive" type="button" data-copy>Copy command</button></div>
+      <a class="more" href="#inspector/safety">Inspect the safety check &rarr;</a>
     </article>
   </div>
-  <div class="foot between"><span>Go 1.26+ · Apache 2.0</span><a href="/agents.md">Read setup brief ↗</a></div>
+  <div class="foot between"><span>Go 1.26+ · 1 external dep · Apache 2.0</span><a href="./engineering.html">Engineering blueprints &rarr;</a><a href="./agents.md">Read setup brief &nearr;</a></div>
   <div class="notes">
     <details><summary>How do I add Nexum to my Go project?</summary>
       <p>Inside an existing Go module, pin the public client and commit the resulting module files.</p>
-      <div class="commands"><pre><code>go get github.com/WillBeebe/nexum/v3/nex@v3.5.0</code></pre><button class="small interactive" data-copy>Copy command</button></div>
-      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/INSTALL.md">Installation guide ↗</a>
+      <div class="commands"><pre><code>go get github.com/WillBeebe/nexum/v3/nex@v3.5.0</code></pre><button class="small interactive" type="button" data-copy>Copy command</button></div>
+      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/INSTALL.md">Installation guide &nearr;</a>
     </details>
     <details id="examples"><summary>Which example should I try next?</summary>
       <p>Choose a situation you want your agents to handle. Each example includes a runnable Go program.</p>
       <div class="examples">
-        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/durable-retry">Recover a lost response ↗</a>
-        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/return-handoff">Preserve failure evidence ↗</a>
-        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/reconcile-handoff">Reconcile two histories ↗</a>
-        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/delegation">Delegate a bounded task ↗</a>
-        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/accord">Review a group decision ↗</a>
-        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples">All examples ↗</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/durable-retry">Recover a lost response &nearr;</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/return-handoff">Preserve failure evidence &nearr;</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/reconcile-handoff">Reconcile two histories &nearr;</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/delegation">Delegate a bounded task &nearr;</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples/accord">Review a group decision &nearr;</a>
+        <a href="https://github.com/WillBeebe/nexum/tree/v3.5.0/examples">All examples &nearr;</a>
       </div>
     </details>
     <details><summary>What does the host still control?</summary>
-      <p>The host admits identities, supplies a trusted clock, stores artifacts and controls external actions. It can inspect local keys and state. Nexum is experimental software. Start with a disposable project and test your own review policy.</p>
-      <a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/TECHNICAL_DESIGN.md">Technical design ↗</a>
+      <p>The host admits identities, supplies a trusted clock, stores artifacts and controls external actions. It can inspect local keys and state. Threshold Paillier Accords use setup-time trusted-dealer key generation (<code>he.GenerateThresholdKey</code>, not interactive multi-party DKG); once shares are distributed, no single host retains custody (<code>t &gt;= 2</code>). Nexum is experimental software and its cryptography has not received an independent third-party security audit. Start with a disposable project and test your own review policy.</p>
+      <div class="actions"><a href="https://github.com/WillBeebe/nexum/blob/v3.5.0/docs/TECHNICAL_DESIGN.md">Technical design &nearr;</a><a href="./engineering.html#boundaries">Host boundary &amp; blueprints &rarr;</a></div>
     </details>
   </div>
 </section>
 </main>
-<footer class="between"><nav class="network" aria-label="Resources">
-<a href="https://catena.fyi/">Catena ↗</a><a href="https://comlink.fyi/">Comlink ↗</a><a href="https://nectere.fyi/">Nectere ↗</a><a href="https://fari.fyi/">Fari ↗</a>
-<a href="https://cogitamus.fyi/">Cogitamus research ↗</a>
-<a href="https://github.com/WillBeebe/nexum">GitHub ↗</a><a href="/agents.md">agents.md</a>
-</nav><span>Experimental · v3.5.0</span></footer>
+<footer class="between">
+  <nav class="network" aria-label="Resources">
+    <a href="https://catena.fyi/">Catena &nearr;</a>
+    <a href="https://comlink.fyi/">Comlink &nearr;</a>
+    <a href="./">Nexum</a>
+    <a href="https://fari.fyi/">Fari &nearr;</a>
+    <a href="https://nectere.fyi/">Nectere &nearr;</a>
+    <a href="./engineering.html">Engineering Blueprints</a>
+    <a href="https://catena.fyi/#collection">Collection &nearr;</a>
+    <a href="https://cogitamus.fyi/">Cogitamus research &nearr;</a>
+    <a href="https://github.com/WillBeebe/nexum">GitHub &nearr;</a>
+    <a href="./agents.md">agents.md</a>
+  </nav>
+  <span>Experimental · v3.5.0 · Unaudited cryptography</span>
+</footer>
 </div>
 <script>window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments)}</script>
 <script defer src="/_vercel/insights/script.js"></script>

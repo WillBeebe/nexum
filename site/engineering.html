@@ -1,0 +1,1272 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-bp-theme="cyanotype">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nexum Engineering Blueprints — Architecture &amp; Interactive Schematics</title>
+  <meta name="description" content="Architectural blueprint schematics for Nexum v3.5.0: ProtocolV2/V3 commitment graph, generation fencing, SoD &amp; trusted-dealer Paillier Accords, packetmux, Raft/HotStuff BFT, and offline handoff replay.">
+  <link rel="canonical" href="https://nexum.fyi/engineering.html">
+  <link rel="icon" href="./favicon.ico?v=3" sizes="any">
+  <link rel="icon" type="image/png" href="./favicon.png?v=3" sizes="128x128">
+  <link rel="stylesheet" href="./tokens.css">
+  <link rel="stylesheet" href="./shell.css">
+  <link rel="stylesheet" href="./blueprint.css">
+  <style>
+    .nx-stepper-shell {
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--line);
+      background: var(--bg-panel);
+      padding: 20px 22px;
+      box-shadow: var(--shadow-md);
+    }
+    .nx-stepper-grid {
+      display: grid;
+      grid-template-columns: 276px minmax(0, 1fr);
+      gap: 18px;
+      margin-top: 14px;
+    }
+    .nx-timeline-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .nx-tl-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--bg-card);
+      text-align: left;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .nx-tl-btn:hover {
+      border-color: var(--line-hi);
+      background: var(--bg-card-hover);
+    }
+    .nx-tl-btn[aria-selected="true"] {
+      border-color: var(--nx);
+      background: var(--nx-soft);
+    }
+    .nx-tl-name {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .nx-tl-name strong {
+      font-size: 12.8px;
+      color: var(--fg);
+    }
+    .nx-tl-name small {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--fg-dim);
+    }
+    .nx-tamper-box {
+      width: 100%;
+      min-height: 92px;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--bg-code);
+      color: #e2e8f0;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      resize: vertical;
+    }
+    .nx-hash-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--bg-card);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      margin-top: 10px;
+    }
+    .bp-section-block {
+      margin-top: 46px;
+    }
+    @media (max-width: 860px) {
+      .nx-stepper-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body data-root="." data-project="nexum" data-page="engineering">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header data-catena-shell="header">
+    <nav data-page-nav>
+      <a href="#stepper">Handoff Stepper</a>
+      <a href="#dwg-01">CAT-NEX-001</a>
+      <a href="#dwg-02">CAT-NEX-002</a>
+      <a href="#dwg-03">CAT-NEX-003</a>
+      <a href="#dwg-04">CAT-NEX-004</a>
+      <a href="#boundaries">Host Boundaries</a>
+    </nav>
+  </header>
+
+  <main id="main" class="eco-main">
+    <!-- Hero -->
+    <section class="hero" aria-labelledby="eng-title">
+      <div class="kicker">
+        <span class="badge badge-nx">Layer 02 · Nexum v3.5.0</span>
+        <span class="badge badge-nx">4 Blueprint Plates · DWG CAT-NEX-001..004</span>
+      </div>
+      <h1 id="eng-title">Nexum Kernel Architectural Blueprints</h1>
+      <p class="hero-lead">
+        Exploded technical schematics of Nexum’s cryptographic agreement kernel — from generation-fenced
+        leases and separation-of-duties Accords to <code>packetmux</code> streams, Raft/HotStuff
+        consensus, and offline handoff replay. Switch freely across Cyanotype,
+        Vellum, Mechanics, and Slate CAD plates or inspect any numbered assembly.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#dwg-01">Inspect Plates CAT-NEX-001..004</a>
+        <a class="btn btn-outline" href="#stepper">Interactive Release Handoff &amp; Tamper Lab</a>
+        <a class="btn" href="./index.html">&larr; Nexum Overview</a>
+      </div>
+    </section>
+
+    <!-- Interactive Release-Decision Handoff & Tamper Stepper -->
+    <section class="section" id="stepper" aria-labelledby="stepper-title">
+      <div class="section-hd">
+        <div>
+          <div class="kicker">Interactive Walkthrough · Local SHA-256 Digest Check</div>
+          <h2 class="section-title" id="stepper-title">Release-Decision Handoff &amp; Tamper Lab</h2>
+          <p class="section-lead">
+            Inspect each record from <code>go run ./examples/coordination</code>. Edit any character
+            in the example bytes below to see how a local browser SHA-256 check catches tampering,
+            or simulate the Generation 1 vs Generation 2 lease race (<code>ErrTaskStale</code>) on <code>patch</code>.
+            Run the Go example locally to check Ed25519 signatures and portable handoffs.
+          </p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-outline" id="nx-btn-tamper">Inject 1-Byte Tamper</button>
+          <button type="button" class="btn" id="nx-btn-stale">Test ErrTaskStale Race</button>
+          <button type="button" class="btn" id="nx-btn-reset-bytes">Restore Valid Bytes</button>
+        </div>
+      </div>
+
+      <div class="nx-stepper-shell">
+        <div class="nx-stepper-grid">
+          <nav class="nx-timeline-nav" aria-label="Handoff records" role="tablist">
+            <button type="button" class="nx-tl-btn" data-handoff-idx="0" aria-selected="false">
+              <span class="nx-tl-name"><strong>01 · Release Plan</strong><small>GoalSpec + PlanRev 1</small></span>
+              <span class="badge badge-verified">SIGNED</span>
+            </button>
+            <button type="button" class="nx-tl-btn" data-handoff-idx="1" aria-selected="false">
+              <span class="nx-tl-name"><strong>02 · Retry Policy</strong><small>patch · Gen 2 (Gen 1 fenced)</small></span>
+              <span class="badge badge-verified">ACCEPTED</span>
+            </button>
+            <button type="button" class="nx-tl-btn" data-handoff-idx="2" aria-selected="false">
+              <span class="nx-tl-name"><strong>03 · Release Window</strong><small>window · Gen 1 Handoff</small></span>
+              <span class="badge badge-verified">ACCEPTED</span>
+            </button>
+            <button type="button" class="nx-tl-btn" data-handoff-idx="3" aria-selected="false">
+              <span class="nx-tl-name"><strong>04 · Rollback Check</strong><small>safety · IncompleteReturn</small></span>
+              <span class="badge badge-partial">INCOMPLETE</span>
+            </button>
+            <button type="button" class="nx-tl-btn" data-handoff-idx="4" aria-selected="true">
+              <span class="nx-tl-name"><strong>05 · Hold Decision</strong><small>recommend · Gen 1 · 3 handoffs</small></span>
+              <span class="badge badge-nx">HOLD ACCEPTED</span>
+            </button>
+          </nav>
+
+          <div>
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+              <div>
+                <h3 id="nx-st-title" style="font-size:16px;">05 · Final Hold Recommendation (recommend · Gen 1)</h3>
+                <span class="mono" id="nx-st-meta" style="font-size:11.5px;color:var(--fg-dim);">nex/handoff.go:31-165 · 3 Portable Handoffs Verified in Go</span>
+              </div>
+              <span class="badge badge-nx" id="nx-st-verdict">HOLD ACCEPTED</span>
+            </div>
+            <p id="nx-st-desc" style="color:var(--fg-sub);font-size:13.5px;margin-bottom:12px;">
+              Recommendation consumes patch (accepted, Gen 2), window (accepted, Gen 1), and safety (explicit incomplete, Gen 1) and passes witness review to hold the Monday release.
+            </p>
+            <label for="nx-tamper-input" class="mono" style="display:block;font-size:11px;color:var(--fg-dim);margin-bottom:6px;">
+              Illustrative Example Bytes (editable — browser recomputes SHA-256 locally; run Go example to verify signatures &amp; handoffs):
+            </label>
+            <textarea id="nx-tamper-input" class="nx-tamper-box" spellcheck="false">Hold Monday 16:00 UTC release until rollback readiness is independently verified</textarea>
+            <div class="nx-hash-row">
+              <div>
+                <div style="color:var(--fg-dim);">Example Digest: &nbsp;<span id="nx-pin-hash" style="color:var(--fg);">bdc347f2d0c96c2c09e6aeb39c2efafa7ebded946222ea34d25c1b5b069ba769</span></div>
+                <div style="color:var(--fg-dim);">Observed Digest: <span id="nx-obs-hash" style="color:var(--nx);">bdc347f2d0c96c2c09e6aeb39c2efafa7ebded946222ea34d25c1b5b069ba769</span></div>
+              </div>
+              <span class="badge badge-verified" id="nx-digest-badge">SHA-256 MATCH (LOCAL)</span>
+            </div>
+            <div class="notice notice-ok" id="nx-st-note" style="margin-top:12px;">
+              <strong>Illustrative Byte Check Passed:</strong> Browser recomputed the exact SHA-256 digest and byte length for this example payload. In Go, <code>ArtifactRef.Verify</code> checks output bytes while <code>VerifyTaskHandoff</code> independently checks signatures, leases, and pinned task/result IDs.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================== -->
+    <!-- DWG CAT-NEX-001: Exploded Commitment & Protocol Graph                  -->
+    <!-- ====================================================================== -->
+    <section class="bp-section-block" id="dwg-01" aria-labelledby="dwg01-h">
+      <div class="section-hd">
+        <div>
+          <div class="kicker">Blueprint Plate 01 · ProtocolVersionV2 &amp; Lease Fencing</div>
+          <h2 class="section-title" id="dwg01-h">DWG CAT-NEX-001 — Exploded Commitment &amp; Protocol Graph</h2>
+          <p class="section-lead">
+            End-to-end signed lifecycle from <code>GoalSpec</code> through generation-fenced
+            <code>TaskLease</code>, <code>WorkReport</code> + SHA-256 <code>EvidenceManifest</code>,
+            <code>WitnessReview</code>, and fail-closed <code>TaskHandoff</code> vs <code>IncompleteReturn</code>.
+          </p>
+        </div>
+      </div>
+
+      <section class="bp-sheet" data-bp-id="cat-nex-001" data-bp-theme="cyanotype" aria-label="DWG CAT-NEX-001 Blueprint">
+        <div class="bp-toolbar">
+          <div class="bp-toolbar-group">
+            <span class="bp-plate-tag">PLATE 01</span>
+            <span class="bp-plate-title">CAT-NEX-001 · COMMITMENT &amp; LEASE GRAPH</span>
+          </div>
+          <div class="bp-toolbar-group" data-bp-theme-controls aria-label="Blueprint style"></div>
+          <div class="bp-toolbar-group">
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="out" aria-label="Zoom out">&minus;</button>
+            <span class="bp-zoom-readout" data-bp-zoom-readout>100%</span>
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="in" aria-label="Zoom in">+</button>
+            <button type="button" class="bp-btn" data-bp-zoom="reset">Reset</button>
+            <button type="button" class="bp-btn" data-bp-grid-toggle aria-pressed="true">Grid</button>
+            <button type="button" class="bp-btn" data-bp-expand aria-pressed="false">Expand</button>
+          </div>
+        </div>
+
+        <div class="bp-viewport">
+          <div class="bp-stage">
+            <svg viewBox="0 0 1040 640" role="img" aria-label="DWG CAT-NEX-001 Exploded Commitment and Protocol Graph">
+              <defs>
+                <pattern id="nex1-hatch-45" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <line x1="0" y1="0" x2="0" y2="8" class="bp-hatch-stroke" />
+                </pattern>
+                <pattern id="nex1-hatch-cross" width="10" height="10" patternUnits="userSpaceOnUse">
+                  <path d="M0,10 L10,0 M-2,2 L2,-2 M8,12 L12,8" class="bp-hatch-stroke" />
+                  <path d="M0,0 L10,10 M-2,8 L2,12 M8,-2 L12,2" class="bp-hatch-stroke" opacity="0.5" />
+                </pattern>
+                <marker id="nex1-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-nx" />
+                </marker>
+                <marker id="nex1-arrow-stamp" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-stamp" />
+                </marker>
+              </defs>
+
+              <!-- Drafting Frame & Coordinates -->
+              <rect x="14" y="14" width="1012" height="612" class="bp-frame" />
+              <rect x="22" y="22" width="996" height="596" class="bp-frame-inner" />
+              <text x="150" y="10" class="bp-text-dimension" text-anchor="middle">1</text>
+              <text x="400" y="10" class="bp-text-dimension" text-anchor="middle">2</text>
+              <text x="650" y="10" class="bp-text-dimension" text-anchor="middle">3</text>
+              <text x="900" y="10" class="bp-text-dimension" text-anchor="middle">4</text>
+              <text x="8" y="145" class="bp-text-dimension" text-anchor="middle">A</text>
+              <text x="8" y="345" class="bp-text-dimension" text-anchor="middle">B</text>
+              <text x="8" y="535" class="bp-text-dimension" text-anchor="middle">C</text>
+
+              <text x="38" y="46" class="bp-text-title">DWG CAT-NEX-001 · EXPLODED COMMITMENT &amp; PROTOCOL GRAPH (GEN FENCING TO OFFLINE HANDOFF)</text>
+
+              <!-- 01 GoalSpec & PlanRevision -->
+              <g data-callout="01" data-bp-layer="nexum"
+                 data-callout-title="01 · GoalSpec &amp; PlanRevision"
+                 data-callout-body="GoalSpec commits Purpose, Nonce, and ConstraintsHash. Monotonic signed PlanRevision mutations assemble GoalPlan DAG edges and TaskSpec acceptance criteria before claims are admitted."
+                 data-callout-cite="nex/coordination_plan.go:34,91,144,158"
+                 data-callout-badge="PLAN DAG">
+                <rect x="40" y="70" width="286" height="156" rx="4" class="bp-box-filled" />
+                <rect x="40" y="70" width="286" height="26" rx="4" fill="url(#nex1-hatch-45)" />
+                <line x1="40" y1="96" x2="326" y2="96" class="bp-line" />
+                <text x="54" y="83" class="bp-text-label" dominant-baseline="central">GOALSPEC &amp; PLANREVISION</text>
+                <text x="54" y="116" class="bp-text-mono" dominant-baseline="central">GoalID = H(GoalSpec + Nonce)</text>
+                <text x="54" y="136" class="bp-text-sub" dominant-baseline="central">ConstraintsHash · TaskSpec[]</text>
+                <text x="54" y="156" class="bp-text-sub" dominant-baseline="central">Signed PlanRevision -&gt; GoalPlan</text>
+                <text x="54" y="176" class="bp-text-sub" dominant-baseline="central">Explicit TaskDependency pins</text>
+                <text x="54" y="204" class="bp-text-stamp" dominant-baseline="central">COORDINATION_PLAN.GO:34</text>
+                <g class="bp-callout-pin" transform="translate(310,83)"><circle r="10" /><text>1</text></g>
+              </g>
+
+              <!-- Wire 01 -> 02 -->
+              <line x1="326" y1="148" x2="378" y2="148" class="bp-wire-nx bp-flow" marker-end="url(#nex1-arrow)" />
+              <text x="352" y="134" class="bp-text-dim" text-anchor="middle">ClaimReq</text>
+
+              <!-- 02 TaskLease & Generation Fencing -->
+              <g data-callout="02" data-bp-layer="nexum"
+                 data-callout-title="02 · TaskLease &amp; Generation Fencing"
+                 data-callout-body="TaskLease cryptographically binds (GoalID, TaskID, ProtocolID, WorkerID, RequestID, Generation, LeaseUntilHeight, ParentLease, Envelope). ResolvedDependencies pin upstream Head and Digest before mutation."
+                 data-callout-cite="nex/coordination.go:28-49"
+                 data-callout-badge="LEASE FENCE">
+                <rect x="380" y="70" width="300" height="156" rx="4" class="bp-box-filled" />
+                <rect x="380" y="70" width="300" height="26" rx="4" fill="url(#nex1-hatch-45)" />
+                <line x1="380" y1="96" x2="680" y2="96" class="bp-line" />
+                <text x="394" y="83" class="bp-text-label" dominant-baseline="central">TASKLEASE &amp; GEN FENCE</text>
+                <text x="394" y="116" class="bp-text-mono" dominant-baseline="central">(GoalID, TaskID, ProtocolID,</text>
+                <text x="394" y="136" class="bp-text-mono" dominant-baseline="central"> WorkerID, RequestID, Gen,</text>
+                <text x="394" y="156" class="bp-text-mono" dominant-baseline="central"> LeaseUntilHeight, Deps[])</text>
+                <text x="394" y="178" class="bp-text-sub" dominant-baseline="central">Domain: coordination-claim/v1</text>
+                <text x="394" y="204" class="bp-text-stamp" dominant-baseline="central">FENCED PER GENERATION</text>
+                <g class="bp-callout-pin" transform="translate(664,83)"><circle r="10" /><text>2</text></g>
+              </g>
+
+              <!-- Wire 02 -> 03 (Stale Fence Reject) -->
+              <line x1="680" y1="148" x2="730" y2="148" class="bp-wire-stamp" marker-end="url(#nex1-arrow-stamp)" />
+              <text x="705" y="134" class="bp-text-dim" text-anchor="middle">Race</text>
+
+              <!-- 03 Stale / Expired Fence Gate -->
+              <g data-callout="03" data-bp-layer="nexum"
+                 data-callout-title="03 · Stale Generation / Expiry Fence (ErrTaskStale)"
+                 data-callout-body="Any claim or settlement arriving after height &gt;= LeaseUntilHeight or with mismatched Generation / Head fails closed with ErrTaskStale ('nex: stale task generation, lease, or head'), never corrupting checkpoint state."
+                 data-callout-cite="nex/coordination.go:17-22"
+                 data-callout-badge="FAIL CLOSED">
+                <rect x="732" y="70" width="268" height="156" rx="4" class="bp-box-dashed" />
+                <rect x="732" y="70" width="268" height="26" rx="4" fill="url(#nex1-hatch-cross)" />
+                <line x1="732" y1="96" x2="1000" y2="96" class="bp-line" />
+                <text x="746" y="83" class="bp-text-label" dominant-baseline="central">STALE FENCE REJECTION</text>
+                <text x="746" y="116" class="bp-text-mono" dominant-baseline="central">Gen != checkpoint.Lease.Gen</text>
+                <text x="746" y="136" class="bp-text-sub" dominant-baseline="central">or height &gt;= LeaseUntilHeight</text>
+                <text x="746" y="156" class="bp-text-sub" dominant-baseline="central">or ErrTaskBusy / ErrTaskClosed</text>
+                <text x="746" y="178" class="bp-text-sub" dominant-baseline="central">Mutation atomically refused</text>
+                <text x="746" y="204" class="bp-text-stamp" dominant-baseline="central">RETURNS: ErrTaskStale</text>
+                <g class="bp-callout-pin" transform="translate(984,83)"><circle r="10" /><text>3</text></g>
+              </g>
+
+              <!-- Orthogonal Wire from 02 bottom to 04 top -->
+              <path d="M 530 226 L 530 250 L 260 250 L 260 276" class="bp-wire-nx bp-flow" marker-end="url(#nex1-arrow)" />
+              <rect x="330" y="241" width="136" height="18" class="bp-box-filled" stroke="none" />
+              <text x="398" y="250" class="bp-text-dim" text-anchor="middle" dominant-baseline="central">Active Worker Lease</text>
+
+              <!-- 04 WorkReport & EvidenceManifest -->
+              <g data-callout="04" data-bp-layer="nexum"
+                 data-callout-title="04 · WorkReport &amp; SHA-256 EvidenceManifest"
+                 data-callout-body="Signed worker deliverable declaring WorkOutcome (completed | attempted | failed_safely | specification_defect_reported) and EvidenceManifest with &lt;= 64 SHA-256 Inputs/Outputs, MethodHash, and verified ArtifactRef streams."
+                 data-callout-cite="nex/protocol.go:108-167; nex/protocol_v2.go:49-127"
+                 data-callout-badge="EVIDENCE">
+                <rect x="40" y="278" width="440" height="156" rx="4" class="bp-box-filled" />
+                <rect x="40" y="278" width="440" height="26" rx="4" fill="url(#nex1-hatch-45)" />
+                <line x1="40" y1="304" x2="480" y2="304" class="bp-line" />
+                <text x="54" y="291" class="bp-text-label" dominant-baseline="central">WORKREPORT + EVIDENCEMANIFEST (V2)</text>
+                <text x="54" y="324" class="bp-text-mono" dominant-baseline="central">WorkOutcome: completed | attempted | failed_safely | spec_defect</text>
+                <text x="54" y="344" class="bp-text-sub" dominant-baseline="central">EvidenceManifest: Inputs/Outputs &lt;= 64 NamedArtifacts + MethodHash</text>
+                <text x="54" y="364" class="bp-text-sub" dominant-baseline="central">Claims &lt;= 64 unique 64-hex SHA-256 digests + valid MIME types</text>
+                <text x="54" y="384" class="bp-text-sub" dominant-baseline="central">ArtifactRef.Verify(io.Reader): streams exact Size &amp; SHA-256 check</text>
+                <text x="54" y="412" class="bp-text-stamp" dominant-baseline="central">CONTENT-ADDRESSED OUTPUTS PINNED BEFORE REVIEW</text>
+                <g class="bp-callout-pin" transform="translate(464,291)"><circle r="10" /><text>4</text></g>
+              </g>
+
+              <!-- Wire 04 -> 05 -->
+              <line x1="480" y1="356" x2="538" y2="356" class="bp-wire-nx bp-flow" marker-end="url(#nex1-arrow)" />
+              <text x="509" y="342" class="bp-text-dim" text-anchor="middle">Submit</text>
+
+              <!-- 05 WitnessReview & Graded Dissent -->
+              <g data-callout="05" data-bp-layer="nexum"
+                 data-callout-title="05 · WitnessReview &amp; Dissent Policy"
+                 data-callout-body="Independent witness quorum checks EvidenceManifest against pinned criteria. Blocking dissent halts acceptance without overriding rejection rules; GradedReview tracks advisory..blocking severities and score thresholds."
+                 data-callout-cite="nex/protocol.go:176-205; nex/protocol_v3.go:123-160"
+                 data-callout-badge="WITNESS SOD">
+                <rect x="540" y="278" width="460" height="156" rx="4" class="bp-box-filled" />
+                <rect x="540" y="278" width="460" height="26" rx="4" fill="url(#nex1-hatch-45)" />
+                <line x1="540" y1="304" x2="1000" y2="304" class="bp-line" />
+                <text x="554" y="291" class="bp-text-label" dominant-baseline="central">WITNESSREVIEW &amp; GRADED DISSENT POLICY</text>
+                <text x="554" y="324" class="bp-text-mono" dominant-baseline="central">M-of-N Independent Witness Quorum (CausalSoD disjoint keys)</text>
+                <text x="554" y="344" class="bp-text-sub" dominant-baseline="central">GradedReview: advisory..blocking severities + score thresholds</text>
+                <text x="554" y="364" class="bp-text-sub" dominant-baseline="central">Blocking dissent prevents acceptance; ReturnManifest pins outputs</text>
+                <text x="554" y="384" class="bp-text-sub" dominant-baseline="central">Worker != Reviewer invariant enforced across ProtocolBundle</text>
+                <text x="554" y="412" class="bp-text-stamp" dominant-baseline="central">ZERO SELF-GRADING · DISSENT PRESERVED</text>
+                <g class="bp-callout-pin" transform="translate(984,291)"><circle r="10" /><text>5</text></g>
+              </g>
+
+              <!-- Outcome Fork Wire 05 -> 06 & 07 -->
+              <path d="M 770 434 L 770 456 L 265 456 L 265 478" class="bp-wire-nx bp-flow" marker-end="url(#nex1-arrow)" />
+              <path d="M 770 456 L 765 456 L 765 478" class="bp-wire-stamp" marker-end="url(#nex1-arrow-stamp)" />
+              <rect x="462" y="447" width="124" height="18" class="bp-box-filled" stroke="none" />
+              <text x="524" y="456" class="bp-text-dim" text-anchor="middle" dominant-baseline="central">Settlement Outcome</text>
+
+              <!-- 06 Accepted TaskHandoff -->
+              <g data-callout="06" data-bp-layer="nexum"
+                 data-callout-title="06 · Accepted TaskHandoff &amp; ReturnManifest"
+                 data-callout-body="When witness quorum passes, ReturnManifest.Artifacts (ID, Commitment) bind to reviewed WorkReport.Manifest.Outputs. TaskHandoff authorizes downstream consumption and replays offline."
+                 data-callout-cite="nex/handoff.go:31-165; nex/protocol.go:199"
+                 data-callout-badge="HANDOFF">
+                <rect x="40" y="480" width="450" height="122" rx="4" class="bp-box-cutaway" />
+                <line x1="40" y1="506" x2="490" y2="506" class="bp-line" />
+                <text x="54" y="493" class="bp-text-label" dominant-baseline="central">PORTABLE TASKHANDOFF (ACCEPTED)</text>
+                <text x="54" y="526" class="bp-text-mono" dominant-baseline="central">ReturnManifest.Artifacts pinned to reviewed WorkReport.Outputs</text>
+                <text x="54" y="546" class="bp-text-sub" dominant-baseline="central">Authorizes downstream TaskAccepted dependencies offline</text>
+                <text x="54" y="578" class="bp-text-stamp" dominant-baseline="central">OFFLINE CHECK VIA VerifyTaskHandoff</text>
+                <g class="bp-callout-pin" transform="translate(474,493)"><circle r="10" /><text>6</text></g>
+              </g>
+
+              <!-- 07 IncompleteReturn -->
+              <g data-callout="07" data-bp-layer="nexum"
+                 data-callout-title="07 · IncompleteReturn &amp; MissingObligations"
+                 data-callout-body="On missed deadline or missing review, an authorized participant records IncompleteReturn with ReasonHash, &lt;= 128 Evidence hashes, partial Artifacts, and derived MissingAdmissions / MissingWitnesses / MissingObligations. Downstream tasks cannot consume as success."
+                 data-callout-cite="nex/protocol_v2.go:184-236"
+                 data-callout-badge="INCOMPLETE">
+                <rect x="530" y="480" width="470" height="122" rx="4" class="bp-box-accent" />
+                <line x1="530" y1="506" x2="1000" y2="506" class="bp-line" />
+                <text x="544" y="493" class="bp-text-label" dominant-baseline="central">INCOMPLETERETURN (DEADLINE CLOSEOUT)</text>
+                <text x="544" y="526" class="bp-text-mono" dominant-baseline="central">Preserves ReasonHash + &lt;=128 Evidence + Partial Artifacts</text>
+                <text x="544" y="546" class="bp-text-sub" dominant-baseline="central">Derives MissingAdmissions, MissingWitnesses, MissingObligations</text>
+                <text x="544" y="578" class="bp-text-stamp" dominant-baseline="central">incomplete_blocked_as_success · EXPLICIT OPT-IN ONLY</text>
+                <g class="bp-callout-pin" transform="translate(984,493)"><circle r="10" /><text>7</text></g>
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <div class="bp-callout-panel" aria-live="polite">
+          <span class="bp-callout-index" data-callout-out="index">01</span>
+          <div class="bp-callout-content">
+            <h4 data-callout-out="title">01 · GoalSpec &amp; PlanRevision</h4>
+            <p data-callout-out="body">GoalSpec commits Purpose, Nonce, and ConstraintsHash before claims are admitted.</p>
+          </div>
+          <div class="bp-callout-meta">
+            <span class="bp-callout-cite" data-callout-out="cite">nex/coordination_plan.go:34</span>
+            <span class="bp-callout-badge" data-callout-out="badge">PLAN DAG</span>
+          </div>
+        </div>
+
+        <div class="bp-legend">
+          <span class="bp-legend-item"><span class="bp-legend-line nx"></span> Nexum Signed Transition</span>
+          <span class="bp-legend-item"><span class="bp-legend-line stamp"></span> Fail-Closed Fence / Hold Path</span>
+          <span class="bp-legend-item"><span class="bp-legend-line dashed"></span> Stale / Unverified Rejection</span>
+        </div>
+
+        <div class="bp-title-block">
+          <div class="bp-tb-cell"><span class="bp-tb-k">Drawing Title</span><span class="bp-tb-v">EXPLODED COMMITMENT &amp; PROTOCOL GRAPH</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">DWG No.</span><span class="bp-tb-v">CAT-NEX-001</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Scale / Projection</span><span class="bp-tb-v">NTS · PROTOCOL FLOW</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Rev / Sheet</span><span class="bp-tb-v">v3.5.0 · 1 OF 4</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Revision</span><span class="bp-tb-stamp">PROTOCOL V2/V3</span></div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ====================================================================== -->
+    <!-- DWG CAT-NEX-002: Separation of Duties & Accord Voting Engine           -->
+    <!-- ====================================================================== -->
+    <section class="bp-section-block" id="dwg-02" aria-labelledby="dwg02-h">
+      <div class="section-hd">
+        <div>
+          <div class="kicker">Blueprint Plate 02 · Homomorphic &amp; Threshold Privacy</div>
+          <h2 class="section-title" id="dwg02-h">DWG CAT-NEX-002 — Separation of Duties &amp; Accord Voting Engine</h2>
+          <p class="section-lead">
+            Mechanical SoD barrier enforcing disjoint worker and reviewer/voter sets, alongside Public,
+            <code>sealed_paillier</code> (3072-bit RSA + <code>NXOR\x01</code> CDS94 + GMR NIZK), and
+            <code>(t,n)</code>-Threshold Paillier Accords with setup-time trusted-dealer keygen and Chaum-Pedersen proofs.
+          </p>
+        </div>
+      </div>
+
+      <section class="bp-sheet" data-bp-id="cat-nex-002" data-bp-theme="cyanotype" aria-label="DWG CAT-NEX-002 Blueprint">
+        <div class="bp-toolbar">
+          <div class="bp-toolbar-group">
+            <span class="bp-plate-tag">PLATE 02</span>
+            <span class="bp-plate-title">CAT-NEX-002 · SOD &amp; ACCORD ENGINE</span>
+          </div>
+          <div class="bp-toolbar-group" data-bp-theme-controls aria-label="Blueprint style"></div>
+          <div class="bp-toolbar-group">
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="out" aria-label="Zoom out">&minus;</button>
+            <span class="bp-zoom-readout" data-bp-zoom-readout>100%</span>
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="in" aria-label="Zoom in">+</button>
+            <button type="button" class="bp-btn" data-bp-zoom="reset">Reset</button>
+            <button type="button" class="bp-btn" data-bp-grid-toggle aria-pressed="true">Grid</button>
+            <button type="button" class="bp-btn" data-bp-expand aria-pressed="false">Expand</button>
+          </div>
+        </div>
+
+        <div class="bp-viewport">
+          <div class="bp-stage">
+            <svg viewBox="0 0 1040 640" role="img" aria-label="DWG CAT-NEX-002 Separation of Duties and Accord Voting Engine">
+              <defs>
+                <pattern id="nex2-hatch-45" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <line x1="0" y1="0" x2="0" y2="8" class="bp-hatch-stroke" />
+                </pattern>
+                <pattern id="nex2-hatch-cross" width="10" height="10" patternUnits="userSpaceOnUse">
+                  <path d="M0,10 L10,0 M-2,2 L2,-2 M8,12 L12,8" class="bp-hatch-stroke" />
+                  <path d="M0,0 L10,10 M-2,8 L2,12 M8,-2 L12,2" class="bp-hatch-stroke" opacity="0.55" />
+                </pattern>
+                <marker id="nex2-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-nx" />
+                </marker>
+                <marker id="nex2-arrow-stamp" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-stamp" />
+                </marker>
+              </defs>
+
+              <rect x="14" y="14" width="1012" height="612" class="bp-frame" />
+              <rect x="22" y="22" width="996" height="596" class="bp-frame-inner" />
+              <text x="150" y="10" class="bp-text-dimension" text-anchor="middle">1</text>
+              <text x="400" y="10" class="bp-text-dimension" text-anchor="middle">2</text>
+              <text x="650" y="10" class="bp-text-dimension" text-anchor="middle">3</text>
+              <text x="900" y="10" class="bp-text-dimension" text-anchor="middle">4</text>
+              <text x="8" y="150" class="bp-text-dimension" text-anchor="middle">A</text>
+              <text x="8" y="340" class="bp-text-dimension" text-anchor="middle">B</text>
+              <text x="8" y="540" class="bp-text-dimension" text-anchor="middle">C</text>
+
+              <text x="38" y="46" class="bp-text-title">DWG CAT-NEX-002 · SEPARATION OF DUTIES &amp; SEALED / THRESHOLD PAILLIER ACCORD ENGINE</text>
+
+              <!-- 01 Worker Plane -->
+              <g data-callout="01" data-bp-layer="nexum"
+                 data-callout-title="01 · Worker Plane &amp; Disjoint Identity"
+                 data-callout-body="Task executors sign deliverables under active TaskLeases. Their Ed25519 keys, ActorIdentities, and causal lineage edges are strictly excluded from witnessing or voting on their own output."
+                 data-callout-cite="nex/causal_sod.go:121-195; nex/protocol_v3.go:63-70"
+                 data-callout-badge="CAUSAL SOD">
+                <rect x="40" y="70" width="230" height="532" rx="4" class="bp-box-filled" />
+                <rect x="40" y="70" width="230" height="26" rx="4" fill="url(#nex2-hatch-45)" />
+                <line x1="40" y1="96" x2="270" y2="96" class="bp-line" />
+                <text x="54" y="83" class="bp-text-label" dominant-baseline="central">WORKER EXECUTION PLANE</text>
+                <text x="54" y="122" class="bp-text-mono" dominant-baseline="central">TaskLease Executors</text>
+                <text x="54" y="144" class="bp-text-sub" dominant-baseline="central">Submits WorkReport +</text>
+                <text x="54" y="162" class="bp-text-sub" dominant-baseline="central">SHA-256 EvidenceManifest</text>
+                <line x1="54" y1="194" x2="256" y2="194" class="bp-line-dim" />
+                <text x="54" y="220" class="bp-text-label" dominant-baseline="central">DISJOINTNESS TRACKING</text>
+                <text x="54" y="244" class="bp-text-sub" dominant-baseline="central">ActorIdentity pubkey</text>
+                <text x="54" y="264" class="bp-text-sub" dominant-baseline="central">SubLeaseEdge delegation</text>
+                <text x="54" y="284" class="bp-text-sub" dominant-baseline="central">StageArtifactEvent lineage</text>
+                <rect x="54" y="458" width="202" height="118" rx="4" class="bp-box-dashed" />
+                <text x="66" y="482" class="bp-text-stamp" dominant-baseline="central">HARD SOD INVARIANT</text>
+                <text x="66" y="506" class="bp-text-sub" dominant-baseline="central">Self-review blocked by</text>
+                <text x="66" y="524" class="bp-text-sub" dominant-baseline="central">SoDValidator &amp; Accord</text>
+                <text x="66" y="542" class="bp-text-sub" dominant-baseline="central">admission checks.</text>
+                <g class="bp-callout-pin" transform="translate(254,83)"><circle r="10" /><text>1</text></g>
+              </g>
+
+              <!-- Mechanical SoD Cross-Hatch Wall -->
+              <rect x="292" y="70" width="54" height="532" rx="3" fill="url(#nex2-hatch-cross)" stroke="var(--bp-stamp)" stroke-width="1.5" />
+              <text x="319" y="336" class="bp-text-stamp" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 319 336)">WORKERS &#8745; (REVIEWERS &#8746; DECIDERS) = &#8709; · SOD BARRIER</text>
+
+              <!-- Digest Bridge Arrows Across Barrier -->
+              <line x1="270" y1="140" x2="368" y2="140" class="bp-wire-nx" marker-end="url(#nex2-arrow)" />
+              <line x1="270" y1="346" x2="368" y2="346" class="bp-wire-nx" marker-end="url(#nex2-arrow)" />
+
+              <!-- 02 Public Accord Mode -->
+              <g data-callout="02" data-bp-layer="nexum"
+                 data-callout-title="02 · Public Accord Mode (Weighted &amp; Evidence-Cited Veto)"
+                 data-callout-body="Explicit multi-role Accord governance with weighted votes, evidence-pinned choices, blocking veto reasons (veto_reason separated from ballot rationale), minority dissent preservation, and structured Appeals."
+                 data-callout-cite="nex/accord.go:32-45; docs/APPEALS.md"
+                 data-callout-badge="PUBLIC ACCORD">
+                <rect x="370" y="70" width="630" height="142" rx="4" class="bp-box-filled" />
+                <line x1="370" y1="96" x2="1000" y2="96" class="bp-line" />
+                <text x="384" y="83" class="bp-text-label" dominant-baseline="central">MODE A · PUBLIC ACCORD (WEIGHTED QUORUM &amp; EVIDENCE-CITED VETO)</text>
+                <text x="384" y="120" class="bp-text-mono" dominant-baseline="central">Multi-role weighted ballots bound directly to pinned EvidenceManifest SHA-256</text>
+                <text x="384" y="142" class="bp-text-sub" dominant-baseline="central">Blocking Vetoes: cite ArtifactRef evidence · veto_reason separated from ballot rationale</text>
+                <text x="384" y="164" class="bp-text-sub" dominant-baseline="central">Minority dissent &amp; Appeals journal preserved inside signed Accord transcript</text>
+                <text x="384" y="190" class="bp-text-stamp" dominant-baseline="central">UP TO 256 PARTICIPANTS (NEX/ACCORD.GO:32) · FULL AUDITABILITY</text>
+                <g class="bp-callout-pin" transform="translate(984,83)"><circle r="10" /><text>2</text></g>
+              </g>
+
+              <!-- 03 Sealed Paillier + CDS94 -->
+              <g data-callout="03" data-bp-layer="nexum"
+                 data-callout-title="03 · Sealed Paillier &amp; Binary NXOR\x01 CDS94 OR-Proofs"
+                 data-callout-body="Single-authority privacy='sealed_paillier' uses &gt;= 3072-bit Paillier HE (max 8192). Voters prove {0,1} well-formedness via compact binary NXOR\x01 8-round parallel CDS94 OR-proofs (&lt; 2^-128 soundness, ~3.78x smaller than JSON). Tallies verify via public-key-only eqRounds=8 Schnorr + GMR coprimality NIZK."
+                 data-callout-cite="nex/accord_sealed.go:16-24; internal/he/orproof.go:18-81; internal/he/paillier.go:29-33,910"
+                 data-callout-badge="PAILLIER ZK">
+                <rect x="370" y="234" width="304" height="232" rx="4" class="bp-box-filled" />
+                <rect x="370" y="234" width="304" height="26" rx="4" fill="url(#nex2-hatch-45)" />
+                <line x1="370" y1="260" x2="674" y2="260" class="bp-line" />
+                <text x="382" y="247" class="bp-text-label" dominant-baseline="central">SEALED PAILLIER (SINGLE AUTH)</text>
+                <text x="382" y="282" class="bp-text-mono" dominant-baseline="central">MinPaillierBits = 3072 (to 8192)</text>
+                <text x="382" y="302" class="bp-text-sub" dominant-baseline="central">Additive homomorphic E(sum(v_i))</text>
+                <text x="382" y="324" class="bp-text-mono" dominant-baseline="central">NXOR\x01 binary CDS94 {0,1} ZK</text>
+                <text x="382" y="344" class="bp-text-sub" dominant-baseline="central">8 rounds SHA-256 FS (&lt; 2^-128)</text>
+                <text x="382" y="366" class="bp-text-sub" dominant-baseline="central">GMR coprimality + eqRounds=8</text>
+                <text x="382" y="386" class="bp-text-sub" dominant-baseline="central">Tally check uses PUBLIC KEY ONLY</text>
+                <text x="382" y="410" class="bp-text-sub" dominant-baseline="central">Salted rationales (&gt;= 2 voters)</text>
+                <text x="382" y="442" class="bp-text-stamp" dominant-baseline="central">~3.78x SMALLER THAN JSON</text>
+                <g class="bp-callout-pin" transform="translate(658,247)"><circle r="10" /><text>3</text></g>
+              </g>
+
+              <!-- 04 Threshold Paillier (Trusted-Dealer Setup + Post-Distribution Custody Boundary) -->
+              <g data-callout="04" data-bp-layer="nexum"
+                 data-callout-title="04 · (t,n)-Threshold Paillier (Trusted-Dealer Setup)"
+                 data-callout-body="Fouque-Poupard-Stern / Shoup (t,n)-Threshold Paillier (3072–8192 b, MaxThresholdParties=64) with Feldman share commitments and Fiat-Shamir Chaum-Pedersen partial decryption proofs. CUSTODY BOUNDARY: he.GenerateThresholdKey performs setup-time trusted-dealer keygen (NOT interactive multi-party DKG) with best-effort wiping under Go GC semantics; once shares distribute, no single host retains custody (t &gt;= 2)."
+                 data-callout-cite="internal/he/threshold_paillier.go:7-103; nex/accord_threshold.go:21-126"
+                 data-callout-badge="TRUSTED DEALER">
+                <rect x="696" y="234" width="304" height="232" rx="4" class="bp-box-accent" />
+                <rect x="696" y="234" width="304" height="26" rx="4" fill="url(#nex2-hatch-45)" />
+                <line x1="696" y1="260" x2="1000" y2="260" class="bp-line" />
+                <text x="708" y="247" class="bp-text-label" dominant-baseline="central">(T,N)-THRESHOLD PAILLIER</text>
+                <text x="708" y="282" class="bp-text-mono" dominant-baseline="central">RSA N (3072..8192 b) · n &lt;= 64</text>
+                <text x="708" y="302" class="bp-text-sub" dominant-baseline="central">Feldman C_k = v^(Delta*a_k) mod N^2</text>
+                <text x="708" y="322" class="bp-text-sub" dominant-baseline="central">Chaum-Pedersen {A, B, Z} proofs</text>
+                <rect x="708" y="340" width="280" height="80" rx="3" class="bp-box-dashed" />
+                <text x="718" y="356" class="bp-text-stamp" dominant-baseline="central">SETUP CUSTODY BOUNDARY</text>
+                <text x="718" y="376" class="bp-text-sub" dominant-baseline="central">Setup-time trusted-dealer keygen</text>
+                <text x="718" y="394" class="bp-text-sub" dominant-baseline="central">(GenerateThresholdKey, NOT DKG)</text>
+                <text x="718" y="410" class="bp-text-sub" dominant-baseline="central">Post-distro: 0 single-host custody</text>
+                <text x="708" y="444" class="bp-text-stamp" dominant-baseline="central">t &gt;= 2 PARTIAL DECRYPTS REQ</text>
+                <g class="bp-callout-pin" transform="translate(984,247)"><circle r="10" /><text>4</text></g>
+              </g>
+
+              <!-- Wires down to Quorum & AccordBundle -->
+              <line x1="522" y1="466" x2="522" y2="486" class="bp-wire-nx" marker-end="url(#nex2-arrow)" />
+              <line x1="848" y1="466" x2="848" y2="486" class="bp-wire-stamp" marker-end="url(#nex2-arrow-stamp)" />
+
+              <!-- 05 AccordBundle Resolution -->
+              <g data-callout="05" data-bp-layer="nexum"
+                 data-callout-title="05 · Quorum Tally &amp; Signed AccordBundle Output"
+                 data-callout-body="Resolves winner/quorum, pairs ZK proofs with BoundaryProofClaim &amp; CustodyPolicy primitives, and signs an offline-verifiable AccordBundle unlocking AccordGate DAG nodes."
+                 data-callout-cite="nex/accord_threshold.go:21-87; nex/custody_claim.go:103,222"
+                 data-callout-badge="QUORUM">
+                <rect x="370" y="488" width="630" height="114" rx="4" class="bp-box-cutaway" />
+                <line x1="370" y1="514" x2="1000" y2="514" class="bp-line" />
+                <text x="384" y="501" class="bp-text-label" dominant-baseline="central">QUORUM RESOLUTION &amp; ACCORDBUNDLE</text>
+                <text x="384" y="536" class="bp-text-mono" dominant-baseline="central">Agree / Veto Tally + Unlinked Salted Rationales + All Ballot ZK Proofs</text>
+                <text x="384" y="558" class="bp-text-sub" dominant-baseline="central">Attaches BoundaryProofClaim &amp; CustodyPolicy · Unlocks AccordGate DAG Nodes</text>
+                <text x="384" y="582" class="bp-text-stamp" dominant-baseline="central">REPLAYED OFFLINE WITHOUT MASTER RSA FACTORS (lambda / mu)</text>
+                <g class="bp-callout-pin" transform="translate(984,501)"><circle r="10" /><text>5</text></g>
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <div class="bp-callout-panel" aria-live="polite">
+          <span class="bp-callout-index" data-callout-out="index">04</span>
+          <div class="bp-callout-content">
+            <h4 data-callout-out="title">04 · (t,n)-Threshold Paillier (Trusted-Dealer Setup)</h4>
+            <p data-callout-out="body">Setup-time trusted-dealer keygen (not interactive DKG); zero single-host custody post-distribution (t &gt;= 2).</p>
+          </div>
+          <div class="bp-callout-meta">
+            <span class="bp-callout-cite" data-callout-out="cite">internal/he/threshold_paillier.go:7-15</span>
+            <span class="bp-callout-badge" data-callout-out="badge">TRUSTED DEALER</span>
+          </div>
+        </div>
+
+        <div class="bp-legend">
+          <span class="bp-legend-item"><span class="bp-legend-line nx"></span> Digest / Public Vote Wire</span>
+          <span class="bp-legend-item"><span class="bp-legend-line stamp"></span> Threshold / Setup Custody Boundary</span>
+          <span class="bp-legend-item"><span class="bp-legend-line dashed"></span> Zero-Trust Cryptographic Guard</span>
+        </div>
+
+        <div class="bp-title-block">
+          <div class="bp-tb-cell"><span class="bp-tb-k">Drawing Title</span><span class="bp-tb-v">SOD &amp; PAILLIER ACCORD ENGINE</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">DWG No.</span><span class="bp-tb-v">CAT-NEX-002</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Scale / Projection</span><span class="bp-tb-v">NTS · CUTAWAY</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Rev / Sheet</span><span class="bp-tb-v">v3.5.0 · 2 OF 4</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Setup Mode</span><span class="bp-tb-stamp">TRUSTED DEALER</span></div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ====================================================================== -->
+    <!-- DWG CAT-NEX-003: ProtocolSpecV3, packetmux & Authority Consensus       -->
+    <!-- ====================================================================== -->
+    <section class="bp-section-block" id="dwg-03" aria-labelledby="dwg03-h">
+      <div class="section-hd">
+        <div>
+          <div class="kicker">Blueprint Plate 03 · Governance, Streaming &amp; Consensus</div>
+          <h2 class="section-title" id="dwg03-h">DWG CAT-NEX-003 — ProtocolSpecV3, <code>packetmux</code> &amp; Authority Consensus</h2>
+          <p class="section-lead">
+            Multi-stage ProtocolV3 DAGs with <code>CausalSoDGraph</code>, hash-chained
+            <code>StreamingWorkReport</code>s, Nectere-authored <code>ChildSwarmProofRollup</code> pinned by SHA-256,
+            64-stream <code>packetmux</code> interleaving, Raft/HotStuff BFT <code>EpochCommit</code>,
+            <code>ShardedGoalStore</code>, and Layer-0 <code>ConstitutionalLock</code>.
+          </p>
+        </div>
+      </div>
+
+      <section class="bp-sheet" data-bp-id="cat-nex-003" data-bp-theme="cyanotype" aria-label="DWG CAT-NEX-003 Blueprint">
+        <div class="bp-toolbar">
+          <div class="bp-toolbar-group">
+            <span class="bp-plate-tag">PLATE 03</span>
+            <span class="bp-plate-title">CAT-NEX-003 · V3, PACKETMUX &amp; CONSENSUS</span>
+          </div>
+          <div class="bp-toolbar-group" data-bp-theme-controls aria-label="Blueprint style"></div>
+          <div class="bp-toolbar-group">
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="out" aria-label="Zoom out">&minus;</button>
+            <span class="bp-zoom-readout" data-bp-zoom-readout>100%</span>
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="in" aria-label="Zoom in">+</button>
+            <button type="button" class="bp-btn" data-bp-zoom="reset">Reset</button>
+            <button type="button" class="bp-btn" data-bp-grid-toggle aria-pressed="true">Grid</button>
+            <button type="button" class="bp-btn" data-bp-expand aria-pressed="false">Expand</button>
+          </div>
+        </div>
+
+        <div class="bp-viewport">
+          <div class="bp-stage">
+            <svg viewBox="0 0 1040 640" role="img" aria-label="DWG CAT-NEX-003 ProtocolSpecV3, packetmux, and Authority Consensus">
+              <defs>
+                <pattern id="nex3-hatch-45" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <line x1="0" y1="0" x2="0" y2="8" class="bp-hatch-stroke" />
+                </pattern>
+                <pattern id="nex3-stipple" width="8" height="8" patternUnits="userSpaceOnUse">
+                  <circle cx="2" cy="2" r="0.85" class="bp-fill-dim" opacity="0.45" />
+                  <circle cx="6" cy="6" r="0.85" class="bp-fill-dim" opacity="0.45" />
+                </pattern>
+                <marker id="nex3-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-nx" />
+                </marker>
+                <marker id="nex3-arrow-nc" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-nc" />
+                </marker>
+              </defs>
+
+              <rect x="14" y="14" width="1012" height="612" class="bp-frame" />
+              <rect x="22" y="22" width="996" height="596" class="bp-frame-inner" />
+              <text x="270" y="10" class="bp-text-dimension" text-anchor="middle">1</text>
+              <text x="770" y="10" class="bp-text-dimension" text-anchor="middle">2</text>
+              <text x="8" y="200" class="bp-text-dimension" text-anchor="middle">A</text>
+              <text x="8" y="480" class="bp-text-dimension" text-anchor="middle">B</text>
+
+              <text x="38" y="46" class="bp-text-title">DWG CAT-NEX-003 · PROTOCOLSPECV3, PACKETMUX FRAMING &amp; AUTHORITY CONSENSUS</text>
+
+              <!-- 01 ProtocolSpecV3 + CausalSoD -->
+              <g data-callout="01" data-bp-layer="nexum"
+                 data-callout-title="01 · ProtocolSpecV3 &amp; CausalSoDGraph"
+                 data-callout-body="ProtocolVersionV3 = 3 executes declarative multi-stage DAGs (&lt;= 256 stages, 1,024 transitions, 64 speculative attempts) with GradedReview and external Layer-2 SoDValidator backed by CausalSoDGraph (ActorIdentity, StageArtifactEvent, SubLeaseEdge, CausalSoDProofBundle)."
+                 data-callout-cite="nex/protocol_v3.go:18-160; nex/causal_sod.go:121-195"
+                 data-callout-badge="PROTOCOL V3">
+                <rect x="40" y="70" width="466" height="244" rx="4" class="bp-box-filled" />
+                <rect x="40" y="70" width="466" height="26" rx="4" fill="url(#nex3-hatch-45)" />
+                <line x1="40" y1="96" x2="506" y2="96" class="bp-line" />
+                <text x="54" y="83" class="bp-text-label" dominant-baseline="central">PROTOCOLSPECV3 &amp; CAUSALSODGRAPH</text>
+                <text x="54" y="118" class="bp-text-mono" dominant-baseline="central">Max Stages: 256 · Transitions: 1,024 · Attempts: 64</text>
+                <text x="54" y="140" class="bp-text-sub" dominant-baseline="central">Speculative Hedging: ErrWinnerAlreadyCommitted / AttemptPruned</text>
+                <text x="54" y="160" class="bp-text-sub" dominant-baseline="central">GradedReview: advisory..blocking severities + score threshold</text>
+                <rect x="54" y="178" width="438" height="94" rx="3" class="bp-box-tint" />
+                <text x="66" y="196" class="bp-text-label" dominant-baseline="central">LAYER-2 CAUSAL SOD VALIDATOR</text>
+                <text x="66" y="218" class="bp-text-mono" dominant-baseline="central">ActorIdentity · StageArtifactEvent · SubLeaseEdge</text>
+                <text x="66" y="238" class="bp-text-sub" dominant-baseline="central">CausalSoDPolicy -&gt; CausalSoDProofBundle (unforgeable graph)</text>
+                <text x="66" y="258" class="bp-text-sub" dominant-baseline="central">Plugs directly into ProtocolSpecV3.SoDValidator hook</text>
+                <text x="54" y="294" class="bp-text-stamp" dominant-baseline="central">PROTOCOL_V3.GO:18 · CAUSAL_SOD.GO:121</text>
+                <g class="bp-callout-pin" transform="translate(490,83)"><circle r="10" /><text>1</text></g>
+              </g>
+
+              <!-- Wire 01 -> 02 -->
+              <line x1="506" y1="192" x2="532" y2="192" class="bp-wire-nx" marker-end="url(#nex3-arrow)" />
+
+              <!-- 02 StreamingWorkReport + Nectere ChildSwarmProofRollup Attribution -->
+              <g data-callout="02" data-bp-layer="nexum nectere"
+                 data-callout-title="02 · StreamingWorkReport &amp; Nectere ChildSwarmProofRollup Pinning"
+                 data-callout-body="StreamingWorkReport chains Ed25519-signed WorkCheckpoints (4 MiB max chunk, &lt;= 65,536 checkpoints) into SealedRootDigest checked by VerifyStreamingWorkReport. ChildSwarmProofRollup is built by Nectere and pinned via SHA-256 into Nexum EvidenceManifests."
+                 data-callout-cite="nex/streaming_report.go:25-109,396; nectere lineage proofs"
+                 data-callout-badge="ROLLUP PIN">
+                <rect x="534" y="70" width="466" height="244" rx="4" class="bp-box-filled" />
+                <rect x="534" y="70" width="466" height="26" rx="4" fill="url(#nex3-hatch-45)" />
+                <line x1="534" y1="96" x2="1000" y2="96" class="bp-line" />
+                <text x="548" y="83" class="bp-text-label" dominant-baseline="central">STREAMING REPORT &amp; NECTERE ROLLUP</text>
+                <text x="548" y="118" class="bp-text-mono" dominant-baseline="central">StreamingWorkReport: 4 MiB chunk · &lt;= 65,536 ckpts</text>
+                <text x="548" y="140" class="bp-text-sub" dominant-baseline="central">Ed25519 WorkCheckpoint -&gt; PrevCheckpointHash -&gt; SealedRoot</text>
+                <text x="548" y="160" class="bp-text-sub" dominant-baseline="central">VerifyStreamingWorkReport checks full chain offline</text>
+                <rect x="548" y="178" width="438" height="94" rx="3" class="bp-box-dashed" />
+                <text x="560" y="196" class="bp-text-stamp" dominant-baseline="central">NECTERE-AUTHORED EXTENSION PINNED INTO NEXUM</text>
+                <text x="560" y="218" class="bp-text-mono" dominant-baseline="central">ChildSwarmProofRollup (built in Nectere runtime)</text>
+                <text x="560" y="238" class="bp-text-sub" dominant-baseline="central">O(direct children) Merkle-shallow descendant key rollup</text>
+                <text x="560" y="258" class="bp-text-sub" dominant-baseline="central">Anchored via SHA-256 into Nexum EvidenceManifest.Outputs</text>
+                <text x="548" y="294" class="bp-text-stamp" dominant-baseline="central">STREAMING_REPORT.GO:25 · SHA-256 ANCHORED</text>
+                <g class="bp-callout-pin" transform="translate(984,83)"><circle r="10" /><text>2</text></g>
+              </g>
+
+              <!-- 03 packetmux -->
+              <g data-callout="03" data-bp-layer="nexum comlink"
+                 data-callout-title="03 · packetmux Stream Multiplexer (&quot;nex.packetmux/v1&quot;)"
+                 data-callout-body="packetmux round-robin interleaves up to MaxStreams = 64 finite SignedPacket streams (MaxBytes = 16 MiB, MaxPackets = 16,384, PacketVersionV1 = 64 KiB max payload). Withholds ALL output until 100% of streams pass signature checks (ReadAll -&gt; ErrIncomplete); non-routing and non-encrypting (delegated to Comlink)."
+                 data-callout-cite="packetmux/mux.go:17-151; nex/packet.go:20-56"
+                 data-callout-badge="PACKETMUX">
+                <rect x="40" y="348" width="466" height="254" rx="4" class="bp-box-filled" />
+                <rect x="40" y="348" width="466" height="26" rx="4" fill="url(#nex3-hatch-45)" />
+                <line x1="40" y1="374" x2="506" y2="374" class="bp-line" />
+                <text x="54" y="361" class="bp-text-label" dominant-baseline="central">PACKETMUX ("nex.packetmux/v1")</text>
+                <text x="54" y="396" class="bp-text-mono" dominant-baseline="central">MaxStreams = 64 · MaxBytes = 16 MiB · 16,384 Pkts</text>
+                <text x="54" y="418" class="bp-text-sub" dominant-baseline="central">9 SignedPacket kinds: work, review, audit, artifact, release...</text>
+                <text x="54" y="438" class="bp-text-sub" dominant-baseline="central">Round-robin Pack + Directory.ID() root commitment</text>
+                <rect x="54" y="456" width="438" height="100" rx="3" fill="url(#nex3-stipple)" stroke="var(--bp-border-soft)" />
+                <text x="66" y="476" class="bp-text-label" dominant-baseline="central">FAIL-CLOSED ADMISSION GATE</text>
+                <text x="66" y="498" class="bp-text-sub" dominant-baseline="central">Withholds ALL payloads until every stream passes checks</text>
+                <text x="66" y="518" class="bp-text-mono" dominant-baseline="central">ErrIncomplete + Missing() seq ranges for selective retry</text>
+                <text x="66" y="538" class="bp-text-sub" dominant-baseline="central">Non-routing / non-encrypting (rides on Comlink transport)</text>
+                <text x="54" y="582" class="bp-text-stamp" dominant-baseline="central">PACKETMUX/MUX.GO:17 · NEX/PACKET.GO:20</text>
+                <g class="bp-callout-pin" transform="translate(490,361)"><circle r="10" /><text>3</text></g>
+              </g>
+
+              <!-- Wire 01 bottom -> 04 top -->
+              <line x1="273" y1="314" x2="273" y2="346" class="bp-wire-nx" marker-end="url(#nex3-arrow)" />
+              <line x1="767" y1="314" x2="767" y2="346" class="bp-wire-nc" marker-end="url(#nex3-arrow-nc)" />
+
+              <!-- 04 Raft/HotStuff BFT + ShardedGoalStore + ConstitutionalLock -->
+              <g data-callout="04" data-bp-layer="nexum"
+                 data-callout-title="04 · Authority Consensus, ShardedGoalStore &amp; ConstitutionalLock"
+                 data-callout-body="Dual EpochCommit quorums: QuorumMajority ('raft_majority', floor(n/2)+1) and QuorumBFT ('hotstuff_bft', ceil((2n+1)/3)) with LockedQC/CommittedQC and equivocation detection. ShardedGoalStore provides O(1) ReadyBatch across SQL/encrypted stores. ConstitutionalLock allows steering Layers 1–5; Layer 0 fails closed with ErrConstitutionalLock."
+                 data-callout-cite="internal/consensus/cluster.go:64-67; raft_bft.go:535,629; nex/steering.go:32"
+                 data-callout-badge="CONSENSUS">
+                <rect x="534" y="348" width="466" height="254" rx="4" class="bp-box-filled" />
+                <rect x="534" y="348" width="466" height="26" rx="4" fill="url(#nex3-hatch-45)" />
+                <line x1="534" y1="374" x2="1000" y2="374" class="bp-line" />
+                <text x="548" y="361" class="bp-text-label" dominant-baseline="central">CONSENSUS, SHARDEDSTORE &amp; LAYER-0 LOCK</text>
+                <text x="548" y="396" class="bp-text-mono" dominant-baseline="central">Raft: floor(n/2)+1 · HotStuff BFT: ceil((2n+1)/3)</text>
+                <text x="548" y="418" class="bp-text-sub" dominant-baseline="central">EpochCommit · LockedQC / CommittedQC · Equivocations()</text>
+                <text x="548" y="440" class="bp-text-mono" dominant-baseline="central">ShardedGoalStore: O(1) ReadyDequeue / ReadyBatch (64 shards)</text>
+                <text x="548" y="460" class="bp-text-sub" dominant-baseline="central">Memory, Encrypted Disk, or SQL + ReadDB replica backends</text>
+                <rect x="548" y="478" width="438" height="82" rx="3" class="bp-box-accent" />
+                <text x="560" y="498" class="bp-text-stamp" dominant-baseline="central">CONSTITUTIONALLOCK (NEX/STEERING.GO:32)</text>
+                <text x="560" y="518" class="bp-text-sub" dominant-baseline="central">SteerAppend / Replace / Revoke scoped to Layers 1..5 only</text>
+                <text x="560" y="538" class="bp-text-mono" dominant-baseline="central">Layer 0 -&gt; ErrConstitutionalLock (fail-closed)</text>
+                <text x="548" y="582" class="bp-text-stamp" dominant-baseline="central">RAFT_BFT.GO:535 · SHARDED_GOAL_STORE.GO:592</text>
+                <g class="bp-callout-pin" transform="translate(984,361)"><circle r="10" /><text>4</text></g>
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <div class="bp-callout-panel" aria-live="polite">
+          <span class="bp-callout-index" data-callout-out="index">01</span>
+          <div class="bp-callout-content">
+            <h4 data-callout-out="title">01 · ProtocolSpecV3 &amp; CausalSoDGraph</h4>
+            <p data-callout-out="body">Declarative multi-stage DAGs up to 256 stages with external Layer-2 CausalSoDGraph validation.</p>
+          </div>
+          <div class="bp-callout-meta">
+            <span class="bp-callout-cite" data-callout-out="cite">nex/protocol_v3.go:18-160</span>
+            <span class="bp-callout-badge" data-callout-out="badge">PROTOCOL V3</span>
+          </div>
+        </div>
+
+        <div class="bp-legend">
+          <span class="bp-legend-item"><span class="bp-legend-line nx"></span> Nexum V3 / packetmux Path</span>
+          <span class="bp-legend-item"><span class="bp-legend-line nc"></span> Nectere-Pinned Child Rollup</span>
+          <span class="bp-legend-item"><span class="bp-legend-line stamp"></span> Layer-0 Constitutional Boundary</span>
+        </div>
+
+        <div class="bp-title-block">
+          <div class="bp-tb-cell"><span class="bp-tb-k">Drawing Title</span><span class="bp-tb-v">V3, PACKETMUX &amp; CONSENSUS</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">DWG No.</span><span class="bp-tb-v">CAT-NEX-003</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Scale / Projection</span><span class="bp-tb-v">NTS · SUBSYSTEM</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Rev / Sheet</span><span class="bp-tb-v">v3.5.0 · 3 OF 4</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Revision</span><span class="bp-tb-stamp">PROTOCOL V3</span></div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ====================================================================== -->
+    <!-- DWG CAT-NEX-004: Minimal Kernel Footprint & Offline Handoff Verifier   -->
+    <!-- ====================================================================== -->
+    <section class="bp-section-block" id="dwg-04" aria-labelledby="dwg04-h">
+      <div class="section-hd">
+        <div>
+          <div class="kicker">Blueprint Plate 04 · Dependency Footprint &amp; Portable Replay</div>
+          <h2 class="section-title" id="dwg04-h">DWG CAT-NEX-004 — Minimal Kernel Footprint &amp; Offline Handoff Verifier</h2>
+          <p class="section-lead">
+            Nexum <code>v3.5.0</code> compiles with Go 1.26 standard library plus <strong>one external
+            dependency</strong> (<code>golang.org/x/sys v0.47.0</code>). Receiving hosts replay full
+            <code>ProtocolBundle</code> receipts offline across up to 64 parallel verifier workers.
+          </p>
+        </div>
+      </div>
+
+      <section class="bp-sheet" data-bp-id="cat-nex-004" data-bp-theme="cyanotype" aria-label="DWG CAT-NEX-004 Blueprint">
+        <div class="bp-toolbar">
+          <div class="bp-toolbar-group">
+            <span class="bp-plate-tag">PLATE 04</span>
+            <span class="bp-plate-title">CAT-NEX-004 · KERNEL FOOTPRINT &amp; VERIFIER</span>
+          </div>
+          <div class="bp-toolbar-group" data-bp-theme-controls aria-label="Blueprint style"></div>
+          <div class="bp-toolbar-group">
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="out" aria-label="Zoom out">&minus;</button>
+            <span class="bp-zoom-readout" data-bp-zoom-readout>100%</span>
+            <button type="button" class="bp-btn bp-btn-icon" data-bp-zoom="in" aria-label="Zoom in">+</button>
+            <button type="button" class="bp-btn" data-bp-zoom="reset">Reset</button>
+            <button type="button" class="bp-btn" data-bp-grid-toggle aria-pressed="true">Grid</button>
+            <button type="button" class="bp-btn" data-bp-expand aria-pressed="false">Expand</button>
+          </div>
+        </div>
+
+        <div class="bp-viewport">
+          <div class="bp-stage">
+            <svg viewBox="0 0 1040 640" role="img" aria-label="DWG CAT-NEX-004 Minimal Kernel Footprint and Offline Handoff Verifier">
+              <defs>
+                <pattern id="nex4-hatch-45" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <line x1="0" y1="0" x2="0" y2="8" class="bp-hatch-stroke" />
+                </pattern>
+                <marker id="nex4-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-nx" />
+                </marker>
+                <marker id="nex4-arrow-stamp" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M1,1.5 L9,5 L1,8.5 z" class="bp-fill-stamp" />
+                </marker>
+              </defs>
+
+              <rect x="14" y="14" width="1012" height="612" class="bp-frame" />
+              <rect x="22" y="22" width="996" height="596" class="bp-frame-inner" />
+              <text x="250" y="10" class="bp-text-dimension" text-anchor="middle">1</text>
+              <text x="740" y="10" class="bp-text-dimension" text-anchor="middle">2</text>
+              <text x="8" y="180" class="bp-text-dimension" text-anchor="middle">A</text>
+              <text x="8" y="450" class="bp-text-dimension" text-anchor="middle">B</text>
+
+              <text x="38" y="46" class="bp-text-title">DWG CAT-NEX-004 · MINIMAL KERNEL FOOTPRINT (1 EXT DEP) &amp; OFFLINE HANDOFF VERIFIER</text>
+
+              <!-- 01 Minimal Dependency Footprint -->
+              <g data-callout="01" data-bp-layer="nexum"
+                 data-callout-title="01 · Single External Dependency Footprint (go.mod)"
+                 data-callout-body="go.mod declares module github.com/WillBeebe/nexum/v3 on go 1.26.0 with one require directive: golang.org/x/sys v0.47.0 alongside the Go standard library."
+                 data-callout-cite="go.mod:1-5"
+                 data-callout-badge="1 EXT DEP">
+                <rect x="40" y="70" width="420" height="178" rx="4" class="bp-box-filled" />
+                <rect x="40" y="70" width="420" height="26" rx="4" fill="url(#nex4-hatch-45)" />
+                <line x1="40" y1="96" x2="460" y2="96" class="bp-line" />
+                <text x="54" y="83" class="bp-text-label" dominant-baseline="central">GO.MOD FOOTPRINT (v3.5.0)</text>
+                <text x="54" y="118" class="bp-text-mono" dominant-baseline="central">module github.com/WillBeebe/nexum/v3</text>
+                <text x="54" y="138" class="bp-text-mono" dominant-baseline="central">go 1.26.0 · zero ambient daemon</text>
+                <text x="54" y="158" class="bp-text-mono" dominant-baseline="central">require golang.org/x/sys v0.47.0</text>
+                <text x="54" y="180" class="bp-text-sub" dominant-baseline="central">Storage: AES-GCM local files, SQLite, PG</text>
+                <text x="54" y="218" class="bp-text-stamp" dominant-baseline="central">EXACTLY 1 EXTERNAL DEPENDENCY</text>
+                <g class="bp-callout-pin" transform="translate(444,83)"><circle r="10" /><text>1</text></g>
+              </g>
+
+              <!-- 02 Package Map -->
+              <g data-callout="02" data-bp-layer="nexum"
+                 data-callout-title="02 · 14 Cohesive Kernel &amp; Transport Packages"
+                 data-callout-body="Clean package separation: nex (core/Accords), obligation, initiative, delegation, consequence, decision, session (Comlink stores), adapter (idempotent outbox), chargeledger, lineage, packetmux, event, plus shared circuit and identity primitives."
+                 data-callout-cite="README.md:66-80"
+                 data-callout-badge="14 PACKAGES">
+                <rect x="40" y="272" width="420" height="330" rx="4" class="bp-box-filled" />
+                <rect x="40" y="272" width="420" height="26" rx="4" fill="url(#nex4-hatch-45)" />
+                <line x1="40" y1="298" x2="460" y2="298" class="bp-line" />
+                <text x="54" y="285" class="bp-text-label" dominant-baseline="central">KERNEL PACKAGE ARCHITECTURE (14 PKGS)</text>
+
+                <!-- 2x7 Mini Grid inside Box -->
+                <rect x="54" y="312" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="64" y="328" class="bp-text-mono" dominant-baseline="central">nex (Leases &amp; Accords)</text>
+                <rect x="256" y="312" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="266" y="328" class="bp-text-mono" dominant-baseline="central">obligation (Journals)</text>
+
+                <rect x="54" y="352" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="64" y="368" class="bp-text-mono" dominant-baseline="central">initiative (Drafts)</text>
+                <rect x="256" y="352" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="266" y="368" class="bp-text-mono" dominant-baseline="central">delegation (Scope)</text>
+
+                <rect x="54" y="392" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="64" y="408" class="bp-text-mono" dominant-baseline="central">consequence (Effects)</text>
+                <rect x="256" y="392" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="266" y="408" class="bp-text-mono" dominant-baseline="central">decision (Causal DAG)</text>
+
+                <rect x="54" y="432" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="64" y="448" class="bp-text-mono" dominant-baseline="central">session (Peer Store)</text>
+                <rect x="256" y="432" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="266" y="448" class="bp-text-mono" dominant-baseline="central">adapter (Outbox)</text>
+
+                <rect x="54" y="472" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="64" y="488" class="bp-text-mono" dominant-baseline="central">chargeledger (Budgets)</text>
+                <rect x="256" y="472" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="266" y="488" class="bp-text-mono" dominant-baseline="central">lineage (Identities)</text>
+
+                <rect x="54" y="512" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="64" y="528" class="bp-text-mono" dominant-baseline="central">packetmux (64-Mux)</text>
+                <rect x="256" y="512" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="266" y="528" class="bp-text-mono" dominant-baseline="central">event (Codified Log)</text>
+
+                <rect x="54" y="552" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="64" y="568" class="bp-text-mono" dominant-baseline="central">circuit (X25519/GCM)</text>
+                <rect x="256" y="552" width="188" height="32" rx="2" class="bp-box-tint" />
+                <text x="266" y="568" class="bp-text-mono" dominant-baseline="central">identity (Ed25519)</text>
+
+                <g class="bp-callout-pin" transform="translate(444,285)"><circle r="10" /><text>2</text></g>
+              </g>
+
+              <!-- Spine Container Label on Right -->
+              <rect x="492" y="70" width="508" height="532" rx="4" class="bp-box-tint" />
+              <text x="510" y="90" class="bp-text-label" dominant-baseline="central">OFFLINE RECEIVING VERIFIER PIPELINE (ZERO NETWORK)</text>
+
+              <!-- 03 Stage 1: Pinned Inputs & Identity Admission -->
+              <g data-callout="03" data-bp-layer="nexum"
+                 data-callout-title="03 · Pinned Identifiers &amp; ClaimSignature Check"
+                 data-callout-body="VerifyTaskHandoff starts from caller-supplied expectedTaskID and expectedResultHash (never trusting wire-claimed targets). Checks authority ClaimSignature, checkAttempt, PlannedDependencies, and TaskLease equality."
+                 data-callout-cite="nex/handoff.go:31-75; nex/coordination.go:12"
+                 data-callout-badge="OFFLINE PIN">
+                <rect x="514" y="110" width="466" height="136" rx="4" class="bp-box-filled" />
+                <line x1="514" y1="136" x2="980" y2="136" class="bp-line" />
+                <text x="528" y="123" class="bp-text-label" dominant-baseline="central">STAGE 1 · INDEPENDENT PINS &amp; CLAIMSIGNATURE</text>
+                <text x="528" y="158" class="bp-text-mono" dominant-baseline="central">VerifyTaskHandoff(h, expectedTaskID, expectedResultHash)</text>
+                <text x="528" y="178" class="bp-text-sub" dominant-baseline="central">1. Caller pins TrustRoot + Wall Clock + expected IDs offline</text>
+                <text x="528" y="198" class="bp-text-sub" dominant-baseline="central">2. Checks Authority ClaimSignature &amp; PlannedDependencies pins</text>
+                <text x="528" y="218" class="bp-text-sub" dominant-baseline="central">3. Enforces TaskLease equality across Attempt &amp; Result</text>
+                <g class="bp-callout-pin" transform="translate(964,123)"><circle r="10" /><text>3</text></g>
+              </g>
+
+              <line x1="747" y1="246" x2="747" y2="278" class="bp-wire-nx bp-flow" marker-end="url(#nex4-arrow)" />
+
+              <!-- 04 Stage 2: ProtocolBundle Replay & Method Proof -->
+              <g data-callout="04" data-bp-layer="nexum"
+                 data-callout-title="04 · ProtocolBundle Replay &amp; VerifyRequiredMethod"
+                 data-callout-body="Replays entire ProtocolBundle offline via VerifyProtocolBundle, enforces view.Height &lt; lease.LeaseUntilHeight, and checks Hash(result) == expectedResultHash. VerifyRequiredMethod extends verification to criteriaHash, methodHash, slot, and streaming proof."
+                 data-callout-cite="nex/handoff.go:76-144; nex/required_method.go:15"
+                 data-callout-badge="REPLAY">
+                <rect x="514" y="280" width="466" height="148" rx="4" class="bp-box-filled" />
+                <line x1="514" y1="306" x2="980" y2="306" class="bp-line" />
+                <text x="528" y="293" class="bp-text-label" dominant-baseline="central">STAGE 2 · PROTOCOLBUNDLE REPLAY &amp; HEIGHT CHECK</text>
+                <text x="528" y="328" class="bp-text-mono" dominant-baseline="central">VerifyProtocolBundle() + view.Height &lt; LeaseUntilHeight</text>
+                <text x="528" y="348" class="bp-text-sub" dominant-baseline="central">Recomputes Hash(result) == expectedResultHash deterministically</text>
+                <text x="528" y="368" class="bp-text-mono" dominant-baseline="central">VerifyRequiredMethod(criteriaHash, methodHash, slot, proof)</text>
+                <text x="528" y="398" class="bp-text-stamp" dominant-baseline="central">FAILS CLOSED ON REPLAY OR LEASE EXPIRY</text>
+                <g class="bp-callout-pin" transform="translate(964,293)"><circle r="10" /><text>4</text></g>
+              </g>
+
+              <line x1="747" y1="428" x2="747" y2="460" class="bp-wire-stamp bp-flow" marker-end="url(#nex4-arrow-stamp)" />
+
+              <!-- 05 Stage 3: ArtifactRef.Verify & 64-Worker Batch -->
+              <g data-callout="05" data-bp-layer="nexum"
+                 data-callout-title="05 · ArtifactRef.Verify &amp; 64-Worker Parallel Replay"
+                 data-callout-body="Application checks raw payload bytes via ArtifactRef.Verify(io.Reader) confirming exact Size and 64-hex SHA-256 Digest. VerifyTaskHandoffs parallelizes batches up to 64 workers with deterministic lowest-index error reporting."
+                 data-callout-cite="nex/protocol_v2.go:49-68; nex/handoff.go:145-165"
+                 data-callout-badge="ARTIFACTREF">
+                <rect x="514" y="462" width="466" height="124" rx="4" class="bp-box-cutaway" />
+                <line x1="514" y1="488" x2="980" y2="488" class="bp-line" />
+                <text x="528" y="475" class="bp-text-label" dominant-baseline="central">STAGE 3 · ARTIFACTREF.VERIFY &amp; BATCH WORKERS</text>
+                <text x="528" y="510" class="bp-text-mono" dominant-baseline="central">ArtifactRef.Verify(io.Reader): Exact Byte Size + SHA-256</text>
+                <text x="528" y="532" class="bp-text-sub" dominant-baseline="central">VerifyTaskHandoffs: up to 64 workers · lowest-index determinism</text>
+                <text x="528" y="560" class="bp-text-stamp" dominant-baseline="central">ZERO NETWORK CALLS · PORTABLE RECEIPT CHECK</text>
+                <g class="bp-callout-pin" transform="translate(964,475)"><circle r="10" /><text>5</text></g>
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <div class="bp-callout-panel" aria-live="polite">
+          <span class="bp-callout-index" data-callout-out="index">01</span>
+          <div class="bp-callout-content">
+            <h4 data-callout-out="title">01 · Single External Dependency Footprint (go.mod)</h4>
+            <p data-callout-out="body">Go 1.26 module with one external dependency (golang.org/x/sys v0.47.0).</p>
+          </div>
+          <div class="bp-callout-meta">
+            <span class="bp-callout-cite" data-callout-out="cite">go.mod:1-5</span>
+            <span class="bp-callout-badge" data-callout-out="badge">1 EXT DEP</span>
+          </div>
+        </div>
+
+        <div class="bp-legend">
+          <span class="bp-legend-item"><span class="bp-legend-line nx"></span> Offline Receipt &amp; Bundle Replay</span>
+          <span class="bp-legend-item"><span class="bp-legend-line stamp"></span> Pinned Artifact SHA-256 Gate</span>
+        </div>
+
+        <div class="bp-title-block">
+          <div class="bp-tb-cell"><span class="bp-tb-k">Drawing Title</span><span class="bp-tb-v">KERNEL FOOTPRINT &amp; OFFLINE VERIFIER</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">DWG No.</span><span class="bp-tb-v">CAT-NEX-004</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Scale / Projection</span><span class="bp-tb-v">NTS · PIPELINE</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Rev / Sheet</span><span class="bp-tb-v">v3.5.0 · 4 OF 4</span></div>
+          <div class="bp-tb-cell"><span class="bp-tb-k">Footprint</span><span class="bp-tb-stamp">GO 1.26 · 1 DEP</span></div>
+        </div>
+      </section>
+    </section>
+
+    <!-- Host Boundaries & Audit Caveats -->
+    <section class="section" id="boundaries" aria-labelledby="boundaries-title">
+      <div class="notice notice-warn">
+        <strong id="boundaries-title">Host Boundaries, Trusted-Dealer Threshold Setup &amp; Audit Caveats:</strong>
+        Nexum is experimental software (Apache-2.0); its cryptography has not yet received an independent third-party
+        security audit. Even when <code>VerifyTaskHandoff</code> and <code>ArtifactRef.Verify</code> succeed offline,
+        the receiving application supplies identity admission, a trusted wall clock, persistent artifact storage, and
+        enforcement of external actions. A local host can inspect local keys and state. Threshold Paillier Accords
+        (<code>he.GenerateThresholdKey</code>, 3072–8192-bit safe-prime RSA) use setup-time trusted-dealer key
+        generation rather than interactive multi-party DKG, with best-effort wiping under Go GC semantics; once
+        shares are distributed, no single host retains custody (<code>t &gt;= 2</code>).
+      </div>
+    </section>
+  </main>
+
+  <footer data-catena-shell="footer"></footer>
+
+  <script src="./ecosystem.js" defer></script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* Pure-JS SHA-256 (works 100% offline under file:// even where SubtleCrypto is restricted) */
+      function sha256Hex(str) {
+        var bytes = new TextEncoder().encode(str);
+        var K = [
+          0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+          0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+          0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+          0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+          0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+          0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+          0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+          0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+        ];
+        var H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+        var l = bytes.length;
+        var bitLen = l * 8;
+        var total = ((l + 9 + 63) >> 6) << 6;
+        var buf = new Uint8Array(total);
+        buf.set(bytes);
+        buf[l] = 0x80;
+        var dv = new DataView(buf.buffer);
+        dv.setUint32(total - 4, bitLen >>> 0, false);
+        dv.setUint32(total - 8, Math.floor(bitLen / 0x100000000), false);
+
+        var w = new Uint32Array(64);
+        for (var i = 0; i < total; i += 64) {
+          for (var t = 0; t < 16; t++) w[t] = dv.getUint32(i + t * 4, false);
+          for (var t2 = 16; t2 < 64; t2++) {
+            var s0 = (w[t2-15]>>>7 | w[t2-15]<<25) ^ (w[t2-15]>>>18 | w[t2-15]<<14) ^ (w[t2-15]>>>3);
+            var s1 = (w[t2-2]>>>17 | w[t2-2]<<15) ^ (w[t2-2]>>>19 | w[t2-2]<<13) ^ (w[t2-2]>>>10);
+            w[t2] = (w[t2-16] + s0 + w[t2-7] + s1) >>> 0;
+          }
+          var a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+          for (var j = 0; j < 64; j++) {
+            var S1 = (e>>>6 | e<<26) ^ (e>>>11 | e<<21) ^ (e>>>25 | e<<7);
+            var ch = (e & f) ^ ((~e) & g);
+            var t1 = (h + S1 + ch + K[j] + w[j]) >>> 0;
+            var S0 = (a>>>2 | a<<30) ^ (a>>>13 | a<<19) ^ (a>>>22 | a<<10);
+            var maj = (a & b) ^ (a & c) ^ (b & c);
+            var t2b = (S0 + maj) >>> 0;
+            h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2b)>>>0;
+          }
+          H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0;
+          H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;
+        }
+        return H.map(function (v) { return ("00000000" + v.toString(16)).slice(-8); }).join("");
+      }
+
+      var RECORDS = [
+        {
+          title: "01 · Release Plan (GoalSpec · PlanRev 1)",
+          meta: "nex/coordination_plan.go:34 · Planner Identity Pin",
+          verdict: "PLAN SIGNED",
+          verdictClass: "badge-verified",
+          desc: "Planner authority constructs GoalSpec and appends patch, window, and safety tasks before workers claim leases.",
+          payload: '{\n  "goal": "Prepare a release recommendation",\n  "constraints": "Use synthetic fixtures and perform no deployment",\n  "tasks": ["patch", "window", "safety"]\n}'
+        },
+        {
+          title: "02 · Retry Policy (patch · Gen 2)",
+          meta: "nex/coordination.go:19,38 · Stale Gen 1 Fenced Out",
+          verdict: "ACCEPTED · GEN 2",
+          verdictClass: "badge-verified",
+          desc: "Worker 1 completed Gen 1 on patch without finalizing before expiry; Worker 2 claimed Gen 2 while Gen 1 Finalize failed with ErrTaskStale.",
+          payload: '{"max_attempts":3}'
+        },
+        {
+          title: "03 · Release Window (window · Gen 1)",
+          meta: "nex/protocol.go:176 · WitnessReview Across 2 Schedules",
+          verdict: "ACCEPTED · GEN 1",
+          verdictClass: "badge-verified",
+          desc: "Worker claimed Gen 1 on window and selected Monday 16:00 UTC; an independent witness confirmed both team schedules include it.",
+          payload: "Monday 16:00 UTC"
+        },
+        {
+          title: "04 · Rollback Check (safety · IncompleteReturn)",
+          meta: "nex/protocol_v2.go:184-236 · Deadline Closeout",
+          verdict: "INCOMPLETE",
+          verdictClass: "badge-partial",
+          desc: "Witness unavailability at ReturnByHeight closed safety cleanly as IncompleteReturn; a deploy task requiring accepted safety fails claim with ErrTaskDependency.",
+          payload: "No rollback snapshot is referenced in staging"
+        },
+        {
+          title: "05 · Final Hold Recommendation (recommend · Gen 1)",
+          meta: "nex/handoff.go:31-165 · 3 Portable Handoffs Verified in Go",
+          verdict: "HOLD ACCEPTED",
+          verdictClass: "badge-nx",
+          desc: "Recommendation consumes patch (accepted, Gen 2), window (accepted, Gen 1), and safety (explicit incomplete, Gen 1) and passes witness review to hold the Monday release.",
+          payload: "Hold Monday 16:00 UTC release until rollback readiness is independently verified"
+        }
+      ];
+
+      var idx = 4;
+      var pinnedHash = "";
+      var staleSimulated = false;
+
+      var tlBtns = document.querySelectorAll("[data-handoff-idx]");
+      var inputEl = document.getElementById("nx-tamper-input");
+
+      function loadRecord(nextIdx) {
+        idx = nextIdx;
+        staleSimulated = false;
+        var rec = RECORDS[idx];
+        pinnedHash = sha256Hex(rec.payload);
+        inputEl.value = rec.payload;
+        document.getElementById("nx-st-title").textContent = rec.title;
+        document.getElementById("nx-st-meta").textContent = rec.meta;
+        document.getElementById("nx-st-desc").textContent = rec.desc;
+        var vEl = document.getElementById("nx-st-verdict");
+        vEl.textContent = rec.verdict;
+        vEl.className = "badge " + rec.verdictClass;
+        for (var i = 0; i < tlBtns.length; i++) {
+          tlBtns[i].setAttribute("aria-selected", String(i === idx));
+        }
+        checkBytes();
+      }
+
+      function checkBytes() {
+        var obsHash = sha256Hex(inputEl.value);
+        document.getElementById("nx-pin-hash").textContent = pinnedHash;
+        document.getElementById("nx-obs-hash").textContent = obsHash;
+        var badge = document.getElementById("nx-digest-badge");
+        var note = document.getElementById("nx-st-note");
+
+        if (staleSimulated) {
+          badge.textContent = "ERR: ErrTaskStale";
+          badge.className = "badge badge-roadmap";
+          note.className = "notice notice-warn";
+          note.innerHTML = "<strong>Generation Fence Simulation (ErrTaskStale):</strong> Worker 1 held <code>Generation=1</code> on <code>patch</code>, lost its lease at expiry, and Worker 2 claimed <code>Generation=2</code>. A late <code>Finalize</code> from Generation 1 is rejected atomically with <code>ErrTaskStale</code>.";
+          return;
+        }
+
+        if (obsHash === pinnedHash) {
+          badge.textContent = "SHA-256 MATCH (LOCAL)";
+          badge.className = "badge badge-verified";
+          note.className = "notice notice-ok";
+          note.innerHTML = "<strong>Illustrative Byte Check Passed:</strong> Browser recomputed the exact SHA-256 digest and byte length for this example payload. In Go, <code>ArtifactRef.Verify</code> checks output bytes while <code>VerifyTaskHandoff</code> independently checks signatures, leases, and pinned task/result IDs.";
+        } else {
+          badge.textContent = "DIGEST MISMATCH";
+          badge.className = "badge badge-roadmap";
+          note.className = "notice notice-warn";
+          note.innerHTML = "<strong>Byte Digest Mismatch:</strong> Editing even one byte changes the SHA-256 digest. In Go, <code>ArtifactRef.Verify</code> and pinned <code>TaskHandoff</code> checks fail closed before downstream tasks consume tampered bytes.";
+        }
+      }
+
+      for (var b = 0; b < tlBtns.length; b++) {
+        tlBtns[b].addEventListener("click", function (ev) {
+          loadRecord(Number(ev.currentTarget.getAttribute("data-handoff-idx")) || 0);
+        });
+      }
+
+      inputEl.addEventListener("input", function () {
+        staleSimulated = false;
+        checkBytes();
+      });
+
+      document.getElementById("nx-btn-tamper").addEventListener("click", function () {
+        staleSimulated = false;
+        var cur = inputEl.value;
+        if (cur.indexOf("Hold Monday") !== -1) {
+          inputEl.value = cur.replace("Hold Monday", "Ship Monday");
+        } else if (cur.indexOf('"max_attempts":3') !== -1) {
+          inputEl.value = cur.replace('"max_attempts":3', '"max_attempts":9');
+        } else if (cur.indexOf("16:00 UTC") !== -1) {
+          inputEl.value = cur.replace("16:00 UTC", "16:00 UTc");
+        } else if (cur.indexOf("No rollback") !== -1) {
+          inputEl.value = cur.replace("No rollback", "Ok rollback");
+        } else if (cur.indexOf("no deployment") !== -1) {
+          inputEl.value = cur.replace("no deployment", "to deployment");
+        } else {
+          inputEl.value = cur + " ";
+        }
+        checkBytes();
+      });
+
+      document.getElementById("nx-btn-stale").addEventListener("click", function () {
+        loadRecord(1);
+        staleSimulated = true;
+        checkBytes();
+      });
+
+      document.getElementById("nx-btn-reset-bytes").addEventListener("click", function () {
+        loadRecord(idx);
+      });
+
+      if (document.readyState === "loading") {
+        window.addEventListener("DOMContentLoaded", function () { loadRecord(4); });
+      } else {
+        loadRecord(4);
+      }
+    })();
+  </script>
+</body>
+</html>

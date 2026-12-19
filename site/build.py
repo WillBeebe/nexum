@@ -7,7 +7,19 @@ import shutil
 
 
 ROOT = Path(__file__).resolve().parent
-ASSETS = ("style.css", "site.js", "agents.md", "favicon.png", "favicon.ico", "vercel.json")
+ASSETS = (
+    "style.css",
+    "site.js",
+    "agents.md",
+    "favicon.png",
+    "favicon.ico",
+    "vercel.json",
+    "engineering.html",
+    "tokens.css",
+    "shell.css",
+    "blueprint.css",
+    "ecosystem.js",
+)
 SOURCE = "https://github.com/WillBeebe/nexum/tree/v3.5.0"
 # Fixed public fixtures from examples/coordination, never runtime observations.
 PATCH = '{"max_attempts":3}'

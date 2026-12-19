@@ -123,7 +123,9 @@ jobs:
           python3 site/build.py
           python3 -B -m unittest discover -s site
           node --check site/dist/site.js
-          for asset in index.html style.css site.js agents.md favicon.png favicon.ico vercel.json; do
+          node --check site/dist/ecosystem.js
+          python3 scripts/check_public_site.py site/dist
+          for asset in index.html engineering.html tokens.css blueprint.css shell.css ecosystem.js style.css site.js agents.md favicon.png favicon.ico vercel.json; do
             test -s "site/dist/$asset"
           done
 

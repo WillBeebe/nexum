@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="https://nexum.fyi">Website</a> ·
+  <a href="https://nexum.fyi/engineering.html">Engineering &amp; Blueprints</a> ·
   <a href="https://github.com/WillBeebe/nexum/releases">Releases</a> ·
   <a href="docs/INSTALL.md">Install Guide</a> ·
   <a href="docs/NEXUM_V3_ARCHITECTURE.md">v3 Architecture</a> ·
@@ -28,16 +29,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/stack-light.svg" />
-    <img src="assets/stack-light.svg" alt="Four-layer stack: Comlink encrypted transport, Nexum signed agreements and decision graphs, Fari and faric grammar and compiler, and Nectere multi-agent swarms" />
+    <img src="assets/stack-light.svg" width="840" alt="Catena four-layer stack blueprint highlighting Nexum (Layer 02): Comlink transport, Nexum verifiable agreements, Fari / faric grammar, and Nectere swarms" />
   </picture>
 </p>
 
 ---
 
-Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI ([`nex`](cmd/nex)) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, work deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies before state can advance.
+Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI ([`nex`](cmd/nex)) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, work deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies offline before state can advance (`VerifyTaskHandoffs` verifies handoff batches in parallel across up to `64` verifier goroutines, with up to `64` artifacts per `TaskResult`).
 
 > [!NOTE]
-> **Experimental · v3.5.0** · **[Apache-2.0](LICENSE)** · Go 1.26+ · Single external dependency (`golang.org/x/sys`). No hosted service, model key, or GPU is required.
+> **Layer 02 · Tier 0 · Experimental · `v3.5.0`** · **[Apache-2.0](LICENSE)** · Go `1.26+` · Single external dependency (`golang.org/x/sys` `v0.47.0`). No hosted service, model API key, or GPU is required. Cryptography has not received an independent third-party audit.
 
 ```json
 {
@@ -61,6 +62,19 @@ Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI
 - **Honest closeouts and exact retries.** Missing reviews or failed attempts close explicitly as `incomplete` so downstream tasks cannot treat them as passed unless they opt in. Persistent outboxes replay the exact signed command bytes without duplicating receipts.
 - **Minimal footprint, zero ambient services.** One Go module with a single external dependency (`golang.org/x/sys`). Embed it in-process with encrypted local stores or back it with SQLite/PostgreSQL.
 
+## Engineering & Blueprints
+
+Inspect full Paillier OR-proof wire layouts, `CausalSoDGraph` separation gates, and BFT quorum mechanics on [nexum.fyi/engineering.html](https://nexum.fyi/engineering.html):
+
+| Primitive | Verified Scope & Constants | Reference |
+| :--- | :--- | :--- |
+| **`ProtocolVersionV2` & `V3`** | Generation-fenced `TaskLease`, `maxProtocolV3Stages = 256`, `EvidenceManifest` (`<= 64` artifacts), `StreamingWorkReport` (`4 MiB` max chunk) | [`nex/protocol_v3.go`](nex/protocol_v3.go) · [`nex/streaming_report.go`](nex/streaming_report.go) |
+| **`CausalSoDGraph` & `ConstitutionalLock`** | Layer-2 lineage separation preventing workers from self-grading; `ErrConstitutionalLock` blocks steering mutations targeting Layer `0` | [`nex/causal_sod.go`](nex/causal_sod.go) · [`nex/steering.go`](nex/steering.go) |
+| **`sealed_paillier` Accords (`NXOR\x01`)** | `3072`-bit safe-prime Paillier (`DefaultPaillierBits = 3072`) + compact binary `NXOR\x01` CDS94 OR-proofs (`3.78×` smaller than JSON in [CHANGELOG.md](CHANGELOG.md)) | [`internal/he/orproof.go`](internal/he/orproof.go) · [`internal/he/paillier.go`](internal/he/paillier.go) |
+| **`(t,n)`-Threshold Paillier** | Feldman share commitments + Chaum-Pedersen partial decryptions *(setup-time trusted-dealer keygen via `GenerateThresholdKey`, not interactive DKG)* | [`nex/accord_threshold.go`](nex/accord_threshold.go) · [`internal/he/threshold_paillier.go`](internal/he/threshold_paillier.go) |
+| **`EpochCommit` & Scale Store** | Raft and HotStuff BFT `EpochCommit` anchoring; `ShardedGoalStore` + HPKE content keys | [`internal/consensus/raft_bft.go`](internal/consensus/raft_bft.go) · [`nex/sharded_goal_store.go`](nex/sharded_goal_store.go) |
+| **Offline Verification (`VerifyTaskHandoff`)** | Replays signed handoffs (`<= 64` artifacts per `TaskResult`; `VerifyTaskHandoffs` verifies batches in parallel across up to `64` verifier goroutines) + [Required Methods](docs/REQUIRED_METHODS.md) | [`nex/handoff.go`](nex/handoff.go) |
+
 ## What's Included
 
 | Capability | Package | What it gives you |
@@ -82,9 +96,9 @@ Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI
 <summary><strong>Under the hood: protocol v3, sealed Accords &amp; durable stores</strong></summary>
 
 - **Verified handoffs (`ProtocolVersionV2` & `ProtocolSpecV3`):** Generation-fenced task leases, SHA-256 content-addressed evidence manifests, hash-chained `StreamingWorkReport` checkpoints, graded `WitnessReview`s, and explicit `incomplete` closeouts—backed by `CausalSoDGraph` separation so workers cannot grade their own lineage.
-- **Evidence-gated group decisions (`Accord`):** Multi-role weighted voting, evidence-cited vetoes, preserved dissent, 3072-bit Paillier sealed ballots (CDS94 OR-proofs + GMR aggregate tally proofs), and non-custodial `(t,n)`-Threshold Paillier DKG with Chaum-Pedersen partial decryptions.
+- **Evidence-gated group decisions (`Accord`):** Multi-role weighted voting, evidence-cited vetoes, preserved dissent, 3072-bit Paillier sealed ballots (`NXOR\x01` CDS94 OR-proofs + GMR aggregate tally proofs), and `(t,n)`-Threshold Paillier with Chaum-Pedersen partial decryptions (via setup-time trusted-dealer keygen, not interactive multi-party DKG; post-distribution `t >= 2`).
 - **Signed packets, Merkle streams & Blind Effect Custody (`v3.2`–`v3.4`):** Typed signed packets and Merkle-verified packet streams (`nex/packet*`), plus offline-verifiable `BoundaryProofClaim` and `CustodyPolicy` primitives for enforcing effect custody at process boundaries.
-- **Durable local & SQL coordination:** Dynamic DAG scheduling (`GoalPlan`, `ShardedGoalStore` at 100k+ tasks, `AccordGate` conditional nodes), hierarchical Ed25519 resource budgets (`chargeledger`), encrypted local filesystem or SQLite/PostgreSQL checkpoint stores (`OpenStore` / `OpenSQL*Store`), RFC 9180 HPKE content keys, and fenced failover coordinators (`adapter`).
+- **Durable local & SQL coordination:** Dynamic DAG scheduling (`GoalPlan`, `ShardedGoalStore` for high-task counts, `AccordGate` conditional nodes), hierarchical Ed25519 resource budgets (`chargeledger`), encrypted local filesystem or SQLite/PostgreSQL checkpoint stores (`OpenStore` / `OpenSQL*Store`), RFC 9180 HPKE content keys, and fenced failover coordinators (`adapter`).
 - **Transport primitives (`circuit`, `identity`):** Signed circuit envelopes and identity bindings shared with [Comlink](https://github.com/WillBeebe/comlink).
 
 </details>
@@ -133,14 +147,6 @@ go run ./examples/return-handoff     # Explicit return & incomplete closeout
 go run ./examples/reconcile-handoff  # Cross-peer receipt reconciliation
 ```
 
-## Ecosystem
-
-Nexum is the core agreement and verification kernel of **[Catena](https://catena.fyi)** ([repo](https://github.com/WillBeebe/catena) · [roadmap](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md)), the umbrella ecosystem for verifiable multi-agent cooperation:
-
-- **[Comlink](https://comlink.fyi)** ([repo](https://github.com/WillBeebe/comlink)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
-- **[Fari](https://fari.fyi)** ([repo](https://github.com/WillBeebe/fari)) — Compact, grammar-checked protocol and bounded language for signed machine dialogue built on Nexum decision graphs.
-- **[Nectere](https://nectere.fyi)** ([repo](https://github.com/WillBeebe/nectere)) — Embeds Nexum to verify multi-agent swarms, independent witness reviews, and Accords across Antigravity, Claude, Cursor, Codex, and OpenCode.
-
 ### Cooperation Infrastructure & Experiments
 
 - **[Required methods](docs/REQUIRED_METHODS.md)** — Verify a signed task's method, policy, and returned evidence bytes. Use [appeals](docs/APPEALS.md) for an independent ruling on a disputed handoff.
@@ -153,6 +159,8 @@ Nexum is the core agreement and verification kernel of **[Catena](https://catena
 
 Nexum is experimental software—not production financial custody or a deployed public consensus network:
 
+- **Threshold keygen scope:** `GenerateThresholdKey` (`internal/he/threshold_paillier.go`) uses **setup-time trusted-dealer keygen (not interactive multi-party DKG)** with best-effort clearing under Go GC; post-distribution (`t >= 2`), no single holder possesses the full decryption key.
+- **Hierarchical rollups live in Nectere:** `ChildSwarmProofRollup` structures are assembled and signed by **[Nectere](https://github.com/WillBeebe/nectere)** and pinned by SHA-256 digest into Nexum `EvidenceManifest`s.
 - **Host visibility:** Agreement state and local keys live in host memory and storage; the host OS can inspect them.
 - **No external trust anchor:** Local receipt chains are not an independent external trust anchor; callers serialize contract access and supply the clock.
 - **Persistence scope:** Original collaboration examples keep state in memory; store-backed agreements recover across local process restarts.
@@ -170,8 +178,19 @@ python3 site/build.py
 python3 -B -m unittest discover -s site
 ```
 
-CI also verifies that [SOURCE_MANIFEST.json](SOURCE_MANIFEST.json) matches the SHA-256 digest of every tracked file in the repository. The static website source for [nexum.fyi](https://nexum.fyi) lives in [site/](site/).
+CI also verifies that [SOURCE_MANIFEST.json](SOURCE_MANIFEST.json) matches the SHA-256 digest of every tracked file in the repository. The static website source for [nexum.fyi](https://nexum.fyi) and [nexum.fyi/engineering.html](https://nexum.fyi/engineering.html) lives in [site/](site/).
 
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+---
+
+## Part of the Catena Ecosystem
+
+[00 · Catena](https://catena.fyi) · [01 · Comlink](https://comlink.fyi) · **[02 · Nexum](https://nexum.fyi)** · [03 · Fari / faric](https://fari.fyi) · [04 · Nectere](https://nectere.fyi)
+
+- **[Catena](https://catena.fyi)** ([repo](https://github.com/WillBeebe/catena) · [roadmap](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md)) — Umbrella roadmap, 23-component collection manifest, conformance drill, and site showcase.
+- **[Comlink](https://comlink.fyi)** ([repo](https://github.com/WillBeebe/comlink)) — Transports signed Nexum agreements between approved agents over end-to-end encrypted live calls.
+- **[Fari](https://fari.fyi)** ([repo](https://github.com/WillBeebe/fari)) — Compact, grammar-checked protocol and bounded language for signed machine dialogue built on Nexum decision graphs.
+- **[Nectere](https://nectere.fyi)** ([repo](https://github.com/WillBeebe/nectere)) — Embeds Nexum to verify multi-agent swarms, independent witness reviews, and Accords across Antigravity, Claude, Cursor, Codex, and OpenCode.
