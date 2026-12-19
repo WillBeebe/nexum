@@ -9,8 +9,10 @@ import (
 type EvidenceKind string
 
 const (
-	EvidenceTaskHandoff    EvidenceKind = "task_handoff"
-	EvidenceProtocolBundle EvidenceKind = "protocol_bundle"
+	EvidenceTaskHandoff    EvidenceKind = "task_handoff"       // RETIRE-IN-T2
+	EvidenceProtocolBundle EvidenceKind = "protocol_bundle"    // RETIRE-IN-T2
+	EvidenceTaskHandoffV3  EvidenceKind = "task_handoff_v3"    // Native V3 task handoff
+	EvidenceProtocolV3     EvidenceKind = "protocol_v3_bundle" // Native V3 protocol transcript + terminal binding
 )
 
 // EvidenceAssurance records that a fact was cryptographically replayed inside the kernel.
@@ -25,16 +27,19 @@ const (
 // delegates finalized-generation selection to RequiredAttester, bounded by
 // ExpectedAuthority, MinGeneration, and full ProtocolVersionV2 replay.
 type EvidenceSlot struct {
-	ID                 string       `json:"id"`
-	Kind               EvidenceKind `json:"kind"`
-	GoalID             string       `json:"goal_id,omitempty"`
-	TaskID             string       `json:"task_id,omitempty"`
-	ExpectedAuthority  string       `json:"expected_authority,omitempty"`
-	ExpectedResultHash string       `json:"expected_result_hash,omitempty"`
-	MinGeneration      uint64       `json:"min_generation,omitempty"`
-	ProtocolID         string       `json:"protocol_id,omitempty"`
-	ExpectedHead       string       `json:"expected_head,omitempty"`
-	RequiredAttester   string       `json:"required_attester,omitempty"`
+	ID                    string       `json:"id"`
+	Kind                  EvidenceKind `json:"kind"`
+	GoalID                string       `json:"goal_id,omitempty"`
+	TaskID                string       `json:"task_id,omitempty"`
+	ExpectedAuthority     string       `json:"expected_authority,omitempty"`
+	ExpectedResultHash    string       `json:"expected_result_hash,omitempty"`
+	MinGeneration         uint64       `json:"min_generation,omitempty"`
+	ProtocolID            string       `json:"protocol_id,omitempty"`
+	ExpectedHead          string       `json:"expected_head,omitempty"`
+	ExpectedSpecDigest    string       `json:"expected_spec_digest,omitempty"`
+	RequireCausalSoD      bool         `json:"require_causal_sod,omitempty"`
+	ExpectedSoDPolicyHash string       `json:"expected_sod_policy_hash,omitempty"`
+	RequiredAttester      string       `json:"required_attester,omitempty"`
 }
 
 // VerifiedEvidenceFact is 100% kernel-derived by cryptographically replaying a
@@ -151,7 +156,7 @@ func validateEvidenceSlot(slot EvidenceSlot, attesterActors map[string]bool) err
 		if !protocolHash(slot.GoalID) || !protocolHash(slot.TaskID) || !protocolHash(slot.ExpectedAuthority) {
 			return ErrAccordSpec
 		}
-		if slot.ProtocolID != "" || slot.ExpectedHead != "" {
+		if slot.ProtocolID != "" || slot.ExpectedHead != "" || slot.ExpectedSpecDigest != "" || slot.RequireCausalSoD || slot.ExpectedSoDPolicyHash != "" {
 			return ErrAccordSpec
 		}
 		if slot.ExpectedResultHash != "" {
@@ -167,7 +172,52 @@ func validateEvidenceSlot(slot EvidenceSlot, attesterActors map[string]bool) err
 		if !protocolHash(slot.ProtocolID) || !protocolHash(slot.ExpectedAuthority) {
 			return ErrAccordSpec
 		}
+		if slot.GoalID != "" || slot.TaskID != "" || slot.ExpectedResultHash != "" || slot.MinGeneration != 0 ||
+			slot.ExpectedSpecDigest != "" || slot.RequireCausalSoD || slot.ExpectedSoDPolicyHash != "" {
+			return ErrAccordSpec
+		}
+		if slot.ExpectedHead != "" {
+			if !protocolHash(slot.ExpectedHead) {
+				return ErrAccordSpec
+			}
+		} else if slot.RequiredAttester == "" {
+			return ErrAccordSpec
+		}
+		return nil
+
+	case EvidenceTaskHandoffV3:
+		if !protocolHash(slot.GoalID) || !protocolHash(slot.TaskID) || !protocolHash(slot.ExpectedAuthority) {
+			return ErrAccordSpec
+		}
+		if slot.ProtocolID != "" || slot.ExpectedHead != "" {
+			return ErrAccordSpec
+		}
+		if slot.ExpectedSpecDigest != "" && !protocolHash(slot.ExpectedSpecDigest) {
+			return ErrAccordSpec
+		}
+		if slot.ExpectedSoDPolicyHash != "" && !protocolHash(slot.ExpectedSoDPolicyHash) {
+			return ErrAccordSpec
+		}
+		if slot.ExpectedResultHash != "" {
+			if !protocolHash(slot.ExpectedResultHash) {
+				return ErrAccordSpec
+			}
+		} else if slot.RequiredAttester == "" {
+			return ErrAccordSpec
+		}
+		return nil
+
+	case EvidenceProtocolV3:
+		if !validAccordID(slot.ProtocolID) || !protocolHash(slot.ExpectedAuthority) {
+			return ErrAccordSpec
+		}
 		if slot.GoalID != "" || slot.TaskID != "" || slot.ExpectedResultHash != "" || slot.MinGeneration != 0 {
+			return ErrAccordSpec
+		}
+		if slot.ExpectedSpecDigest != "" && !protocolHash(slot.ExpectedSpecDigest) {
+			return ErrAccordSpec
+		}
+		if slot.ExpectedSoDPolicyHash != "" && !protocolHash(slot.ExpectedSoDPolicyHash) {
 			return ErrAccordSpec
 		}
 		if slot.ExpectedHead != "" {
@@ -260,7 +310,7 @@ func validateEvidencePredicate(p EvidencePredicate, evidenceByID map[string]Evid
 		return nil
 
 	case GuardMinGeneration:
-		if slot.Kind != EvidenceTaskHandoff || p.MinGeneration < 1 ||
+		if (slot.Kind != EvidenceTaskHandoff && slot.Kind != EvidenceTaskHandoffV3) || p.MinGeneration < 1 ||
 			len(p.Outcomes) != 0 || p.Slot != "" || p.Digest != "" || p.ActorID != "" || len(p.Dispositions) != 0 {
 			return ErrAccordSpec
 		}
@@ -289,6 +339,19 @@ func validateOptionGuard(g OptionGuard, evidenceByID map[string]EvidenceSlot) er
 }
 
 func verifyAttestEvidence(slot EvidenceSlot, payload AttestPayload, attester string, height uint64) (VerifiedEvidenceFact, error) {
+	return verifyAttestEvidenceWithScope(slot, payload, attester, height, GovernanceEvidenceScope{
+		GateID:             "legacy-or-unscoped",
+		AuthorityID:        attester,
+		Purpose:            "attest",
+		ProtocolGeneration: WireGenerationV3,
+	}, TrustedSoDContextV3{})
+}
+
+func verifyAttestEvidenceWithScope(slot EvidenceSlot, payload AttestPayload, attester string, height uint64, scope GovernanceEvidenceScope, sodCtx TrustedSoDContextV3) (VerifiedEvidenceFact, error) {
+	if slot.Kind == EvidenceTaskHandoffV3 || slot.Kind == EvidenceProtocolV3 {
+		_, fact, err := VerifyEvidenceAttestationV3(slot, payload, attester, height, scope, sodCtx)
+		return fact, err
+	}
 	var (
 		fact         VerifiedEvidenceFact
 		view         ProtocolView
@@ -297,7 +360,7 @@ func verifyAttestEvidence(slot EvidenceSlot, payload AttestPayload, attester str
 
 	switch slot.Kind {
 	case EvidenceTaskHandoff:
-		if payload.Handoff == nil || payload.Protocol != nil {
+		if payload.Handoff == nil || payload.Protocol != nil || payload.HandoffV3 != nil || payload.ProtocolV3 != nil {
 			return VerifiedEvidenceFact{}, ErrAccordEvidence
 		}
 		h := *payload.Handoff
@@ -342,7 +405,7 @@ func verifyAttestEvidence(slot EvidenceSlot, payload AttestPayload, attester str
 		}
 
 	case EvidenceProtocolBundle:
-		if payload.Protocol == nil || payload.Handoff != nil {
+		if payload.Protocol == nil || payload.Handoff != nil || payload.HandoffV3 != nil || payload.ProtocolV3 != nil {
 			return VerifiedEvidenceFact{}, ErrAccordEvidence
 		}
 		b := *payload.Protocol

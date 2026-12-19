@@ -18,8 +18,10 @@ const (
 type BallotPrivacy string
 
 const (
-	BallotPrivacyPublic         BallotPrivacy = "public"
-	BallotPrivacySealedPaillier BallotPrivacy = "sealed_paillier"
+	BallotPrivacyPublic            BallotPrivacy = "public"
+	BallotPrivacySealedPaillier    BallotPrivacy = "sealed_paillier" // RETIRE-IN-T2: legacy V2 sealed mode
+	BallotPrivacyTwoPhaseSealed    BallotPrivacy = "two_phase_sealed"
+	BallotPrivacyThresholdPaillier BallotPrivacy = "threshold_paillier"
 )
 
 // BallotPosition is a participant's explicit stance on one option.

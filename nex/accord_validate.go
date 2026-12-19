@@ -560,8 +560,8 @@ func (b OptionBinding) validateReason() string {
 		if b.ProtocolSpec == nil {
 			return "OptionBinding(protocol_spec) requires ProtocolSpec"
 		}
-		if b.TaskSpec != nil || b.Disposition != "" || b.ActionHash != "" || b.ParametersHash != "" {
-			return "OptionBinding(protocol_spec) must not set TaskSpec, Disposition, ActionHash, or ParametersHash"
+		if b.ProtocolSpecV3 != nil || b.TaskSpec != nil || b.Disposition != "" || b.ActionHash != "" || b.ParametersHash != "" {
+			return "OptionBinding(protocol_spec) must not set ProtocolSpecV3, TaskSpec, Disposition, ActionHash, or ParametersHash"
 		}
 		if b.ProtocolSpec.Version != ProtocolVersionV2 {
 			return fmt.Sprintf("OptionBinding(protocol_spec) requires ProtocolVersionV2 (got %d)", b.ProtocolSpec.Version)
@@ -573,12 +573,26 @@ func (b OptionBinding) validateReason() string {
 			return fmt.Sprintf("invalid embedded ProtocolSpec: %v", err)
 		}
 		return ""
+	case BindingProtocolSpecV3:
+		if b.ProtocolSpecV3 == nil {
+			return "OptionBinding(protocol_spec_v3) requires ProtocolSpecV3"
+		}
+		if b.ProtocolSpec != nil || b.TaskSpec != nil || b.Disposition != "" || b.ActionHash != "" || b.ParametersHash != "" {
+			return "OptionBinding(protocol_spec_v3) must not set ProtocolSpec, TaskSpec, Disposition, ActionHash, or ParametersHash"
+		}
+		if b.ProtocolSpecV3.Version != ProtocolVersionV3 {
+			return fmt.Sprintf("OptionBinding(protocol_spec_v3) requires ProtocolVersionV3 (got %d)", b.ProtocolSpecV3.Version)
+		}
+		if err := b.ProtocolSpecV3.Validate(); err != nil {
+			return fmt.Sprintf("invalid embedded ProtocolSpecV3: %v", err)
+		}
+		return ""
 	case BindingTaskSpec:
 		if b.TaskSpec == nil {
 			return "OptionBinding(task_spec) requires TaskSpec"
 		}
-		if b.ProtocolSpec != nil || b.Disposition != "" || b.ActionHash != "" || b.ParametersHash != "" {
-			return "OptionBinding(task_spec) must not set ProtocolSpec, Disposition, ActionHash, or ParametersHash"
+		if b.ProtocolSpec != nil || b.ProtocolSpecV3 != nil || b.Disposition != "" || b.ActionHash != "" || b.ParametersHash != "" {
+			return "OptionBinding(task_spec) must not set ProtocolSpec, ProtocolSpecV3, Disposition, ActionHash, or ParametersHash"
 		}
 		if !validTaskSpecStrings(*b.TaskSpec) {
 			return "OptionBinding(task_spec) contains invalid UTF-8 or NUL bytes"
@@ -591,8 +605,8 @@ func (b OptionBinding) validateReason() string {
 		}
 		return ""
 	case BindingDisposition:
-		if b.ProtocolSpec != nil || b.TaskSpec != nil {
-			return "OptionBinding(disposition) must not set ProtocolSpec or TaskSpec"
+		if b.ProtocolSpec != nil || b.ProtocolSpecV3 != nil || b.TaskSpec != nil {
+			return "OptionBinding(disposition) must not set ProtocolSpec, ProtocolSpecV3, or TaskSpec"
 		}
 		if !allowedBindingDisposition(b.Disposition) {
 			return fmt.Sprintf("invalid OptionBinding.Disposition %s (allowed: continue, retry, renegotiate, refuse, hold, remediate)", shortQuote(b.Disposition))
@@ -607,6 +621,23 @@ func (b OptionBinding) validateReason() string {
 	default:
 		return fmt.Sprintf("unknown OptionBinding.Kind %s", shortQuote(string(b.Kind)))
 	}
+}
+
+// validateOptionBindingV3Only strictly rejects retired V2 BindingProtocolSpec
+// on native V3 Accords while validating BindingProtocolSpecV3, BindingTaskSpec,
+// and BindingDisposition.
+func validateOptionBindingV3Only(b OptionBinding) error {
+	if b.Kind == BindingProtocolSpec || b.ProtocolSpec != nil {
+		return fmt.Errorf("%w: V2 protocol_spec binding is retired on V3", ErrAccordBinding)
+	}
+	return b.validate()
+}
+
+func validateAccordOptionV3Only(opt AccordOption, evidenceByID map[string]EvidenceSlot, roleVoterCount, roleVoterWeight map[string]uint64) error {
+	if err := validateOptionBindingV3Only(opt.Binding); err != nil {
+		return err
+	}
+	return validateAccordOption(opt, evidenceByID, roleVoterCount, roleVoterWeight)
 }
 
 func (b OptionBinding) validate() error {
@@ -665,7 +696,8 @@ func validAccordSpecStrings(s AccordSpec) bool {
 			!validUTF8NoControl(slot.GoalID) || !validUTF8NoControl(slot.TaskID) ||
 			!validUTF8NoControl(slot.ExpectedAuthority) || !validUTF8NoControl(slot.ExpectedResultHash) ||
 			!validUTF8NoControl(slot.ProtocolID) || !validUTF8NoControl(slot.ExpectedHead) ||
-			!validUTF8NoControl(slot.RequiredAttester) {
+			!validUTF8NoControl(slot.RequiredAttester) || !validUTF8NoControl(slot.ExpectedSpecDigest) ||
+			!validUTF8NoControl(slot.ExpectedSoDPolicyHash) {
 			return false
 		}
 	}
@@ -741,6 +773,11 @@ func validOptionBindingStrings(b OptionBinding) bool {
 	}
 	if b.ProtocolSpec != nil && !validProtocolSpecStrings(*b.ProtocolSpec) {
 		return false
+	}
+	if b.ProtocolSpecV3 != nil {
+		if !validUTF8NoControl(b.ProtocolSpecV3.ProtocolID) || !validUTF8NoControl(b.ProtocolSpecV3.Nonce) || !validUTF8NoNUL(b.ProtocolSpecV3.Purpose) {
+			return false
+		}
 	}
 	if b.TaskSpec != nil && !validTaskSpecStrings(*b.TaskSpec) {
 		return false

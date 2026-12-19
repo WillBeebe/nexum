@@ -142,6 +142,10 @@ func cloneOptionBinding(b OptionBinding) OptionBinding {
 		ps := cloneProtocolSpec(*b.ProtocolSpec)
 		out.ProtocolSpec = &ps
 	}
+	if b.ProtocolSpecV3 != nil {
+		ps3 := cloneProtocolSpecV3(*b.ProtocolSpecV3)
+		out.ProtocolSpecV3 = &ps3
+	}
 	if b.TaskSpec != nil {
 		ts := cloneTaskSpec(*b.TaskSpec)
 		out.TaskSpec = &ts
@@ -289,6 +293,14 @@ func cloneAccordCommand(c AccordCommand) AccordCommand {
 		if c.Attest.Protocol != nil {
 			pb := cloneProtocolBundle(*c.Attest.Protocol)
 			a.Protocol = &pb
+		}
+		if c.Attest.HandoffV3 != nil {
+			h3 := cloneTaskHandoffV3(*c.Attest.HandoffV3)
+			a.HandoffV3 = &h3
+		}
+		if c.Attest.ProtocolV3 != nil {
+			p3 := cloneProtocolV3EvidenceBundle(*c.Attest.ProtocolV3)
+			a.ProtocolV3 = &p3
 		}
 		out.Attest = &a
 	}

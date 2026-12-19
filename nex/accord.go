@@ -107,13 +107,14 @@ type AccordRoleGrant struct {
 type BindingKind string
 
 const (
-	BindingProtocolSpec BindingKind = "protocol_spec"
-	BindingTaskSpec     BindingKind = "task_spec"
-	BindingDisposition  BindingKind = "disposition"
+	BindingProtocolSpec   BindingKind = "protocol_spec"    // RETIRE-IN-T2: V2 ProtocolSpec binding
+	BindingProtocolSpecV3 BindingKind = "protocol_spec_v3" // Native V3 ProtocolSpecV3 binding
+	BindingTaskSpec       BindingKind = "task_spec"
+	BindingDisposition    BindingKind = "disposition"
 )
 
-// OptionBinding commits an option to an enforceable downstream ProtocolSpec,
-// TaskSpec, or policy disposition.
+// OptionBinding commits an option to an enforceable downstream ProtocolSpecV3
+// (or legacy V2 ProtocolSpec until t2 retirement), TaskSpec, or policy disposition.
 //
 // When Kind is BindingDisposition, Disposition accepts all six named
 // disposition constants: DispositionContinue, DispositionRetry,
@@ -122,12 +123,13 @@ const (
 // ReturnManifest.Disposition, and GuardDispositionIn, which accept only the
 // first four protocol dispositions).
 type OptionBinding struct {
-	Kind           BindingKind   `json:"kind"`
-	ProtocolSpec   *ProtocolSpec `json:"protocol_spec,omitempty"`
-	TaskSpec       *TaskSpec     `json:"task_spec,omitempty"`
-	Disposition    string        `json:"disposition,omitempty"`
-	ActionHash     string        `json:"action_hash,omitempty"`
-	ParametersHash string        `json:"parameters_hash,omitempty"`
+	Kind           BindingKind     `json:"kind"`
+	ProtocolSpec   *ProtocolSpec   `json:"protocol_spec,omitempty"`    // RETIRE-IN-T2
+	ProtocolSpecV3 *ProtocolSpecV3 `json:"protocol_spec_v3,omitempty"` // Native V3
+	TaskSpec       *TaskSpec       `json:"task_spec,omitempty"`
+	Disposition    string          `json:"disposition,omitempty"`
+	ActionHash     string          `json:"action_hash,omitempty"`
+	ParametersHash string          `json:"parameters_hash,omitempty"`
 }
 
 // Commitment returns the canonical downstream commitment for a valid binding,
@@ -139,6 +141,12 @@ func (b OptionBinding) Commitment() string {
 	switch b.Kind {
 	case BindingProtocolSpec:
 		return Hash(*b.ProtocolSpec)
+	case BindingProtocolSpecV3:
+		d, err := b.ProtocolSpecV3.Digest()
+		if err != nil {
+			return ""
+		}
+		return d
 	case BindingTaskSpec:
 		return b.TaskSpec.ID()
 	case BindingDisposition:
@@ -196,11 +204,14 @@ type ProposePayload struct {
 	Option AccordOption `json:"option"`
 }
 
-// AttestPayload supplies a pinned upstream TaskHandoff or ProtocolBundle proof.
+// AttestPayload supplies a pinned upstream V3 TaskHandoffV3 or
+// ProtocolV3EvidenceBundle proof (or legacy V2 payloads until t2 retirement).
 type AttestPayload struct {
-	EvidenceID string          `json:"evidence_id"`
-	Handoff    *TaskHandoff    `json:"handoff,omitempty"`
-	Protocol   *ProtocolBundle `json:"protocol,omitempty"`
+	EvidenceID string                    `json:"evidence_id"`
+	Handoff    *TaskHandoff              `json:"handoff,omitempty"`     // RETIRE-IN-T2
+	Protocol   *ProtocolBundle           `json:"protocol,omitempty"`    // RETIRE-IN-T2
+	HandoffV3  *TaskHandoffV3            `json:"handoff_v3,omitempty"`  // Native V3
+	ProtocolV3 *ProtocolV3EvidenceBundle `json:"protocol_v3,omitempty"` // Native V3
 }
 
 // VotePayload records one participant's signed ballot on a candidate option,

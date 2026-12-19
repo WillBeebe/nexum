@@ -1738,7 +1738,10 @@ func FinalizeTwoPhaseThresholdTally(
 	if talliedAt != 0 && talliedAt != maxPartialAt {
 		return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseTally
 	}
-	if _, err := verifyTwoPhaseThresholdAccordPreTally(accordBundle, pk, roster, effectiveTalliedAt); err != nil {
+	accord.mu.Lock()
+	sodCtx := accord.sodCtx
+	accord.mu.Unlock()
+	if _, err := verifyTwoPhaseThresholdAccordPreTally(accordBundle, pk, roster, effectiveTalliedAt, sodCtx); err != nil {
 		return TwoPhaseThresholdAccordBundle{}, err
 	}
 	if err := runParallelOrdered(len(sortedPartials), 0, func(idx int) error {
@@ -1757,11 +1760,16 @@ func FinalizeTwoPhaseThresholdTally(
 		accord.mu.Unlock()
 		return TwoPhaseThresholdAccordBundle{}, ErrTwoPhasePhase
 	}
-	facts := make(map[string]VerifiedEvidenceFact, len(accord.evidenceFacts))
-	for k, v := range accord.evidenceFacts {
-		facts[k] = cloneVerifiedEvidenceFact(v)
+	govFactsSlice := make([]GovernanceEvidenceFact, 0, len(accord.govFacts))
+	for _, gf := range accord.govFacts {
+		govFactsSlice = append(govFactsSlice, gf)
 	}
-	tallies, winnerID, deadlock := evaluateTwoPhaseOutcome(accord.spec, accord.freeze.Options, synthProof, facts)
+	factSet, fErr := NewGovernanceEvidenceSet(accord.spec.evidenceScope(), govFactsSlice...)
+	if fErr != nil {
+		accord.mu.Unlock()
+		return TwoPhaseThresholdAccordBundle{}, fErr
+	}
+	tallies, winnerID, deadlock := evaluateTwoPhaseOutcome(accord.spec, accord.freeze.Options, synthProof, snap.ParticipatingCount, snap.ParticipatingWeight, factSet)
 	accord.mu.Unlock()
 
 	tr := TwoPhaseThresholdTallyResult{
@@ -1805,11 +1813,12 @@ type verifiedTwoPhasePreTally struct {
 	specDigestHex   string
 	roster          []ThresholdAuthority
 	freeze          FreezeOptionsCommitment
-	facts           map[string]VerifiedEvidenceFact
+	facts           []VerifiedEvidenceFact
+	factSet         *GovernanceEvidenceSet
 	maxBallotCastAt int64
 }
 
-func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBundle, pk *he.ThresholdPublicKey, authorities []ThresholdAuthority, talliedAt int64) (verifiedTwoPhasePreTally, error) {
+func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBundle, pk *he.ThresholdPublicKey, authorities []ThresholdAuthority, talliedAt int64, sodCtx TrustedSoDContextV3) (verifiedTwoPhasePreTally, error) {
 	spec := accordBundle.Spec
 	specDigest, err := spec.SpecDigest()
 	if err != nil {
@@ -1918,7 +1927,10 @@ func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBund
 	}
 
 	// 2. Replay signed evidence attestations.
+	scope := spec.evidenceScope()
 	facts := make(map[string]VerifiedEvidenceFact, len(accordBundle.Attests))
+	govFactsSlice := make([]GovernanceEvidenceFact, 0, len(accordBundle.Attests))
+	verFactsSlice := make([]VerifiedEvidenceFact, 0, len(accordBundle.Attests))
 	for _, at := range accordBundle.Attests {
 		if at.AccordID != spec.AccordID || at.SpecDigest != specDigestHex || at.Height == 0 {
 			return verifiedTwoPhasePreTally{}, ErrAccordEvidence
@@ -1949,11 +1961,29 @@ func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBund
 		if slot.RequiredAttester != "" && at.AttesterID != slot.RequiredAttester {
 			return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
 		}
-		fact, err := verifyAttestEvidence(slot, at.Payload, at.AttesterID, at.Height)
+		var (
+			fact    VerifiedEvidenceFact
+			govFact GovernanceEvidenceFact
+		)
+		if slot.Kind == EvidenceTaskHandoffV3 || slot.Kind == EvidenceProtocolV3 {
+			govFact, fact, err = VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
+		} else {
+			// RETIRE-IN-T2: remove legacy V2 evidence branch once session/ migrates.
+			fact, err = verifyAttestEvidence(slot, at.Payload, at.AttesterID, at.Height)
+			if err == nil {
+				govFact = mintGovernanceEvidenceFact(scope, fact)
+			}
+		}
 		if err != nil {
 			return verifiedTwoPhasePreTally{}, err
 		}
 		facts[slot.ID] = fact
+		govFactsSlice = append(govFactsSlice, govFact)
+		verFactsSlice = append(verFactsSlice, fact)
+	}
+	factSet, err := NewGovernanceEvidenceSet(scope, govFactsSlice...)
+	if err != nil {
+		return verifiedTwoPhasePreTally{}, err
 	}
 
 	// 3. Verify atomic FreezeOptionsCommitment (rejecting post-freeze tampering).
@@ -2030,7 +2060,8 @@ func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBund
 		specDigestHex:   specDigestHex,
 		roster:          roster,
 		freeze:          freeze,
-		facts:           facts,
+		facts:           verFactsSlice,
+		factSet:         factSet,
 		maxBallotCastAt: maxBallotCastAt,
 	}, nil
 }
@@ -2046,34 +2077,46 @@ func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBund
 // Lagrange plaintext recovery, OptionGuards, mandatory roles, deterministic
 // winner/deadlock selection, and TallyDigest.
 func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
+	_, _, err := verifyTwoPhaseThresholdAccordWithFacts(bundle, TrustedSoDContextV3{})
+	return err
+}
+
+// VerifyTwoPhaseThresholdAccordWithContext verifies bundle offline with explicit
+// trusted SoD policy context for native V3 evidence attestations.
+func VerifyTwoPhaseThresholdAccordWithContext(bundle TwoPhaseThresholdAccordBundle, sodCtx TrustedSoDContextV3) error {
+	_, _, err := verifyTwoPhaseThresholdAccordWithFacts(bundle, sodCtx)
+	return err
+}
+
+func verifyTwoPhaseThresholdAccordWithFacts(bundle TwoPhaseThresholdAccordBundle, sodCtx TrustedSoDContextV3) ([]VerifiedEvidenceFact, *GovernanceEvidenceSet, error) {
 	if bundle.ThresholdTally == nil || bundle.Accord.Tally != nil {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	tr := *bundle.ThresholdTally
-	pre, err := verifyTwoPhaseThresholdAccordPreTally(bundle.Accord, tr.ThresholdPublicKey, tr.Authorities, tr.TalliedAt)
+	pre, err := verifyTwoPhaseThresholdAccordPreTally(bundle.Accord, tr.ThresholdPublicKey, tr.Authorities, tr.TalliedAt, sodCtx)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	spec := pre.spec
 	specDigestHex := pre.specDigestHex
 	roster := pre.roster
 	freeze := pre.freeze
-	facts := pre.facts
+	factSet := pre.factSet
 	maxBallotCastAt := pre.maxBallotCastAt
 
 	// 5. Recompute homomorphic aggregate snapshot and verify exact equality.
 	if tr.AccordID != spec.AccordID || tr.SpecDigest != specDigestHex || tr.FreezeCommitmentDigest != freeze.CommitmentDigest ||
 		tr.TalliedAt <= 0 || tr.TalliedAt < freeze.FreezeTimestamp {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	wantSnap, err := computeTwoPhaseThresholdSnapshotFromBundle(bundle.Accord, tr.ThresholdPublicKey)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	rawWantSnap, err1 := json.Marshal(wantSnap)
 	rawGotSnap, err2 := json.Marshal(tr.Snapshot)
 	if err1 != nil || err2 != nil || !bytes.Equal(rawWantSnap, rawGotSnap) {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 
 	// 6. Verify >= t distinct canonically-ordered Ed25519-signed Chaum-Pedersen partial decryptions
@@ -2083,13 +2126,13 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 	var maxPartialAt int64
 	for i, p := range tr.PartialDecryptions {
 		if seenIdx[p.AuthorityIndex] || seenActor[p.AuthorityActor] {
-			return ErrThresholdDuplicateShare
+			return nil, nil, ErrThresholdDuplicateShare
 		}
 		if i > 0 && tr.PartialDecryptions[i-1].AuthorityIndex >= p.AuthorityIndex {
-			return ErrTwoPhaseTally
+			return nil, nil, ErrTwoPhaseTally
 		}
 		if p.CreatedAt <= 0 || p.CreatedAt < freeze.FreezeTimestamp || p.CreatedAt < maxBallotCastAt {
-			return ErrTwoPhaseTally
+			return nil, nil, ErrTwoPhaseTally
 		}
 		if p.CreatedAt > maxPartialAt {
 			maxPartialAt = p.CreatedAt
@@ -2098,43 +2141,43 @@ func VerifyTwoPhaseThresholdAccord(bundle TwoPhaseThresholdAccordBundle) error {
 		seenActor[p.AuthorityActor] = true
 	}
 	if len(tr.PartialDecryptions) < tr.ThresholdPublicKey.Threshold {
-		return ErrThresholdQuorum
+		return nil, nil, ErrThresholdQuorum
 	}
 	if tr.TalliedAt != maxPartialAt {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	if err := runParallelOrdered(len(tr.PartialDecryptions), 0, func(idx int) error {
 		return verifyTwoPhaseThresholdPartialValidated(tr.ThresholdPublicKey, roster, wantSnap, tr.PartialDecryptions[idx])
 	}); err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	// 7. Reconstruct plaintext totals via Lagrange interpolation and verify outcome + TallyDigest.
 	wantResults, synthProof, err := combineTwoPhaseThresholdResultsVerified(tr.ThresholdPublicKey, roster, wantSnap, tr.PartialDecryptions, true)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	rawWantRes, err1 := json.Marshal(wantResults)
 	rawGotRes, err2 := json.Marshal(tr.OptionResults)
 	if err1 != nil || err2 != nil || !bytes.Equal(rawWantRes, rawGotRes) {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 
-	wantTallies, wantWinner, wantDeadlock := evaluateTwoPhaseOutcome(spec, freeze.Options, synthProof, facts)
+	wantTallies, wantWinner, wantDeadlock := evaluateTwoPhaseOutcome(spec, freeze.Options, synthProof, wantSnap.ParticipatingCount, wantSnap.ParticipatingWeight, factSet)
 	if tr.WinningOptionID != wantWinner || tr.DeadlockReason != wantDeadlock {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	rawWantTallies, err1 := json.Marshal(wantTallies)
 	rawGotTallies, err2 := json.Marshal(tr.OptionTallies)
 	if err1 != nil || err2 != nil || !bytes.Equal(rawWantTallies, rawGotTallies) {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 
 	wantTallyDigest, err := computeTwoPhaseThresholdTallyDigest(tr)
 	if err != nil || tr.TallyDigest != wantTallyDigest {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
-	return nil
+	return pre.facts, factSet, nil
 }
 
 func cloneTwoPhaseThresholdPartial(p TwoPhaseThresholdPartialDecryption) TwoPhaseThresholdPartialDecryption {

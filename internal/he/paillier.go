@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"math"
@@ -219,6 +220,10 @@ type sha256Hasher struct {
 	idxBuf  [4]byte
 	rootBuf [sha256.Size]byte
 	sumBuf  [sha256.Size]byte
+}
+
+func sha256PoolNewHash() hash.Hash {
+	return sha256.New()
 }
 
 var sha256Pool = sync.Pool{
@@ -506,6 +511,89 @@ type Paillier struct {
 	gmrPrivYs    []*big.Int
 	gmrPrivRoots [][]byte
 	gmrPrivErr   error
+
+	providerIdentity ProviderIdentity
+	scratch          *scratchPool
+	exposed          atomic.Bool
+	wiped            atomic.Bool
+	wipeOnce         sync.Once
+	privMu           sync.RWMutex
+}
+
+// ProviderIdentity returns the immutable provider identity bound to p, or zero for public-only keys.
+func (p *Paillier) ProviderIdentity() ProviderIdentity {
+	if p == nil {
+		return ProviderIdentity{}
+	}
+	return p.providerIdentity
+}
+
+// MarkExposed records that p's public modulus has been published/exposed so it
+// can never be returned to an unused key pool.
+func (p *Paillier) MarkExposed() {
+	if p != nil {
+		p.exposed.Store(true)
+	}
+}
+
+// IsExposed reports whether p has been marked exposed.
+func (p *Paillier) IsExposed() bool {
+	if p == nil {
+		return false
+	}
+	return p.exposed.Load()
+}
+
+// IsWiped reports whether p's private key material has been revoked and wiped.
+func (p *Paillier) IsWiped() bool {
+	return p == nil || p.wiped.Load()
+}
+
+// Wipe revokes access, drains active private operations, and best-effort zeroes
+// private factors (lambda, mu, gmrPrivDN, cached GMR roots).
+func (p *Paillier) Wipe() {
+	if p == nil {
+		return
+	}
+	p.wipeOnce.Do(func() {
+		p.wiped.Store(true)
+		p.privMu.Lock()
+		defer p.privMu.Unlock()
+		wipeDealerBigInt("paillier_lambda", p.lambda)
+		wipeDealerBigInt("paillier_mu", p.mu)
+		wipeDealerBigInt("paillier_gmr_dn", p.gmrPrivDN)
+		for _, root := range p.gmrPrivRoots {
+			clear(root)
+		}
+		p.lambda = nil
+		p.mu = nil
+		p.gmrPrivDN = nil
+		p.gmrPrivYs = nil
+		p.gmrPrivRoots = nil
+	})
+}
+
+func (p *Paillier) beginPrivateBorrow() bool {
+	if p == nil || p.wiped.Load() {
+		return false
+	}
+	p.privMu.RLock()
+	if p.wiped.Load() {
+		p.privMu.RUnlock()
+		return false
+	}
+	return true
+}
+
+func (p *Paillier) endPrivateBorrow() {
+	p.privMu.RUnlock()
+}
+
+func (p *Paillier) privateScratch() *scratchPool {
+	if p != nil && p.scratch != nil {
+		return p.scratch
+	}
+	return refSecretScratch
 }
 
 func (p *Paillier) getPublicCoprimeChallenges() ([]*big.Int, error) {
@@ -530,18 +618,27 @@ func (p *Paillier) getPrivateGMR() ([]*big.Int, [][]byte, error) {
 			p.gmrPrivErr = ErrEnc
 			return
 		}
+		sp := p.privateScratch()
 		roots := make([][]byte, coprimeChallengeCount)
 		var wg sync.WaitGroup
 		wg.Add(coprimeChallengeCount)
 		for i := 0; i < coprimeChallengeCount; i++ {
 			go func(idx int) {
 				defer wg.Done()
-				roots[idx] = new(big.Int).Exp(ys[idx], dN, p.n).Bytes()
+				tmp := sp.acquireBigInt()
+				modExp(tmp, ys[idx], dN, p.n)
+				roots[idx] = tmp.Bytes()
+				wipeDealerBigInt("paillier_gmr_tmp", tmp)
+				sp.releaseBigInt(tmp)
 			}(i)
 		}
 		wg.Wait()
 		for i := 0; i < coprimeChallengeCount; i++ {
 			if !isCanonicalPositive(roots[i]) {
+				wipeDealerBigInt("paillier_gmr_dn", dN)
+				for _, rt := range roots {
+					clear(rt)
+				}
 				p.gmrPrivErr = ErrEnc
 				return
 			}
@@ -623,62 +720,101 @@ func (p *Paillier) modulusByteLens() (int, int) {
 // NewPaillier generates a fresh keypair with a modulus of bits
 // (MinPaillierBits..MaxPaillierBits even, i.e., 3072..8192; DefaultPaillierBits is 3072).
 func NewPaillier(bits int) (*Paillier, error) {
+	return newPaillierWithProvider(bits, mathBigRefIdentity, refSecretScratch)
+}
+
+func newPaillierWithProvider(bits int, id ProviderIdentity, scratch *scratchPool) (*Paillier, error) {
 	if bits < MinPaillierBits || bits > MaxPaillierBits || bits%2 != 0 {
 		return nil, ErrKeyGen
 	}
+	for {
+		pub, ok, err := generatePaillierAttempt(bits, id, scratch)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return pub, nil
+		}
+	}
+}
+
+func generatePaillierAttempt(bits int, id ProviderIdentity, scratch *scratchPool) (*Paillier, bool, error) {
 	pBits := bits / 2
 	qBits := bits - pBits
 	one := big.NewInt(1)
 	// p, q distinct primes generated concurrently (big.Int.ProbablyPrime via rand.Prime)
-	for {
-		var (
-			p, q       *big.Int
-			pErr, qErr error
-			wg         sync.WaitGroup
-		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			p, pErr = rand.Prime(rand.Reader, pBits)
-		}()
-		go func() {
-			defer wg.Done()
-			q, qErr = rand.Prime(rand.Reader, qBits)
-		}()
-		wg.Wait()
-		if pErr != nil || qErr != nil {
-			return nil, ErrKeyGen
-		}
-		if p.Cmp(q) == 0 {
-			continue
-		}
-		n := new(big.Int).Mul(p, q)
-		if n.BitLen() != bits {
-			continue
-		}
-		lambda := lcm(pMinus1(p), pMinus1(q))
-		if new(big.Int).GCD(nil, nil, n, lambda).Cmp(one) != 0 {
-			continue
-		}
-		pub := newPaillierPublic(n)
-		// mu = (L(g^lambda mod n^2))^-1 mod n
-		x := pub.powG(lambda)
-		L := new(big.Int).Div(new(big.Int).Sub(x, one), n)
-		mu := new(big.Int).ModInverse(L, n)
-		if mu == nil {
-			continue // rare; retry with fresh primes
-		}
-		pub.lambda = lambda
-		pub.mu = mu
-		return pub, nil
+	var (
+		p, q       *big.Int
+		pErr, qErr error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		p, pErr = rand.Prime(rand.Reader, pBits)
+	}()
+	go func() {
+		defer wg.Done()
+		q, qErr = rand.Prime(rand.Reader, qBits)
+	}()
+	wg.Wait()
+	defer func() {
+		wipeDealerBigInt("paillier_keygen_p", p)
+		wipeDealerBigInt("paillier_keygen_q", q)
+	}()
+	if pErr != nil || qErr != nil {
+		return nil, false, ErrKeyGen
 	}
+	if p.Cmp(q) == 0 {
+		return nil, false, nil
+	}
+	n := new(big.Int).Mul(p, q)
+	if n.BitLen() != bits {
+		return nil, false, nil
+	}
+	pm1 := pMinus1(p)
+	defer wipeDealerBigInt("paillier_keygen_pm1", pm1)
+	qm1 := pMinus1(q)
+	defer wipeDealerBigInt("paillier_keygen_qm1", qm1)
+
+	lambda := lcm(pm1, qm1)
+	committed := false
+	defer func() {
+		if !committed {
+			wipeDealerBigInt("paillier_keygen_lambda", lambda)
+		}
+	}()
+	if new(big.Int).GCD(nil, nil, n, lambda).Cmp(one) != 0 {
+		return nil, false, nil
+	}
+	pub := newPaillierPublic(n)
+	// mu = (L(g^lambda mod n^2))^-1 mod n
+	x := pub.powG(lambda)
+	defer wipeDealerBigInt("paillier_keygen_x", x)
+	xMinus1 := new(big.Int).Sub(x, one)
+	defer wipeDealerBigInt("paillier_keygen_xminus1", xMinus1)
+	L := new(big.Int).Div(xMinus1, n)
+	defer wipeDealerBigInt("paillier_keygen_L", L)
+	mu := new(big.Int).ModInverse(L, n)
+	if mu == nil {
+		return nil, false, nil // rare; retry with fresh primes
+	}
+	pub.lambda = lambda
+	pub.mu = mu
+	pub.providerIdentity = id
+	pub.scratch = scratch
+	committed = true
+	return pub, true, nil
 }
 
 func pMinus1(x *big.Int) *big.Int { return new(big.Int).Sub(x, big.NewInt(1)) }
 
 func lcm(a, b *big.Int) *big.Int {
 	g := new(big.Int).GCD(nil, nil, a, b)
-	return new(big.Int).Div(new(big.Int).Mul(a, b), g)
+	defer wipeDealerBigInt("paillier_keygen_lcm_gcd", g)
+	prod := new(big.Int).Mul(a, b)
+	defer wipeDealerBigInt("paillier_keygen_lcm_prod", prod)
+	return new(big.Int).Div(prod, g)
 }
 
 // unit checks membership in the multiplicative group, not just its range.
@@ -715,14 +851,18 @@ func unitN2(value, n, n2 *big.Int) bool {
 }
 
 func randomUnitInto(dst, modulus *big.Int) error {
+	return randomUnitIntoWithScratch(dst, modulus, nil)
+}
+
+func randomUnitIntoWithScratch(dst, modulus *big.Int, sp *scratchPool) error {
 	if dst == nil || modulus == nil || modulus.Cmp(bigOne) <= 0 {
 		return ErrEnc
 	}
 	bitLen := modulus.BitLen()
 	byteLen := (bitLen + 7) / 8
 	excess := uint(byteLen*8 - bitLen)
-	buf := acquireByteBuf(byteLen)
-	defer releaseByteBuf(buf)
+	buf := sp.acquireByteBuf(byteLen)
+	defer sp.releaseByteBuf(buf)
 	for {
 		if _, err := io.ReadFull(rand.Reader, buf.b[:byteLen]); err != nil {
 			return err
@@ -751,26 +891,30 @@ func randomUnit(modulus *big.Int) (*big.Int, error) {
 
 // Encrypt m (0 <= m < n) to a ciphertext in Z_{n^2}*.
 func (p *Paillier) Encrypt(m *big.Int) ([]byte, error) {
+	return p.encryptWithScratch(m, nil)
+}
+
+func (p *Paillier) encryptWithScratch(m *big.Int, sp *scratchPool) ([]byte, error) {
 	if p == nil || p.n == nil || p.n2 == nil || p.g == nil {
 		return nil, ErrEnc
 	}
 	if m == nil || m.Sign() < 0 || m.Cmp(p.n) >= 0 {
 		return nil, ErrEnc
 	}
-	r := acquireBigInt()
-	defer releaseBigInt(r)
-	if err := randomUnitInto(r, p.n); err != nil {
+	r := sp.acquireBigInt()
+	defer sp.releaseBigInt(r)
+	if err := randomUnitIntoWithScratch(r, p.n, sp); err != nil {
 		return nil, ErrEnc
 	}
 	// c = g^m * r^n mod n^2 = (1 + m*n) * r^n mod n^2
-	gm := acquireBigInt()
-	defer releaseBigInt(gm)
+	gm := sp.acquireBigInt()
+	defer sp.releaseBigInt(gm)
 	p.powGInto(gm, m)
-	rn := acquireBigInt()
-	defer releaseBigInt(rn)
-	rn.Exp(r, p.n, p.n2)
-	c := acquireBigInt()
-	defer releaseBigInt(c)
+	rn := sp.acquireBigInt()
+	defer sp.releaseBigInt(rn)
+	modExp(rn, r, p.n, p.n2)
+	c := sp.acquireBigInt()
+	defer sp.releaseBigInt(c)
 	c.Mul(gm, rn)
 	c.Mod(c, p.n2)
 	return c.Bytes(), nil
@@ -818,6 +962,24 @@ func (p *Paillier) Add(a, b []byte) ([]byte, error) {
 
 // Decrypt a ciphertext back to plaintext.
 func (p *Paillier) Decrypt(c []byte) (*big.Int, error) {
+	return p.decryptWithScratch(c, p.privateScratch())
+}
+
+func (p *Paillier) decryptWithScratch(c []byte, sp *scratchPool) (*big.Int, error) {
+	if p == nil {
+		return nil, ErrDec
+	}
+	if !p.beginPrivateBorrow() {
+		if p.IsWiped() {
+			return nil, fmt.Errorf("%w: %w", ErrDec, ErrKeyWiped)
+		}
+		return nil, ErrDec
+	}
+	defer p.endPrivateBorrow()
+	return p.decryptBorrowed(c, sp)
+}
+
+func (p *Paillier) decryptBorrowed(c []byte, sp *scratchPool) (*big.Int, error) {
 	if p == nil || p.n == nil || p.n2 == nil || p.lambda == nil || p.mu == nil || !isCanonicalPositive(c) {
 		return nil, ErrDec
 	}
@@ -825,15 +987,15 @@ func (p *Paillier) Decrypt(c []byte) (*big.Int, error) {
 	if len(c) > n2Len {
 		return nil, ErrDec
 	}
-	ct := acquireBigInt()
-	defer releaseBigInt(ct)
+	ct := sp.acquireBigInt()
+	defer sp.releaseBigInt(ct)
 	ct.SetBytes(c)
 	if !unitN2(ct, p.n, p.n2) {
 		return nil, ErrDec
 	}
-	x := acquireBigInt()
-	defer releaseBigInt(x)
-	x.Exp(ct, p.lambda, p.n2)
+	x := sp.acquireBigInt()
+	defer sp.releaseBigInt(x)
+	modExp(x, ct, p.lambda, p.n2)
 	x.Sub(x, bigOne)
 	x.Div(x, p.n)
 	m := new(big.Int).Mul(x, p.mu)
@@ -883,6 +1045,10 @@ func (p *Paillier) N() *big.Int {
 // side of the equality proof: whoever holds r can later prove (zero-knowledge) what
 // the ciphertext encrypts, without revealing m or r.
 func (p *Paillier) EncryptWithR(m, r *big.Int) ([]byte, error) {
+	return p.encryptWithRScratch(m, r, nil)
+}
+
+func (p *Paillier) encryptWithRScratch(m, r *big.Int, sp *scratchPool) ([]byte, error) {
 	if p == nil || p.n == nil || p.n2 == nil || p.g == nil {
 		return nil, ErrEnc
 	}
@@ -894,14 +1060,14 @@ func (p *Paillier) EncryptWithR(m, r *big.Int) ([]byte, error) {
 	if !unit(r, p.n) {
 		return nil, ErrEnc
 	}
-	gm := acquireBigInt()
-	defer releaseBigInt(gm)
+	gm := sp.acquireBigInt()
+	defer sp.releaseBigInt(gm)
 	p.powGInto(gm, m)
-	rn := acquireBigInt()
-	defer releaseBigInt(rn)
-	rn.Exp(r, p.n, p.n2)
-	c := acquireBigInt()
-	defer releaseBigInt(c)
+	rn := sp.acquireBigInt()
+	defer sp.releaseBigInt(rn)
+	modExp(rn, r, p.n, p.n2)
+	c := sp.acquireBigInt()
+	defer sp.releaseBigInt(c)
 	c.Mul(gm, rn)
 	c.Mod(c, p.n2)
 	return c.Bytes(), nil
@@ -950,6 +1116,24 @@ func decodeZKProof(proof []byte) (zkProof, error) {
 // Gennaro-Micciancio-Rabin coprimality NIZK. The prover must hold both the
 // private key (lambda) and the randomness r that created ct (EncryptWithR).
 func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error) {
+	return p.proveEqualWithScratch(ct, m, r, p.privateScratch())
+}
+
+func (p *Paillier) proveEqualWithScratch(ct []byte, m *big.Int, r *big.Int, sp *scratchPool) ([]byte, error) {
+	if p == nil {
+		return nil, ErrEnc
+	}
+	if !p.beginPrivateBorrow() {
+		if p.IsWiped() {
+			return nil, fmt.Errorf("%w: %w", ErrEnc, ErrKeyWiped)
+		}
+		return nil, ErrEnc
+	}
+	defer p.endPrivateBorrow()
+	return p.proveEqualBorrowed(ct, m, r, sp)
+}
+
+func (p *Paillier) proveEqualBorrowed(ct []byte, m *big.Int, r *big.Int, sp *scratchPool) ([]byte, error) {
 	if p == nil || p.n == nil || p.n2 == nil || p.g == nil || p.lambda == nil || p.n.Sign() <= 0 {
 		return nil, ErrEnc
 	}
@@ -957,8 +1141,8 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	if !isCanonicalPositive(ct) || len(ct) > n2Len {
 		return nil, ErrEnc
 	}
-	c := acquireBigInt()
-	defer releaseBigInt(c)
+	c := sp.acquireBigInt()
+	defer sp.releaseBigInt(c)
 	c.SetBytes(ct)
 	if !unitN2(c, p.n, p.n2) {
 		return nil, ErrEnc
@@ -977,13 +1161,13 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	var ss [eqRounds]*big.Int
 	defer func() {
 		for _, s := range ss {
-			releaseBigInt(s)
+			sp.releaseBigInt(s)
 		}
 	}()
 	for i := 0; i < eqRounds; i++ {
-		s := acquireBigInt()
-		if err := randomUnitInto(s, p.n); err != nil {
-			releaseBigInt(s)
+		s := sp.acquireBigInt()
+		if err := randomUnitIntoWithScratch(s, p.n, sp); err != nil {
+			sp.releaseBigInt(s)
 			return nil, ErrEnc
 		}
 		ss[i] = s
@@ -992,7 +1176,7 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	var aBufs [eqRounds]*byteBuf
 	defer func() {
 		for _, bb := range aBufs {
-			releaseByteBuf(bb)
+			sp.releaseByteBuf(bb)
 		}
 	}()
 	var asArr [eqRounds][]byte
@@ -1002,12 +1186,12 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 	for i := 0; i < eqRounds; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			a := acquireBigInt()
-			a.Exp(ss[idx], p.n, p.n2)
-			bb := acquireByteBuf(n2Len)
+			a := sp.acquireBigInt()
+			modExp(a, ss[idx], p.n, p.n2)
+			bb := sp.acquireByteBuf(n2Len)
 			aBufs[idx] = bb
 			as[idx] = bigIntBytesInto(a, bb)
-			releaseBigInt(a)
+			sp.releaseBigInt(a)
 		}(i)
 	}
 	wg.Wait()
@@ -1018,41 +1202,41 @@ func (p *Paillier) ProveEqual(ct []byte, m *big.Int, r *big.Int) ([]byte, error)
 		}
 	}
 
-	mBuf := acquireByteBuf((m.BitLen() + 7) / 8)
-	defer releaseByteBuf(mBuf)
-	nBuf := acquireByteBuf(nLen)
-	defer releaseByteBuf(nBuf)
+	mBuf := sp.acquireByteBuf((m.BitLen() + 7) / 8)
+	defer sp.releaseByteBuf(mBuf)
+	nBuf := sp.acquireByteBuf(nLen)
+	defer sp.releaseByteBuf(nBuf)
 	var es [eqRounds]*big.Int
 	for i := 0; i < eqRounds; i++ {
-		es[i] = acquireBigInt()
+		es[i] = sp.acquireBigInt()
 	}
 	defer func() {
 		for _, e := range es {
-			releaseBigInt(e)
+			sp.releaseBigInt(e)
 		}
 	}()
-	eqChallengesInto(es[:], ct, bigIntBytesInto(m, mBuf), as, p.modulusBytes(nBuf), p.n)
+	eqChallengesIntoWithScratch(es[:], ct, bigIntBytesInto(m, mBuf), as, p.modulusBytes(nBuf), p.n, sp)
 
 	var zBufs [eqRounds]*byteBuf
 	defer func() {
 		for _, bb := range zBufs {
-			releaseByteBuf(bb)
+			sp.releaseByteBuf(bb)
 		}
 	}()
 	var zsArr [eqRounds][]byte
 	zs := zsArr[:]
-	z := acquireBigInt()
-	defer releaseBigInt(z)
+	z := sp.acquireBigInt()
+	defer sp.releaseBigInt(z)
 	for i := 0; i < eqRounds; i++ {
 		// z_i = s_i * r^(e_i) mod n. Since r and s_i are validated units mod n,
 		// z_i is guaranteed in Z_n*; only bounds check is needed.
-		z.Exp(r, es[i], p.n)
+		modExp(z, r, es[i], p.n)
 		z.Mul(z, ss[i])
 		z.Mod(z, p.n)
 		if z.Sign() <= 0 || z.Cmp(p.n) >= 0 {
 			return nil, ErrEnc
 		}
-		bb := acquireByteBuf(nLen)
+		bb := sp.acquireByteBuf(nLen)
 		zBufs[i] = bb
 		zb := bigIntBytesInto(z, bb)
 		if !isCanonicalPositive(zb) {
@@ -1260,8 +1444,12 @@ func eqChallenges(ct, m []byte, commits [][]byte, mod *big.Int) [eqRounds]*big.I
 }
 
 func eqChallengesInto(out []*big.Int, ct, m []byte, commits [][]byte, modBytes []byte, mod *big.Int) {
-	hs := acquireSha256Hasher()
-	defer releaseSha256Hasher(hs)
+	eqChallengesIntoWithScratch(out, ct, m, commits, modBytes, mod, nil)
+}
+
+func eqChallengesIntoWithScratch(out []*big.Int, ct, m []byte, commits [][]byte, modBytes []byte, mod *big.Int, sp *scratchPool) {
+	hs := sp.acquireSha256Hasher()
+	defer sp.releaseSha256Hasher(hs)
 
 	hs.h.Write(zkChallengeDomainBytes)
 	hs.writeLenFramed(modBytes)

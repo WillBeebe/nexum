@@ -67,29 +67,34 @@ type TwoPhaseVoter struct {
 // SHA-256 FreezeOptionsCommitment, conducts binary NXOR01 CDS94 Paillier sealed
 // voting bound to that commitment in Phase 2, and tallies with GMR equality proofs.
 type TwoPhaseSealedAccordSpec struct {
-	AccordID             string                 `json:"accord_id"`
-	Nonce                string                 `json:"nonce,omitempty"`
-	Purpose              string                 `json:"purpose"`
-	Scope                string                 `json:"scope"`
-	Participants         []Public               `json:"participants"`
-	AuthorizedProposers  []string               `json:"authorized_proposers"`
-	AuthorizedAttesters  []string               `json:"authorized_attesters,omitempty"`
-	FreezeAuthority      string                 `json:"freeze_authority"`
-	TallyAuthority       string                 `json:"tally_authority"`
-	PaillierPublicKey    []byte                 `json:"paillier_public_key"`
-	ThresholdPublicKey   *he.ThresholdPublicKey `json:"threshold_public_key,omitempty"`
-	ThresholdAuthorities []ThresholdAuthority   `json:"threshold_authorities,omitempty"`
-	Voters               []TwoPhaseVoter        `json:"voters"`
-	Evidence             []EvidenceSlot         `json:"evidence,omitempty"`
-	GenesisOptions       []AccordOption         `json:"genesis_options,omitempty"`
-	MinProposals         int                    `json:"min_proposals"`
-	MaxOptions           int                    `json:"max_options"`
-	ProposalCloseAt      int64                  `json:"proposal_close_at,omitempty"`
-	BallotMode           BallotMode             `json:"ballot_mode"`
-	TieBreak             TieBreakPolicy         `json:"tie_break,omitempty"`
-	MinApprovalCount     uint64                 `json:"min_approval_count,omitempty"`
-	MinApprovalWeight    uint64                 `json:"min_approval_weight,omitempty"`
-	MandatoryRoles       []RoleRequirement      `json:"mandatory_roles,omitempty"`
+	AccordID                string                  `json:"accord_id"`
+	Nonce                   string                  `json:"nonce,omitempty"`
+	Purpose                 string                  `json:"purpose"`
+	Scope                   string                  `json:"scope"`
+	PolicyHash              string                  `json:"policy_hash,omitempty"`
+	Participants            []Public                `json:"participants"`
+	AuthorizedProposers     []string                `json:"authorized_proposers"`
+	AuthorizedAttesters     []string                `json:"authorized_attesters,omitempty"`
+	FreezeAuthority         string                  `json:"freeze_authority"`
+	TallyAuthority          string                  `json:"tally_authority"`
+	PaillierPublicKey       []byte                  `json:"paillier_public_key"`
+	ThresholdPublicKey      *he.ThresholdPublicKey  `json:"threshold_public_key,omitempty"`
+	ThresholdAuthorities    []ThresholdAuthority    `json:"threshold_authorities,omitempty"`
+	Voters                  []TwoPhaseVoter         `json:"voters"`
+	Evidence                []EvidenceSlot          `json:"evidence,omitempty"`
+	GenesisOptions          []AccordOption          `json:"genesis_options,omitempty"`
+	MinProposals            int                     `json:"min_proposals"`
+	MaxOptions              int                     `json:"max_options"`
+	ProposalCloseAt         int64                   `json:"proposal_close_at,omitempty"`
+	BallotMode              BallotMode              `json:"ballot_mode"`
+	TieBreak                TieBreakPolicy          `json:"tie_break,omitempty"`
+	MinParticipationCount   uint64                  `json:"min_participation_count,omitempty"`
+	MinParticipationWeight  uint64                  `json:"min_participation_weight,omitempty"`
+	MinApprovalCount        uint64                  `json:"min_approval_count,omitempty"`
+	MinApprovalWeight       uint64                  `json:"min_approval_weight,omitempty"`
+	MinApprovalMarginWeight uint64                  `json:"min_approval_margin_weight,omitempty"`
+	MandatoryRoles          []RoleRequirement       `json:"mandatory_roles,omitempty"`
+	Promotion               *AccordPromotionLineage `json:"promotion,omitempty"`
 }
 
 // Validate checks all structural, cryptographic-key, voter, evidence, and
@@ -105,6 +110,18 @@ func (s TwoPhaseSealedAccordSpec) validateWithPublic() (*he.Paillier, error) {
 	}
 	if s.Nonce != "" && !validAccordID(s.Nonce) {
 		return nil, ErrTwoPhaseSpec
+	}
+	if s.PolicyHash != "" && !protocolHash(s.PolicyHash) {
+		return nil, ErrTwoPhaseSpec
+	}
+	if s.Promotion != nil {
+		if err := s.Promotion.Validate(); err != nil {
+			return nil, ErrTwoPhaseSpec
+		}
+		wantPolicyHash, err := ComputeV3PromotionPolicyHash(*s.Promotion)
+		if err != nil || s.PolicyHash != wantPolicyHash {
+			return nil, ErrTwoPhaseSpec
+		}
 	}
 	if len(s.Participants) < 2 || len(s.Participants) > maxAccordParticipants {
 		return nil, ErrTwoPhaseSpec
@@ -221,7 +238,10 @@ func (s TwoPhaseSealedAccordSpec) validatePostPublic() error {
 	default:
 		return ErrTwoPhaseSpec
 	}
-	if s.MinApprovalCount > uint64(len(s.Voters)) || s.MinApprovalWeight > totalWeight {
+	if s.MinParticipationCount > uint64(len(s.Voters)) || s.MinParticipationWeight > totalWeight {
+		return ErrTwoPhaseSpec
+	}
+	if s.MinApprovalCount > uint64(len(s.Voters)) || s.MinApprovalWeight > totalWeight || s.MinApprovalMarginWeight > totalWeight {
 		return ErrTwoPhaseSpec
 	}
 	if err := validateRoleRequirements(s.MandatoryRoles, roleVoterCount, roleVoterWeight); err != nil {
@@ -258,9 +278,37 @@ func (s TwoPhaseSealedAccordSpec) validatePostPublic() error {
 
 func (s TwoPhaseSealedAccordSpec) effectiveTieBreak() TieBreakPolicy {
 	if s.TieBreak == "" {
-		return TieBreakLexicographicID
+		return TieBreakDeadlock
 	}
 	return s.TieBreak
+}
+
+func (s TwoPhaseSealedAccordSpec) evidenceScope() GovernanceEvidenceScope {
+	return GovernanceEvidenceScope{
+		GateID:             s.AccordID,
+		AuthorityID:        s.TallyAuthority,
+		Purpose:            s.Purpose,
+		ProtocolGeneration: WireGenerationV3,
+	}
+}
+
+func (s TwoPhaseSealedAccordSpec) governanceRules() GovernanceRules {
+	privacy := BallotPrivacyTwoPhaseSealed
+	if s.ThresholdPublicKey != nil {
+		privacy = BallotPrivacyThresholdPaillier
+	}
+	return GovernanceRules{
+		BallotMode:              s.BallotMode,
+		Privacy:                 privacy,
+		MinParticipationCount:   s.MinParticipationCount,
+		MinParticipationWeight:  s.MinParticipationWeight,
+		MinApprovalCount:        s.MinApprovalCount,
+		MinApprovalWeight:       s.MinApprovalWeight,
+		MinApprovalMarginWeight: s.MinApprovalMarginWeight,
+		MandatoryRoles:          roleReqsToGovernance(s.MandatoryRoles),
+		Veto:                    GovernanceVetoPolicy{Mode: VetoDisabled},
+		TieBreak:                s.effectiveTieBreak(),
+	}
 }
 
 func writeTwoPhaseUint64(h interface{ Write([]byte) (int, error) }, v uint64) {
@@ -290,6 +338,7 @@ func (s TwoPhaseSealedAccordSpec) specDigestWithPublic() ([32]byte, *he.Paillier
 	writeTwoPhaseLenField(h, []byte(s.Nonce))
 	writeTwoPhaseLenField(h, []byte(s.Purpose))
 	writeTwoPhaseLenField(h, []byte(s.Scope))
+	writeTwoPhaseLenField(h, []byte(s.PolicyHash))
 
 	parts := make([]Public, len(s.Participants))
 	for i, p := range s.Participants {
@@ -376,8 +425,11 @@ func (s TwoPhaseSealedAccordSpec) specDigestWithPublic() ([32]byte, *he.Paillier
 	writeTwoPhaseUint64(h, uint64(s.ProposalCloseAt))
 	writeTwoPhaseLenField(h, []byte(s.BallotMode))
 	writeTwoPhaseLenField(h, []byte(s.TieBreak))
+	writeTwoPhaseUint64(h, s.MinParticipationCount)
+	writeTwoPhaseUint64(h, s.MinParticipationWeight)
 	writeTwoPhaseUint64(h, s.MinApprovalCount)
 	writeTwoPhaseUint64(h, s.MinApprovalWeight)
+	writeTwoPhaseUint64(h, s.MinApprovalMarginWeight)
 
 	roles := slices.Clone(s.MandatoryRoles)
 	slices.SortFunc(roles, func(a, b RoleRequirement) int {
@@ -418,6 +470,17 @@ func (s TwoPhaseSealedAccordSpec) specDigestWithPublic() ([32]byte, *he.Paillier
 			writeTwoPhaseLenField(h, a.Public.Signing)
 			writeTwoPhaseLenField(h, a.Public.Encryption)
 		}
+	}
+
+	if s.Promotion == nil {
+		_, _ = h.Write([]byte{0})
+	} else {
+		_, _ = h.Write([]byte{1})
+		rawPromo, err := json.Marshal(s.Promotion)
+		if err != nil {
+			return [32]byte{}, nil, err
+		}
+		writeTwoPhaseLenField(h, rawPromo)
 	}
 
 	var out [32]byte
@@ -697,6 +760,8 @@ type TwoPhaseSealedAccord struct {
 	proposals     []SignedOptionProposal
 	attests       []TwoPhaseSignedAttest
 	evidenceFacts map[string]VerifiedEvidenceFact
+	govFacts      map[string]GovernanceEvidenceFact
+	sodCtx        TrustedSoDContextV3
 	freeze        *FreezeOptionsCommitment
 	ballots       []TwoPhaseSealedBallot
 	ballotByVoter map[string]bool
@@ -778,8 +843,16 @@ func NewTwoPhaseSealedAccord(spec TwoPhaseSealedAccordSpec) (*TwoPhaseSealedAcco
 		options:         opts,
 		optionIDs:       optIDs,
 		evidenceFacts:   make(map[string]VerifiedEvidenceFact),
+		govFacts:        make(map[string]GovernanceEvidenceFact),
 		ballotByVoter:   make(map[string]bool),
 	}, nil
+}
+
+// SetTrustedSoDContext binds trusted SoD policy context for V3 evidence attestation.
+func (a *TwoPhaseSealedAccord) SetTrustedSoDContext(ctx TrustedSoDContextV3) {
+	a.mu.Lock()
+	a.sodCtx = ctx
+	a.mu.Unlock()
 }
 
 // Phase returns the current lifecycle phase.
@@ -971,7 +1044,20 @@ func (a *TwoPhaseSealedAccord) AttestEvidence(attester Identity, payload AttestP
 	if slot.RequiredAttester != "" && pub.ID() != slot.RequiredAttester {
 		return VerifiedEvidenceFact{}, ErrTwoPhaseAuthority
 	}
-	fact, err := verifyAttestEvidence(slot, payload, pub.ID(), height)
+	scope := a.spec.evidenceScope()
+	var (
+		fact    VerifiedEvidenceFact
+		govFact GovernanceEvidenceFact
+	)
+	if slot.Kind == EvidenceTaskHandoffV3 || slot.Kind == EvidenceProtocolV3 {
+		govFact, fact, err = VerifyEvidenceAttestationV3(slot, payload, pub.ID(), height, scope, a.sodCtx)
+	} else {
+		// RETIRE-IN-T2: remove legacy V2 EvidenceTaskHandoff/EvidenceProtocolBundle branch once session/ migrates.
+		fact, err = verifyAttestEvidence(slot, payload, pub.ID(), height)
+		if err == nil {
+			govFact = mintGovernanceEvidenceFact(scope, fact)
+		}
+	}
 	if err != nil {
 		return VerifiedEvidenceFact{}, err
 	}
@@ -995,7 +1081,28 @@ func (a *TwoPhaseSealedAccord) AttestEvidence(attester Identity, payload AttestP
 		Signature:  sig,
 	})
 	a.evidenceFacts[slot.ID] = fact
+	a.govFacts[slot.ID] = govFact
 	return cloneVerifiedEvidenceFact(fact), nil
+}
+
+// AttestEvidenceV3 strictly requires native V3 evidence (task_handoff_v3 or
+// protocol_v3_bundle) and explicit TrustedSoDContextV3, rejecting V2 payloads.
+func (a *TwoPhaseSealedAccord) AttestEvidenceV3(attester Identity, payload AttestPayload, height uint64, sodCtx TrustedSoDContextV3) (VerifiedEvidenceFact, error) {
+	if payload.Handoff != nil || payload.Protocol != nil {
+		return VerifiedEvidenceFact{}, fmt.Errorf("%w: V2 evidence payload rejected on V3", ErrAccordEvidence)
+	}
+	a.mu.Lock()
+	prev := a.sodCtx
+	a.sodCtx = sodCtx
+	slot, ok := a.evidenceByID[payload.EvidenceID]
+	a.mu.Unlock()
+	if !ok || (slot.Kind != EvidenceTaskHandoffV3 && slot.Kind != EvidenceProtocolV3) {
+		a.mu.Lock()
+		a.sodCtx = prev
+		a.mu.Unlock()
+		return VerifiedEvidenceFact{}, fmt.Errorf("%w: slot %q is not a native V3 evidence slot", ErrAccordEvidence, payload.EvidenceID)
+	}
+	return a.AttestEvidence(attester, payload, height)
 }
 
 // FreezeProposals canonically sorts all accumulated options, computes the
@@ -1528,154 +1635,50 @@ func evaluateTwoPhaseOutcome(
 	spec TwoPhaseSealedAccordSpec,
 	frozenOpts []AccordOption,
 	proof SealedTallyProof,
-	facts map[string]VerifiedEvidenceFact,
+	partCount, partWeight uint64,
+	factSet *GovernanceEvidenceSet,
 ) ([]OptionTally, string, DeadlockReason) {
-	tallies := make([]OptionTally, len(frozenOpts))
-	var eligible []OptionTally
-	anyGuardPassed := false
-
+	govOpts := make([]GovernanceOption, len(frozenOpts))
+	aggs := make([]GovernanceAggregateOption, len(frozenOpts))
 	for i, opt := range frozenOpts {
+		govOpts[i] = accordOptionToGovernance(opt)
 		op := proof.Options[i]
-		gs := evaluateOptionGuard(opt, facts)
-		if gs.Passed {
-			anyGuardPassed = true
-		}
-
-		reqs := mergeMandatoryRoles(spec.MandatoryRoles, opt.ExtraMandatoryRoles)
-		var missingRoles []string
-		for j, req := range reqs {
-			rt := op.RoleTallies[j]
-			if rt.ApproveCount < req.MinApprovals || rt.ApproveWeight < req.MinWeight {
-				missingRoles = append(missingRoles, req.Role)
+		var roleTallies []GovernanceAggregateRoleTally
+		if len(op.RoleTallies) > 0 {
+			roleTallies = make([]GovernanceAggregateRoleTally, len(op.RoleTallies))
+			for j, rt := range op.RoleTallies {
+				roleTallies[j] = GovernanceAggregateRoleTally{
+					Role:          rt.Role,
+					ApproveCount:  rt.ApproveCount,
+					ApproveWeight: rt.ApproveWeight,
+				}
 			}
 		}
-		slices.Sort(missingRoles)
-
-		minCount := spec.MinApprovalCount
-		if minCount == 0 {
-			minCount = 1
-		}
-		minWeight := spec.MinApprovalWeight
-		if minWeight == 0 {
-			minWeight = 1
-		}
-		countOK := op.ApproveCount >= minCount
-		weightOK := op.ApproveWeight >= minWeight
-		rolesOK := len(missingRoles) == 0
-
-		var reasons []string
-		if !gs.Passed {
-			reasons = append(reasons, "guard_failed")
-		}
-		if !countOK {
-			reasons = append(reasons, "below_approval_count")
-		}
-		if !weightOK {
-			reasons = append(reasons, "below_approval_weight")
-		}
-		if !rolesOK {
-			reasons = append(reasons, "missing_mandatory_role")
-		}
-
-		t := OptionTally{
-			OptionID:                opt.ID,
-			Priority:                opt.Priority,
-			GuardPassed:             gs.Passed,
-			SatisfiedEvidenceIDs:    gs.SatisfiedEvidenceIDs,
-			FailedPredicates:        gs.FailedPredicates,
-			ApproveCount:            op.ApproveCount,
-			ApproveWeight:           op.ApproveWeight,
-			DissentCount:            op.DissentCount,
-			DissentWeight:           op.DissentWeight,
-			MissingRoles:            missingRoles,
-			Eligible:                gs.Passed && countOK && weightOK && rolesOK,
-			DisqualificationReasons: reasons,
-		}
-		tallies[i] = t
-		if t.Eligible {
-			eligible = append(eligible, t)
+		aggs[i] = GovernanceAggregateOption{
+			OptionID:      opt.ID,
+			ApproveCount:  op.ApproveCount,
+			ApproveWeight: op.ApproveWeight,
+			DissentCount:  op.DissentCount,
+			DissentWeight: op.DissentWeight,
+			RoleTallies:   roleTallies,
 		}
 	}
-
-	if len(eligible) == 0 {
-		if !anyGuardPassed {
-			return tallies, "", DeadlockAllDisqualifiedByEvidence
-		}
-		return tallies, "", DeadlockNoThresholdMet
+	decision, err := EvaluateGovernance(
+		spec.governanceRules(),
+		govOpts,
+		GovernanceBallotState{
+			UseAggregates:       true,
+			ParticipatingCount:  partCount,
+			ParticipatingWeight: partWeight,
+			Aggregates:          aggs,
+		},
+		factSet,
+		spec.evidenceScope(),
+	)
+	if err != nil {
+		return nil, "", DeadlockAllDisqualifiedByEvidence
 	}
-
-	var maxWeight uint64
-	for _, t := range eligible {
-		if t.ApproveWeight > maxWeight {
-			maxWeight = t.ApproveWeight
-		}
-	}
-	contenders := make([]OptionTally, 0, len(eligible))
-	for _, t := range eligible {
-		if t.ApproveWeight == maxWeight {
-			contenders = append(contenders, t)
-		}
-	}
-
-	if len(contenders) > 1 {
-		switch spec.effectiveTieBreak() {
-		case TieBreakDeadlock:
-			return tallies, "", DeadlockTie
-		case TieBreakLowestPriority:
-			minPrio := contenders[0].Priority
-			for _, c := range contenders[1:] {
-				if c.Priority < minPrio {
-					minPrio = c.Priority
-				}
-			}
-			var narrowed []OptionTally
-			for _, c := range contenders {
-				if c.Priority == minPrio {
-					narrowed = append(narrowed, c)
-				}
-			}
-			contenders = narrowed
-			if len(contenders) > 1 {
-				return tallies, "", DeadlockTie
-			}
-		case TieBreakFewestDissents:
-			minDW := contenders[0].DissentWeight
-			for _, c := range contenders[1:] {
-				if c.DissentWeight < minDW {
-					minDW = c.DissentWeight
-				}
-			}
-			var narrowed []OptionTally
-			for _, c := range contenders {
-				if c.DissentWeight == minDW {
-					narrowed = append(narrowed, c)
-				}
-			}
-			contenders = narrowed
-			if len(contenders) > 1 {
-				minDC := contenders[0].DissentCount
-				for _, c := range contenders[1:] {
-					if c.DissentCount < minDC {
-						minDC = c.DissentCount
-					}
-				}
-				var narrowed2 []OptionTally
-				for _, c := range contenders {
-					if c.DissentCount == minDC {
-						narrowed2 = append(narrowed2, c)
-					}
-				}
-				contenders = narrowed2
-			}
-			if len(contenders) > 1 {
-				return tallies, "", DeadlockTie
-			}
-		case TieBreakLexicographicID:
-			contenders = contenders[:1]
-		}
-	}
-
-	return tallies, contenders[0].OptionID, ""
+	return decision.Tallies, decision.WinningOptionID, decision.DeadlockReason
 }
 
 // Tally homomorphically aggregates all Phase-2 sealed ballots, decrypts ONLY
@@ -1782,7 +1785,15 @@ func (a *TwoPhaseSealedAccord) Tally(authority Identity, tallyKey *SealedTallyKe
 	}
 
 	tallyProof := SealedTallyProof{Options: optProofs}
-	tallies, winnerID, deadlock := evaluateTwoPhaseOutcome(a.spec, a.freeze.Options, tallyProof, a.evidenceFacts)
+	govFactsSlice := make([]GovernanceEvidenceFact, 0, len(a.govFacts))
+	for _, gf := range a.govFacts {
+		govFactsSlice = append(govFactsSlice, gf)
+	}
+	factSet, err := NewGovernanceEvidenceSet(a.spec.evidenceScope(), govFactsSlice...)
+	if err != nil {
+		return TwoPhaseTallyResult{}, err
+	}
+	tallies, winnerID, deadlock := evaluateTwoPhaseOutcome(a.spec, a.freeze.Options, tallyProof, partCount, partWeight, factSet)
 
 	sig, err := twoPhaseSign(authority, TwoPhaseTallySignDomain, twoPhaseTallySignPayload{
 		AccordID:               a.spec.AccordID,
@@ -1885,15 +1896,27 @@ func (a *TwoPhaseSealedAccord) Bundle() TwoPhaseSealedAccordBundle {
 //  6. Homomorphic Paillier tally recomputation, GMR equality proofs, TallyAuthority
 //     Ed25519 signature, and deterministic winner / deadlock outcome verification.
 func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
+	_, _, err := verifyTwoPhaseSealedAccordWithFacts(bundle, TrustedSoDContextV3{})
+	return err
+}
+
+// VerifyTwoPhaseSealedAccordWithContext verifies bundle offline with explicit
+// trusted SoD policy context for native V3 evidence attestations.
+func VerifyTwoPhaseSealedAccordWithContext(bundle TwoPhaseSealedAccordBundle, sodCtx TrustedSoDContextV3) error {
+	_, _, err := verifyTwoPhaseSealedAccordWithFacts(bundle, sodCtx)
+	return err
+}
+
+func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodCtx TrustedSoDContextV3) ([]VerifiedEvidenceFact, *GovernanceEvidenceSet, error) {
 	spec := bundle.Spec
 	specDigest, err := spec.SpecDigest()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	specDigestHex := hex.EncodeToString(specDigest[:])
 	pub, err := he.FromPublic(spec.PaillierPublicKey)
 	if err != nil {
-		return ErrTwoPhaseSpec
+		return nil, nil, ErrTwoPhaseSpec
 	}
 
 	participants := make(map[string]Public, len(spec.Participants))
@@ -1941,26 +1964,26 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 
 	for i, prop := range bundle.Proposals {
 		if prop.AccordID != spec.AccordID || prop.SpecDigest != specDigestHex || prop.ProposalSeq != uint64(i+1) || prop.ProposedAt <= 0 {
-			return ErrTwoPhaseProposalWindow
+			return nil, nil, ErrTwoPhaseProposalWindow
 		}
 		if spec.ProposalCloseAt > 0 && prop.ProposedAt >= spec.ProposalCloseAt {
-			return ErrTwoPhaseProposalWindow
+			return nil, nil, ErrTwoPhaseProposalWindow
 		}
 		if !proposers[prop.ProposerID] {
-			return ErrTwoPhaseAuthority
+			return nil, nil, ErrTwoPhaseAuthority
 		}
 		pPub, ok := participants[prop.ProposerID]
 		if !ok {
-			return ErrTwoPhaseAuthority
+			return nil, nil, ErrTwoPhaseAuthority
 		}
 		if err := validateAccordOption(prop.Option, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
-			return ErrTwoPhaseSpec
+			return nil, nil, ErrTwoPhaseSpec
 		}
 		if seenOptIDs[prop.Option.ID] {
-			return ErrTwoPhaseOptionDuplicate
+			return nil, nil, ErrTwoPhaseOptionDuplicate
 		}
 		if len(accumulated) >= spec.MaxOptions {
-			return ErrTwoPhaseProposalWindow
+			return nil, nil, ErrTwoPhaseProposalWindow
 		}
 		if err := twoPhaseVerify(pPub, TwoPhaseProposalSignDomain, twoPhaseProposalSignPayload{
 			AccordID:    prop.AccordID,
@@ -1970,24 +1993,27 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 			Option:      prop.Option,
 			ProposedAt:  prop.ProposedAt,
 		}, prop.Signature); err != nil {
-			return err
+			return nil, nil, err
 		}
 		accumulated = append(accumulated, cloneAccordOption(prop.Option))
 		seenOptIDs[prop.Option.ID] = true
 	}
 
 	// 2. Replay optional signed evidence attestations.
+	scope := spec.evidenceScope()
 	facts := make(map[string]VerifiedEvidenceFact, len(bundle.Attests))
+	govFactsSlice := make([]GovernanceEvidenceFact, 0, len(bundle.Attests))
+	verFactsSlice := make([]VerifiedEvidenceFact, 0, len(bundle.Attests))
 	for _, at := range bundle.Attests {
 		if at.AccordID != spec.AccordID || at.SpecDigest != specDigestHex || at.Height == 0 {
-			return ErrAccordEvidence
+			return nil, nil, ErrAccordEvidence
 		}
 		if !attesters[at.AttesterID] {
-			return ErrTwoPhaseAuthority
+			return nil, nil, ErrTwoPhaseAuthority
 		}
 		aPub, ok := participants[at.AttesterID]
 		if !ok {
-			return ErrTwoPhaseAuthority
+			return nil, nil, ErrTwoPhaseAuthority
 		}
 		if err := twoPhaseVerify(aPub, TwoPhaseAttestSignDomain, twoPhaseAttestSignPayload{
 			AccordID:   at.AccordID,
@@ -1996,43 +2022,61 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 			Height:     at.Height,
 			Payload:    at.Payload,
 		}, at.Signature); err != nil {
-			return err
+			return nil, nil, err
 		}
 		slot, exists := evidenceByID[at.Payload.EvidenceID]
 		if !exists {
-			return ErrAccordEvidence
+			return nil, nil, ErrAccordEvidence
 		}
 		if _, dup := facts[slot.ID]; dup {
-			return ErrAccordEvidence
+			return nil, nil, ErrAccordEvidence
 		}
 		if slot.RequiredAttester != "" && at.AttesterID != slot.RequiredAttester {
-			return ErrTwoPhaseAuthority
+			return nil, nil, ErrTwoPhaseAuthority
 		}
-		fact, err := verifyAttestEvidence(slot, at.Payload, at.AttesterID, at.Height)
+		var (
+			fact    VerifiedEvidenceFact
+			govFact GovernanceEvidenceFact
+		)
+		if slot.Kind == EvidenceTaskHandoffV3 || slot.Kind == EvidenceProtocolV3 {
+			govFact, fact, err = VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
+		} else {
+			// RETIRE-IN-T2: remove legacy V2 evidence branch once session/ migrates.
+			fact, err = verifyAttestEvidence(slot, at.Payload, at.AttesterID, at.Height)
+			if err == nil {
+				govFact = mintGovernanceEvidenceFact(scope, fact)
+			}
+		}
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		facts[slot.ID] = fact
+		govFactsSlice = append(govFactsSlice, govFact)
+		verFactsSlice = append(verFactsSlice, fact)
+	}
+	factSet, err := NewGovernanceEvidenceSet(scope, govFactsSlice...)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// 3. Verify atomic FreezeOptionsCommitment and detect any post-freeze tampering.
 	if bundle.Freeze == nil {
-		return ErrTwoPhasePhase
+		return nil, nil, ErrTwoPhasePhase
 	}
 	freeze := *bundle.Freeze
 	if freeze.AccordID != spec.AccordID || freeze.SpecDigest != specDigestHex || freeze.FreezeAuthority != spec.FreezeAuthority ||
 		freeze.FreezeTimestamp <= 0 || freeze.ProposalCount != len(bundle.Proposals) ||
 		len(bundle.Proposals) < spec.MinProposals {
-		return ErrTwoPhaseFreezeMismatch
+		return nil, nil, ErrTwoPhaseFreezeMismatch
 	}
 	for _, prop := range bundle.Proposals {
 		if prop.ProposedAt > freeze.FreezeTimestamp {
-			return ErrTwoPhaseFreezeMismatch
+			return nil, nil, ErrTwoPhaseFreezeMismatch
 		}
 	}
 	fPub, ok := participants[freeze.FreezeAuthority]
 	if !ok {
-		return ErrTwoPhaseAuthority
+		return nil, nil, ErrTwoPhaseAuthority
 	}
 
 	// Sort replayed Phase-1 options canonically and require exact equality with Freeze.Options.
@@ -2043,19 +2087,19 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 	})
 
 	if len(freeze.Options) != len(expectedSorted) {
-		return ErrTwoPhaseFreezeMismatch
+		return nil, nil, ErrTwoPhaseFreezeMismatch
 	}
 	for i := range expectedSorted {
 		rawExpected, err1 := json.Marshal(expectedSorted[i])
 		rawFrozen, err2 := json.Marshal(freeze.Options[i])
 		if err1 != nil || err2 != nil || !bytes.Equal(rawExpected, rawFrozen) {
-			return ErrTwoPhaseFreezeMismatch
+			return nil, nil, ErrTwoPhaseFreezeMismatch
 		}
 	}
 
 	expectedDigest, err := ComputeFreezeOptionsCommitment(spec.AccordID, specDigest, expectedSorted, len(bundle.Proposals), freeze.FreezeTimestamp)
 	if err != nil || expectedDigest != freeze.CommitmentDigest {
-		return ErrTwoPhaseFreezeMismatch
+		return nil, nil, ErrTwoPhaseFreezeMismatch
 	}
 	if err := twoPhaseVerify(fPub, TwoPhaseFreezeSignDomain, twoPhaseFreezeSignPayload{
 		AccordID:         freeze.AccordID,
@@ -2065,40 +2109,40 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 		FreezeTimestamp:  freeze.FreezeTimestamp,
 		CommitmentDigest: freeze.CommitmentDigest,
 	}, freeze.Signature); err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	// 4. Verify every Phase-2 binary NXOR01 CDS94 sealed ballot pinned to FreezeOptionsCommitment.
 	seenVoterBallot := make(map[string]bool, len(bundle.Ballots))
 	for _, b := range bundle.Ballots {
 		if seenVoterBallot[b.VoterID] {
-			return ErrTwoPhaseEquivocation
+			return nil, nil, ErrTwoPhaseEquivocation
 		}
 		seenVoterBallot[b.VoterID] = true
 	}
 	if err := runParallelOrdered(len(bundle.Ballots), 0, func(i int) error {
 		return verifyTwoPhaseBallotWithPub(spec, specDigest, freeze, participants, voters, pub, bundle.Ballots[i])
 	}); err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	// 5. Verify homomorphic tally, GMR equality proofs, signature, and deterministic outcome.
 	if bundle.Tally == nil {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	tr := *bundle.Tally
 	if tr.AccordID != spec.AccordID || tr.SpecDigest != specDigestHex || tr.FreezeCommitmentDigest != freeze.CommitmentDigest ||
 		tr.TallyAuthority != spec.TallyAuthority || tr.TalliedAt <= 0 || tr.TalliedAt < freeze.FreezeTimestamp {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	for _, b := range bundle.Ballots {
 		if b.CastAt > tr.TalliedAt {
-			return ErrTwoPhaseTally
+			return nil, nil, ErrTwoPhaseTally
 		}
 	}
 	tPub, ok := participants[tr.TallyAuthority]
 	if !ok {
-		return ErrTwoPhaseAuthority
+		return nil, nil, ErrTwoPhaseAuthority
 	}
 	if err := twoPhaseVerify(tPub, TwoPhaseTallySignDomain, twoPhaseTallySignPayload{
 		AccordID:               tr.AccordID,
@@ -2113,18 +2157,18 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 		DeadlockReason:         tr.DeadlockReason,
 		TalliedAt:              tr.TalliedAt,
 	}, tr.Signature); err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	aggs, partCount, partWeight, err := computeTwoPhaseAggregates(spec, freeze.Options, voters, bundle.Ballots, pub)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if tr.ParticipatingCount != partCount || tr.ParticipatingWeight != partWeight {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	if len(tr.Proof.Options) != len(freeze.Options) {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 
 	type eqVerifyJob struct {
@@ -2142,16 +2186,16 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 		op := tr.Proof.Options[i]
 		agg := aggs[i]
 		if op.OptionID != opt.ID {
-			return ErrTwoPhaseTally
+			return nil, nil, ErrTwoPhaseTally
 		}
 		if op.ApproveCount > partCount || op.DissentCount > partCount ||
 			op.ApproveCount > partCount-op.DissentCount ||
 			op.ApproveWeight > partWeight || op.DissentWeight > partWeight ||
 			op.ApproveWeight > partWeight-op.DissentWeight {
-			return ErrTwoPhaseTally
+			return nil, nil, ErrTwoPhaseTally
 		}
 		if len(op.RoleTallies) != len(agg.requiredRoles) {
-			return ErrTwoPhaseTally
+			return nil, nil, ErrTwoPhaseTally
 		}
 		eqJobs = append(eqJobs,
 			eqVerifyJob{ct: agg.approveCountCT, val: op.ApproveCount, proof: op.ApproveCountProof},
@@ -2162,7 +2206,7 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 		for j, req := range agg.requiredRoles {
 			rt := op.RoleTallies[j]
 			if rt.Role != req.Role || rt.ApproveCount > op.ApproveCount || rt.ApproveWeight > op.ApproveWeight {
-				return ErrTwoPhaseTally
+				return nil, nil, ErrTwoPhaseTally
 			}
 			eqJobs = append(eqJobs,
 				eqVerifyJob{ct: agg.roleCountCT[req.Role], val: rt.ApproveCount, proof: rt.ApproveCountProof},
@@ -2186,20 +2230,20 @@ func VerifyTwoPhaseSealedAccord(bundle TwoPhaseSealedAccordBundle) error {
 		}
 		return nil
 	}); err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	expectedTallies, expectedWinner, expectedDeadlock := evaluateTwoPhaseOutcome(spec, freeze.Options, tr.Proof, facts)
+	expectedTallies, expectedWinner, expectedDeadlock := evaluateTwoPhaseOutcome(spec, freeze.Options, tr.Proof, partCount, partWeight, factSet)
 	if tr.WinningOptionID != expectedWinner || tr.DeadlockReason != expectedDeadlock {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 	rawExpTallies, err1 := json.Marshal(expectedTallies)
 	rawGotTallies, err2 := json.Marshal(tr.OptionTallies)
 	if err1 != nil || err2 != nil || !bytes.Equal(rawExpTallies, rawGotTallies) {
-		return ErrTwoPhaseTally
+		return nil, nil, ErrTwoPhaseTally
 	}
 
-	return nil
+	return verFactsSlice, factSet, nil
 }
 
 // --- Explicit typed cloners for TwoPhaseSealedAccord ---
@@ -2264,6 +2308,12 @@ func cloneTwoPhaseSpec(s TwoPhaseSealedAccordSpec) TwoPhaseSealedAccordSpec {
 	} else {
 		out.MandatoryRoles = nil
 	}
+	if s.Promotion != nil {
+		cp := cloneAccordPromotionLineage(*s.Promotion)
+		out.Promotion = &cp
+	} else {
+		out.Promotion = nil
+	}
 	return out
 }
 
@@ -2280,16 +2330,7 @@ func cloneSignedOptionProposal(p SignedOptionProposal) SignedOptionProposal {
 }
 
 func cloneTwoPhaseAttestPayload(p AttestPayload) AttestPayload {
-	out := AttestPayload{EvidenceID: p.EvidenceID}
-	if p.Handoff != nil {
-		h := cloneTaskHandoff(*p.Handoff)
-		out.Handoff = &h
-	}
-	if p.Protocol != nil {
-		pb := cloneProtocolBundle(*p.Protocol)
-		out.Protocol = &pb
-	}
-	return out
+	return cloneAttestPayloadV3(p)
 }
 
 func cloneFreezeCommitment(f FreezeOptionsCommitment) FreezeOptionsCommitment {
