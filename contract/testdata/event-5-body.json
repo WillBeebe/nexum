@@ -1,0 +1,1 @@
+{"schema":"nexum/key-event/v1","domain":"lab.example","sequence":"5","previous":"1742d11620e33e81eb05aec216fef3e8bad2ed14e59f1478a7ffc1ae258d23ea","op":"revoke","target":"f079fb9366a2e102af51ef9eb95746d883d4faf2b2a42947f9ac418fb1d0fd54","reason":"compromise"}

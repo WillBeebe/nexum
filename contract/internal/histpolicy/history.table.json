@@ -1,0 +1,242 @@
+{
+  "abi": "fari.table/1",
+  "source_sha256": "71e2d4d05c8cf6ec8894ac62f60ccefa0d812aedbb1034bbe33fa24fe4cfd136",
+  "tables": [
+    {
+      "name": "role_matches",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "EvidenceKind",
+          "values": [
+            "Report",
+            "Claim",
+            "Grant",
+            "Receipt"
+          ]
+        },
+        {
+          "name": "role",
+          "type": "SignerRole",
+          "values": [
+            "Reporter",
+            "ClaimAuthor",
+            "GrantIssuer",
+            "HostAttester"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "true"
+      ]
+    },
+    {
+      "name": "history",
+      "inputs": [
+        {
+          "name": "fresh",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "compromised",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "quorum",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "ordered",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "key_window",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "evidence_window",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "bound",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        }
+      ],
+      "result": "Finding",
+      "rows": [
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RefreshTrust",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "RejectTime",
+        "OutsideWindow",
+        "OutsideWindow",
+        "OutsideWindow",
+        "OutsideWindow",
+        "OutsideWindow",
+        "OutsideWindow",
+        "RejectContext",
+        "HistoricalOnly",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise",
+        "RejectCompromise"
+      ]
+    }
+  ]
+}
