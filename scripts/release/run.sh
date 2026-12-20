@@ -7,6 +7,7 @@ if [[ $# != 6 ]]; then
   exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd -P)
+nexum_root=$(cd "$here/../.." && pwd -P)
 repos=$(cd "$1" && pwd -P)
 tools=$(cd "$2" && pwd -P)
 for tool in fabrica speculum vestigium legatus; do
@@ -16,27 +17,27 @@ python3 -B -c 'import sys, importlib.metadata as m; sys.exit(0 if sys.version_in
 mkdir -- "$3"
 cd "$3"
 base=$(pwd -P)
-mkdir builds check evidence scratch
+mkdir builds check evidence scratch scratch/bin
 export GOWORK=off GOPROXY=off GOENV=off GOTOOLCHAIN=local GOMAXPROCS=2
 export GOFLAGS="-mod=readonly -p=2" PYTHONDONTWRITEBYTECODE=1
 
+for helper in collect compare_builds release_claims; do
+  (cd "$nexum_root" && go build -o "$base/scratch/bin/$helper" "./scripts/release/cmd/$helper")
+done
+
 # This is a plan. The Go settings limit parallelism per process.
-python3 - <<'PY'
-from datetime import datetime, UTC
-import json
-from pathlib import Path
-start = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-machine = {"id":"local","cpu_milli":6000,"memory_mib":8192,"cost":{"base_per_sec":1}}
-inventory = {"machines":[machine],"default_packing":"best_fit","total_budget":30000}
-trace = {"name":"nexum-release","start_time":start,"events":[]}
-for name, cpu, mem in [("nexum-tests",2000,2560), ("downstream-tests",2000,2560),
-                       ("build-a",1000,1536), ("build-b",1000,1536)]:
-    request = {"request_id":name,"owner":"release","cpu_milli":cpu,"memory_mib":mem,
-               "duration_seconds":5400,"max_budget":5500}
-    trace["events"].append({"at_sec":0,"action":"reserve","request":request})
-Path("inventory.json").write_text(json.dumps(inventory))
-Path("trace.json").write_text(json.dumps(trace))
-PY
+start=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+cat > inventory.json <<'JSON'
+{"machines":[{"id":"local","cpu_milli":6000,"memory_mib":8192,"cost":{"base_per_sec":1}}],"default_packing":"best_fit","total_budget":30000}
+JSON
+cat > trace.json <<JSON
+{"name":"nexum-release","start_time":"$start","events":[
+  {"at_sec":0,"action":"reserve","request":{"request_id":"nexum-tests","owner":"release","cpu_milli":2000,"memory_mib":2560,"duration_seconds":5400,"max_budget":5500}},
+  {"at_sec":0,"action":"reserve","request":{"request_id":"downstream-tests","owner":"release","cpu_milli":2000,"memory_mib":2560,"duration_seconds":5400,"max_budget":5500}},
+  {"at_sec":0,"action":"reserve","request":{"request_id":"build-a","owner":"release","cpu_milli":1000,"memory_mib":1536,"duration_seconds":5400,"max_budget":5500}},
+  {"at_sec":0,"action":"reserve","request":{"request_id":"build-b","owner":"release","cpu_milli":1000,"memory_mib":1536,"duration_seconds":5400,"max_budget":5500}}
+]}
+JSON
 "$tools/fabrica" simulate --inventory inventory.json --trace trace.json --strict > evidence/fabrica.json
 
 resolve_revision() {
@@ -92,7 +93,7 @@ build_pair_member() (
   export CGO_ENABLED=0 GOMAXPROCS=1 GOFLAGS='' GOCACHE="$base/scratch/cache-$lane"
   prepare_sources "$src"
   key="$base/scratch/signer-$lane.json"
-  trap 'python3 -c "import pathlib,sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)" "$key"' EXIT
+  trap 'rm -f "$key"' EXIT
   "$tools/speculum" keygen --out-private "$key" --out-public "$base/builds/$lane.pub.json" --label "local-build-$lane" >/dev/null
   for name in nex comlink dag-ctl; do
     cd "$src/$(project "$name")"
@@ -121,7 +122,7 @@ run_tests() (
     go test -modfile="$modfile" -race -timeout 90m -count=1 ./... > "$prefix.log" 2>&1
     echo 0 > "$prefix.test.exit"
     date -u > "$prefix.ended"
-    python3 "$here/collect.py" "$base" "$project_name" > "$prefix.json"
+    "$base/scratch/bin/collect" "$base" "$project_name" > "$prefix.json"
   done
 )
 
@@ -138,8 +139,8 @@ if [[ $failed != 0 ]]; then
   exit 1
 fi
 
-python3 "$here/compare_builds.py" --root builds --speculum "$tools/speculum" --out evidence/speculum.json >/dev/null
-python3 "$here/release_claims.py" --vestigium "$tools/vestigium" --evidence evidence --out graph
+"$base/scratch/bin/compare_builds" --root builds --speculum "$tools/speculum" --out evidence/speculum.json >/dev/null
+"$base/scratch/bin/release_claims" --vestigium "$tools/vestigium" --evidence evidence --out graph
 "$tools/legatus" render -strict -title 'Nexum release checks' -out index.html \
   evidence/{nexum,comlink,nectere,speculum,fabrica}.json graph/vestigium.json
 echo "$base/index.html"

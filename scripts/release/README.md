@@ -82,21 +82,24 @@ with the same tool versions and the original pins.
 
 ```sh
 review=$(mktemp -d)
-python3 scripts/release/compare_builds.py --speculum "$tools/speculum" \
+go run ./scripts/release/cmd/compare_builds --speculum "$tools/speculum" \
   --root "$out/builds" --out "$review/speculum.json"
 cmp "$out/evidence/speculum.json" "$review/speculum.json"
-python3 scripts/release/release_claims.py --vestigium "$tools/vestigium" \
+go run ./scripts/release/cmd/release_claims --vestigium "$tools/vestigium" \
   --evidence "$out/evidence" --out "$review/graph"
 ```
 
 The second command checks the saved comparison. Rebuilding the graph gives
 it a new evaluation time. It does not rerun the tests.
 
+Pure claim-verdict and build-comparison policies live in `scripts/release/policy.fari`
+and compile to `scripts/release/policy_fari_gen.go` via `faric go -package release`.
+
 ## Test the runner
 
 ```sh
 VESTIGIUM="$tools/vestigium" LEGATUS="$tools/legatus" \
-  python3 -B -m unittest discover -s scripts/release
+  go test -v ./scripts/release/...
 ```
 
-The CLI integration cases skip when the Vestigium executable is absent.
+The real-binary Vestigium CLI integration test skips when `VESTIGIUM` is unset or absent.

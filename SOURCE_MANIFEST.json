@@ -1184,40 +1184,68 @@
     "sha256": "0df6953050b66b8597234a162f37fb3c432a41bd29d5f8c1e78d121571b6b3d0"
   },
   {
-    "path": "scripts/check_public_site.py",
-    "sha256": "5eda23f5b1c79f9b5ef4ddb85a11eca47f33de866ec5b835d4467e1a357e20be"
+    "path": "scripts/check_public_site/main.go",
+    "sha256": "86d5ab8055e2884d9714b945f975b41f72fccdb5ea4094fe54a14c7ac1fa77fa"
+  },
+  {
+    "path": "scripts/check_public_site/main_test.go",
+    "sha256": "f2da4ca543347d86ab85ddf5278b08486533ad2e3e0657fb34e4ef26706639ac"
   },
   {
     "path": "scripts/release/README.md",
-    "sha256": "2b2a7166a258d018e2abf6eb5fe8bec9b3c06f99b59e4d1d358b5c45d04a4294"
+    "sha256": "c8b1ae9d9b1cf2b9dbc4ba88b677f8a4c76167e923c7a2965af7e41c1cfd9b83"
   },
   {
-    "path": "scripts/release/collect.py",
-    "sha256": "d81b5baa3772fa72830171ed2e30140859e28476f62238326bdf23c2625b9910"
+    "path": "scripts/release/cmd/collect/main.go",
+    "sha256": "9b2fb1e2e1e904db1437ffbcd991e7f59d47e692b9d2fd0199f9b3aa3bbbd597"
   },
   {
-    "path": "scripts/release/compare_builds.py",
-    "sha256": "414d0d565ccc554e551df4ebe6d251bc711befb127894121514f5618bb9973a9"
+    "path": "scripts/release/cmd/compare_builds/main.go",
+    "sha256": "694c0032f35d6a399d724f40bba8a1047942d01217b189aa227f33a8ba4b4950"
   },
   {
-    "path": "scripts/release/release_claims.py",
-    "sha256": "e65b4307a3242ec95b17f6295e9da605e5c255c184046aae1f09e62e33b4dd96"
+    "path": "scripts/release/cmd/release_claims/main.go",
+    "sha256": "ea45b2ae5d349b1d6b10736e72683beaac9a163b7bd8eea0f607c01b0e56966c"
+  },
+  {
+    "path": "scripts/release/collect.go",
+    "sha256": "d6d2e0434b8a4b3d59a76727e3b93cde72f9663e51497498e0c29ca1d18812ea"
+  },
+  {
+    "path": "scripts/release/collect_test.go",
+    "sha256": "42efe3ad5312d1b27fb9fc67b90d25c33c5941c5047d3d1ad40f95a4a6ec8a40"
+  },
+  {
+    "path": "scripts/release/compare_builds.go",
+    "sha256": "cebd3e7b2ab3b971a8d95dc43d84ebc9055b1130242c9ab011d011cf2878580e"
+  },
+  {
+    "path": "scripts/release/compare_builds_test.go",
+    "sha256": "94dbf8f413cfbc6c98bdbc77b80eac9cf1a227b73f4cb34ca6942dc542dce6fc"
+  },
+  {
+    "path": "scripts/release/policy.fari",
+    "sha256": "601c0101f0c85b4503b4b2ad5686f15d12f4846ec4d7bd53d5ddcd46ecc30dca"
+  },
+  {
+    "path": "scripts/release/policy_fari_gen.go",
+    "sha256": "3827e8cdcb852ddeb41c08db10e2708898cb6868ce793a5ce5ca6ef17ec1e584"
+  },
+  {
+    "path": "scripts/release/policy_test.go",
+    "sha256": "802979327792273139b62d4578ddc440f2511e4cfd02972b15d5ee8018a5a3be"
+  },
+  {
+    "path": "scripts/release/release_claims.go",
+    "sha256": "50385a1015241dadb9d8e1b242232c85dbae1a5f3a08545c1279003eb7f90852"
+  },
+  {
+    "path": "scripts/release/release_claims_test.go",
+    "sha256": "03f3f68106b5ec33480ff22d271064ac13380bf7b9b4972dea72bfbe1e15e986"
   },
   {
     "path": "scripts/release/run.sh",
-    "sha256": "29f42397aea323aef7c6bdfdf59ba2d7032261715a89afb7e0645240abb5d01a"
-  },
-  {
-    "path": "scripts/release/test_collect.py",
-    "sha256": "507f495ec0ba903b1d0adea60ea6f03bff3d329b582c68a4dba7f51941ab89b5"
-  },
-  {
-    "path": "scripts/release/test_compare_builds.py",
-    "sha256": "43c33fc846b1711e47e55c41990671bc022a7080fa007f9286b094cb23aa211b"
-  },
-  {
-    "path": "scripts/release/test_release_claims.py",
-    "sha256": "c7091334363cdf9fb1591cfae3edfc8b9f7288fcf6c7ee39fb627f9ef31d1abb"
+    "sha256": "e746f9cd039d14f667b6ac9ea2fc582d5ab3b8842944ccd2cfacae6848cb924a"
   },
   {
     "path": "session/accord_handoff.go",
@@ -1261,7 +1289,7 @@
   },
   {
     "path": "site/.gitignore",
-    "sha256": "61b63432d839d8082ec7314aa6f275ce15b6e81604ae6953ba4d3c00d57ed3f1"
+    "sha256": "fe56da5f27d174b011ca65d2c1c9be83ca19ce1428e1594f8ed3ca037e8814ed"
   },
   {
     "path": "site/agents.md",
@@ -1272,8 +1300,8 @@
     "sha256": "c8580c73b7188338cfee693b0ffe3b56bc453378cafdc957725075629d38a017"
   },
   {
-    "path": "site/build.py",
-    "sha256": "181be51cbac4b2dd07e81bf40f9c31da5bacf2a1b44c55de15b75de8d2e1f49a"
+    "path": "site/blueprint.fari",
+    "sha256": "ee4c8acf5d50c2d0e2db482230abfe977fdfbf0a3fe47becbe00a11368595afd"
   },
   {
     "path": "site/ecosystem.js",
@@ -1296,8 +1324,20 @@
     "sha256": "8e96144436e2fd7023b9006aa1ab09f8b40309b3a68677318db83d4478ed6d08"
   },
   {
+    "path": "site/main.go",
+    "sha256": "9dfe96b875540d7239844b96990297c66a7c62c58a7e629a1f0c1f19b5c0174b"
+  },
+  {
+    "path": "site/main_test.go",
+    "sha256": "fb27be3f4c8cc43ab4316b55e6498fcffb7367346a39067927fa403fcce96e91"
+  },
+  {
     "path": "site/shell.css",
     "sha256": "8943397cbf55878141227fb446da8695ef466334a35fd2c41ccd59c6e2af0cc7"
+  },
+  {
+    "path": "site/shell.fari",
+    "sha256": "77641b65f26e66400396b1ae6014bed2ca8847c59b8bf60e83f1eb3e1f5d7409"
   },
   {
     "path": "site/site.js",
@@ -1305,15 +1345,19 @@
   },
   {
     "path": "site/style.css",
-    "sha256": "717c7852b0e6862c5d4923022948f11c10a0a053b1d9d2edc8cb07b2f7ef829b"
+    "sha256": "3ae086e01c4ba214d2005f18473a9bf56495d0d11d500c47e4ac36411991a684"
   },
   {
-    "path": "site/test_site.py",
-    "sha256": "7c046380634278918e37d519eb0e79c27f13476f3fd154d6c497e48a89548f06"
+    "path": "site/style.fari",
+    "sha256": "24ce965b4d8b01ad5ecba6fd52efe73d73e5d5da50fce0f75e3fa4fbe03871e8"
   },
   {
     "path": "site/tokens.css",
     "sha256": "25facae7a77ff657e4bad161ae062217c7bffb9658810e706fe90f0fda29fb1b"
+  },
+  {
+    "path": "site/tokens.fari",
+    "sha256": "b23085944c320c41d66560f98c261b282e35a84b8d616596d2ef2f62ed94374e"
   },
   {
     "path": "site/vercel.json",

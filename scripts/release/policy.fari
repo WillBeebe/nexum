@@ -1,0 +1,299 @@
+# Pure release-claim and build-comparison verdict policies for nexum/scripts/release.
+# Compiled to Go via:
+#   /home/wbeebe/Catena/fari/bin/faric go -package release -o policy_fari_gen.go policy.fari
+fari 2
+
+set source_projects "nexum comlink nectere"
+
+# Single-binary Speculum comparison verdict policy.
+decision compare_binary_verdict
+    input pair_ok               false
+    input exit_code             1
+    input report_status         ""
+    input result_status         ""
+    input result_verdict        ""
+    input artifact_digest_match false
+    input hashes_equal          false
+    input sizes_equal           false
+    input byte_equal            false
+    input has_first_diff_offset false
+    input signed_mismatch_valid false
+
+    if pair_ok == true and exit_code == 0 and report_status == "ok" and result_status == "ok" and result_verdict == "reproduced" and artifact_digest_match == true and hashes_equal == true and sizes_equal == true and byte_equal == true and has_first_diff_offset == false
+        s = a <say> "ok"
+        v = a <say> "reproduced"
+        serve /status $s
+        serve /verdict $v
+        grant "reproduced" because "two signed byte-identical builds verified"
+    else
+        if pair_ok == true and exit_code == 2 and report_status == "attention" and result_status == "attention" and result_verdict == "signed_mismatch" and artifact_digest_match == false and (hashes_equal == false or sizes_equal == false) and byte_equal == false and has_first_diff_offset == true and signed_mismatch_valid == true
+            s = a <say> "attention"
+            v = a <say> "signed_mismatch"
+            serve /status $s
+            serve /verdict $v
+            escalate "signed_mismatch" because "signed artifacts differ"
+        else
+            s = a <say> "error"
+            v = a <say> "unverifiable"
+            serve /status $s
+            serve /verdict $v
+            deny "unverifiable" because "comparison evidence failed verification"
+        end
+    end
+end
+
+# Aggregate multi-binary release build verdict and exit code policy.
+decision aggregate_builds_verdict
+    input total_count        3
+    input reproduced_count   0
+    input missing_count      0
+    input mismatch_count     0
+    input unverifiable_count 0
+
+    if total_count > 0 and reproduced_count == total_count and missing_count == 0 and mismatch_count == 0 and unverifiable_count == 0
+        s = a <say> "ok"
+        v = a <say> "reproduced"
+        c = a <say> "0"
+        serve /status $s
+        serve /verdict $v
+        serve /exit_code $c
+        grant "reproduced" because "all release binaries reproduced"
+    else
+        if missing_count > 0
+            s = a <say> "error"
+            v = a <say> "missing"
+            c = a <say> "3"
+            serve /status $s
+            serve /verdict $v
+            serve /exit_code $c
+            deny "missing" because "required build evidence is missing"
+        else
+            if unverifiable_count > 0
+                s = a <say> "error"
+                v = a <say> "unverifiable"
+                c = a <say> "1"
+                serve /status $s
+                serve /verdict $v
+                serve /exit_code $c
+                deny "unverifiable" because "build verification failed"
+            else
+                if mismatch_count > 0
+                    s = a <say> "attention"
+                    v = a <say> "signed_mismatch"
+                    c = a <say> "2"
+                    serve /status $s
+                    serve /verdict $v
+                    serve /exit_code $c
+                    escalate "signed_mismatch" because "signed build mismatch detected"
+                else
+                    s = a <say> "error"
+                    v = a <say> "unverifiable"
+                    c = a <say> "1"
+                    serve /status $s
+                    serve /verdict $v
+                    serve /exit_code $c
+                    deny "unverifiable" because "incomplete build verdict counts"
+                end
+            end
+        end
+    end
+end
+
+# Agent report/v1 envelope acceptance policy.
+decision check_report_envelope
+    input schema               ""
+    input project              ""
+    input expected_project     ""
+    input status               ""
+    input has_summary          false
+    input has_result_object    false
+    input has_case_variant_key false
+
+    if has_case_variant_key == true
+        deny "case_variant_key" because "case-variant envelope key is not allowed"
+    else
+        if schema != "agent-report/v1"
+            deny "wrong_schema" because "schema must be agent-report/v1"
+        else
+            if project != expected_project
+                deny "project_mismatch" because "project must equal expected project"
+            else
+                if status != "ok"
+                    deny "status_not_ok" because "status must be ok"
+                else
+                    if has_summary == false
+                        deny "empty_summary" because "summary must be non-empty"
+                    else
+                        if has_result_object == false
+                            deny "result_not_object" because "result must be a JSON object"
+                        else
+                            grant "ok" because "agent report envelope verified"
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+# Source-project (nexum, comlink, nectere) test report claim verdict policy.
+decision check_source_report
+    input project           "nexum"
+    input source_rev_match  false
+    input nexum_rev_match   false
+    input vet_ok            false
+    input test_ok           false
+    input tested_packages   0
+    input race_enabled      false
+    input test_digest_valid false
+    input python_ok         false
+    input python_tests      0
+
+    if not project in source_projects
+        deny "unknown_project" because "unsupported source project"
+    else
+        if source_rev_match == false
+            deny "wrong_revision" because "wrong revision"
+        else
+            if nexum_rev_match == false
+                deny "wrong_nexum_revision" because "wrong Nexum revision"
+            else
+                if vet_ok == false
+                    deny "unsuccessful_vet_exit" because "unsuccessful vet_exit"
+                else
+                    if test_ok == false
+                        deny "unsuccessful_test_exit" because "unsuccessful test_exit"
+                    else
+                        if tested_packages == 0
+                            deny "no_packages_tested" because "no packages tested"
+                        else
+                            if race_enabled == false
+                                deny "missing_race_check" because "missing race check"
+                            else
+                                if test_digest_valid == false
+                                    deny "missing_test_digest" because "missing test digest"
+                                else
+                                    if project == "comlink" and python_ok == false
+                                        deny "python_tests_failed" because "Python tests failed"
+                                    else
+                                        if project == "comlink" and python_tests == 0
+                                            deny "no_python_tests" because "no Python tests"
+                                        else
+                                            grant "ok" because "source project test report verified"
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+# Fabrica capacity simulation claim verdict policy.
+decision check_fabrica_report
+    input has_metrics         false
+    input overcommit_detected true
+    input granted             0
+    input events_processed    0
+
+    if has_metrics == false or overcommit_detected == true
+        deny "unverified_capacity" because "unverified capacity"
+    else
+        if granted != 4 or events_processed != 4
+            deny "expected_four_reservations" because "expected four reservations"
+        else
+            grant "ok" because "fabrica capacity verified"
+        end
+    end
+end
+
+# Per-binary Speculum release-claim acceptance policy.
+decision check_speculum_binary_claim
+    input top_reproduced     false
+    input has_build          false
+    input source_rev_match   false
+    input nexum_rev_match    false
+    input verdict            ""
+    input files_compared     false
+    input distinct_signers   false
+    input digests_consistent false
+
+    if top_reproduced == false
+        deny "builds_not_reproduced" because "builds did not reproduce"
+    else
+        if has_build == false or source_rev_match == false
+            deny "wrong_build_revision" because "wrong build revision"
+        else
+            if nexum_rev_match == false
+                deny "wrong_dependency_revision" because "wrong dependency revision"
+            else
+                if verdict != "reproduced" or files_compared == false or distinct_signers == false
+                    deny "incomplete_proof" because "incomplete proof"
+                else
+                    if digests_consistent == false
+                        deny "inconsistent_build_digests" because "inconsistent build digests"
+                    else
+                        grant "ok" because "speculum binary proof verified"
+                    end
+                end
+            end
+        end
+    end
+end
+
+# Vestigium scratch invalidation probe verdict policy.
+decision check_invalidation_probe
+    input prev_revision        0
+    input new_revision         0
+    input digest_changed       false
+    input source_stale         true
+    input total_claims         0
+    input stale_count          0
+    input affected_exact_match false
+    input unaffected_exact_match false
+    input conclusion_last      false
+    input conclusion_stale     false
+    input conclusion_expired   true
+    input original_preserved   false
+
+    if prev_revision != 1 or new_revision != 2
+        deny "revision_not_advanced" because "nexum revision did not advance 1->2"
+    else
+        if digest_changed == false
+            deny "probe_digest_unchanged" because "probe digest not applied"
+        else
+            if source_stale == true
+                deny "source_claim_stale" because "revised source-nexum must stay fresh"
+            else
+                if total_claims != 9 or stale_count != 5
+                    deny "stale_count_mismatch" because "scratch stale count mismatch"
+                else
+                    if affected_exact_match == false
+                        deny "affected_set_mismatch" because "scratch stale claim set mismatch"
+                    else
+                        if unaffected_exact_match == false
+                            deny "unaffected_set_mismatch" because "scratch fresh claim set mismatch"
+                        else
+                            if conclusion_last == false
+                                deny "queue_order_mismatch" because "queue order mismatch"
+                            else
+                                if conclusion_stale == false or conclusion_expired == true
+                                    deny "conclusion_provenance_invalid" because "conclusion provenance not stale after revision"
+                                else
+                                    if original_preserved == false
+                                        deny "original_graph_mutated" because "fresh graph modified during scratch probe"
+                                    else
+                                        grant "ok" because "scratch invalidation probe verified"
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
