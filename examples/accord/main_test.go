@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"slices"
 	"testing"
 
@@ -24,7 +23,7 @@ func TestAccordExample(t *testing.T) {
 	}
 	if got.AccordPhase != nex.AccordPhaseDecided ||
 		got.WinningOption != "canary-rollout" ||
-		got.WinningBindingKind != nex.BindingProtocolSpec {
+		got.WinningBindingKind != nex.BindingProtocolSpecV3 {
 		t.Fatalf("unexpected accord outcome: phase=%q winner=%q kind=%q",
 			got.AccordPhase, got.WinningOption, got.WinningBindingKind)
 	}
@@ -37,7 +36,7 @@ func TestAccordExample(t *testing.T) {
 	}
 	if !got.BoundedVetoCapEnforced || !got.ReopenRetryIdempotent || !got.TerminalRetryIdempotent ||
 		!got.OfflineBundleVerified || got.OfflineArtifactsVerified != 3 ||
-		!got.DisqualifiedBindingRejected || got.AuthorizedDownstreamPhase != "working" ||
+		!got.DisqualifiedBindingRejected || got.AuthorizedDownstreamPhase != "active" ||
 		!got.DownstreamMatchesCommitment {
 		t.Fatalf("expected all governance and durability invariants true: %+v", got)
 	}
@@ -105,22 +104,20 @@ func TestAccordOfflineBundleRejectsTampering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var bundle nex.AccordBundle
-	if err := json.Unmarshal(res.bundleJSON, &bundle); err != nil {
+	bundle, err := nex.DecodeV3AccordExportBundleStrict(res.bundleJSON)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nex.VerifyAccordBundle(bundle, res.accordID, res.finalHead); err != nil {
+	if _, err := nex.VerifyV3AccordBundle(bundle, res.accordID, res.finalHead, nex.TrustedSoDContextV3{}); err != nil {
 		t.Fatalf("valid offline bundle failed verification: %v", err)
 	}
 
-	// Mutating any recorded vote rationale digest must fail offline replay.
-	for i := range bundle.Events {
-		if bundle.Events[i].Command.Vote != nil {
-			bundle.Events[i].Command.Vote.RationaleHash = nex.Hash("tampered rationale")
-			break
-		}
+	// Mutating any recorded ballot rationale digest must fail offline replay.
+	if bundle.Public == nil || len(bundle.Public.Ballots) == 0 {
+		t.Fatal("expected public accord ballots in V3 export bundle")
 	}
-	if _, err := nex.VerifyAccordBundle(bundle, res.accordID, res.finalHead); err == nil {
-		t.Fatal("expected tampered offline AccordBundle to be rejected")
+	bundle.Public.Ballots[0].RationaleHash = nex.Hash("tampered rationale")
+	if _, err := nex.VerifyV3AccordBundle(bundle, res.accordID, res.finalHead, nex.TrustedSoDContextV3{}); err == nil {
+		t.Fatal("expected tampered offline V3AccordExportBundle to be rejected")
 	}
 }

@@ -125,172 +125,62 @@ func v31MakeTaskSpec(goalID, nonce string, owner Public, deps []TaskDependency, 
 	}
 }
 
-func v31MakeClaim(tb testing.TB, actors v31SimpleActors, goalID string, task TaskSpec, nonce string, gen, leaseUntil uint64) (ProtocolSpec, ClaimRequest, []byte) {
+func v31MakeClaim(tb testing.TB, actors v31SimpleActors, goalID string, task TaskSpec, nonce string, gen, leaseUntil uint64) (ProtocolSpecV3, ClaimRequest, []byte) {
 	tb.Helper()
-	spec := ProtocolSpec{
-		Version:           ProtocolVersionV2,
-		TaskID:            task.ID(),
-		Generation:        gen,
-		Nonce:             nonce,
-		Purpose:           task.Purpose,
-		IntendedOutcome:   "deliver verified output",
-		Scope:             task.Scope,
-		SpecificationHash: task.SpecificationHash,
-		AcceptanceHash:    task.AcceptanceHash,
-		FailurePolicyHash: task.FailurePolicyHash,
-		Initiator:         actors.ownerPub.ID(),
-		Participants:      []Public{actors.ownerPub, actors.workerPub, actors.witPub},
-		Roles: []RoleGrant{
-			{
-				ID: "owner", Actor: actors.ownerPub.ID(), Label: "owner", Scope: task.Scope,
-				Permissions:     []ProtocolPermission{PermitCommit, PermitDecide, PermitReturn},
-				ExpiresAtHeight: 40, LimitsHash: Hash("lim"), EvidenceObligation: Hash("ev"),
-			},
-			{
-				ID: "worker", Actor: actors.workerPub.ID(), Label: "worker", Scope: task.Scope,
-				Permissions:     []ProtocolPermission{PermitWork, PermitReturn},
-				ExpiresAtHeight: 40, LimitsHash: Hash("lim"), EvidenceObligation: Hash("ev"),
-			},
-			{
-				ID: "witness", Actor: actors.witPub.ID(), Label: "witness", Scope: task.Scope,
-				Permissions:     []ProtocolPermission{PermitReview},
-				ExpiresAtHeight: 40, LimitsHash: Hash("lim"), EvidenceObligation: Hash("ev"),
-			},
-		},
-		WorkByHeight:      20,
-		ReturnByHeight:    40,
-		RequiredWitnesses: []string{actors.witPub.ID()},
-		DissentPolicy:     "record",
-		Return: ReturnRequirements{
-			SuccessArtifacts:   []string{"answer"},
-			FailureArtifacts:   []string{"failure"},
-			AllowedDisposition: []string{"continue", "retry"},
-		},
-		MaxEvents: 32,
-	}
-	p, err := NewProtocol(spec)
-	if err != nil {
-		tb.Fatalf("NewProtocol(%s): %v", nonce, err)
-	}
+	spec := makeV3ProtocolSpec(Hash(fmt.Sprintf("%s-%s-g%d", task.ID(), nonce, gen)), task.Purpose, actors.ownerPub, actors.workerPub, actors.witPub)
 	req := ClaimRequest{
 		GoalID:             goalID,
 		TaskID:             task.ID(),
 		WorkerID:           actors.workerPub.ID(),
 		RequestID:          nonce,
-		ProtocolID:         p.View().ID,
+		ProtocolID:         spec.ProtocolID,
 		ExpectedGeneration: gen - 1,
 		LeaseUntilHeight:   leaseUntil,
 	}
 	return spec, req, Sign(actors.owner, ClaimSignatureDomain, req)
 }
 
-func v31FinalizeTask(tb testing.TB, actors v31SimpleActors, attempts *ProtocolStore, tasks *CoordinationStore, lease TaskLease, spec ProtocolSpec, content string, height uint64) (TaskResult, string, string) {
+func v31FinalizeTask(tb testing.TB, actors v31SimpleActors, attempts *ProtocolV3Store, tasks *CoordinationStore, lease TaskLease, spec ProtocolSpecV3, content string, height uint64) (TaskResult, string, string) {
 	tb.Helper()
-	ansDigest := Hash(content)
-	ansRef := ArtifactRef{Digest: ansDigest, Size: uint64(len(content)), MediaType: "text/plain"}
-	v, err := attempts.Transact(lease.ProtocolID, height,
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{RequestID: "a0", ProtocolID: v.ID, Head: v.Head, Height: height, Actor: actors.ownerPub.ID(), Action: "admit"}
-			return c, Sign(actors.owner, "protocol", c), true, nil
-		},
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{RequestID: "a1", ProtocolID: v.ID, Head: v.Head, Height: height, Actor: actors.workerPub.ID(), Action: "admit"}
-			return c, Sign(actors.worker, "protocol", c), true, nil
-		},
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{RequestID: "a2", ProtocolID: v.ID, Head: v.Head, Height: height, Actor: actors.witPub.ID(), Action: "admit"}
-			return c, Sign(actors.witness, "protocol", c), true, nil
-		},
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{RequestID: "cm", ProtocolID: v.ID, Head: v.Head, Height: height, Actor: actors.ownerPub.ID(), GrantID: "owner", Scope: spec.Scope, Action: "commit"}
-			return c, Sign(actors.owner, "protocol", c), true, nil
-		},
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{
-				RequestID: "rp", ProtocolID: v.ID, Head: v.Head, Height: height,
-				Actor: actors.workerPub.ID(), GrantID: "worker", Scope: spec.Scope, Action: "report",
-				Report: &WorkReport{
-					Outcome: WorkCompleted, Stage: "work", ReasonHash: Hash("done"), Evidence: []string{ansDigest},
-					Manifest: &EvidenceManifest{MethodHash: Hash("m"), Outputs: []NamedArtifact{{Name: "answer", Ref: ansRef}}},
-				},
-			}
-			return c, Sign(actors.worker, "protocol", c), true, nil
-		},
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{
-				RequestID: "rv", ProtocolID: v.ID, Head: v.Head, Height: height,
-				Actor: actors.witPub.ID(), GrantID: "witness", Scope: spec.Scope, Action: "review",
-				Review: &WitnessReview{ReportHash: Hash(v.Report), AssessmentHash: Hash("ok")},
-			}
-			return c, Sign(actors.witness, "protocol", c), true, nil
-		},
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{
-				RequestID: "rs", ProtocolID: v.ID, Head: v.Head, Height: height,
-				Actor: actors.ownerPub.ID(), GrantID: "owner", Scope: spec.Scope, Action: "resolve",
-				Resolution: &Resolution{ReportHash: Hash(v.Report), Outcome: "accept", ReasonHash: Hash("ok")},
-			}
-			return c, Sign(actors.owner, "protocol", c), true, nil
-		},
-		func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-			c := ProtocolCommand{
-				RequestID: "rt", ProtocolID: v.ID, Head: v.Head, Height: height,
-				Actor: actors.workerPub.ID(), GrantID: "worker", Scope: spec.Scope, Action: "return",
-				Return: &ReturnManifest{
-					ResolutionHash: Hash(v.Resolution), ReviewsHash: Hash(v.Reviews), Evidence: v.Report.Evidence,
-					Uncertainty: "bounded", SafeAssumptions: []string{"verified"},
-					Artifacts:   []ReturnArtifact{{ID: "answer", Commitment: ansDigest, ReuseRestrictions: "none"}},
-					Disposition: "continue",
-				},
-			}
-			return c, Sign(actors.worker, "protocol", c), true, nil
-		},
-	)
-	if err != nil {
-		tb.Fatalf("attempts.Transact(%s): %v", lease.ProtocolID, err)
+	ansRef := testArtifactRef(content)
+	w := v3TestProtoWorld{
+		owner: actors.owner, worker: actors.worker, witness: actors.witness,
+		ownerPub: actors.ownerPub, workerPub: actors.workerPub, witnessPub: actors.witPub,
 	}
-	res, err := tasks.Finalize(lease, v.Head, height)
+	_, head := finalizeV3ProtocolInStore(tb, attempts, spec, w, v3FinalizeOpts{
+		GoalID:            lease.GoalID,
+		TaskID:            lease.TaskID,
+		Generation:        lease.Generation,
+		FinalizedAtHeight: height,
+		Outcome:           TaskAccepted,
+		Outputs:           []NamedArtifact{{Name: "answer", Ref: ansRef}},
+	})
+	res, err := tasks.Finalize(lease, head, height)
 	if err != nil {
 		tb.Fatalf("tasks.Finalize(%s): %v", lease.TaskID, err)
 	}
-	return res, v.Head, ansDigest
+	return res, head, ansRef.Digest
 }
 
-func v31MakePlainAccord(tb testing.TB, nonce string) (AccordSpec, Identity, Public) {
+func v31MakePlainAccord(tb testing.TB, nonce string) (PublicAccordV3Spec, Identity, Public) {
 	tb.Helper()
 	voter, voterPub := v31NewIdentity(tb)
 	_, voter2Pub := v31NewIdentity(tb)
 	scope := "v31/accord/" + nonce
-	spec := AccordSpec{
-		Version:      AccordVersion,
-		Nonce:        nonce,
-		Purpose:      "v3.1 gate decision " + nonce,
-		Scope:        scope,
-		PolicyHash:   Hash("policy-" + nonce),
-		Participants: []Public{voterPub, voter2Pub},
-		Roles: []AccordRoleGrant{
-			{
-				ID:              "voter-1",
-				Actor:           voterPub.ID(),
-				Scope:           scope,
-				DomainRoles:     []string{"release"},
-				Permissions:     []AccordPermission{AccordPermitVote, AccordPermitResolve},
-				Weight:          1,
-				ExpiresAtHeight: 20,
-				LimitsHash:      Hash("lim"),
-			},
-			{
-				ID:              "voter-2",
-				Actor:           voter2Pub.ID(),
-				Scope:           scope,
-				DomainRoles:     []string{"release"},
-				Permissions:     []AccordPermission{AccordPermitVote},
-				Weight:          1,
-				ExpiresAtHeight: 20,
-				LimitsHash:      Hash("lim2"),
-			},
-		},
-		Options: []AccordOption{
+	spec := PublicAccordV3Spec{
+		WireGeneration:     WireGenerationV3,
+		WireSchema:         WireSchemaV3,
+		WireKind:           WireKindAccordPublicV3,
+		AccordID:           Hash("v31-accord-" + nonce),
+		Nonce:              nonce,
+		Purpose:            "v3.1 gate decision " + nonce,
+		Scope:              scope,
+		PolicyHash:         Hash("policy-" + nonce),
+		Privacy:            BallotPrivacyPublic,
+		Participants:       []Public{voterPub, voter2Pub},
+		ResolveAuthorities: []string{voterPub.ID()},
+		Voters:             []TwoPhaseVoter{{Actor: voterPub.ID(), Weight: 1}, {Actor: voter2Pub.ID(), Weight: 1}},
+		GenesisOptions: []AccordOption{
 			{
 				ID: "canary", Title: "Canary rollout", Priority: 1,
 				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("canary"), ParametersHash: Hash("p1")},
@@ -300,58 +190,41 @@ func v31MakePlainAccord(tb testing.TB, nonce string) (AccordSpec, Identity, Publ
 				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "hold", ActionHash: Hash("hold"), ParametersHash: Hash("p2")},
 			},
 		},
-		VoteByHeight:    10,
-		ResolveByHeight: 20,
-		Rules: DecisionRules{
-			BallotMode:             BallotApproval,
-			MinParticipationCount:  1,
-			MinParticipationWeight: 1,
-			MinApprovalCount:       1,
-			MinApprovalWeight:      1,
-			Veto:                   VetoPolicy{Mode: VetoDisabled},
-			TieBreak:               TieBreakLowestPriority,
-		},
-		MaxEvents: 16,
+		MaxOptions:             2,
+		BallotMode:             BallotApproval,
+		MinParticipationCount:  1,
+		MinParticipationWeight: 1,
+		MinApprovalCount:       1,
+		MinApprovalWeight:      1,
+		TieBreak:               TieBreakLowestPriority,
+		ResolveByAt:            20,
 	}
 	return spec, voter, voterPub
 }
 
-func v31DrivePlainAccord(tb testing.TB, accords *AccordStore, spec AccordSpec, voter Identity, voterPub Public, optionID string) (string, AccordBundle) {
+func v31DrivePlainAccord(tb testing.TB, accords *AccordV3Store, spec PublicAccordV3Spec, voter Identity, voterPub Public, optionID string) (string, V3AccordExportBundle) {
 	tb.Helper()
-	aid, err := accords.Create(spec)
+	_ = voterPub
+	acc, err := NewPublicAccordV3(spec)
 	if err != nil {
-		tb.Fatalf("accords.Create: %v", err)
+		tb.Fatalf("NewPublicAccordV3: %v", err)
 	}
-	vCmd, err := accords.Prepare(aid, voterPub.ID(), "voter-1", spec.Scope, "vote", "v-1", 2)
+	b, err := SignPublicAccordV3Ballot(voter, spec, acc.ProposalStateDigest(), 1, map[string]BallotPosition{optionID: BallotApprove}, Hash("ok"), 2)
 	if err != nil {
-		tb.Fatalf("accords.Prepare(vote): %v", err)
+		tb.Fatalf("SignPublicAccordV3Ballot: %v", err)
 	}
-	vCmd.Vote = &VotePayload{OptionID: optionID, Position: BallotApprove, RationaleHash: Hash("ok")}
-	vSig, err := SignAccordCommand(voter, vCmd)
+	if err := acc.CastBallot(b); err != nil {
+		tb.Fatalf("CastBallot: %v", err)
+	}
+	out, err := acc.Resolve(voter, Hash("decided"), 10)
 	if err != nil {
-		tb.Fatalf("SignAccordCommand(vote): %v", err)
+		tb.Fatalf("Resolve: %v", err)
 	}
-	if _, err := accords.Apply(aid, vCmd, vSig, 2); err != nil {
-		tb.Fatalf("accords.Apply(vote): %v", err)
+	bundle := NewV3PublicAccordExportBundle(acc.Bundle())
+	if _, err := accords.PutVerified(bundle, TrustedSoDContextV3{}); err != nil {
+		tb.Fatalf("accords.PutVerified: %v", err)
 	}
-	rCmd, err := accords.Prepare(aid, voterPub.ID(), "voter-1", spec.Scope, "resolve", "res-1", 10)
-	if err != nil {
-		tb.Fatalf("accords.Prepare(resolve): %v", err)
-	}
-	rCmd.Resolve = &ResolvePayload{ReasonHash: Hash("decided")}
-	rSig, err := SignAccordCommand(voter, rCmd)
-	if err != nil {
-		tb.Fatalf("SignAccordCommand(resolve): %v", err)
-	}
-	head, err := accords.Apply(aid, rCmd, rSig, 10)
-	if err != nil {
-		tb.Fatalf("accords.Apply(resolve): %v", err)
-	}
-	bundle, err := accords.Export(aid)
-	if err != nil {
-		tb.Fatalf("accords.Export: %v", err)
-	}
-	return head, bundle
+	return out.Head, bundle
 }
 
 func v31TamperFileInPlace(t *testing.T, path string) (restore func()) {
@@ -417,13 +290,13 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 		if err != nil {
 			t.Fatalf("OpenSQLGoalStoreWithReadDB: %v", err)
 		}
-		attempts, err := OpenSQLProtocolStoreWithReadDB(ctx, writeDB, readDB, dialect, "v31-attempts", key)
+		attempts, err := OpenSQLProtocolV3StoreWithReadDB(ctx, writeDB, readDB, dialect, "v31-attempts", key)
 		if err != nil {
-			t.Fatalf("OpenSQLProtocolStoreWithReadDB: %v", err)
+			t.Fatalf("OpenSQLProtocolV3StoreWithReadDB: %v", err)
 		}
-		accords, err := OpenSQLAccordStoreWithReadDB(ctx, writeDB, readDB, dialect, "v31-accords", key)
+		accords, err := OpenSQLAccordV3StoreWithReadDB(ctx, writeDB, readDB, dialect, "v31-accords", key)
 		if err != nil {
-			t.Fatalf("OpenSQLAccordStoreWithReadDB: %v", err)
+			t.Fatalf("OpenSQLAccordV3StoreWithReadDB: %v", err)
 		}
 		tasks, err := OpenSQLCoordinationStoreWithReadDB(ctx, writeDB, readDB, dialect, "v31-tasks", key, goals, attempts)
 		if err != nil {
@@ -433,8 +306,8 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 		// Verify SetReadDB on nil stores is a safe no-op.
 		var nilStore *Store
 		var nilGoal *GoalStore
-		var nilProto *ProtocolStore
-		var nilAccord *AccordStore
+		var nilProto *ProtocolV3Store
+		var nilAccord *AccordV3Store
 		var nilCoord *CoordinationStore
 		nilStore.SetReadDB(readDB)
 		nilGoal.SetReadDB(readDB)
@@ -451,7 +324,7 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 			t.Fatal(err)
 		}
 		accordSpec, voter, voterPub := v31MakePlainAccord(t, "v31-ro-gate")
-		accordID := accordSpec.ID()
+		accordID := accordSpec.AccordID
 		gate := AccordGate{ID: "ship", GoalID: goalID, AccordID: accordID, Purpose: "release gate", AllowedOptions: []string{"canary", "hold"}}
 		t1 := v31MakeTaskSpec(goalID, "t1", actors.ownerPub, nil)
 		t2 := v31MakeTaskSpec(goalID, "t2", actors.ownerPub, nil, TaskGateDependency{
@@ -467,7 +340,7 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 
 		// Record gate + claim & finalize t1 so every store holds real checkpoints.
 		accHead, accBundle := v31DrivePlainAccord(t, accords, accordSpec, voter, voterPub, "canary")
-		if _, err := tasks.RecordAccord(goalID, "ship", accBundle, accHead); err != nil {
+		if _, err := tasks.RecordAccord(goalID, "ship", accBundle, accHead, TrustedSoDContextV3{}); err != nil {
 			t.Fatalf("RecordAccord: %v", err)
 		}
 		spec1, req1, sig1 := v31MakeClaim(t, actors, goalID, t1, "c1", 1, 50)
@@ -475,7 +348,16 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Claim: %v", err)
 		}
-		v31FinalizeTask(t, actors, attempts, tasks, lease1, spec1, "t1-output", 3)
+		_, head1, _ := v31FinalizeTask(t, actors, attempts, tasks, lease1, spec1, "t1-output", 3)
+		sd1, _ := spec1.Digest()
+		claimV31, err := SignTaskClaimV3(actors.owner, TaskClaimV3{
+			GoalID: goalID, TaskID: t1.ID(), AuthorityID: actors.ownerPub.ID(),
+			WorkerID: actors.workerPub.ID(), RequestID: req1.RequestID, ProtocolID: req1.ProtocolID,
+			SpecDigest: sd1, ExpectedGeneration: 0, Generation: 1, LeaseUntilHeight: req1.LeaseUntilHeight,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		// 1. Sequential read-only calls across ALL 4 stores must incur:
 		//    0 LockAcquisitions, 0 sqliteWriteLocks, 0 advisoryLocks, readOnlyTxs > 0, 0 nonTxQueries.
@@ -495,16 +377,16 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 			t.Fatalf("GoalStore.Gate: %v", err)
 		}
 		if _, err := attempts.View(req1.ProtocolID); err != nil {
-			t.Fatalf("ProtocolStore.View: %v", err)
+			t.Fatalf("ProtocolV3Store.View: %v", err)
 		}
-		if _, err := attempts.Export(req1.ProtocolID); err != nil {
-			t.Fatalf("ProtocolStore.Export: %v", err)
+		if _, err := attempts.ExportBundle(req1.ProtocolID); err != nil {
+			t.Fatalf("ProtocolV3Store.ExportBundle: %v", err)
 		}
 		if _, err := accords.View(accordID); err != nil {
-			t.Fatalf("AccordStore.View: %v", err)
+			t.Fatalf("AccordV3Store.View: %v", err)
 		}
-		if _, err := accords.Export(accordID); err != nil {
-			t.Fatalf("AccordStore.Export: %v", err)
+		if _, err := accords.ExportBundle(accordID); err != nil {
+			t.Fatalf("AccordV3Store.ExportBundle: %v", err)
 		}
 		if _, err := tasks.Current(goalID, t1.ID()); err != nil {
 			t.Fatalf("CoordinationStore.Current: %v", err)
@@ -524,8 +406,8 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 		if ready, err := tasks.ReadyTasks(goalID, 4); err != nil || len(ready) != 1 || ready[0].ID() != t2.ID() {
 			t.Fatalf("CoordinationStore.ReadyTasks: ready=%+v err=%v", ready, err)
 		}
-		if _, err := tasks.ExportHandoff(req1, sig1); err != nil {
-			t.Fatalf("CoordinationStore.ExportHandoff: %v", err)
+		if _, err := tasks.ExportHandoffV3(claimV31, head1, TrustedSoDContextV3{}); err != nil {
+			t.Fatalf("CoordinationStore.ExportHandoffV3: %v", err)
 		}
 
 		mAfter := backing.metrics()
@@ -624,19 +506,19 @@ func TestV31Phase0_SQLReadDBLockFreeAndConcurrentWhileWriteLocked(t *testing.T) 
 							return
 						}
 						if _, err := attempts.View(req1.ProtocolID); err != nil {
-							errCh <- fmt.Errorf("ProtocolStore.View: %w", err)
+							errCh <- fmt.Errorf("ProtocolV3Store.View: %w", err)
 							return
 						}
-						if _, err := attempts.Export(req1.ProtocolID); err != nil {
-							errCh <- fmt.Errorf("ProtocolStore.Export: %w", err)
+						if _, err := attempts.ExportBundle(req1.ProtocolID); err != nil {
+							errCh <- fmt.Errorf("ProtocolV3Store.ExportBundle: %w", err)
 							return
 						}
 						if _, err := accords.View(accordID); err != nil {
-							errCh <- fmt.Errorf("AccordStore.View: %w", err)
+							errCh <- fmt.Errorf("AccordV3Store.View: %w", err)
 							return
 						}
-						if _, err := accords.Export(accordID); err != nil {
-							errCh <- fmt.Errorf("AccordStore.Export: %w", err)
+						if _, err := accords.ExportBundle(accordID); err != nil {
+							errCh <- fmt.Errorf("AccordV3Store.ExportBundle: %w", err)
 							return
 						}
 						if _, err := tasks.Current(goalID, t1.ID()); err != nil {
@@ -854,7 +736,7 @@ func TestV31Phase0_LocalFSWithReadOnlySharedLockConcurrencyAndExclusion(t *testi
 	}
 
 	// 4. High-concurrency mixed local readers + writers across GoalStore/CoordinationStore under -race.
-	attempts, err := OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+	attempts, err := OpenProtocolV3Store(filepath.Join(dir, "attempts"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -934,11 +816,11 @@ func TestV31Phase0_SQLDiscoverGoal60TasksBatchAndTamper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		attempts, err := OpenSQLProtocolStoreWithReadDB(ctx, attemptsWriteDB, attemptsReadDB, dialect, "p-60", key)
+		attempts, err := OpenSQLProtocolV3StoreWithReadDB(ctx, attemptsWriteDB, attemptsReadDB, dialect, "p-60", key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		accords, err := OpenSQLAccordStoreWithReadDB(ctx, accordsWriteDB, accordsReadDB, dialect, "a-60", key)
+		accords, err := OpenSQLAccordV3StoreWithReadDB(ctx, accordsWriteDB, accordsReadDB, dialect, "a-60", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -967,8 +849,8 @@ func TestV31Phase0_SQLDiscoverGoal60TasksBatchAndTamper(t *testing.T) {
 		accSpec1, voter1, voterPub1 := v31MakePlainAccord(t, "gate-decided")
 		accSpec2, _, _ := v31MakePlainAccord(t, "gate-pending")
 		gates := []AccordGate{
-			{ID: "gate-decided", GoalID: goalID, AccordID: accSpec1.ID(), Purpose: "decided gate", AllowedOptions: []string{"canary", "hold"}},
-			{ID: "gate-pending", GoalID: goalID, AccordID: accSpec2.ID(), Purpose: "pending gate", AllowedOptions: []string{"canary", "hold"}},
+			{ID: "gate-decided", GoalID: goalID, AccordID: accSpec1.AccordID, Purpose: "decided gate", AllowedOptions: []string{"canary", "hold"}},
+			{ID: "gate-pending", GoalID: goalID, AccordID: accSpec2.AccordID, Purpose: "pending gate", AllowedOptions: []string{"canary", "hold"}},
 		}
 
 		// 60 tasks: 15 accepted, 15 active/claimed, 30 unclaimed (some gated).
@@ -1000,7 +882,7 @@ func TestV31Phase0_SQLDiscoverGoal60TasksBatchAndTamper(t *testing.T) {
 
 		// Record gate-decided -> "canary".
 		accHead, accBundle := v31DrivePlainAccord(t, accords, accSpec1, voter1, voterPub1, "canary")
-		if _, err := tasksWriter.RecordAccord(goalID, "gate-decided", accBundle, accHead); err != nil {
+		if _, err := tasksWriter.RecordAccord(goalID, "gate-decided", accBundle, accHead, TrustedSoDContextV3{}); err != nil {
 			t.Fatalf("RecordAccord: %v", err)
 		}
 
@@ -1147,7 +1029,7 @@ func TestV31Phase0_SQLDiscoverGoal60TasksBatchAndTamper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		attempts, err := OpenSQLProtocolStoreWithReadDB(ctx, attemptsW, attemptsR, SQLDialectPostgres, "p-520", key)
+		attempts, err := OpenSQLProtocolV3StoreWithReadDB(ctx, attemptsW, attemptsR, SQLDialectPostgres, "p-520", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1223,11 +1105,11 @@ func TestV31Phase0_OnCommitCacheWarmingAndInPlaceTamperFailClosed(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		attempts, err := OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+		attempts, err := OpenProtocolV3Store(filepath.Join(dir, "attempts"), key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		accords, err := OpenAccordStore(filepath.Join(dir, "accords"), key)
+		accords, err := OpenAccordV3Store(filepath.Join(dir, "accords"), key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1245,7 +1127,7 @@ func TestV31Phase0_OnCommitCacheWarmingAndInPlaceTamperFailClosed(t *testing.T) 
 			t.Fatal(err)
 		}
 		accSpec, voter, voterPub := v31MakePlainAccord(t, "warm-local-gate")
-		gate := AccordGate{ID: "g-warm", GoalID: goalID, AccordID: accSpec.ID(), Purpose: "gate", AllowedOptions: []string{"canary", "hold"}}
+		gate := AccordGate{ID: "g-warm", GoalID: goalID, AccordID: accSpec.AccordID, Purpose: "gate", AllowedOptions: []string{"canary", "hold"}}
 		t1 := v31MakeTaskSpec(goalID, "t1", actors.ownerPub, nil)
 		rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: actors.ownerPub.ID(), RequestID: "r1", Gates: []AccordGate{gate}, Tasks: []TaskSpec{t1}}
 		if _, err := goals.Apply(rev, Sign(actors.owner, PlanSignatureDomain, rev)); err != nil {
@@ -1254,7 +1136,7 @@ func TestV31Phase0_OnCommitCacheWarmingAndInPlaceTamperFailClosed(t *testing.T) 
 
 		// 1. RecordAccord warms gateCache -> immediate GateStatus gets CacheHits+1, ReplayValidationOps+0.
 		accHead, accBundle := v31DrivePlainAccord(t, accords, accSpec, voter, voterPub, "canary")
-		if _, err := tasks.RecordAccord(goalID, "g-warm", accBundle, accHead); err != nil {
+		if _, err := tasks.RecordAccord(goalID, "g-warm", accBundle, accHead, TrustedSoDContextV3{}); err != nil {
 			t.Fatal(err)
 		}
 		stBefore := tasks.Stats()
@@ -1342,11 +1224,11 @@ func TestV31Phase0_OnCommitCacheWarmingAndInPlaceTamperFailClosed(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		attempts, err := OpenSQLProtocolStoreWithReadDB(ctx, writeDB, readDB, dialect, "warm-sql-p", key)
+		attempts, err := OpenSQLProtocolV3StoreWithReadDB(ctx, writeDB, readDB, dialect, "warm-sql-p", key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		accords, err := OpenSQLAccordStoreWithReadDB(ctx, writeDB, readDB, dialect, "warm-sql-a", key)
+		accords, err := OpenSQLAccordV3StoreWithReadDB(ctx, writeDB, readDB, dialect, "warm-sql-a", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1364,7 +1246,7 @@ func TestV31Phase0_OnCommitCacheWarmingAndInPlaceTamperFailClosed(t *testing.T) 
 			t.Fatal(err)
 		}
 		accSpec, voter, voterPub := v31MakePlainAccord(t, "warm-sql-gate")
-		gate := AccordGate{ID: "g-sql", GoalID: goalID, AccordID: accSpec.ID(), Purpose: "gate", AllowedOptions: []string{"canary", "hold"}}
+		gate := AccordGate{ID: "g-sql", GoalID: goalID, AccordID: accSpec.AccordID, Purpose: "gate", AllowedOptions: []string{"canary", "hold"}}
 		t1 := v31MakeTaskSpec(goalID, "t1", actors.ownerPub, nil)
 		rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: actors.ownerPub.ID(), RequestID: "r1", Gates: []AccordGate{gate}, Tasks: []TaskSpec{t1}}
 		if _, err := goals.Apply(rev, Sign(actors.owner, PlanSignatureDomain, rev)); err != nil {
@@ -1374,7 +1256,7 @@ func TestV31Phase0_OnCommitCacheWarmingAndInPlaceTamperFailClosed(t *testing.T) 
 		// Failed SQL commit on RecordAccord must NOT warm gateCache.
 		accHead, accBundle := v31DrivePlainAccord(t, accords, accSpec, voter, voterPub, "canary")
 		backing.setFailNextCommit(errors.New("injected gate commit failure"))
-		if _, err := tasks.RecordAccord(goalID, "g-sql", accBundle, accHead); !errors.Is(err, ErrCommitUncertain) {
+		if _, err := tasks.RecordAccord(goalID, "g-sql", accBundle, accHead, TrustedSoDContextV3{}); !errors.Is(err, ErrCommitUncertain) {
 			t.Fatalf("RecordAccord failed commit got %v, want ErrCommitUncertain", err)
 		}
 		tasks.mu.Lock()
@@ -1385,7 +1267,7 @@ func TestV31Phase0_OnCommitCacheWarmingAndInPlaceTamperFailClosed(t *testing.T) 
 		}
 
 		// Retry RecordAccord succeeds and warms gateCache.
-		if _, err := tasks.RecordAccord(goalID, "g-sql", accBundle, accHead); err != nil {
+		if _, err := tasks.RecordAccord(goalID, "g-sql", accBundle, accHead, TrustedSoDContextV3{}); err != nil {
 			t.Fatalf("RecordAccord retry: %v", err)
 		}
 		st0 := tasks.Stats()
@@ -1639,8 +1521,8 @@ type v31BenchEnv struct {
 	tasks        *CoordinationStore
 	tasksBacking *memSQLDB
 	goals        *GoalStore
-	attempts     *ProtocolStore
-	accords      *AccordStore
+	attempts     *ProtocolV3Store
+	accords      *AccordV3Store
 	protoID      string
 	accordID     string
 }
@@ -1663,11 +1545,11 @@ func v31SetupSQLBenchEnv(b *testing.B, dialect SQLDialect, totalTasks, numAccept
 	if err != nil {
 		b.Fatal(err)
 	}
-	attempts, err := OpenSQLProtocolStoreWithReadDB(ctx, attemptsW, pRead, dialect, "bench-p", key)
+	attempts, err := OpenSQLProtocolV3StoreWithReadDB(ctx, attemptsW, pRead, dialect, "bench-p", key)
 	if err != nil {
 		b.Fatal(err)
 	}
-	accords, err := OpenSQLAccordStoreWithReadDB(ctx, accordsW, aRead, dialect, "bench-a", key)
+	accords, err := OpenSQLAccordV3StoreWithReadDB(ctx, accordsW, aRead, dialect, "bench-a", key)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1685,7 +1567,7 @@ func v31SetupSQLBenchEnv(b *testing.B, dialect SQLDialect, totalTasks, numAccept
 		b.Fatal(err)
 	}
 	accSpec, voter, voterPub := v31MakePlainAccord(b, fmt.Sprintf("bg-%s-%d-%v", dialect, totalTasks, useReadDB))
-	gate := AccordGate{ID: "ship", GoalID: goalID, AccordID: accSpec.ID(), Purpose: "release gate", AllowedOptions: []string{"canary", "hold"}}
+	gate := AccordGate{ID: "ship", GoalID: goalID, AccordID: accSpec.AccordID, Purpose: "release gate", AllowedOptions: []string{"canary", "hold"}}
 	specs := make([]TaskSpec, totalTasks)
 	for i := 0; i < totalTasks; i++ {
 		if i == totalTasks-1 {
@@ -1704,7 +1586,7 @@ func v31SetupSQLBenchEnv(b *testing.B, dialect SQLDialect, totalTasks, numAccept
 		b.Fatal(err)
 	}
 	accHead, accBundle := v31DrivePlainAccord(b, accords, accSpec, voter, voterPub, "canary")
-	if _, err := tasks.RecordAccord(goalID, "ship", accBundle, accHead); err != nil {
+	if _, err := tasks.RecordAccord(goalID, "ship", accBundle, accHead, TrustedSoDContextV3{}); err != nil {
 		b.Fatal(err)
 	}
 
@@ -1742,7 +1624,7 @@ func v31SetupSQLBenchEnv(b *testing.B, dialect SQLDialect, totalTasks, numAccept
 		attempts:     attempts,
 		accords:      accords,
 		protoID:      firstProtoID,
-		accordID:     accSpec.ID(),
+		accordID:     accSpec.AccordID,
 	}
 }
 

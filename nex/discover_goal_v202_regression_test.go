@@ -1,4 +1,4 @@
-// Regression tests for Nexum v2.0.2 CoordinationStore.DiscoverGoal fixes (BUG-19):
+// Regression tests for CoordinationStore.DiscoverGoal fixes (BUG-19):
 //   - Unclaimed upstream tasks do not trigger redundant s.Result calls, extra OS locks,
 //     or inflated cacheMissValidations counts.
 //   - Corrupt checkpoints and storage errors are never swallowed by DiscoverGoal.
@@ -17,17 +17,17 @@ import (
 	"time"
 )
 
-func v202DiscoverSetup(t *testing.T) (protocolFixture, Public, *GoalStore, *ProtocolStore, *CoordinationStore) {
+func v202DiscoverSetup(t *testing.T) (v3TestProtoWorld, Public, *GoalStore, *ProtocolV3Store, *CoordinationStore) {
 	t.Helper()
-	f := newProtocolFixture(t)
-	owner := protocolPublic(f.owner)
+	w := newV3TestProtoWorld(t)
+	owner := w.ownerPub
 	dir := t.TempDir()
 	key := bytes.Repeat([]byte{77}, 32)
 	goals, err := OpenGoalStore(filepath.Join(dir, "goals"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempts, err := OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+	attempts, err := OpenProtocolV3Store(filepath.Join(dir, "attempts"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,21 +35,21 @@ func v202DiscoverSetup(t *testing.T) (protocolFixture, Public, *GoalStore, *Prot
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f, owner, goals, attempts, tasks
+	return w, owner, goals, attempts, tasks
 }
 
-func v202MakeTask(goalID, nonce string, f protocolFixture, owner Public, deps ...TaskDependency) TaskSpec {
+func v202MakeTask(goalID, nonce string, owner Public, deps ...TaskDependency) TaskSpec {
 	return TaskSpec{
 		GoalID:            goalID,
 		Nonce:             nonce,
-		Purpose:           f.spec.Purpose,
-		Scope:             f.spec.Scope,
-		SpecificationHash: f.spec.SpecificationHash,
-		AcceptanceHash:    f.spec.AcceptanceHash,
-		FailurePolicyHash: f.spec.FailurePolicyHash,
+		Purpose:           "discover-goal regression task " + nonce,
+		Scope:             "discover-goal/v3/" + nonce,
+		SpecificationHash: Hash("spec:" + nonce),
+		AcceptanceHash:    Hash("accept:" + nonce),
+		FailurePolicyHash: Hash("fail:" + nonce),
 		Authority:         owner,
-		Outputs:           append([]string(nil), f.spec.Return.SuccessArtifacts...),
-		FailureOutputs:    append([]string(nil), f.spec.Return.FailureArtifacts...),
+		Outputs:           []string{"answer"},
+		FailureOutputs:    []string{"failure"},
 		Dependencies:      deps,
 	}
 }
@@ -69,7 +69,7 @@ func v202WaitForLockAdvance(t *testing.T, tasks *CoordinationStore, baseline int
 // referenced by K downstream dependencies, DiscoverGoal must NOT invoke s.Result, must
 // acquire exactly 1 lock per task, and must report cacheMissValidations == 0 == ReplayValidationOps.
 func TestV202_DiscoverGoalUnclaimedDepDoesNotInflateValidations(t *testing.T) {
-	f, owner, goals, _, tasks := v202DiscoverSetup(t)
+	w, owner, goals, _, tasks := v202DiscoverSetup(t)
 	goalID, err := goals.Create(GoalSpec{
 		Nonce: "dg-unclaimed-no-inflate", Purpose: "verify unclaimed dependency metrics",
 		ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"),
@@ -78,8 +78,8 @@ func TestV202_DiscoverGoalUnclaimedDepDoesNotInflateValidations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	taskA := v202MakeTask(goalID, "task-a", f, owner)
-	taskB := v202MakeTask(goalID, "task-b", f, owner,
+	taskA := v202MakeTask(goalID, "task-a", owner)
+	taskB := v202MakeTask(goalID, "task-b", owner,
 		TaskDependency{
 			Input: "in1", TaskID: taskA.ID(), ProtocolID: Hash("p1"), Head: Hash("h1"),
 			Slot: "answer", Digest: Hash("d1"), Outcome: TaskAccepted,
@@ -90,7 +90,7 @@ func TestV202_DiscoverGoalUnclaimedDepDoesNotInflateValidations(t *testing.T) {
 		},
 	)
 	rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "r1", Tasks: []TaskSpec{taskA, taskB}}
-	if _, err := goals.Apply(rev, Sign(f.owner, PlanSignatureDomain, rev)); err != nil {
+	if _, err := goals.Apply(rev, Sign(w.owner, PlanSignatureDomain, rev)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -125,7 +125,7 @@ func TestV202_DiscoverGoalUnclaimedDepDoesNotInflateValidations(t *testing.T) {
 // on corrupted checkpoints, and must never redundantly re-read unclaimed tasks in pass 2.
 func TestV202_DiscoverGoalNeverSwallowsCorruptStoreError(t *testing.T) {
 	t.Run("corrupt_upstream_fails_closed", func(t *testing.T) {
-		f, owner, goals, _, tasks := v202DiscoverSetup(t)
+		w, owner, goals, _, tasks := v202DiscoverSetup(t)
 		goalID, err := goals.Create(GoalSpec{
 			Nonce: "dg-corrupt-upstream", Purpose: "corrupt upstream fails closed",
 			ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"),
@@ -134,13 +134,13 @@ func TestV202_DiscoverGoalNeverSwallowsCorruptStoreError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		taskA := v202MakeTask(goalID, "task-a", f, owner)
-		taskB := v202MakeTask(goalID, "task-b", f, owner, TaskDependency{
+		taskA := v202MakeTask(goalID, "task-a", owner)
+		taskB := v202MakeTask(goalID, "task-b", owner, TaskDependency{
 			Input: "in1", TaskID: taskA.ID(), ProtocolID: Hash("p1"), Head: Hash("h1"),
 			Slot: "answer", Digest: Hash("d1"), Outcome: TaskAccepted,
 		})
 		rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "r1", Tasks: []TaskSpec{taskA, taskB}}
-		if _, err := goals.Apply(rev, Sign(f.owner, PlanSignatureDomain, rev)); err != nil {
+		if _, err := goals.Apply(rev, Sign(w.owner, PlanSignatureDomain, rev)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -153,7 +153,7 @@ func TestV202_DiscoverGoalNeverSwallowsCorruptStoreError(t *testing.T) {
 	})
 
 	t.Run("corrupt_written_after_pass1_probe_never_swallowed", func(t *testing.T) {
-		f, owner, goals, _, tasks := v202DiscoverSetup(t)
+		w, owner, goals, _, tasks := v202DiscoverSetup(t)
 		goalID, err := goals.Create(GoalSpec{
 			Nonce: "dg-corrupt-mid-scan", Purpose: "no pass-2 fallback error swallowing",
 			ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"),
@@ -162,13 +162,13 @@ func TestV202_DiscoverGoalNeverSwallowsCorruptStoreError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		taskA := v202MakeTask(goalID, "task-a", f, owner)
-		taskB := v202MakeTask(goalID, "task-b", f, owner, TaskDependency{
+		taskA := v202MakeTask(goalID, "task-a", owner)
+		taskB := v202MakeTask(goalID, "task-b", owner, TaskDependency{
 			Input: "in1", TaskID: taskA.ID(), ProtocolID: Hash("p1"), Head: Hash("h1"),
 			Slot: "answer", Digest: Hash("d1"), Outcome: TaskAccepted,
 		})
 		rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "r1", Tasks: []TaskSpec{taskA, taskB}}
-		if _, err := goals.Apply(rev, Sign(f.owner, PlanSignatureDomain, rev)); err != nil {
+		if _, err := goals.Apply(rev, Sign(w.owner, PlanSignatureDomain, rev)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -236,7 +236,7 @@ func TestV202_DiscoverGoalNeverSwallowsCorruptStoreError(t *testing.T) {
 // snapshot: if taskA is reported as Status=="unclaimed" (Generation==0), dependent taskB
 // MUST NOT report DependenciesReady==true in that same snapshot.
 func TestV202_DiscoverGoalConsistentSnapshotUnderConcurrentFinalize(t *testing.T) {
-	f, owner, goals, attempts, tasks := v202DiscoverSetup(t)
+	w, owner, goals, attempts, tasks := v202DiscoverSetup(t)
 	goalID, err := goals.Create(GoalSpec{
 		Nonce: "dg-consistent-snap", Purpose: "verify snapshot consistency",
 		ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"),
@@ -245,80 +245,36 @@ func TestV202_DiscoverGoalConsistentSnapshotUnderConcurrentFinalize(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	taskA := v202MakeTask(goalID, "task-a", f, owner)
+	taskA := v202MakeTask(goalID, "task-a", owner)
+	specA := makeV3ProtocolSpec("attempt-a", taskA.Purpose, w.ownerPub, w.workerPub, w.witnessPub)
+	ansRef := testArtifactRef("exact-answer")
 
-	specA := f.spec
-	specA.Version = ProtocolVersionV2
-	specA.TaskID = taskA.ID()
-	specA.Generation = 1
-	specA.Nonce = "attempt-a"
-	specA.WorkByHeight = 10
-	specA.ReturnByHeight = 20
-	specA.Roles = append([]RoleGrant(nil), f.spec.Roles...)
-	for i := range specA.Roles {
-		specA.Roles[i].ExpiresAtHeight = 20
-	}
-	pTmp, err := NewProtocol(specA)
+	// Precompute exact terminal head in a throwaway store to pin taskB's dependency.
+	tmpAttempts, err := OpenProtocolV3Store(filepath.Join(t.TempDir(), "tmp-attempts"), bytes.Repeat([]byte{78}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ansRef := testArtifactRef("exact-answer")
-	runScript := func(p *Protocol, applyStore bool) string {
-		step := func(who Identity, grant, scope, action, reqID string, fill func(*ProtocolCommand)) {
-			cmd := p.Prepare(protocolPublic(who).ID(), grant, scope, action, reqID, 2)
-			if fill != nil {
-				fill(&cmd)
-			}
-			sig := Sign(who, "protocol", cmd)
-			if _, err := p.Apply(cmd, sig, 2); err != nil {
-				t.Fatalf("in-mem %s: %v", action, err)
-			}
-			if applyStore {
-				if _, err := attempts.Apply(p.View().ID, cmd, sig, 2); err != nil {
-					t.Fatalf("store %s: %v", action, err)
-				}
-			}
-		}
-		step(f.owner, "", "", "admit", "admit-owner", nil)
-		step(f.worker, "", "", "admit", "admit-worker", nil)
-		step(f.witness, "", "", "admit", "admit-witness", nil)
-		step(f.owner, "owner", specA.Scope, "commit", "commit-owner", nil)
-		step(f.worker, "worker", specA.Scope, "report", "report-worker", func(c *ProtocolCommand) {
-			c.Report = &WorkReport{
-				Outcome: WorkCompleted, Stage: "work", ReasonHash: Hash("done"), Evidence: []string{ansRef.Digest},
-				Manifest: &EvidenceManifest{MethodHash: Hash("method"), Outputs: []NamedArtifact{{Name: "answer", Ref: ansRef}}},
-			}
-		})
-		step(f.witness, "witness", specA.Scope, "review", "review-witness", func(c *ProtocolCommand) {
-			c.Review = &WitnessReview{ReportHash: Hash(p.View().Report), AssessmentHash: Hash("ok")}
-		})
-		step(f.owner, "owner", specA.Scope, "resolve", "resolve-owner", func(c *ProtocolCommand) {
-			c.Resolution = &Resolution{ReportHash: Hash(p.View().Report), Outcome: "accept", ReasonHash: Hash("ok")}
-		})
-		step(f.worker, "worker", specA.Scope, "return", "return-worker", func(c *ProtocolCommand) {
-			v := p.View()
-			c.Return = &ReturnManifest{
-				ResolutionHash: Hash(v.Resolution), ReviewsHash: Hash(v.Reviews), Evidence: v.Report.Evidence,
-				Resources: v.Report.Resources, Uncertainty: "bounded", SafeAssumptions: []string{"verified"},
-				Artifacts: []ReturnArtifact{{ID: "answer", Commitment: ansRef.Digest, ReuseRestrictions: "none"}}, Disposition: "continue",
-			}
-		})
-		return p.View().Head
-	}
-	expectedHead := runScript(pTmp, false)
+	_, expectedHead := finalizeV3ProtocolInStore(t, tmpAttempts, specA, w, v3FinalizeOpts{
+		GoalID:            goalID,
+		TaskID:            taskA.ID(),
+		Generation:        1,
+		FinalizedAtHeight: 2,
+		Outcome:           TaskAccepted,
+		Outputs:           []NamedArtifact{{Name: "answer", Ref: ansRef}},
+	})
 
 	reqA := ClaimRequest{
-		GoalID: goalID, TaskID: taskA.ID(), WorkerID: protocolPublic(f.worker).ID(),
-		RequestID: "attempt-a", ProtocolID: pTmp.View().ID, ExpectedGeneration: 0, LeaseUntilHeight: 30,
+		GoalID: goalID, TaskID: taskA.ID(), WorkerID: w.workerPub.ID(),
+		RequestID: "attempt-a", ProtocolID: specA.ProtocolID, ExpectedGeneration: 0, LeaseUntilHeight: 30,
 	}
-	sigA := Sign(f.owner, ClaimSignatureDomain, reqA)
+	sigA := Sign(w.owner, ClaimSignatureDomain, reqA)
 
-	taskB := v202MakeTask(goalID, "task-b", f, owner, TaskDependency{
+	taskB := v202MakeTask(goalID, "task-b", owner, TaskDependency{
 		Input: "in-a", TaskID: taskA.ID(), ProtocolID: reqA.ProtocolID, Head: expectedHead,
 		Slot: "answer", Digest: ansRef.Digest, Outcome: TaskAccepted,
 	})
 	rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "r1", Tasks: []TaskSpec{taskA, taskB}}
-	if _, err := goals.Apply(rev, Sign(f.owner, PlanSignatureDomain, rev)); err != nil {
+	if _, err := goals.Apply(rev, Sign(w.owner, PlanSignatureDomain, rev)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -355,12 +311,14 @@ func TestV202_DiscoverGoalConsistentSnapshotUnderConcurrentFinalize(t *testing.T
 		close(releaseLock)
 		t.Fatal(err)
 	}
-	pLive, err := NewProtocol(specA)
-	if err != nil {
-		close(releaseLock)
-		t.Fatal(err)
-	}
-	headA := runScript(pLive, true)
+	_, headA := finalizeV3ProtocolInStore(t, attempts, specA, w, v3FinalizeOpts{
+		GoalID:            goalID,
+		TaskID:            taskA.ID(),
+		Generation:        1,
+		FinalizedAtHeight: 2,
+		Outcome:           TaskAccepted,
+		Outputs:           []NamedArtifact{{Name: "answer", Ref: ansRef}},
+	})
 	if headA != expectedHead {
 		close(releaseLock)
 		t.Fatalf("head mismatch %s != %s", headA, expectedHead)

@@ -132,26 +132,29 @@ func (s *Store) SetReadDB(readDB *sql.DB) {
 	}
 }
 
-// OpenSQLProtocolStore opens an encrypted SQL-backed ProtocolStore. Use a
-// namespace distinct from Contract, Goal, Coordination, and Accord stores.
-func OpenSQLProtocolStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*ProtocolStore, error) {
-	return OpenSQLProtocolStoreWithReadDB(ctx, db, nil, dialect, namespace, key)
+// OpenSQLProtocolV3Store opens an encrypted V3-marked SQL-backed ProtocolV3Store.
+// Use a namespace distinct from Contract, Goal, Coordination, and Accord stores.
+func OpenSQLProtocolV3Store(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*ProtocolV3Store, error) {
+	return OpenSQLProtocolV3StoreWithReadDB(ctx, db, nil, dialect, namespace, key)
 }
 
-// OpenSQLProtocolStoreWithReadDB opens an encrypted SQL-backed ProtocolStore
-// with an optional read-only SQL pool readDB. Passing nil for readDB behaves
-// identically to OpenSQLProtocolStore.
-func OpenSQLProtocolStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*ProtocolStore, error) {
+// OpenSQLProtocolV3StoreWithReadDB opens an encrypted V3-marked SQL-backed
+// ProtocolV3Store with an optional read-only SQL pool readDB. Passing nil for
+// readDB behaves identically to OpenSQLProtocolV3Store.
+func OpenSQLProtocolV3StoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*ProtocolV3Store, error) {
 	s, err := OpenSQLStoreWithReadDB(ctx, db, readDB, dialect, namespace, key)
 	if err != nil {
 		return nil, err
 	}
-	return &ProtocolStore{store: s}, nil
+	if err := ensureStoreProfileMarker(s, "", WireStoreKindProtocolV3); err != nil {
+		return nil, err
+	}
+	return &ProtocolV3Store{store: s}, nil
 }
 
 // SetReadDB configures an optional lock-free read-only SQL pool on an
-// SQL-backed ProtocolStore. Passing nil disables the read pool.
-func (s *ProtocolStore) SetReadDB(readDB *sql.DB) {
+// SQL-backed ProtocolV3Store. Passing nil disables the read pool.
+func (s *ProtocolV3Store) SetReadDB(readDB *sql.DB) {
 	if s == nil || s.store == nil {
 		return
 	}
@@ -186,7 +189,7 @@ func (s *GoalStore) SetReadDB(readDB *sql.DB) {
 
 // OpenSQLCoordinationStore opens an encrypted SQL-backed CoordinationStore.
 // Use a namespace distinct from goals, attempts, and other stores.
-func OpenSQLCoordinationStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte, goals *GoalStore, attempts *ProtocolStore) (*CoordinationStore, error) {
+func OpenSQLCoordinationStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte, goals *GoalStore, attempts *ProtocolV3Store) (*CoordinationStore, error) {
 	return OpenSQLCoordinationStoreWithReadDB(ctx, db, nil, dialect, namespace, key, goals, attempts)
 }
 
@@ -194,7 +197,7 @@ func OpenSQLCoordinationStore(ctx context.Context, db *sql.DB, dialect SQLDialec
 // CoordinationStore with an optional read-only SQL pool readDB for coordination
 // checkpoints. Passing nil for readDB behaves identically to
 // OpenSQLCoordinationStore.
-func OpenSQLCoordinationStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte, goals *GoalStore, attempts *ProtocolStore) (*CoordinationStore, error) {
+func OpenSQLCoordinationStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte, goals *GoalStore, attempts *ProtocolV3Store) (*CoordinationStore, error) {
 	if goals == nil || attempts == nil {
 		return nil, ErrTaskResult
 	}
@@ -219,26 +222,29 @@ func (s *CoordinationStore) SetReadDB(readDB *sql.DB) {
 	s.store.SetReadDB(readDB)
 }
 
-// OpenSQLAccordStore opens an encrypted SQL-backed AccordStore. Use a namespace
-// distinct from Contract, Protocol, Goal, and Coordination stores.
-func OpenSQLAccordStore(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*AccordStore, error) {
-	return OpenSQLAccordStoreWithReadDB(ctx, db, nil, dialect, namespace, key)
+// OpenSQLAccordV3Store opens an encrypted V3-marked SQL-backed AccordV3Store.
+// Use a namespace distinct from Contract, Protocol, Goal, and Coordination stores.
+func OpenSQLAccordV3Store(ctx context.Context, db *sql.DB, dialect SQLDialect, namespace string, key []byte) (*AccordV3Store, error) {
+	return OpenSQLAccordV3StoreWithReadDB(ctx, db, nil, dialect, namespace, key)
 }
 
-// OpenSQLAccordStoreWithReadDB opens an encrypted SQL-backed AccordStore with
-// an optional read-only SQL pool readDB. Passing nil for readDB behaves
-// identically to OpenSQLAccordStore.
-func OpenSQLAccordStoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*AccordStore, error) {
+// OpenSQLAccordV3StoreWithReadDB opens an encrypted V3-marked SQL-backed
+// AccordV3Store with an optional read-only SQL pool readDB. Passing nil for
+// readDB behaves identically to OpenSQLAccordV3Store.
+func OpenSQLAccordV3StoreWithReadDB(ctx context.Context, db, readDB *sql.DB, dialect SQLDialect, namespace string, key []byte) (*AccordV3Store, error) {
 	s, err := OpenSQLStoreWithReadDB(ctx, db, readDB, dialect, namespace, key)
 	if err != nil {
 		return nil, err
 	}
-	return &AccordStore{store: s}, nil
+	if err := ensureStoreProfileMarker(s, "", WireStoreKindAccordV3); err != nil {
+		return nil, err
+	}
+	return &AccordV3Store{store: s}, nil
 }
 
 // SetReadDB configures an optional lock-free read-only SQL pool on an
-// SQL-backed AccordStore. Passing nil disables the read pool.
-func (s *AccordStore) SetReadDB(readDB *sql.DB) {
+// SQL-backed AccordV3Store. Passing nil disables the read pool.
+func (s *AccordV3Store) SetReadDB(readDB *sql.DB) {
 	if s == nil || s.store == nil {
 		return
 	}

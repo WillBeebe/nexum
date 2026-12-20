@@ -60,11 +60,11 @@ func pickNexSigners(set AuthoritySet, all map[string]ed25519.PrivateKey, indices
 	return out
 }
 
-func makeTestProtocolStoreObject(t *testing.T, dir string, key []byte) (*ProtocolStore, string, ProtocolView) {
+func makeTestProtocolStoreObject(t *testing.T, dir string, key []byte) (*ProtocolV3Store, string, ProtocolV3DerivedIndex) {
 	t.Helper()
-	ps, err := OpenProtocolStore(dir, key)
+	ps, err := OpenProtocolV3Store(dir, key)
 	if err != nil {
-		t.Fatalf("OpenProtocolStore: %v", err)
+		t.Fatalf("OpenProtocolV3Store: %v", err)
 	}
 	owner, _ := NewIdentity()
 	worker, _ := NewIdentity()
@@ -72,86 +72,36 @@ func makeTestProtocolStoreObject(t *testing.T, dir string, key []byte) (*Protoco
 	ownerPub, _ := owner.Public()
 	workerPub, _ := worker.Public()
 	witnessPub, _ := witness.Public()
-	scope := "authority-cluster/protocol-check"
-	grant := func(id, actor string, perms ...ProtocolPermission) RoleGrant {
-		return RoleGrant{
-			ID: id, Actor: actor, Label: id, Scope: scope, Permissions: perms,
-			ExpiresAtHeight: 40, LimitsHash: Hash("limits:" + id), EvidenceObligation: Hash("ev:" + id),
-		}
-	}
-	spec := ProtocolSpec{
-		Version: ProtocolVersionV2, Nonce: "ac-proto-1", Purpose: "Anchor protocol state root",
-		IntendedOutcome: "Verified protocol checkpoint", Scope: scope,
-		SpecificationHash: Hash("spec"), AcceptanceHash: Hash("accept"), FailurePolicyHash: Hash("fail"),
-		Initiator: ownerPub.ID(), Participants: []Public{ownerPub, workerPub, witnessPub},
-		Roles: []RoleGrant{
-			grant("owner", ownerPub.ID(), PermitCommit, PermitDecide, PermitReturn),
-			grant("worker", workerPub.ID(), PermitWork, PermitReturn),
-			grant("witness", witnessPub.ID(), PermitReview),
-		},
-		WorkByHeight: 20, ReturnByHeight: 40, RequiredWitnesses: []string{witnessPub.ID()},
-		DissentPolicy: "block_fast", MaxEvents: 32,
-		Return: ReturnRequirements{
-			SuccessArtifacts: []string{"report"}, FailureArtifacts: []string{"failure"},
-			AllowedDisposition: []string{"continue", "retry", "refuse"}, AllowSuccessors: true,
-		},
-	}
-	pid, err := ps.Create(spec)
+	pid := Hash("ac-proto-1")
+	spec := makeV3ProtocolSpec(pid, "Anchor protocol state root", ownerPub, workerPub, witnessPub)
+	gotID, err := ps.Create(spec)
 	if err != nil {
-		t.Fatalf("ProtocolStore.Create: %v", err)
+		t.Fatalf("ProtocolV3Store.Create: %v", err)
 	}
-	view, err := ps.View(pid)
+	idx, err := ps.View(gotID)
 	if err != nil {
-		t.Fatalf("ProtocolStore.View: %v", err)
+		t.Fatalf("ProtocolV3Store.View: %v", err)
 	}
-	return ps, pid, view
+	return ps, gotID, idx
 }
 
-func makeTestAccordStoreObject(t *testing.T, dir string, key []byte) (*AccordStore, string, AccordView) {
+func makeTestAccordStoreObject(t *testing.T, dir string, key []byte) (*AccordV3Store, string, AccordV3DerivedIndex) {
 	t.Helper()
-	as, err := OpenAccordStore(dir, key)
+	as, err := OpenAccordV3Store(dir, key)
 	if err != nil {
-		t.Fatalf("OpenAccordStore: %v", err)
+		t.Fatalf("OpenAccordV3Store: %v", err)
 	}
-	a1, _ := NewIdentity()
-	a2, _ := NewIdentity()
-	p1, _ := a1.Public()
-	p2, _ := a2.Public()
-	scope := "authority-cluster/accord-check"
-	spec := AccordSpec{
-		Version: AccordVersion, Nonce: "ac-accord-1", Purpose: "Anchor accord state root",
-		Scope: scope, PolicyHash: Hash("accord-policy"),
-		Participants: []Public{p1, p2},
-		Roles: []AccordRoleGrant{
-			{ID: "r1", Actor: p1.ID(), Scope: scope, Permissions: []AccordPermission{AccordPermitVote, AccordPermitResolve}, Weight: 1, ExpiresAtHeight: 40, LimitsHash: Hash("l1")},
-			{ID: "r2", Actor: p2.ID(), Scope: scope, Permissions: []AccordPermission{AccordPermitVote, AccordPermitResolve}, Weight: 1, ExpiresAtHeight: 40, LimitsHash: Hash("l2")},
-		},
-		Options: []AccordOption{
-			{ID: "opt-a", Title: "Approve", Priority: 1, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("act-a"), ParametersHash: Hash("param-a")}},
-			{ID: "opt-b", Title: "Reject", Priority: 2, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "refuse", ActionHash: Hash("act-b"), ParametersHash: Hash("param-b")}},
-		},
-		VoteByHeight:    10,
-		ResolveByHeight: 40,
-		Rules: DecisionRules{
-			BallotMode:             BallotApproval,
-			MinParticipationCount:  2,
-			MinParticipationWeight: 2,
-			MinApprovalCount:       1,
-			MinApprovalWeight:      1,
-			Veto:                   VetoPolicy{Mode: VetoDisabled},
-			TieBreak:               TieBreakLowestPriority,
-		},
-		MaxEvents: 32,
+	aid := Hash("ac-accord-1")
+	opts := []AccordOption{
+		{ID: "opt-a", Title: "Approve", Priority: 1, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("act-a"), ParametersHash: Hash("param-a")}},
+		{ID: "opt-b", Title: "Reject", Priority: 2, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "refuse", ActionHash: Hash("act-b"), ParametersHash: Hash("param-b")}},
 	}
-	aid, err := as.Create(spec)
+	_, expBundle, _ := buildV3ResolvedPublicAccord(t, aid, "ac-accord-1", "authority-cluster/accord-check", opts, "opt-a", 10)
+	idx, err := as.PutVerified(expBundle, TrustedSoDContextV3{})
 	if err != nil {
-		t.Fatalf("AccordStore.Create: %v", err)
+		t.Fatalf("AccordV3Store.PutVerified: %v", err)
 	}
-	view, err := as.View(aid)
-	if err != nil {
-		t.Fatalf("AccordStore.View: %v", err)
-	}
-	return as, aid, view
+	return as, aid, idx
 }
 
 func makeTestGoalStoreObject(t *testing.T, dir string, key []byte) (*GoalStore, string, GoalPlan) {
@@ -391,13 +341,13 @@ func TestAuthorityClusterReplicatedLogProtocolAccordGoal(t *testing.T) {
 	ts := time.Date(2026, 12, 9, 22, 10, 0, 0, time.UTC)
 	quorumSigners := pickNexSigners(fx.set, fx.signers, 0, 1, 2)
 
-	cp1, err := log.CommitProtocolStoreHead(ps, pid, quorumSigners, ts)
+	cp1, err := log.CommitProtocolV3StoreHead(ps, pid, quorumSigners, ts)
 	if err != nil {
-		t.Fatalf("CommitProtocolStoreHead: %v", err)
+		t.Fatalf("CommitProtocolV3StoreHead: %v", err)
 	}
-	cp2, err := log.CommitAccordStoreHead(as, aid, quorumSigners, ts.Add(time.Second))
+	cp2, err := log.CommitAccordV3StoreHead(as, aid, quorumSigners, ts.Add(time.Second))
 	if err != nil {
-		t.Fatalf("CommitAccordStoreHead: %v", err)
+		t.Fatalf("CommitAccordV3StoreHead: %v", err)
 	}
 	cp3, err := log.CommitGoalStoreHead(gs, gid, quorumSigners, ts.Add(2*time.Second))
 	if err != nil {
@@ -438,7 +388,7 @@ func TestAuthorityClusterReplicatedLogProtocolAccordGoal(t *testing.T) {
 	if err := VerifyReplicatedCheckpoints(fx.set, log.Checkpoints()); err != nil {
 		t.Fatalf("VerifyReplicatedCheckpoints failed: %v", err)
 	}
-	if cp1.Payload.Entries[0].Head != pView.Head || cp2.Payload.Entries[0].Head != aView.Head || cp3.Payload.Entries[0].Head != gPlan.Head {
+	if cp1.Payload.Entries[0].Head != pView.SpecDigest || cp2.Payload.Entries[0].Head != aView.Head || cp3.Payload.Entries[0].Head != gPlan.Head {
 		t.Fatalf("checkpoint payloads did not capture live store heads")
 	}
 

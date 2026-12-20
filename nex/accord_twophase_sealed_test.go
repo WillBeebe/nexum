@@ -288,15 +288,15 @@ func TestTwoPhaseSealedAccordPhase1GuardsAndWindowBounds(t *testing.T) {
 		t.Fatalf("unauth freezer err = %v, want ErrTwoPhaseAuthority", err)
 	}
 
-	// OptionGuard with attested ProtocolBundle evidence.
-	pb, owner, _ := makeCompletedProtocolBundleWithSuccessors(t, TaskAccepted, false, "report", "verified-ci", nil)
+	// OptionGuard with attested native V3 ProtocolV3EvidenceBundle evidence.
+	pFx := govV3BuildNativeTaskFixture(t, "tp-ci-gate", TaskAccepted, false, false)
 	fxG := tpNewFixture(t, BallotSingleChoice)
 	fxG.spec.Evidence = []EvidenceSlot{{
 		ID:                "ci-gate",
-		Kind:              EvidenceProtocolBundle,
-		ProtocolID:        Hash(pb.Spec),
-		ExpectedAuthority: owner.pub.ID(),
-		ExpectedHead:      pb.Events[len(pb.Events)-1].ReceiptHash,
+		Kind:              EvidenceProtocolV3,
+		ProtocolID:        pFx.specV3.ProtocolID,
+		ExpectedAuthority: pFx.auth.pub.ID(),
+		ExpectedHead:      pFx.terminalHead,
 	}}
 	accG, err := NewTwoPhaseSealedAccord(fxG.spec)
 	if err != nil {
@@ -316,9 +316,9 @@ func TestTwoPhaseSealedAccordPhase1GuardsAndWindowBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Attest evidence so opt-guarded's guard passes!
-	if _, err := accG.AttestEvidence(fxG.freezer.id, AttestPayload{EvidenceID: "ci-gate", Protocol: &pb}, 155); err != nil {
-		t.Fatalf("AttestEvidence: %v", err)
+	// Attest native V3 evidence so opt-guarded's guard passes!
+	if _, err := accG.AttestEvidenceV3(fxG.freezer.id, AttestPayload{EvidenceID: "ci-gate", ProtocolV3: &pFx.protoBundle}, 155, TrustedSoDContextV3{}); err != nil {
+		t.Fatalf("AttestEvidenceV3: %v", err)
 	}
 	b1, err := EncryptTwoPhaseSealedBallot(fxG.spec, freezeG, fxG.voter2.id, map[string]BallotPosition{"opt-guarded": BallotApprove}, Hash("g1"), 160)
 	if err != nil {

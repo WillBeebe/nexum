@@ -27,10 +27,6 @@ func VerifyEvidenceAttestationV3(
 	if slot.RequiredAttester != "" && attester != slot.RequiredAttester {
 		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, ErrAccordAuthority
 	}
-	// Hard-reject any V2 payload nested inside a V3 attestation.
-	if payload.Handoff != nil || payload.Protocol != nil {
-		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: V2 evidence payload rejected on V3", ErrAccordEvidence)
-	}
 
 	effectiveSoD := sodCtx
 	if slot.RequireCausalSoD {
@@ -101,6 +97,6 @@ func validateEvidenceSlotV3Only(slot EvidenceSlot, attesterActors map[string]boo
 	case EvidenceTaskHandoffV3, EvidenceProtocolV3:
 		return validateEvidenceSlot(slot, attesterActors)
 	default:
-		return fmt.Errorf("%w: V3 accord requires native V3 evidence kind (got %q)", ErrAccordSpec, slot.Kind)
+		return fmt.Errorf("%w: %w: V3 accord requires native V3 evidence kind (got %q)", ErrAccordSpec, ErrAccordEvidence, slot.Kind)
 	}
 }

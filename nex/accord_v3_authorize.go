@@ -253,12 +253,7 @@ func VerifyV3AccordBundle(
 func enforceStrictV3EvidenceAndBindings(b TwoPhaseSealedAccordBundle) error {
 	for _, slot := range b.Spec.Evidence {
 		if slot.Kind != EvidenceTaskHandoffV3 && slot.Kind != EvidenceProtocolV3 {
-			return fmt.Errorf("%w: retired V2 evidence slot kind %q rejected on V3", ErrAccordEvidence, slot.Kind)
-		}
-	}
-	for _, at := range b.Attests {
-		if at.Payload.Handoff != nil || at.Payload.Protocol != nil {
-			return fmt.Errorf("%w: retired V2 evidence payload rejected on V3", ErrAccordEvidence)
+			return fmt.Errorf("%w: retired or unknown evidence slot kind %q rejected on V3", ErrAccordEvidence, slot.Kind)
 		}
 	}
 	for _, opt := range b.Spec.GenesisOptions {
@@ -398,7 +393,7 @@ func AuthorizeV3ActionFromAccord(bundle V3AccordExportBundle, req V3Authorizatio
 	if !validAccordID(req.ExpectedAccordID) || !protocolHash(req.ExpectedHead) {
 		return V3AuthorizationReceipt{}, fmt.Errorf("%w: expected_accord_id and expected_head are required", ErrAccordBinding)
 	}
-	if req.TargetKind == BindingProtocolSpec {
+	if req.TargetKind == BindingKind("protocol_spec") {
 		return V3AuthorizationReceipt{}, fmt.Errorf("%w: V2 protocol_spec authorization is retired on V3", ErrAccordBinding)
 	}
 	verified, err := VerifyV3AccordBundle(bundle, req.ExpectedAccordID, req.ExpectedHead, req.SoDContext)

@@ -21,14 +21,20 @@ func TestFencedHandoffRejectsOldOwnerAndStaleSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := BindOwner(coord, "owner-a", srcFence, w.inner)
-	w.apply(t, o, w.owner, "", "admit", "admit-owner", 1, nil)
 	oldDir := filepath.Join(t.TempDir(), "old")
 	if err = CopyPrivateDir(w.dir, oldDir); err != nil {
 		t.Fatal(err)
 	}
-	w.apply(t, o, w.worker, "", "admit", "admit-worker", 2, nil)
-	pending := w.enqueue(t, o, w.witness, "", "admit", "admit-witness", 3, nil)
-	head := mustView(t, w).Head
+	tr, repDigest := w.buildTranscript(t, true)
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "tr-1",
+		Action:     ProtocolActionTranscriptV3,
+		Transcript: &tr,
+	})
+	term := w.buildTerminal(t, tr, repDigest, true, 10)
+	pending := w.enqueueFinalize(t, o, "fin-1", term)
+	head := mustView(t, w).TranscriptDigest
 	coord.RecordCheckpoint(head)
 	o.StopAdmission()
 	if _, err = coord.StopAndFence("owner-a"); err != nil {
@@ -36,7 +42,7 @@ func TestFencedHandoffRejectsOldOwnerAndStaleSnapshot(t *testing.T) {
 	}
 	src.Deactivate()
 
-	stale, err := nex.OpenProtocolStore(oldDir, w.key)
+	stale, err := nex.OpenProtocolV3Store(oldDir, w.key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +50,7 @@ func TestFencedHandoffRejectsOldOwnerAndStaleSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = ActivateReplacement(coord, src, "owner-b", staleView.Head, &ProtocolAuthority{Tenant: tenant, Store: stale}); !errors.Is(err, ErrActivation) {
+	if _, err = ActivateReplacement(coord, src, "owner-b", staleView.SpecDigest, &ProtocolAuthority{Tenant: tenant, Store: stale}); !errors.Is(err, ErrActivation) {
 		t.Fatalf("stale snapshot: %v", err)
 	}
 
@@ -52,12 +58,12 @@ func TestFencedHandoffRejectsOldOwnerAndStaleSnapshot(t *testing.T) {
 	if err = CopyPrivateDir(w.dir, dstDir); err != nil {
 		t.Fatal(err)
 	}
-	dstStore, err := nex.OpenProtocolStore(dstDir, w.key)
+	dstStore, err := nex.OpenProtocolV3Store(dstDir, w.key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dstInner := &ProtocolAuthority{Tenant: tenant, Store: dstStore}
-	dst, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).Head, dstInner)
+	dst, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).TranscriptDigest, dstInner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +83,7 @@ func TestFencedHandoffRejectsOldOwnerAndStaleSnapshot(t *testing.T) {
 	if err != nil || retry.ReceiptHead != got.ReceiptHead {
 		t.Fatal(retry, err)
 	}
-	if v, err := dstStore.View(w.id); err != nil || v.Head != got.ReceiptHead || len(v.Admitted) != 3 {
+	if v, err := dstStore.View(w.id); err != nil || v.TerminalHead != got.ReceiptHead || !WorkSucceeded(v) {
 		t.Fatal(v, err)
 	}
 }
@@ -89,14 +95,20 @@ func TestActivationFailClosedWithoutFence(t *testing.T) {
 	if _, err := coord.Issue("owner-a"); err != nil {
 		t.Fatal(err)
 	}
-	w.apply(t, o, w.owner, "", "admit", "admit-owner", 1, nil)
-	coord.RecordCheckpoint(mustView(t, w).Head)
+	tr, _ := w.buildTranscript(t, true)
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "tr-fail-closed",
+		Action:     ProtocolActionTranscriptV3,
+		Transcript: &tr,
+	})
+	coord.RecordCheckpoint(mustView(t, w).TranscriptDigest)
 	if _, err := coord.StopAndFence("owner-a"); err != nil {
 		t.Fatal(err)
 	}
 	coord.DisableFenceProof()
 	src := &Owner{ID: "owner-a", Active: false}
-	if _, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).Head, w.inner); !errors.Is(err, ErrActivation) {
+	if _, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).TranscriptDigest, w.inner); !errors.Is(err, ErrActivation) {
 		t.Fatal(err)
 	}
 }
@@ -110,12 +122,18 @@ func TestRefuseConcurrentOwnersAndDestinationRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := BindOwner(coord, "owner-a", srcFence, w.inner)
-	w.apply(t, o, w.owner, "", "admit", "admit-owner", 1, nil)
-	coord.RecordCheckpoint(mustView(t, w).Head)
+	tr, _ := w.buildTranscript(t, true)
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "tr-restart-1",
+		Action:     ProtocolActionTranscriptV3,
+		Transcript: &tr,
+	})
+	coord.RecordCheckpoint(mustView(t, w).TranscriptDigest)
 	if _, err = coord.StopAndFence("owner-a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = ActivateReplacement(coord, src, "owner-b", mustView(t, w).Head, w.inner); !errors.Is(err, ErrConcurrentOwner) {
+	if _, err = ActivateReplacement(coord, src, "owner-b", mustView(t, w).TranscriptDigest, w.inner); !errors.Is(err, ErrConcurrentOwner) {
 		t.Fatal(err)
 	}
 	src.Deactivate()
@@ -124,16 +142,16 @@ func TestRefuseConcurrentOwnersAndDestinationRestart(t *testing.T) {
 	if err = CopyPrivateDir(w.dir, dstDir); err != nil {
 		t.Fatal(err)
 	}
-	first, err := nex.OpenProtocolStore(dstDir, w.key)
+	first, err := nex.OpenProtocolV3Store(dstDir, w.key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = first
-	reopened, err := nex.OpenProtocolStore(dstDir, w.key)
+	reopened, err := nex.OpenProtocolV3Store(dstDir, w.key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dst, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).Head, &ProtocolAuthority{Tenant: tenant, Store: reopened})
+	dst, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).TranscriptDigest, &ProtocolAuthority{Tenant: tenant, Store: reopened})
 	if err != nil || !dst.Active {
 		t.Fatal(err)
 	}
@@ -169,7 +187,8 @@ func TestOutboxCopyPreservesUnsignedRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	item := w.enqueue(t, o, w.owner, "", "admit", "admit-owner", 1, nil)
+	tr, _ := w.buildTranscript(t, true)
+	item := w.enqueueTranscript(t, o, "tr-copy", tr)
 	copied := filepath.Join(t.TempDir(), "outbox-b")
 	if err = CopyPrivateDir(dir, copied); err != nil {
 		t.Fatal(err)
@@ -196,23 +215,37 @@ func TestRollbackIsAnotherFencedHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := BindOwner(coord, "owner-a", mustFence(t, coord), w.inner)
-	w.apply(t, o, w.owner, "", "admit", "admit-owner", 1, nil)
-	coord.RecordCheckpoint(mustView(t, w).Head)
+	tr, repDigest := w.buildTranscript(t, true)
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "rb-tr-1",
+		Action:     ProtocolActionTranscriptV3,
+		Transcript: &tr,
+	})
+	coord.RecordCheckpoint(mustView(t, w).TranscriptDigest)
 	if _, err := coord.StopAndFence("owner-a"); err != nil {
 		t.Fatal(err)
 	}
 	src.Deactivate()
-	b, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).Head, w.inner)
+	b, err := ActivateReplacement(coord, src, "owner-b", mustView(t, w).TranscriptDigest, w.inner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.apply(t, o, w.worker, "", "admit", "admit-worker", 2, nil)
-	coord.RecordCheckpoint(mustView(t, w).Head)
+	term := w.buildTerminal(t, tr, repDigest, true, 10)
+	auth := w.ownerPub
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "rb-fin-1",
+		Action:     ProtocolActionFinalizeV3,
+		Authority:  &auth,
+		Terminal:   &term,
+	})
+	coord.RecordCheckpoint(mustView(t, w).TerminalHead)
 	if _, err = coord.StopAndFence("owner-b"); err != nil {
 		t.Fatal(err)
 	}
 	b.Deactivate()
-	c, err := ActivateReplacement(coord, b, "owner-c", mustView(t, w).Head, w.inner)
+	c, err := ActivateReplacement(coord, b, "owner-c", mustView(t, w).TerminalHead, w.inner)
 	if err != nil || c.ID != "owner-c" {
 		t.Fatal(err)
 	}

@@ -1,7 +1,9 @@
 package nex
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +11,8 @@ import (
 	"slices"
 	"sync"
 )
+
+const maxCachedProtocols = 512
 
 // storeProfileMarkerID is the deterministic 64-hex SHA-256 Store checkpoint key
 // holding the AES-256-GCM authenticated StoreProfileMarker for a V3 store.
@@ -53,7 +57,7 @@ type ProtocolV3Store struct {
 	store *Store
 	dir   string
 	mu    sync.Mutex
-	cache map[string]cachedProtocolV3
+	cache boundedCache[cachedProtocolV3]
 }
 
 type cachedProtocolV3 struct {
@@ -95,22 +99,53 @@ func ensureStoreProfileMarker(s *Store, dir string, expectedKind WireStoreKind) 
 		}
 	}
 
+	checkSQLNonEmpty := func(tx checkpointTx) (bool, error) {
+		stx, ok := tx.(*sqlCheckpointTx)
+		if !ok {
+			return false, nil
+		}
+		var query string
+		switch stx.backend.dialect {
+		case SQLDialectPostgres:
+			query = "SELECT 1 FROM nex_checkpoints WHERE namespace = $1 AND id <> $2 LIMIT 1"
+		case SQLDialectSQLite:
+			query = "SELECT 1 FROM nex_checkpoints WHERE namespace = ? AND id <> ? LIMIT 1"
+		default:
+			return false, validateSQLDialect(stx.backend.dialect)
+		}
+		var one int
+		qerr := stx.tx.QueryRowContext(context.Background(), query, stx.backend.namespace, storeProfileMarkerID).Scan(&one)
+		if qerr == nil {
+			return true, nil
+		}
+		if qerr == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, qerr
+	}
+
 	var found bool
 	var rawMarker []byte
+	var sqlNonEmpty bool
 	err := s.withReadOnly(storeProfileMarkerID, func(tx checkpointTx) error {
 		exists, err := tx.exists(storeProfileMarkerID)
 		if err != nil {
 			return err
 		}
-		if !exists {
+		if exists {
+			plain, _, err := s.readEncryptedWithMeta(tx, storeProfileMarkerID)
+			if err != nil {
+				return err
+			}
+			found = true
+			rawMarker = append([]byte(nil), plain...)
 			return nil
 		}
-		plain, _, err := s.readEncryptedWithMeta(tx, storeProfileMarkerID)
+		nonEmpty, err := checkSQLNonEmpty(tx)
 		if err != nil {
 			return err
 		}
-		found = true
-		rawMarker = append([]byte(nil), plain...)
+		sqlNonEmpty = nonEmpty
 		return nil
 	})
 	if err != nil {
@@ -121,6 +156,12 @@ func ensureStoreProfileMarker(s *Store, dir string, expectedKind WireStoreKind) 
 			return fmt.Errorf("%w: %w", ErrStoreProfileMismatch, err)
 		}
 		return nil
+	}
+	if sqlNonEmpty {
+		if sb, ok := s.backend.(*sqlCheckpointBackend); ok {
+			return fmt.Errorf("%w: sql namespace %q is non-empty and lacks v3 store profile marker", ErrStoreProfileMissing, sb.namespace)
+		}
+		return fmt.Errorf("%w: sql namespace is non-empty and lacks v3 store profile marker", ErrStoreProfileMissing)
 	}
 
 	// Empty fresh namespace: atomically persist authenticated marker under lock.
@@ -139,6 +180,13 @@ func ensureStoreProfileMarker(s *Store, dir string, expectedKind WireStoreKind) 
 				return fmt.Errorf("%w: %w", ErrStoreProfileMismatch, err)
 			}
 			return nil
+		}
+		nonEmpty, err := checkSQLNonEmpty(tx)
+		if err != nil {
+			return err
+		}
+		if nonEmpty {
+			return fmt.Errorf("%w: sql namespace is non-empty and lacks v3 store profile marker", ErrStoreProfileMissing)
 		}
 		_, _, _, err = s.writeWithMeta(tx, storeProfileMarkerID, marker)
 		return err
@@ -159,13 +207,61 @@ func OpenProtocolV3Store(dir string, key []byte) (*ProtocolV3Store, error) {
 	return &ProtocolV3Store{
 		store: s,
 		dir:   dir,
-		cache: make(map[string]cachedProtocolV3),
 	}, nil
+}
+
+// SetCacheLimits configures the protocol checkpoint cache's entry and approximate-byte bounds.
+func (s *ProtocolV3Store) SetCacheLimits(maxEntries int, maxBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cache.setLimits(maxEntries, maxBytes, maxCachedProtocols)
+	s.mu.Unlock()
+}
+
+// Stats returns storage and cache statistics for s.
+func (s *ProtocolV3Store) Stats() StoreStats {
+	if s == nil || s.store == nil {
+		return StoreStats{}
+	}
+	st := s.store.Stats()
+	s.mu.Lock()
+	cs := s.cache.stats()
+	s.mu.Unlock()
+	st.CacheEntries = cs.entries
+	st.CacheBytes = cs.bytes
+	st.CacheEvictions = cs.evictions
+	return st
+}
+
+func (s *ProtocolV3Store) putCacheLocked(key string, entry cachedProtocolV3, plainLen int) {
+	s.mu.Lock()
+	s.cache.put(key, entry, entry.meta, cacheEntryBytes(plainLen), maxCachedProtocols)
+	s.mu.Unlock()
+}
+
+func (s *ProtocolV3Store) withLockedParent(parentTx checkpointTx, key string, fn func(checkpointTx) error) error {
+	if childTx, ok := childSQLiteTx(parentTx, s.store); ok {
+		return fn(childTx)
+	}
+	return s.store.withLocked(key, fn)
+}
+
+func (s *ProtocolV3Store) withReadOnlyParent(parentTx checkpointTx, key string, fn func(checkpointTx) error) error {
+	if childTx, ok := childSQLiteTx(parentTx, s.store); ok {
+		return fn(childTx)
+	}
+	return s.store.withReadOnly(key, fn)
 }
 
 // Create validates a native V3 ProtocolSpecV3, stores its exact canonical JSON
 // bytes intact alongside its derived index, and rejects duplicates with ErrExists.
 func (s *ProtocolV3Store) Create(spec ProtocolSpecV3) (string, error) {
+	return s.createWithParent(nil, spec)
+}
+
+func (s *ProtocolV3Store) createWithParent(parentTx checkpointTx, spec ProtocolSpecV3) (string, error) {
 	if s == nil || s.store == nil {
 		return "", ErrProtocolV3Spec
 	}
@@ -191,7 +287,7 @@ func (s *ProtocolV3Store) Create(spec ProtocolSpecV3) (string, error) {
 			StageCount:    len(spec.Stages),
 		},
 	}
-	err = s.store.withLocked(key, func(tx checkpointTx) error {
+	err = s.withLockedParent(parentTx, key, func(tx checkpointTx) error {
 		exists, err := tx.exists(key)
 		if err != nil {
 			return err
@@ -199,14 +295,13 @@ func (s *ProtocolV3Store) Create(spec ProtocolSpecV3) (string, error) {
 		if exists {
 			return ErrExists
 		}
-		meta, plainDigest, _, err := s.store.writeWithMeta(tx, key, rec)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, key, rec)
 		if err != nil {
 			return err
 		}
+		entry := cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
 		tx.onCommit(func() {
-			s.mu.Lock()
-			s.cache[key] = cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
-			s.mu.Unlock()
+			s.putCacheLocked(key, entry, plainLen)
 		})
 		return nil
 	})
@@ -265,15 +360,14 @@ func (s *ProtocolV3Store) RecordTranscript(protocolID string, exec ProtocolV3Tra
 			ExecutedStages:    len(exec.Stages),
 			HasWitnessDissent: len(derived.dissentingWitnesses) > 0,
 		}
-		meta, plainDigest, _, err := s.store.writeWithMeta(tx, key, rec)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, key, rec)
 		if err != nil {
 			return err
 		}
 		out = *rec.Derived
+		entry := cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
 		tx.onCommit(func() {
-			s.mu.Lock()
-			s.cache[key] = cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
-			s.mu.Unlock()
+			s.putCacheLocked(key, entry, plainLen)
 		})
 		return nil
 	})
@@ -376,15 +470,14 @@ func (s *ProtocolV3Store) Finalize(protocolID string, authority Public, terminal
 			HasWitnessDissent: fact.HasWitnessDissent,
 			SuccessorDigests:  slices.Clone(fact.SuccessorSpecs),
 		}
-		meta, plainDigest, _, err := s.store.writeWithMeta(tx, key, rec)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, key, rec)
 		if err != nil {
 			return err
 		}
 		out = *rec.Derived
+		entry := cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
 		tx.onCommit(func() {
-			s.mu.Lock()
-			s.cache[key] = cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
-			s.mu.Unlock()
+			s.putCacheLocked(key, entry, plainLen)
 		})
 		return nil
 	})
@@ -393,12 +486,16 @@ func (s *ProtocolV3Store) Finalize(protocolID string, authority Public, terminal
 
 // View returns the derived index for protocolID after confirming durability.
 func (s *ProtocolV3Store) View(protocolID string) (ProtocolV3DerivedIndex, error) {
+	return s.viewWithParent(nil, protocolID)
+}
+
+func (s *ProtocolV3Store) viewWithParent(parentTx checkpointTx, protocolID string) (ProtocolV3DerivedIndex, error) {
 	if s == nil || s.store == nil || !validAccordID(protocolID) {
 		return ProtocolV3DerivedIndex{}, ErrNotFound
 	}
 	key := protocolV3StoreKey(protocolID)
 	var out ProtocolV3DerivedIndex
-	err := s.store.withReadOnly(key, func(tx checkpointTx) error {
+	err := s.withReadOnlyParent(parentTx, key, func(tx checkpointTx) error {
 		rec, err := s.loadLocked(tx, key)
 		if err != nil {
 			return err
@@ -443,12 +540,16 @@ func (s *ProtocolV3Store) ExportSignedBytes(protocolID string) (rawSpec, rawTran
 // ExportBundle decodes the persisted signed public bytes and returns an
 // offline-verifiable ProtocolV3EvidenceBundle for a finalized protocol.
 func (s *ProtocolV3Store) ExportBundle(protocolID string) (ProtocolV3EvidenceBundle, error) {
+	return s.exportBundleWithParent(nil, protocolID)
+}
+
+func (s *ProtocolV3Store) exportBundleWithParent(parentTx checkpointTx, protocolID string) (ProtocolV3EvidenceBundle, error) {
 	if s == nil || s.store == nil || !validAccordID(protocolID) {
 		return ProtocolV3EvidenceBundle{}, ErrNotFound
 	}
 	key := protocolV3StoreKey(protocolID)
 	var bundle ProtocolV3EvidenceBundle
-	err := s.store.withReadOnly(key, func(tx checkpointTx) error {
+	err := s.withReadOnlyParent(parentTx, key, func(tx checkpointTx) error {
 		rec, err := s.loadLocked(tx, key)
 		if err != nil {
 			return err
@@ -603,14 +704,13 @@ func (s *ProtocolV3Store) RebuildIndex(protocolID string, sodCtx TrustedSoDConte
 
 		// Persist rebuilt index while leaving exact signed bytes untouched!
 		rec.Derived = &rebuilt
-		meta, plainDigest, _, err := s.store.writeWithMeta(tx, key, rec)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, key, rec)
 		if err != nil {
 			return err
 		}
+		entry := cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
 		tx.onCommit(func() {
-			s.mu.Lock()
-			s.cache[key] = cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
-			s.mu.Unlock()
+			s.putCacheLocked(key, entry, plainLen)
 		})
 		return nil
 	})
@@ -624,11 +724,14 @@ func (s *ProtocolV3Store) loadLocked(tx checkpointTx, key string) (storedProtoco
 	}
 	plainDigest := sha256.Sum256(plain)
 	s.mu.Lock()
-	if entry, hit := s.cache[key]; hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
-		s.mu.Unlock()
+	entry, hit := s.cache.get(key)
+	s.mu.Unlock()
+	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
+		s.store.cacheHits.Add(1)
 		return cloneStoredProtocolV3(entry.rec), nil
 	}
-	s.mu.Unlock()
+	s.store.cacheMisses.Add(1)
+	s.store.replayValidationOps.Add(1)
 
 	var rec storedProtocolV3Record
 	if err := json.Unmarshal(plain, &rec); err != nil {
@@ -637,9 +740,7 @@ func (s *ProtocolV3Store) loadLocked(tx checkpointTx, key string) (storedProtoco
 	if rec.WireGeneration != WireGenerationV3 || rec.WireSchema != WireSchemaV3 || rec.StoreSchema != StoreSchemaV3 || len(rec.RawSpecBytes) == 0 {
 		return storedProtocolV3Record{}, ErrStoreProfileMismatch
 	}
-	s.mu.Lock()
-	s.cache[key] = cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}
-	s.mu.Unlock()
+	s.putCacheLocked(key, cachedProtocolV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredProtocolV3(rec)}, len(plain))
 	return rec, nil
 }
 

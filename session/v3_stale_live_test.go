@@ -12,6 +12,7 @@ import (
 // accord. Reusing that cache used to accept post-freeze proposals and then
 // overwrite the stored bundle with an unfrozen copy, erasing the freeze.
 func TestV3RemoteFreezeDropsStaleLiveAccord(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	aliceID, alicePub := newV3TestID(t)
 	bobID, bobPub := newV3TestID(t)
@@ -29,7 +30,7 @@ func TestV3RemoteFreezeDropsStaleLiveAccord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	proof := frozenPeerEvidence(t, aliceID, alicePub, bobPub, carolPub)
+	proof, proofHead := frozenPeerEvidenceV3(t, aliceID, bobID, alicePub, bobPub, carolPub)
 	tallyKey := getTestSealedTallyKey(t)
 	spec := nex.TwoPhaseSealedAccordSpec{
 		AccordID:            "accord-stale-1",
@@ -46,8 +47,8 @@ func TestV3RemoteFreezeDropsStaleLiveAccord(t *testing.T) {
 			{Actor: carolPub.ID(), Weight: 3, DomainRoles: []string{"maintainer"}},
 		},
 		Evidence: []nex.EvidenceSlot{{
-			ID: "ci", Kind: nex.EvidenceProtocolBundle, ProtocolID: nex.Hash(proof.Spec),
-			ExpectedAuthority: alicePub.ID(), ExpectedHead: proof.Events[len(proof.Events)-1].ReceiptHash,
+			ID: "ci", Kind: nex.EvidenceProtocolV3, ProtocolID: proof.Spec.ProtocolID,
+			ExpectedAuthority: alicePub.ID(), ExpectedHead: proofHead,
 			RequiredAttester: bobPub.ID(),
 		}},
 		MinProposals: 2,
@@ -115,7 +116,7 @@ func TestV3RemoteFreezeDropsStaleLiveAccord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := nex.AttestPayload{EvidenceID: "ci", Protocol: &proof}
+	payload := nex.AttestPayload{EvidenceID: "ci", ProtocolV3: &proof}
 	_, raw, err := bob.AttestTwoPhaseEvidence(spec.AccordID, payload, 140)
 	if err != nil {
 		t.Fatalf("attestation after a peer freeze: %v", err)
@@ -134,38 +135,199 @@ func TestV3RemoteFreezeDropsStaleLiveAccord(t *testing.T) {
 	}
 }
 
-// Use a terminal protocol with a signed deadline closeout as the evidence.
-func frozenPeerEvidence(t *testing.T, owner nex.Identity, cPub, wPub, w1Pub nex.Public) nex.ProtocolBundle {
+// Use a native V3 terminal protocol with an incomplete closeout as the evidence.
+func frozenPeerEvidenceV3(t *testing.T, owner, worker nex.Identity, cPub, wPub, w1Pub nex.Public) (nex.ProtocolV3EvidenceBundle, string) {
 	t.Helper()
-	tProtSpec := nex.ProtocolSpec{
-		Version: nex.ProtocolVersionV2, Nonce: "tp-1", Purpose: "produce artifact", IntendedOutcome: "out",
-		Scope: "swarm/h", SpecificationHash: nex.Hash("s"), AcceptanceHash: nex.Hash("a"), FailurePolicyHash: nex.Hash("f"),
-		Initiator: cPub.ID(), Participants: []nex.Public{cPub, wPub, w1Pub},
-		Roles: []nex.RoleGrant{
-			{ID: "owner", Actor: cPub.ID(), Label: "owner", Scope: "swarm/h", Permissions: []nex.ProtocolPermission{nex.PermitCommit, nex.PermitDecide, nex.PermitReturn}, ExpiresAtHeight: 40, LimitsHash: nex.Hash("l"), EvidenceObligation: nex.Hash("e")},
-			{ID: "worker", Actor: wPub.ID(), Label: "worker", Scope: "swarm/h", Permissions: []nex.ProtocolPermission{nex.PermitWork, nex.PermitReturn}, ExpiresAtHeight: 40, LimitsHash: nex.Hash("l"), EvidenceObligation: nex.Hash("e")},
-			{ID: "witness", Actor: w1Pub.ID(), Label: "witness", Scope: "swarm/h", Permissions: []nex.ProtocolPermission{nex.PermitReview}, ExpiresAtHeight: 40, LimitsHash: nex.Hash("l"), EvidenceObligation: nex.Hash("e")},
-		},
-		WorkByHeight: 20, ReturnByHeight: 40, RequiredWitnesses: []string{w1Pub.ID()}, DissentPolicy: "block_fast", MaxEvents: 16,
-		TaskID: nex.Hash("evidence-task"), Generation: 1,
-		Return: nex.ReturnRequirements{SuccessArtifacts: []string{"out"}, FailureArtifacts: []string{"fail"}, AllowedDisposition: []string{"continue", "retry", "refuse"}},
+	spec := nex.ProtocolSpecV3{
+		Version:      nex.ProtocolVersionV3,
+		ProtocolID:   "tp-evidence-v3-1",
+		Nonce:        "tp-1",
+		Purpose:      "produce artifact",
+		Participants: []nex.Public{cPub, wPub, w1Pub},
+		Stages: []nex.StageSpec{{
+			ID:               "execute",
+			Entry:            true,
+			Terminal:         true,
+			Kind:             nex.StageKindWork,
+			AllowedWorkers:   []string{wPub.ID()},
+			AllowedWitnesses: []string{w1Pub.ID()},
+			Quorum:           &nex.WitnessQuorum{RequiredM: 1, TotalN: 1, RequiredFamilies: 1},
+		}},
+		ReviewPolicy: nex.GradedReviewPolicy{BlockOnCritical: true, MaxAllowedMajor: 1, MinAverageScore: 0.50},
 	}
-	p, err := nex.NewProtocol(tProtSpec)
+	specDigest, err := spec.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
+	report, err := nex.SignStageReport(worker, nex.StageReport{
+		ProtocolID:  spec.ProtocolID,
+		SpecDigest:  specDigest,
+		StageID:     "execute",
+		WorkerID:    wPub.ID(),
+		ModelFamily: "gemini",
+		Digest:      nex.Hash("partial-log"),
+		Summary:     "partial work before deadline",
+		SubmittedAt: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transcript := nex.ProtocolV3Transcript{
+		ProtocolID: spec.ProtocolID,
+		Stages: []nex.StageExecution{{
+			StageID: "execute",
+			Status:  nex.QuorumPending,
+			Report:  &report,
+		}},
+	}
+	tDigest, err := nex.ComputeProtocolV3TranscriptDigest(spec, transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logRef := nex.ArtifactRef{MediaType: "text/plain", Size: 3, Digest: nex.Hash("log")}
+	term, err := nex.SignTaskTerminalBindingV3(owner, nex.TaskTerminalBindingV3{
+		GoalID:               nex.Hash("evidence-goal"),
+		TaskID:               nex.Hash("evidence-task"),
+		AuthorityID:          cPub.ID(),
+		WorkerID:             wPub.ID(),
+		ProtocolID:           spec.ProtocolID,
+		SpecDigest:           specDigest,
+		TranscriptDigest:     tDigest,
+		Generation:           1,
+		FinalizedAtHeight:    40,
+		SelectedStageID:      "execute",
+		SelectedReportDigest: report.Digest,
+		Outcome:              nex.TaskIncomplete,
+		ProtocolPhase:        "incomplete",
+		ResolutionOutcome:    "incomplete",
+		WorkOutcome:          nex.WorkAttempted,
+		ReasonHash:           nex.Hash("deadline"),
+		Artifacts:            []nex.TaskArtifact{{Slot: "fail", Digest: logRef.Digest}},
+		IncompleteArtifacts:  []nex.NamedArtifact{{Name: "fail", Ref: logRef}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := term.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := nex.ProtocolV3EvidenceBundle{
+		WireGeneration: nex.WireGenerationV3,
+		WireSchema:     nex.WireSchemaV3,
+		WireKind:       nex.WireKindProtocolV3Bundle,
+		Authority:      cPub,
+		Spec:           spec,
+		Transcript:     transcript,
+		Terminal:       term,
+	}
+	if _, err := nex.VerifyProtocolV3EvidenceBundle(bundle, nex.ProtocolV3EvidencePins{
+		ExpectedProtocolID: spec.ProtocolID,
+		ExpectedAuthority:  cPub.ID(),
+		ExpectedHead:       head,
+	}); err != nil {
+		t.Fatalf("frozenPeerEvidenceV3 verify: %v", err)
+	}
+	return bundle, head
+}
 
-	admit := p.Prepare(cPub.ID(), "", "", "admit", "admit-1", 1)
-	if _, err := p.Apply(admit, nex.Sign(owner, "protocol", admit), admit.Height); err != nil {
+// TestV3TwoPhaseEvidenceAttestationEnforcesSessionSoDContext verifies that
+// Session.SetSoDContext is enforced on both local post-freeze AttestTwoPhaseEvidence
+// and incoming wire verifyAttestPayloadForSlot.
+func TestV3TwoPhaseEvidenceAttestationEnforcesSessionSoDContext(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	aliceID, alicePub := newV3TestID(t)
+	bobID, bobPub := newV3TestID(t)
+	carolID, carolPub := newV3TestID(t)
+
+	alice, err := Open(filepath.Join(dir, "alice"), aliceID, "acme")
+	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := p.Prepare(cPub.ID(), "owner", tProtSpec.Scope, "incomplete", "close-1", tProtSpec.ReturnByHeight)
-	cmd.Incomplete = &nex.IncompleteReturn{
-		ReasonHash: nex.Hash("deadline"),
-		Artifacts:  []nex.NamedArtifact{{Name: "fail", Ref: nex.ArtifactRef{MediaType: "text/plain", Size: 3, Digest: nex.Hash("log")}}},
-	}
-	if _, err := p.Apply(cmd, nex.Sign(owner, "protocol", cmd), cmd.Height); err != nil {
+	bob, err := Open(filepath.Join(dir, "bob"), bobID, "acme")
+	if err != nil {
 		t.Fatal(err)
 	}
-	return p.Bundle()
+	if _, err := Open(filepath.Join(dir, "carol"), carolID, "acme"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Evidence bundle has NO CausalSoDProofBundle.
+	proof, proofHead := frozenPeerEvidenceV3(t, aliceID, bobID, alicePub, bobPub, carolPub)
+	tallyKey := getTestSealedTallyKey(t)
+	spec := nex.TwoPhaseSealedAccordSpec{
+		AccordID:            "accord-sod-attest-1",
+		Nonce:               "sod-attest-nonce-1",
+		Purpose:             "verify Session.SetSoDContext plumbing",
+		Scope:               "release/v3",
+		Participants:        []nex.Public{alicePub, bobPub, carolPub},
+		AuthorizedProposers: []string{alicePub.ID(), bobPub.ID()},
+		FreezeAuthority:     alicePub.ID(),
+		TallyAuthority:      alicePub.ID(),
+		PaillierPublicKey:   tallyKey.PublicKey(),
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: bobPub.ID(), Weight: 2, DomainRoles: []string{"verifier"}},
+			{Actor: carolPub.ID(), Weight: 3, DomainRoles: []string{"maintainer"}},
+		},
+		Evidence: []nex.EvidenceSlot{{
+			ID: "ci", Kind: nex.EvidenceProtocolV3, ProtocolID: proof.Spec.ProtocolID,
+			ExpectedAuthority: alicePub.ID(), ExpectedHead: proofHead,
+			RequiredAttester: bobPub.ID(),
+		}},
+		MinProposals: 2,
+		MaxOptions:   4,
+		BallotMode:   nex.BallotSingleChoice,
+		TieBreak:     nex.TieBreakLexicographicID,
+	}
+
+	_, openEnv, err := alice.OpenTwoPhaseAccord(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, openEnv)
+	_, p1, err := alice.ProposeTwoPhaseOption(spec.AccordID, makeV3Option("opt-a", "A", 1), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, p1)
+	_, p2, err := bob.ProposeTwoPhaseOption(spec.AccordID, makeV3Option("opt-b", "B", 2), 110)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, bob, alice, p2)
+	_, freezeEnv, err := alice.FreezeTwoPhaseProposals(spec.AccordID, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, freezeEnv)
+
+	strictSoD := nex.TrustedSoDContextV3{
+		RequireCausalSoD:     true,
+		ExpectedPolicyDigest: nex.Hash("strict-sod-policy"),
+	}
+	payload := nex.AttestPayload{EvidenceID: "ci", ProtocolV3: &proof}
+
+	// 1. With strict SoD configured on bob, post-freeze AttestTwoPhaseEvidence MUST fail closed!
+	bob.SetSoDContext(strictSoD)
+	if _, _, err := bob.AttestTwoPhaseEvidence(spec.AccordID, payload, 125); err == nil {
+		t.Fatal("post-freeze AttestTwoPhaseEvidence ignored Session.SetSoDContext")
+	}
+
+	// 2. With relaxed SoD on bob, bob signs the attestation; alice with strict SoD MUST reject it on wire ingress!
+	bob.SetSoDContext(nex.TrustedSoDContextV3{})
+	_, attestEnv, err := bob.AttestTwoPhaseEvidence(spec.AccordID, payload, 125)
+	if err != nil {
+		t.Fatalf("relaxed AttestTwoPhaseEvidence failed: %v", err)
+	}
+	alice.SetSoDContext(strictSoD)
+	if _, _, err := alice.IncomingWithAck(attestEnv, bobPub); err == nil {
+		t.Fatal("incomingTwoPhaseAttestLocked ignored Session.SetSoDContext")
+	}
+
+	// 3. Clearing strict SoD on alice accepts the exact same attestation cleanly.
+	alice.SetSoDContext(nex.TrustedSoDContextV3{})
+	if _, _, err := alice.IncomingWithAck(attestEnv, bobPub); err != nil {
+		t.Fatalf("relaxed incomingTwoPhaseAttestLocked failed: %v", err)
+	}
 }

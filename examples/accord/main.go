@@ -1,5 +1,5 @@
-// Run an evidence-gated release governance Accord over real upstream
-// coordination handoffs. Simulated agents use separate Ed25519 keys in one
+// Run an evidence-gated native V3 release governance Accord over real upstream
+// V3 coordination handoffs. Simulated agents use separate Ed25519 keys in one
 // local process; temporary keys and directories are discarded on exit.
 package main
 
@@ -59,7 +59,7 @@ type upstream struct {
 	planner  actor
 	witness  actor
 	plans    *nex.GoalStore
-	attempts *nex.ProtocolStore
+	attempts *nex.ProtocolV3Store
 	tasks    *nex.CoordinationStore
 }
 
@@ -68,7 +68,7 @@ func openUpstream(dir string, key []byte, planner, witness actor) (*upstream, er
 	if err != nil {
 		return nil, err
 	}
-	attempts, err := nex.OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+	attempts, err := nex.OpenProtocolV3Store(filepath.Join(dir, "attempts"), key)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,7 @@ func openUpstream(dir string, key []byte, planner, witness actor) (*upstream, er
 		Nonce:                "release-evidence-v1",
 		Purpose:              "Collect independently verified release readiness handoffs",
 		ConstraintsHash:      nex.Hash("Use local fixtures and perform no deployment"),
-		CompletionPolicyHash: nex.Hash("Feed verified task handoffs into a collective governance Accord"),
+		CompletionPolicyHash: nex.Hash("Feed verified V3 task handoffs into a collective governance Accord"),
 		Planners:             []nex.Public{planner.public},
 	})
 	if err != nil {
@@ -107,11 +107,11 @@ func (u *upstream) task(name, purpose, acceptance, output string) nex.TaskSpec {
 }
 
 type taskAttempt struct {
-	lease     nex.TaskLease
-	spec      nex.ProtocolSpec
-	worker    actor
-	claim     nex.ClaimRequest
-	signature []byte
+	lease        nex.TaskLease
+	spec         nex.ProtocolSpecV3
+	specDigest   string
+	worker       actor
+	returnHeight uint64
 }
 
 func (u *upstream) claim(task nex.TaskSpec, height uint64) (taskAttempt, error) {
@@ -119,120 +119,189 @@ func (u *upstream) claim(task nex.TaskSpec, height uint64) (taskAttempt, error) 
 	if err != nil {
 		return taskAttempt{}, err
 	}
-	grant := func(id string, who actor, perms ...nex.ProtocolPermission) nex.RoleGrant {
-		return nex.RoleGrant{
-			ID: id, Actor: who.public.ID(), Label: id, Scope: task.Scope, Permissions: perms,
-			ExpiresAtHeight: height + 12, LimitsHash: nex.Hash(task.Scope), EvidenceObligation: task.AcceptanceHash,
-		}
-	}
-	spec := nex.ProtocolSpec{
-		Version: nex.ProtocolVersionV2, TaskID: task.ID(), Generation: 1,
-		Nonce: task.Nonce + "-gen-1", Purpose: task.Purpose, IntendedOutcome: task.Purpose,
-		Scope: task.Scope, SpecificationHash: task.SpecificationHash,
-		AcceptanceHash: task.AcceptanceHash, FailurePolicyHash: task.FailurePolicyHash,
-		Initiator:    u.planner.public.ID(),
+	protocolID := task.Nonce + "-gen-1"
+	spec := nex.ProtocolSpecV3{
+		Version:      nex.ProtocolVersionV3,
+		ProtocolID:   protocolID,
+		Nonce:        protocolID,
+		Purpose:      task.Purpose,
 		Participants: []nex.Public{u.planner.public, worker.public, u.witness.public},
-		Roles: []nex.RoleGrant{
-			grant("owner", u.planner, nex.PermitCommit, nex.PermitDecide, nex.PermitReturn),
-			grant("worker", worker, nex.PermitWork, nex.PermitReturn),
-			grant("witness", u.witness, nex.PermitReview),
+		Stages: []nex.StageSpec{{
+			ID:               "execute",
+			Name:             task.Scope,
+			Kind:             nex.StageKindWork,
+			Entry:            true,
+			Terminal:         true,
+			AllowedWorkers:   []string{worker.public.ID()},
+			AllowedWitnesses: []string{u.witness.public.ID()},
+			Quorum: &nex.WitnessQuorum{
+				RequiredM:        1,
+				TotalN:           1,
+				RequiredFamilies: 1,
+			},
+		}},
+		ReviewPolicy: nex.GradedReviewPolicy{
+			BlockOnCritical: true,
+			MaxAllowedMajor: 1,
+			MinAverageScore: 0.50,
 		},
-		WorkByHeight: height + 8, ReturnByHeight: height + 12,
-		RequiredWitnesses: []string{u.witness.public.ID()}, DissentPolicy: "block", MaxEvents: 16,
-		Return: nex.ReturnRequirements{SuccessArtifacts: task.Outputs, AllowedDisposition: []string{"continue", "retry"}},
 	}
-	p, err := nex.NewProtocol(spec)
+	specDigest, err := spec.Digest()
 	if err != nil {
 		return taskAttempt{}, err
 	}
 	req := nex.ClaimRequest{
 		GoalID: u.goal, TaskID: task.ID(), WorkerID: worker.public.ID(),
-		RequestID: spec.Nonce, ProtocolID: p.View().ID,
+		RequestID: protocolID, ProtocolID: protocolID,
 		ExpectedGeneration: 0, LeaseUntilHeight: height + 14,
 	}
 	sig := nex.Sign(u.planner.identity, nex.ClaimSignatureDomain, req)
 	lease, err := u.tasks.Claim(req, sig, spec, height)
-	return taskAttempt{lease: lease, spec: spec, worker: worker, claim: req, signature: sig}, err
+	return taskAttempt{
+		lease:        lease,
+		spec:         spec,
+		specDigest:   specDigest,
+		worker:       worker,
+		returnHeight: height + 12,
+	}, err
 }
 
 func (u *upstream) work(a taskAttempt, height uint64, out artifact, review func(string) error) (string, error) {
-	apply := func(who actor, grant, action string, fill func(*nex.ProtocolCommand)) (string, error) {
-		scope := a.spec.Scope
-		if action == "admit" {
-			scope = ""
-		}
-		cmd, err := u.attempts.Prepare(a.lease.ProtocolID, who.public.ID(), grant, scope, action, action, height)
-		if err != nil {
-			return "", err
-		}
-		if fill != nil {
-			fill(&cmd)
-		}
-		return u.attempts.Apply(a.lease.ProtocolID, cmd, nex.Sign(who.identity, "protocol", cmd), height)
-	}
-	for _, participant := range []actor{u.planner, a.worker, u.witness} {
-		if _, err := apply(participant, "", "admit", nil); err != nil {
-			return "", err
-		}
-	}
-	if _, err := apply(u.planner, "owner", "commit", nil); err != nil {
-		return "", err
-	}
-
 	named := out.named()
-	report := nex.WorkReport{
-		Outcome: nex.WorkCompleted, Stage: "produce " + out.name, ReasonHash: nex.Hash(a.spec.Purpose),
-		Evidence: []string{named.Ref.Digest},
-		Manifest: &nex.EvidenceManifest{Outputs: []nex.NamedArtifact{named}, MethodHash: nex.Hash("local fixture")},
-	}
-	if _, err := apply(a.worker, "worker", "report", func(cmd *nex.ProtocolCommand) { cmd.Report = &report }); err != nil {
+	stageReport, err := nex.SignStageReport(a.worker.identity, nex.StageReport{
+		ProtocolID:  a.spec.ProtocolID,
+		SpecDigest:  a.specDigest,
+		StageID:     "execute",
+		WorkerID:    a.worker.public.ID(),
+		ModelFamily: "gemini",
+		Digest:      named.Ref.Digest,
+		Summary:     "produce " + out.name,
+		SubmittedAt: int64(height),
+	})
+	if err != nil {
 		return "", err
 	}
 	if review == nil {
 		// Witness unavailable at the return deadline: close honestly as incomplete
 		// while preserving the worker's partial observation artifact.
-		height = a.spec.ReturnByHeight
-		return apply(u.planner, "owner", "incomplete", func(cmd *nex.ProtocolCommand) {
-			cmd.Incomplete = &nex.IncompleteReturn{
-				ReasonHash: nex.Hash("required safety witness did not respond before deadline"),
-				Evidence:   report.Evidence,
-				Artifacts:  []nex.NamedArtifact{named},
-			}
+		transcript := nex.ProtocolV3Transcript{
+			ProtocolID: a.spec.ProtocolID,
+			Stages: []nex.StageExecution{{
+				StageID: "execute",
+				Status:  nex.QuorumPending,
+				Report:  &stageReport,
+			}},
+		}
+		if _, err := u.attempts.RecordTranscript(a.lease.ProtocolID, transcript, nil, nex.TrustedSoDContextV3{}); err != nil {
+			return "", err
+		}
+		trDigest, err := nex.ComputeProtocolV3TranscriptDigest(a.spec, transcript)
+		if err != nil {
+			return "", err
+		}
+		terminal, err := nex.SignTaskTerminalBindingV3(u.planner.identity, nex.TaskTerminalBindingV3{
+			GoalID:               u.goal,
+			TaskID:               a.lease.TaskID,
+			AuthorityID:          u.planner.public.ID(),
+			WorkerID:             a.worker.public.ID(),
+			ProtocolID:           a.spec.ProtocolID,
+			SpecDigest:           a.specDigest,
+			TranscriptDigest:     trDigest,
+			Generation:           a.lease.Generation,
+			FinalizedAtHeight:    a.returnHeight,
+			SelectedStageID:      "execute",
+			SelectedReportDigest: stageReport.Digest,
+			WorkOutcome:          nex.WorkAttempted,
+			ResolutionOutcome:    "incomplete",
+			Outcome:              nex.TaskIncomplete,
+			ProtocolPhase:        "incomplete",
+			IncompleteArtifacts:  []nex.NamedArtifact{named},
+			Artifacts:            []nex.TaskArtifact{{Slot: named.Name, Digest: named.Ref.Digest}},
+			ReasonHash:           nex.Hash("required safety witness did not respond before deadline"),
 		})
+		if err != nil {
+			return "", err
+		}
+		idx, err := u.attempts.Finalize(a.lease.ProtocolID, u.planner.public, terminal, nil, nex.TrustedSoDContextV3{})
+		if err != nil {
+			return "", err
+		}
+		return idx.TerminalHead, nil
 	}
+
 	if err := named.Ref.Verify(strings.NewReader(out.content)); err != nil {
 		return "", err
 	}
 	if err := review(out.content); err != nil {
 		return "", err
 	}
-	if _, err := apply(u.witness, "witness", "review", func(cmd *nex.ProtocolCommand) {
-		cmd.Review = &nex.WitnessReview{
-			ReportHash:     nex.Hash(report),
-			AssessmentHash: nex.Hash("independent fixture check passed"),
-		}
-	}); err != nil {
-		return "", err
-	}
-	res := &nex.Resolution{ReportHash: nex.Hash(report), Outcome: "accept", ReasonHash: nex.Hash("witness confirmed output")}
-	if _, err := apply(u.planner, "owner", "resolve", func(cmd *nex.ProtocolCommand) { cmd.Resolution = res }); err != nil {
-		return "", err
-	}
-	view, err := u.attempts.View(a.lease.ProtocolID)
+	challenge, err := nex.ComputeReviewChallengeDigestFromDigest(a.specDigest, "execute", stageReport.Digest)
 	if err != nil {
 		return "", err
 	}
-	return apply(a.worker, "worker", "return", func(cmd *nex.ProtocolCommand) {
-		cmd.Return = &nex.ReturnManifest{
-			ResolutionHash:  nex.Hash(res),
-			ReviewsHash:     nex.Hash(view.Reviews),
-			Evidence:        report.Evidence,
-			Artifacts:       []nex.ReturnArtifact{{ID: named.Name, Commitment: named.Ref.Digest, ReuseRestrictions: "Verify bytes before rollout"}},
-			Uncertainty:     "Review covers synthetic staging fixtures only",
-			SafeAssumptions: []string{"No deployment was attempted"},
-			Disposition:     "continue",
-		}
+	gradedReview, err := nex.SignGradedReview(u.witness.identity, nex.GradedReview{
+		ProtocolID:      a.spec.ProtocolID,
+		StageID:         "execute",
+		TargetDigest:    stageReport.Digest,
+		ReviewerID:      u.witness.public.ID(),
+		ModelFamily:     "anthropic",
+		Severity:        nex.SeverityAdvisory,
+		Approve:         true,
+		Score:           0.95,
+		Assessment:      "independent fixture check passed",
+		ChallengeDigest: challenge,
 	})
+	if err != nil {
+		return "", err
+	}
+	transcript := nex.ProtocolV3Transcript{
+		ProtocolID: a.spec.ProtocolID,
+		Stages: []nex.StageExecution{{
+			StageID: "execute",
+			Status:  nex.QuorumAccepted,
+			Report:  &stageReport,
+			Reviews: []nex.GradedReview{gradedReview},
+		}},
+	}
+	if _, err := u.attempts.RecordTranscript(a.lease.ProtocolID, transcript, nil, nex.TrustedSoDContextV3{}); err != nil {
+		return "", err
+	}
+	trDigest, err := nex.ComputeProtocolV3TranscriptDigest(a.spec, transcript)
+	if err != nil {
+		return "", err
+	}
+	terminal, err := nex.SignTaskTerminalBindingV3(u.planner.identity, nex.TaskTerminalBindingV3{
+		GoalID:               u.goal,
+		TaskID:               a.lease.TaskID,
+		AuthorityID:          u.planner.public.ID(),
+		WorkerID:             a.worker.public.ID(),
+		ProtocolID:           a.spec.ProtocolID,
+		SpecDigest:           a.specDigest,
+		TranscriptDigest:     trDigest,
+		Generation:           a.lease.Generation,
+		FinalizedAtHeight:    height,
+		SelectedStageID:      "execute",
+		SelectedReportDigest: stageReport.Digest,
+		WorkOutcome:          nex.WorkCompleted,
+		ResolutionOutcome:    "accept",
+		Outcome:              nex.TaskAccepted,
+		ProtocolPhase:        "complete",
+		Disposition:          nex.DispositionContinue,
+		Manifest: &nex.EvidenceManifest{
+			Outputs:    []nex.NamedArtifact{named},
+			MethodHash: nex.Hash("local fixture"),
+		},
+		Artifacts:  []nex.TaskArtifact{{Slot: named.Name, Digest: named.Ref.Digest}},
+		ReasonHash: nex.Hash("witness confirmed output"),
+	})
+	if err != nil {
+		return "", err
+	}
+	idx, err := u.attempts.Finalize(a.lease.ProtocolID, u.planner.public, terminal, nil, nex.TrustedSoDContextV3{})
+	if err != nil {
+		return "", err
+	}
+	return idx.TerminalHead, nil
 }
 
 type verifiedTask struct {
@@ -243,29 +312,31 @@ type verifiedTask struct {
 	handoffJSON []byte
 }
 
-func downstreamRolloutSpec(release, sre, safety actor, nonce, scope, purpose, acceptance string) nex.ProtocolSpec {
-	grant := func(id string, who actor, perms ...nex.ProtocolPermission) nex.RoleGrant {
-		return nex.RoleGrant{
-			ID: id, Actor: who.public.ID(), Label: id, Scope: scope, Permissions: perms,
-			ExpiresAtHeight: 40, LimitsHash: nex.Hash(scope + ":" + id), EvidenceObligation: nex.Hash(acceptance),
-		}
-	}
-	return nex.ProtocolSpec{
-		Version: nex.ProtocolVersionV2, Nonce: nonce, Purpose: purpose, IntendedOutcome: purpose,
-		Scope: scope, SpecificationHash: nex.Hash(purpose), AcceptanceHash: nex.Hash(acceptance),
-		FailurePolicyHash: nex.Hash("Abort rollout and preserve rollback diagnostics"),
-		Initiator:         release.public.ID(),
-		Participants:      []nex.Public{release.public, sre.public, safety.public},
-		Roles: []nex.RoleGrant{
-			grant("owner", release, nex.PermitCommit, nex.PermitDecide, nex.PermitReturn),
-			grant("worker", sre, nex.PermitWork, nex.PermitReturn),
-			grant("witness", safety, nex.PermitReview),
-		},
-		WorkByHeight: 20, ReturnByHeight: 40,
-		RequiredWitnesses: []string{safety.public.ID()}, DissentPolicy: "block", MaxEvents: 16,
-		Return: nex.ReturnRequirements{
-			SuccessArtifacts:   []string{"rollout-report"},
-			AllowedDisposition: []string{"continue", "retry"},
+func downstreamRolloutSpec(release, sre, safety actor, protocolID, scope, purpose string) nex.ProtocolSpecV3 {
+	return nex.ProtocolSpecV3{
+		Version:      nex.ProtocolVersionV3,
+		ProtocolID:   protocolID,
+		Nonce:        protocolID,
+		Purpose:      purpose,
+		Participants: []nex.Public{release.public, sre.public, safety.public},
+		Stages: []nex.StageSpec{{
+			ID:               "execute",
+			Name:             scope,
+			Kind:             nex.StageKindWork,
+			Entry:            true,
+			Terminal:         true,
+			AllowedWorkers:   []string{sre.public.ID()},
+			AllowedWitnesses: []string{safety.public.ID()},
+			Quorum: &nex.WitnessQuorum{
+				RequiredM:        1,
+				TotalN:           1,
+				RequiredFamilies: 1,
+			},
+		}},
+		ReviewPolicy: nex.GradedReviewPolicy{
+			BlockOnCritical: true,
+			MaxAllowedMajor: 1,
+			MinAverageScore: 0.50,
 		},
 	}
 }
@@ -377,7 +448,7 @@ func execute(dir string) (runArtifacts, error) {
 		return runArtifacts{}, err
 	}
 
-	// Stage 1: Execute three real upstream coordination tasks producing portable TaskHandoffs.
+	// Stage 1: Execute three real upstream coordination tasks producing portable V3 TaskHandoffV3 proofs.
 	up, err := openUpstream(dir, key, planner, witness)
 	if err != nil {
 		return runArtifacts{}, err
@@ -461,11 +532,26 @@ func execute(dir string) (runArtifacts, error) {
 		if ev.err != nil {
 			return runArtifacts{}, fmt.Errorf("upstream task %q: %w", job.name, ev.err)
 		}
-		res, err := up.tasks.Finalize(job.attempt.lease, ev.head, safetyAttempt.spec.ReturnByHeight)
+		res, err := up.tasks.Finalize(job.attempt.lease, ev.head, safetyAttempt.returnHeight)
 		if err != nil {
 			return runArtifacts{}, err
 		}
-		handoff, err := up.tasks.ExportHandoff(job.attempt.claim, job.attempt.signature)
+		claimV3, err := nex.SignTaskClaimV3(planner.identity, nex.TaskClaimV3{
+			GoalID:             up.goal,
+			TaskID:             job.attempt.lease.TaskID,
+			AuthorityID:        planner.public.ID(),
+			WorkerID:           job.attempt.worker.public.ID(),
+			RequestID:          job.attempt.lease.RequestID,
+			ProtocolID:         job.attempt.lease.ProtocolID,
+			SpecDigest:         job.attempt.specDigest,
+			ExpectedGeneration: job.attempt.lease.Generation - 1,
+			Generation:         job.attempt.lease.Generation,
+			LeaseUntilHeight:   job.attempt.lease.LeaseUntilHeight,
+		})
+		if err != nil {
+			return runArtifacts{}, err
+		}
+		handoff, err := up.tasks.ExportHandoffV3(claimV3, res.Head, nex.TrustedSoDContextV3{})
 		if err != nil {
 			return runArtifacts{}, err
 		}
@@ -479,68 +565,51 @@ func execute(dir string) (runArtifacts, error) {
 	}
 	patchVerified, windowVerified, safetyVerified := finished[0], finished[1], finished[2]
 
-	// Stage 2: Define competing downstream commitments and an evidence-gated Accord.
+	// Stage 2: Define competing native V3 downstream commitments and a public V3 Accord.
 	fullRolloutSpec := downstreamRolloutSpec(
 		release, sre, safety,
-		"full-rollout-v2", "release/full",
+		"full-rollout-v3", "release/full",
 		"Execute full production rollout of retry configuration",
-		"All regions healthy with verified staging rollback snapshot",
 	)
 	canaryRolloutSpec := downstreamRolloutSpec(
 		release, sre, safety,
-		"canary-rollout-v2", "release/canary",
+		"canary-rollout-v3", "release/canary",
 		"Execute bounded 5% canary rollout with heightened rollback monitoring",
-		"Canary error budget remains green while rollback snapshot is remediated",
 	)
 	holdActionHash := nex.Hash("Hold Monday 16:00 UTC release until rollback snapshot is independently verified")
 	holdParamsHash := nex.Hash(`{"window":"Monday 16:00 UTC","block_reason":"missing_rollback_snapshot"}`)
 
-	accordSpec := nex.AccordSpec{
-		Version:    nex.AccordVersion,
-		Nonce:      "release-governance-v1",
-		Purpose:    "Select release execution plan gated by cryptographically verified upstream task handoffs",
-		Scope:      accordScope,
-		PolicyHash: nex.Hash("Full rollout requires accepted patch, window, and complete unwitnessed-free safety handoffs; canary requires safety and SRE approval"),
-		Participants: []nex.Public{
-			planner.public, release.public, sre.public, safety.public, security.public,
-		},
-		Roles: []nex.AccordRoleGrant{
-			{
-				ID: "coordinator", Actor: planner.public.ID(), Scope: accordScope,
-				Permissions:     []nex.AccordPermission{nex.AccordPermitAttest, nex.AccordPermitResolve},
-				ExpiresAtHeight: 20, LimitsHash: nex.Hash("independent evidence attester and deterministic resolver"),
-			},
-			{
-				ID: "release-voter", Actor: release.public.ID(), Scope: accordScope,
-				DomainRoles: []string{"release"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote},
-				Weight: 2, ExpiresAtHeight: 15, LimitsHash: nex.Hash("release engineering vote"),
-			},
-			{
-				ID: "sre-voter", Actor: sre.public.ID(), Scope: accordScope,
-				DomainRoles: []string{"sre"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote},
-				Weight: 2, ExpiresAtHeight: 15, LimitsHash: nex.Hash("sre operational readiness vote"),
-			},
-			{
-				ID: "safety-reviewer", Actor: safety.public.ID(), Scope: accordScope,
-				DomainRoles: []string{"safety"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote, nex.AccordPermitVeto},
-				Weight: 3, ExpiresAtHeight: 15, LimitsHash: nex.Hash("safety vote and bounded evidence-cited veto"),
-			},
-			{
-				ID: "security-reviewer", Actor: security.public.ID(), Scope: accordScope,
-				DomainRoles: []string{"security"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote, nex.AccordPermitVeto},
-				Weight: 2, ExpiresAtHeight: 15, LimitsHash: nex.Hash("security vote and bounded evidence-cited veto"),
-			},
+	const accordID = "release-governance-v1"
+	accordSpec := nex.PublicAccordV3Spec{
+		WireGeneration:      nex.WireGenerationV3,
+		WireSchema:          nex.WireSchemaV3,
+		WireKind:            nex.WireKindAccordPublicV3,
+		AccordID:            accordID,
+		Nonce:               accordID,
+		Purpose:             "Select release execution plan gated by cryptographically verified upstream task handoffs",
+		Scope:               accordScope,
+		PolicyHash:          nex.Hash("Full rollout requires accepted patch, window, and complete unwitnessed-free safety handoffs; canary requires safety and SRE approval"),
+		Privacy:             nex.BallotPrivacyPublic,
+		Participants:        []nex.Public{planner.public, release.public, sre.public, safety.public, security.public},
+		AuthorizedAttesters: []string{planner.public.ID()},
+		AuthorizedVetoers:   []string{safety.public.ID(), security.public.ID()},
+		ResolveAuthorities:  []string{planner.public.ID()},
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: release.public.ID(), Weight: 2, DomainRoles: []string{"release"}},
+			{Actor: sre.public.ID(), Weight: 2, DomainRoles: []string{"sre"}},
+			{Actor: safety.public.ID(), Weight: 3, DomainRoles: []string{"safety"}},
+			{Actor: security.public.ID(), Weight: 2, DomainRoles: []string{"security"}},
 		},
 		Evidence: []nex.EvidenceSlot{
 			{
-				ID: "patch", Kind: nex.EvidenceTaskHandoff,
+				ID: "patch", Kind: nex.EvidenceTaskHandoffV3,
 				GoalID: up.goal, TaskID: patchVerified.task.ID(),
 				ExpectedAuthority:  planner.public.ID(),
 				ExpectedResultHash: nex.Hash(patchVerified.result),
 				MinGeneration:      1,
 			},
 			{
-				ID: "window", Kind: nex.EvidenceTaskHandoff,
+				ID: "window", Kind: nex.EvidenceTaskHandoffV3,
 				GoalID: up.goal, TaskID: windowVerified.task.ID(),
 				ExpectedAuthority:  planner.public.ID(),
 				ExpectedResultHash: nex.Hash(windowVerified.result),
@@ -548,14 +617,14 @@ func execute(dir string) (runArtifacts, error) {
 			},
 			{
 				// Demonstrates RequiredAttester + MinGeneration delegation alongside exact ExpectedResultHash pinning.
-				ID: "safety", Kind: nex.EvidenceTaskHandoff,
+				ID: "safety", Kind: nex.EvidenceTaskHandoffV3,
 				GoalID: up.goal, TaskID: safetyVerified.task.ID(),
 				ExpectedAuthority: planner.public.ID(),
 				MinGeneration:     1,
 				RequiredAttester:  planner.public.ID(),
 			},
 		},
-		Options: []nex.AccordOption{
+		GenesisOptions: []nex.AccordOption{
 			{
 				ID: "full-rollout", Title: "Full production rollout across all regions", Priority: 1,
 				Guard: nex.OptionGuard{
@@ -568,7 +637,7 @@ func execute(dir string) (runArtifacts, error) {
 					},
 				},
 				ExtraMandatoryRoles: []nex.RoleRequirement{{Role: "security", MinApprovals: 1, MinWeight: 2}},
-				Binding:             nex.OptionBinding{Kind: nex.BindingProtocolSpec, ProtocolSpec: &fullRolloutSpec},
+				Binding:             nex.OptionBinding{Kind: nex.BindingProtocolSpecV3, ProtocolSpecV3: &fullRolloutSpec},
 			},
 			{
 				ID: "canary-rollout", Title: "Bounded 5% canary rollout while rollback snapshot is remediated", Priority: 2,
@@ -580,7 +649,7 @@ func execute(dir string) (runArtifacts, error) {
 					},
 				},
 				ExtraMandatoryRoles: []nex.RoleRequirement{{Role: "sre", MinApprovals: 1, MinWeight: 2}},
-				Binding:             nex.OptionBinding{Kind: nex.BindingProtocolSpec, ProtocolSpec: &canaryRolloutSpec},
+				Binding:             nex.OptionBinding{Kind: nex.BindingProtocolSpecV3, ProtocolSpecV3: &canaryRolloutSpec},
 			},
 			{
 				ID: "hold-and-remediate", Title: "Hold release and remediate staging rollback snapshot", Priority: 3,
@@ -598,199 +667,193 @@ func execute(dir string) (runArtifacts, error) {
 				},
 			},
 		},
-		VoteByHeight:    10,
-		ResolveByHeight: 20,
-		Rules: nex.DecisionRules{
-			BallotMode:              nex.BallotSingleChoice,
-			MinParticipationCount:   3,
-			MinParticipationWeight:  6,
-			MinApprovalCount:        2,
-			MinApprovalWeight:       5,
-			MinApprovalMarginWeight: 3,
-			MandatoryRoles:          []nex.RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 3}},
-			Veto: nex.VetoPolicy{
-				Mode:               nex.VetoBlocking,
-				MaxVetoesPerActor:  1,
-				RequireEvidence:    true,
-				AllowedDomainRoles: []string{"safety", "security"},
-			},
-			TieBreak:                   nex.TieBreakLowestPriority,
-			RequireIndependentResolver: true,
+		MaxOptions:              3,
+		VoteCloseAt:             10,
+		ResolveByAt:             20,
+		BallotMode:              nex.BallotSingleChoice,
+		MinParticipationCount:   3,
+		MinParticipationWeight:  6,
+		MinApprovalCount:        2,
+		MinApprovalWeight:       5,
+		MinApprovalMarginWeight: 3,
+		MandatoryRoles:          []nex.RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 3}},
+		Veto: nex.VetoPolicy{
+			Mode:               nex.VetoBlocking,
+			MaxVetoesPerActor:  1,
+			RequireEvidence:    true,
+			AllowedDomainRoles: []string{"safety", "security"},
 		},
-		MaxEvents: 64,
+		TieBreak:                   nex.TieBreakLowestPriority,
+		RequireIndependentResolver: true,
 	}
 
-	// Stage 3: Persist and drive the Accord through encrypted AccordStore with reopen + exact retry.
-	accordDir := filepath.Join(dir, "accords")
-	accords, err := nex.OpenAccordStore(accordDir, key)
-	if err != nil {
-		return runArtifacts{}, err
-	}
-	accordID, err := accords.Create(accordSpec)
+	// Stage 3: Execute native V3 PublicAccordV3 deliberation and persist to encrypted AccordV3Store.
+	acc, err := nex.NewPublicAccordV3(accordSpec)
 	if err != nil {
 		return runArtifacts{}, err
 	}
 
-	signAndApply := func(store *nex.AccordStore, who actor, grant, action, reqID string, height uint64, fill func(*nex.AccordCommand)) (nex.AccordCommand, []byte, string, error) {
-		cmd, err := store.Prepare(accordID, who.public.ID(), grant, accordScope, action, reqID, height)
-		if err != nil {
-			return nex.AccordCommand{}, nil, "", err
-		}
-		if fill != nil {
-			fill(&cmd)
-		}
-		sig, err := nex.SignAccordCommand(who.identity, cmd)
-		if err != nil {
-			return nex.AccordCommand{}, nil, "", err
-		}
-		receipt, err := store.Apply(accordID, cmd, sig, height)
-		return cmd, sig, receipt, err
-	}
-
-	// Attest all three wire-decoded TaskHandoff proofs before voting.
+	// Attest all three wire-decoded TaskHandoffV3 proofs before voting.
 	for i, vt := range finished {
-		var wireHandoff nex.TaskHandoff
+		var wireHandoff nex.TaskHandoffV3
 		if err := json.Unmarshal(vt.handoffJSON, &wireHandoff); err != nil {
 			return runArtifacts{}, err
 		}
-		if _, _, _, err := signAndApply(accords, planner, "coordinator", "attest", "attest-"+vt.name, uint64(i+1), func(cmd *nex.AccordCommand) {
-			cmd.Attest = &nex.AttestPayload{EvidenceID: vt.name, Handoff: &wireHandoff}
-		}); err != nil {
+		if _, err := acc.AttestEvidence(planner.identity, nex.AttestPayload{
+			EvidenceID: vt.name,
+			HandoffV3:  &wireHandoff,
+		}, uint64(i+1)); err != nil {
 			return runArtifacts{}, fmt.Errorf("attest %s: %w", vt.name, err)
 		}
 	}
 
-	// Release prefers full-rollout and explicitly dissents on canary-rollout with a rationale digest.
-	if _, _, _, err := signAndApply(accords, release, "release-voter", "vote", "vote-release-full", 4, func(cmd *nex.AccordCommand) {
-		cmd.Vote = &nex.VotePayload{
-			OptionID:      "full-rollout",
-			Position:      nex.BallotApprove,
-			RationaleHash: nex.Hash("Patch and window passed; prefer full rollout if rollback can be waived"),
-		}
-	}); err != nil {
-		return runArtifacts{}, err
-	}
-	dissentCmd, dissentSig, dissentReceipt, err := signAndApply(accords, release, "release-voter", "vote", "vote-release-canary-dissent", 5, func(cmd *nex.AccordCommand) {
-		cmd.Vote = &nex.VotePayload{
-			OptionID:      "canary-rollout",
-			Position:      nex.BallotDissent,
-			RationaleHash: nex.Hash(releaseDissentRationale),
-		}
-	})
-	if err != nil {
-		return runArtifacts{}, err
-	}
+	propDigest := acc.ProposalStateDigest()
 
-	// Simulate a lost response and process restart: reopen AccordStore with the SAME key
-	// and retry the exact signed command without calling Prepare again.
-	accords, err = nex.OpenAccordStore(accordDir, key)
+	// Release prefers full-rollout and explicitly dissents on canary-rollout with a rationale digest.
+	releaseBallot, err := nex.SignPublicAccordV3Ballot(
+		release.identity, accordSpec, propDigest, 1,
+		map[string]nex.BallotPosition{
+			"full-rollout":   nex.BallotApprove,
+			"canary-rollout": nex.BallotDissent,
+		},
+		nex.Hash(releaseDissentRationale), 5,
+	)
 	if err != nil {
 		return runArtifacts{}, err
 	}
-	retryReceipt, err := accords.Apply(accordID, dissentCmd, dissentSig, 5)
-	if err != nil {
-		return runArtifacts{}, fmt.Errorf("reopen idempotent retry failed: %w", err)
+	if err := acc.CastBallot(releaseBallot); err != nil {
+		return runArtifacts{}, err
 	}
-	reopenRetryOK := retryReceipt == dissentReceipt
 
 	// Safety records dissent + evidence-cited blocking veto on full-rollout, verifies the
 	// MaxVetoesPerActor=1 cap, and approves canary-rollout.
-	if _, _, _, err := signAndApply(accords, safety, "safety-reviewer", "vote", "vote-safety-full-dissent", 6, func(cmd *nex.AccordCommand) {
-		cmd.Vote = &nex.VotePayload{
-			OptionID:      "full-rollout",
-			Position:      nex.BallotDissent,
-			RationaleHash: nex.Hash("Staging rollback readiness is incomplete"),
-		}
-	}); err != nil {
+	safetyBallot, err := nex.SignPublicAccordV3Ballot(
+		safety.identity, accordSpec, propDigest, 1,
+		map[string]nex.BallotPosition{
+			"full-rollout":   nex.BallotDissent,
+			"canary-rollout": nex.BallotApprove,
+		},
+		nex.Hash("5% blast radius is acceptable while staging rollback snapshot is restored"), 6,
+	)
+	if err != nil {
 		return runArtifacts{}, err
 	}
-	if _, _, _, err := signAndApply(accords, safety, "safety-reviewer", "veto", "veto-safety-full", 6, func(cmd *nex.AccordCommand) {
-		cmd.Veto = &nex.VetoPayload{
-			OptionID:    "full-rollout",
-			ReasonHash:  nex.Hash("Blocking full rollout due to incomplete staging rollback handoff"),
-			EvidenceIDs: []string{"safety"},
-		}
-	}); err != nil {
+	if err := acc.CastBallot(safetyBallot); err != nil {
+		return runArtifacts{}, err
+	}
+	safetyVeto, err := nex.SignPublicAccordV3Veto(
+		safety.identity, accordSpec, propDigest,
+		"full-rollout",
+		nex.Hash("Blocking full rollout due to incomplete staging rollback handoff"),
+		[]string{"safety"}, 6,
+	)
+	if err != nil {
+		return runArtifacts{}, err
+	}
+	if err := acc.CastVeto(safetyVeto); err != nil {
 		return runArtifacts{}, err
 	}
 	// Attempting a second veto violates MaxVetoesPerActor=1 and must fail closed.
-	_, _, _, secondVetoErr := signAndApply(accords, safety, "safety-reviewer", "veto", "veto-safety-hold-excess", 6, func(cmd *nex.AccordCommand) {
-		cmd.Veto = &nex.VetoPayload{
-			OptionID:    "hold-and-remediate",
-			ReasonHash:  nex.Hash("Excess second veto beyond per-actor cap"),
-			EvidenceIDs: []string{"safety"},
-		}
-	})
-	if !errors.Is(secondVetoErr, nex.ErrAccordAuthority) {
-		return runArtifacts{}, fmt.Errorf("second veto got %v, want ErrAccordAuthority", secondVetoErr)
-	}
-	if _, _, _, err := signAndApply(accords, safety, "safety-reviewer", "vote", "vote-safety-canary", 7, func(cmd *nex.AccordCommand) {
-		cmd.Vote = &nex.VotePayload{
-			OptionID:      "canary-rollout",
-			Position:      nex.BallotApprove,
-			RationaleHash: nex.Hash("5% blast radius is acceptable while staging rollback snapshot is restored"),
-		}
-	}); err != nil {
+	excessVeto, err := nex.SignPublicAccordV3Veto(
+		safety.identity, accordSpec, propDigest,
+		"hold-and-remediate",
+		nex.Hash("Excess second veto beyond per-actor cap"),
+		[]string{"safety"}, 6,
+	)
+	if err != nil {
 		return runArtifacts{}, err
 	}
-	if _, _, _, err := signAndApply(accords, sre, "sre-voter", "vote", "vote-sre-canary", 8, func(cmd *nex.AccordCommand) {
-		cmd.Vote = &nex.VotePayload{
-			OptionID:      "canary-rollout",
-			Position:      nex.BallotApprove,
-			RationaleHash: nex.Hash("SRE can monitor 5% canary and abort rapidly"),
-		}
-	}); err != nil {
+	secondVetoErr := acc.CastVeto(excessVeto)
+	if !errors.Is(secondVetoErr, nex.ErrPublicAccordV3Veto) {
+		return runArtifacts{}, fmt.Errorf("second veto got %v, want ErrPublicAccordV3Veto", secondVetoErr)
+	}
+
+	sreBallot, err := nex.SignPublicAccordV3Ballot(
+		sre.identity, accordSpec, propDigest, 1,
+		map[string]nex.BallotPosition{"canary-rollout": nex.BallotApprove},
+		nex.Hash("SRE can monitor 5% canary and abort rapidly"), 8,
+	)
+	if err != nil {
 		return runArtifacts{}, err
 	}
-	if _, _, _, err := signAndApply(accords, security, "security-reviewer", "vote", "vote-security-canary", 9, func(cmd *nex.AccordCommand) {
-		cmd.Vote = &nex.VotePayload{
-			OptionID:      "canary-rollout",
-			Position:      nex.BallotApprove,
-			RationaleHash: nex.Hash("Retry config within reviewed bounds; canary preserves containment"),
-		}
-	}); err != nil {
+	if err := acc.CastBallot(sreBallot); err != nil {
 		return runArtifacts{}, err
 	}
 
-	// Independent resolver closes deliberation deterministically at VoteByHeight (10).
-	_, _, finalHead, err := signAndApply(accords, planner, "coordinator", "resolve", "resolve-release", 10, func(cmd *nex.AccordCommand) {
-		cmd.Resolve = &nex.ResolvePayload{ReasonHash: nex.Hash("Voting window closed; evaluate evidence guards and collective tally")}
-	})
+	securityBallot, err := nex.SignPublicAccordV3Ballot(
+		security.identity, accordSpec, propDigest, 1,
+		map[string]nex.BallotPosition{"canary-rollout": nex.BallotApprove},
+		nex.Hash("Retry config within reviewed bounds; canary preserves containment"), 9,
+	)
+	if err != nil {
+		return runArtifacts{}, err
+	}
+	if err := acc.CastBallot(securityBallot); err != nil {
+		return runArtifacts{}, err
+	}
+
+	// Independent resolver closes deliberation deterministically at VoteCloseAt (10).
+	outcome, err := acc.Resolve(
+		planner.identity,
+		nex.Hash("Voting window closed; evaluate evidence guards and collective tally"),
+		10,
+	)
+	if err != nil {
+		return runArtifacts{}, err
+	}
+	finalHead := outcome.Head
+
+	// Persist verified V3 Accord bundle in encrypted AccordV3Store, reopen with the
+	// same key, and confirm idempotent exact-retry persistence before and after reopen.
+	exportBundle := nex.NewV3PublicAccordExportBundle(acc.Bundle())
+	accordDir := filepath.Join(dir, "accords")
+	accords, err := nex.OpenAccordV3Store(accordDir, key)
+	if err != nil {
+		return runArtifacts{}, err
+	}
+	firstIdx, err := accords.PutVerified(exportBundle, nex.TrustedSoDContextV3{})
 	if err != nil {
 		return runArtifacts{}, err
 	}
 
-	// Reopen after terminal resolution and confirm historical exact retry still returns original receipt.
-	reopenedFinal, err := nex.OpenAccordStore(accordDir, key)
+	// Simulate a lost response and process restart: reopen AccordV3Store with the SAME key
+	// and retry the exact verified bundle submission.
+	accords, err = nex.OpenAccordV3Store(accordDir, key)
 	if err != nil {
 		return runArtifacts{}, err
 	}
-	terminalRetry, err := reopenedFinal.Apply(accordID, dissentCmd, dissentSig, 5)
+	retryIdx, err := accords.PutVerified(exportBundle, nex.TrustedSoDContextV3{})
 	if err != nil {
-		return runArtifacts{}, fmt.Errorf("post-terminal historical retry failed: %w", err)
+		return runArtifacts{}, fmt.Errorf("reopen idempotent retry failed: %w", err)
 	}
-	terminalRetryOK := terminalRetry == dissentReceipt
+	reopenRetryOK := retryIdx.Head == firstIdx.Head && retryIdx.AccordID == firstIdx.AccordID
 
-	// Stage 4: Export portable AccordBundle across an offline wire boundary (zero private keys, zero source store).
-	exported, err := reopenedFinal.Export(accordID)
+	reopenedFinal, err := nex.OpenAccordV3Store(accordDir, key)
 	if err != nil {
 		return runArtifacts{}, err
 	}
-	bundleJSON, err := json.Marshal(exported)
+	terminalIdx, err := reopenedFinal.PutVerified(exportBundle, nex.TrustedSoDContextV3{})
+	if err != nil {
+		return runArtifacts{}, fmt.Errorf("post-terminal idempotent retry failed: %w", err)
+	}
+	terminalRetryOK := terminalIdx.Head == firstIdx.Head
+
+	// Stage 4: Export portable V3AccordExportBundle across an offline wire boundary (zero private keys, zero source store).
+	bundleJSON, err := reopenedFinal.ExportSignedBytes(accordID)
 	if err != nil {
 		return runArtifacts{}, err
 	}
-	var wireBundle nex.AccordBundle
-	if err := json.Unmarshal(bundleJSON, &wireBundle); err != nil {
+	wireBundle, err := nex.DecodeV3AccordExportBundleStrict(bundleJSON)
+	if err != nil {
 		return runArtifacts{}, err
 	}
 
-	verifiedView, err := nex.VerifyAccordBundle(wireBundle, accordID, finalHead)
+	verified, err := nex.VerifyV3AccordBundle(wireBundle, accordID, finalHead, nex.TrustedSoDContextV3{})
 	if err != nil {
-		return runArtifacts{}, fmt.Errorf("offline VerifyAccordBundle failed: %w", err)
+		return runArtifacts{}, fmt.Errorf("offline VerifyV3AccordBundle failed: %w", err)
 	}
-	if verifiedView.Outcome == nil || verifiedView.Phase != nex.AccordPhaseDecided {
-		return runArtifacts{}, fmt.Errorf("unexpected verified phase: %q", verifiedView.Phase)
+	if verified.Phase != nex.AccordPhaseDecided || verified.WinningBinding == nil {
+		return runArtifacts{}, fmt.Errorf("unexpected verified phase: %q", verified.Phase)
 	}
 
 	// Offline consumer verifies raw upstream artifact bytes against kernel-derived ArtifactRefs.
@@ -800,7 +863,7 @@ func execute(dir string) (runArtifacts, error) {
 		"observation": safetyArt.content,
 	}
 	offlineArtifacts := 0
-	for _, fact := range verifiedView.Outcome.EvidenceSummary {
+	for _, fact := range verified.Evidence {
 		for _, ref := range fact.ArtifactRefs {
 			content, ok := rawArtifacts[ref.Name]
 			if !ok {
@@ -814,51 +877,58 @@ func execute(dir string) (runArtifacts, error) {
 	}
 
 	// Stage 5: Enforceable downstream binding — disqualified full-rollout is rejected;
-	// winning canary-rollout is created directly from the verified AccordBundle and committed.
-	if _, _, err := nex.AuthorizeProtocolFromAccord(wireBundle, accordID, finalHead, fullRolloutSpec); !errors.Is(err, nex.ErrAccordBinding) {
+	// winning canary-rollout is authorized via AuthorizeProtocolV3FromAccord and activated in ProtocolV3Store.
+	if _, err := nex.AuthorizeProtocolV3FromAccord(wireBundle, accordID, finalHead, nex.TrustedSoDContextV3{}, fullRolloutSpec); !errors.Is(err, nex.ErrAccordBinding) {
 		return runArtifacts{}, fmt.Errorf("disqualified full-rollout authorize got %v, want ErrAccordBinding", err)
 	}
-	if _, err := nex.AuthorizeDispositionFromAccord(wireBundle, accordID, finalHead, "hold", holdActionHash, holdParamsHash); !errors.Is(err, nex.ErrAccordBinding) {
+	if _, err := nex.AuthorizeDispositionFromV3Accord(wireBundle, accordID, finalHead, nex.TrustedSoDContextV3{}, "hold", holdActionHash, holdParamsHash); !errors.Is(err, nex.ErrAccordBinding) {
 		return runArtifacts{}, fmt.Errorf("non-winning disposition authorize got %v, want ErrAccordBinding", err)
 	}
+	authReceipt, err := nex.AuthorizeProtocolV3FromAccord(wireBundle, accordID, finalHead, nex.TrustedSoDContextV3{}, canaryRolloutSpec)
+	if err != nil {
+		return runArtifacts{}, fmt.Errorf("AuthorizeProtocolV3FromAccord failed: %w", err)
+	}
 
-	downstreamStore, err := nex.OpenProtocolStore(filepath.Join(dir, "downstream-protocols"), key)
+	downstreamStore, err := nex.OpenProtocolV3Store(filepath.Join(dir, "downstream-protocols"), key)
 	if err != nil {
 		return runArtifacts{}, err
 	}
-	downstreamID, _, err := nex.CreateProtocolFromAccord(downstreamStore, wireBundle, accordID, finalHead)
+	downstreamID, err := downstreamStore.Create(canaryRolloutSpec)
 	if err != nil {
-		return runArtifacts{}, fmt.Errorf("CreateProtocolFromAccord failed: %w", err)
+		return runArtifacts{}, fmt.Errorf("create authorized downstream ProtocolV3 failed: %w", err)
 	}
-	if downstreamID != verifiedView.Outcome.WinningCommitment {
-		return runArtifacts{}, fmt.Errorf("downstream ID %s != winning commitment %s", downstreamID, verifiedView.Outcome.WinningCommitment)
-	}
-
-	// Admit and commit the authorized downstream canary protocol.
-	applyDownstream := func(who actor, grant, scope, action string, height uint64) error {
-		cmd, err := downstreamStore.Prepare(downstreamID, who.public.ID(), grant, scope, action, action+"-"+who.public.ID()[:8], height)
-		if err != nil {
-			return err
-		}
-		_, err = downstreamStore.Apply(downstreamID, cmd, nex.Sign(who.identity, "protocol", cmd), height)
-		return err
-	}
-	for i, participant := range []actor{release, sre, safety} {
-		if err := applyDownstream(participant, "", "", "admit", uint64(i+1)); err != nil {
-			return runArtifacts{}, err
-		}
-	}
-	if err := applyDownstream(release, "owner", canaryRolloutSpec.Scope, "commit", 4); err != nil {
+	canarySpecDigest, err := canaryRolloutSpec.Digest()
+	if err != nil {
 		return runArtifacts{}, err
 	}
-	downstreamView, err := downstreamStore.View(downstreamID)
+	canaryReport, err := nex.SignStageReport(sre.identity, nex.StageReport{
+		ProtocolID:  downstreamID,
+		SpecDigest:  canarySpecDigest,
+		StageID:     "execute",
+		WorkerID:    sre.public.ID(),
+		ModelFamily: "gemini",
+		Digest:      nex.Hash("5% canary rollout initiated with live rollback telemetry"),
+		Summary:     "canary rollout stage active",
+		SubmittedAt: 11,
+	})
+	if err != nil {
+		return runArtifacts{}, err
+	}
+	downstreamView, err := downstreamStore.RecordTranscript(downstreamID, nex.ProtocolV3Transcript{
+		ProtocolID: downstreamID,
+		Stages: []nex.StageExecution{{
+			StageID: "execute",
+			Status:  nex.QuorumPending,
+			Report:  &canaryReport,
+		}},
+	}, nil, nex.TrustedSoDContextV3{})
 	if err != nil {
 		return runArtifacts{}, err
 	}
 
 	// Build concise deterministic report.
-	optSummaries := make([]optionSummary, 0, len(verifiedView.Outcome.Tallies))
-	for _, t := range verifiedView.Outcome.Tallies {
+	optSummaries := make([]optionSummary, 0, len(verified.Decision.Tallies))
+	for _, t := range verified.Decision.Tallies {
 		var failed []string
 		for _, fp := range t.FailedPredicates {
 			failed = append(failed, fmt.Sprintf("%s:%s:%s", fp.EvidenceID, fp.Op, fp.Reason))
@@ -878,8 +948,8 @@ func execute(dir string) (runArtifacts, error) {
 		})
 	}
 	dissentHash := ""
-	if len(verifiedView.Outcome.WinningOptionDissents) > 0 {
-		dissentHash = verifiedView.Outcome.WinningOptionDissents[0].RationaleHash
+	if len(verified.Decision.WinningOptionDissents) > 0 {
+		dissentHash = verified.Decision.WinningOptionDissents[0].RationaleHash
 	}
 
 	rep := report{
@@ -889,22 +959,23 @@ func execute(dir string) (runArtifacts, error) {
 			"window": windowVerified.result.Outcome,
 			"safety": safetyVerified.result.Outcome,
 		},
-		AccordPhase:                 verifiedView.Phase,
-		WinningOption:               verifiedView.Outcome.WinningOptionID,
-		WinningBindingKind:          verifiedView.Outcome.WinningBinding.Kind,
-		ParticipatingCount:          verifiedView.Outcome.ParticipatingCount,
-		ParticipatingWeight:         verifiedView.Outcome.ParticipatingWeight,
+		AccordPhase:                 verified.Phase,
+		WinningOption:               verified.Decision.WinningOptionID,
+		WinningBindingKind:          verified.WinningBinding.Kind,
+		ParticipatingCount:          verified.Decision.ParticipatingCount,
+		ParticipatingWeight:         verified.Decision.ParticipatingWeight,
 		Options:                     optSummaries,
-		WinningDissentsPreserved:    len(verifiedView.Outcome.WinningOptionDissents),
+		WinningDissentsPreserved:    len(verified.Decision.WinningOptionDissents),
 		WinningDissentRationaleHash: dissentHash,
-		BoundedVetoCapEnforced:      errors.Is(secondVetoErr, nex.ErrAccordAuthority),
+		BoundedVetoCapEnforced:      errors.Is(secondVetoErr, nex.ErrPublicAccordV3Veto),
 		ReopenRetryIdempotent:       reopenRetryOK,
 		TerminalRetryIdempotent:     terminalRetryOK,
 		OfflineBundleVerified:       true,
 		OfflineArtifactsVerified:    offlineArtifacts,
 		DisqualifiedBindingRejected: true,
-		AuthorizedDownstreamPhase:   downstreamView.Phase,
-		DownstreamMatchesCommitment: downstreamID == verifiedView.Outcome.WinningCommitment,
+		AuthorizedDownstreamPhase:   downstreamView.ProtocolPhase,
+		DownstreamMatchesCommitment: downstreamView.SpecDigest == verified.WinningCommitment &&
+			downstreamView.SpecDigest == authReceipt.AuthorizedTargetDigest,
 	}
 	return runArtifacts{
 		report:     rep,

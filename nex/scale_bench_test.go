@@ -58,7 +58,6 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 			taskIDs[i] = ts.ID()
 		}
 
-		// Cache must stay strictly bounded at maxCachedGoals.
 		store.mu.Lock()
 		cacheLen := len(store.cache.entries)
 		store.mu.Unlock()
@@ -66,14 +65,12 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 			t.Fatalf("GoalStore cache grew to %d > maxCachedGoals (%d)", cacheLen, maxCachedGoals)
 		}
 
-		// Interleaved View + Task reads across the newest 256 goals must all hit RAM cache (0 misses).
 		before := store.Stats()
 		for i := totalGoals - maxCachedGoals; i < totalGoals; i++ {
 			plan, err := store.View(goalIDs[i])
 			if err != nil || len(plan.Revisions) != 1 {
 				t.Fatalf("View(%d): %v", i, err)
 			}
-			// Mutate returned plan to verify View detached its copy from cache.
 			plan.Revisions[0].Revision.Tasks[0].Outputs[0] = "mutated"
 			gotTask, err := store.Task(goalIDs[i], taskIDs[i])
 			if err != nil || len(gotTask.Outputs) != 1 || gotTask.Outputs[0] != "out" {
@@ -89,114 +86,56 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 		}
 	})
 
-	t.Run("AccordStoreWriteWarmsCacheAcrossSequentialSealedVotes", func(t *testing.T) {
+	t.Run("AccordV3StoreWriteWarmsCacheAcrossSealedBundleReads", func(t *testing.T) {
 		t.Parallel()
-		tallyKey := sharedTestSealedTallyKey(t)
-		fx := newAccordFixture(t)
-		tally := newAccordActor(t)
-		fx.spec.Evidence = nil
-		fx.spec.Participants = append(fx.spec.Participants, tally.pub)
-		fx.spec.Roles[0].Permissions = []AccordPermission{AccordPermitVote}
-		fx.spec.Roles = append(fx.spec.Roles, AccordRoleGrant{
-			ID: "tally-resolve", Actor: tally.pub.ID(), Scope: fx.spec.Scope,
-			Permissions: []AccordPermission{AccordPermitResolve}, ExpiresAtHeight: 20, LimitsHash: Hash("tally"),
-		})
-		fx.spec.Rules.BallotPrivacy = BallotPrivacySealedPaillier
-		fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
-		fx.spec.Rules.MandatoryRoles = nil
-		fx.spec.Options = []AccordOption{fx.spec.Options[1]}
-		fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
-		fx.spec.SealedTally = &SealedTallyConfig{PublicKey: tallyKey.PublicKey(), TallyAuthority: tally.pub.ID()}
-		fx.spec.Options[0].Guard = OptionGuard{}
-		fx.spec.Options[0].ExtraMandatoryRoles = nil
-
-		store, err := OpenAccordStore(filepath.Join(t.TempDir(), "accords-warm"), bytes.Repeat([]byte{63}, 32))
+		fx := newV3GateAccordFx(t, "accords-warm-sealed", true)
+		store, err := OpenAccordV3Store(filepath.Join(t.TempDir(), "accords-warm"), bytes.Repeat([]byte{63}, 32))
 		if err != nil {
 			t.Fatal(err)
 		}
-		aid, err := store.Create(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		statsAfterCreate := store.Stats()
-
-		applySealed := func(actor accordActor, grant, reqID string, height uint64) {
-			t.Helper()
-			sb, err := EncryptSealedBallot(fx.spec, aid, actor.pub.ID(), map[string]BallotPosition{"canary-rollout": BallotApprove}, Hash(reqID))
-			if err != nil {
+		_, _ = driveV3AccordInStore(t, store, fx, "canary-rollout")
+		statsAfterPut := store.Stats()
+		for i := 0; i < 4; i++ {
+			if _, err := store.View(fx.accordID); err != nil {
 				t.Fatal(err)
 			}
-			cmd, err := store.Prepare(aid, actor.pub.ID(), grant, fx.spec.Scope, "vote", reqID, height)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cmd.Vote = &VotePayload{Sealed: sb}
-			sig, err := SignAccordCommand(actor.id, cmd)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := store.Apply(aid, cmd, sig, height); err != nil {
+			if _, err := store.ExportBundle(fx.accordID); err != nil {
 				t.Fatal(err)
 			}
 		}
-		applySealed(fx.safety, "safety-vote", "v-1", 2)
-		applySealed(fx.sre, "sre-vote", "v-2", 3)
-		applySealed(fx.security, "security-vote", "v-3", 4)
-
-		bundle, err := store.Export(aid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tallyProof, err := tallyKey.TallyAccord(bundle)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resCmd, err := store.Prepare(aid, tally.pub.ID(), "tally-resolve", fx.spec.Scope, "resolve", "res-1", 10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resCmd.Resolve = &ResolvePayload{ReasonHash: Hash("done"), SealedTally: tallyProof}
-		resSig, err := SignAccordCommand(tally.id, resCmd)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.Apply(aid, resCmd, resSig, 10); err != nil {
-			t.Fatal(err)
-		}
-
 		finalStats := store.Stats()
-		if finalStats.CacheMisses != statsAfterCreate.CacheMisses || finalStats.ReplayValidationOps != statsAfterCreate.ReplayValidationOps {
-			t.Fatalf("expected 0 cache misses / bundle replays after Create on warm AccordStore: afterCreate=%+v final=%+v", statsAfterCreate, finalStats)
+		if finalStats.CacheMisses != statsAfterPut.CacheMisses || finalStats.ReplayValidationOps != statsAfterPut.ReplayValidationOps {
+			t.Fatalf("expected 0 cache misses / replays after PutVerified on warm AccordV3Store: afterPut=%+v final=%+v", statsAfterPut, finalStats)
 		}
-		if finalStats.CacheHits < 8 {
-			t.Fatalf("expected warm AccordStore cache hits across Prepare/Apply/Export, got %+v", finalStats)
+		if finalStats.CacheHits-statsAfterPut.CacheHits < 8 {
+			t.Fatalf("expected >=8 warm AccordV3Store cache hits across View/ExportBundle, got %+v", finalStats)
 		}
 	})
 
-	t.Run("ProtocolStoreWriteWarmsCache", func(t *testing.T) {
-		pf := newProtocolFixture(t)
-		store, err := OpenProtocolStore(filepath.Join(t.TempDir(), "protos-warm"), bytes.Repeat([]byte{65}, 32))
+	t.Run("ProtocolV3StoreWriteWarmsCache", func(t *testing.T) {
+		pf := newV3TestProtoWorld(t)
+		store, err := OpenProtocolV3Store(filepath.Join(t.TempDir(), "protos-warm"), bytes.Repeat([]byte{65}, 32))
 		if err != nil {
 			t.Fatal(err)
 		}
-		pid, err := store.Create(pf.spec)
+		spec := makeV3ProtocolSpec(Hash("protos-warm-1"), "warm cache check", pf.ownerPub, pf.workerPub, pf.witnessPub)
+		pid, err := store.Create(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
 		afterCreate := store.Stats()
-
-		for i, who := range []Identity{pf.owner, pf.worker, pf.witness} {
-			cmd, err := store.Prepare(pid, protocolPublic(who).ID(), "", "", "admit", fmt.Sprintf("admit-%d", i), uint64(i+1))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := store.Apply(pid, cmd, Sign(who, "protocol", cmd), uint64(i+1)); err != nil {
-				t.Fatal(err)
-			}
+		_, _ = finalizeV3ProtocolInStore(t, store, spec, pf, v3FinalizeOpts{
+			GoalID: Hash("warm-goal"), TaskID: Hash("warm-task"), Generation: 1, FinalizedAtHeight: 5, Outcome: TaskAccepted,
+		})
+		if _, err := store.View(pid); err != nil {
+			t.Fatal(err)
 		}
-		afterAdmits := store.Stats()
-		if afterAdmits.CacheMisses != afterCreate.CacheMisses || afterAdmits.ReplayValidationOps != afterCreate.ReplayValidationOps {
-			t.Fatalf("expected 0 protocol cache misses/replays after Create: before=%+v after=%+v", afterCreate, afterAdmits)
+		if _, err := store.ExportBundle(pid); err != nil {
+			t.Fatal(err)
+		}
+		afterFinal := store.Stats()
+		if afterFinal.CacheMisses != afterCreate.CacheMisses || afterFinal.ReplayValidationOps != afterCreate.ReplayValidationOps {
+			t.Fatalf("expected 0 protocol cache misses/replays after Create: before=%+v after=%+v", afterCreate, afterFinal)
 		}
 	})
 }
@@ -204,8 +143,8 @@ func TestStoreWriteWarmCachesAndMultiGoal256(t *testing.T) {
 func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 	t.Parallel()
 	_, _, goals, attempts, coord, accords := gateTestStores(t)
-	pf := newProtocolFixture(t)
-	owner := protocolPublic(pf.owner)
+	pf := newV3TestProtoWorld(t)
+	owner := pf.ownerPub
 
 	goalID, err := goals.Create(GoalSpec{
 		Nonce:                "coord-ready-tasks",
@@ -218,17 +157,11 @@ func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fx := newAccordFixture(t)
-	fx.spec.Evidence = nil
-	fx.spec.Roles[0].Permissions = []AccordPermission{AccordPermitVote, AccordPermitResolve}
-	fx.spec.Rules.Veto.RequireEvidence = false
-	for i := range fx.spec.Options {
-		fx.spec.Options[i].Guard = OptionGuard{}
-	}
+	fx := newV3GateAccordFx(t, "coord-ready-gate", false)
 	gate := AccordGate{
 		ID:             "ship-gate",
 		GoalID:         goalID,
-		AccordID:       fx.spec.ID(),
+		AccordID:       fx.accordID,
 		Purpose:        "Approve canary branch",
 		AllowedOptions: []string{"canary-rollout", "hold-release"},
 	}
@@ -265,13 +198,11 @@ func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 		t.Fatalf("nil ReadyTasks got %v, want ErrTaskResult", err)
 	}
 
-	// Initially only gate-free root is ready.
 	ready, err := coord.ReadyTasks(goalID, 1)
 	if err != nil || !slices.Equal(nonces(ready), []string{"root"}) {
 		t.Fatalf("initial ReadyTasks = %v, err=%v; want [root]", nonces(ready), err)
 	}
 
-	// Claim root with LeaseUntilHeight=45: while active at height=5, ReadyTasks returns empty.
 	rootSpec, rootReq, rootSig := makeClaimForTask(t, pf, goalID, tRoot, "claim-root", 1, 45)
 	rootLease, err := coord.Claim(rootReq, rootSig, rootSpec, 2)
 	if err != nil {
@@ -281,7 +212,6 @@ func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 	if err != nil || len(readyActive) != 0 {
 		t.Fatalf("while root active, ReadyTasks = %v, err=%v", nonces(readyActive), err)
 	}
-	// Second ReadyTasks hits the authenticated task cache with 0 misses.
 	beforeActive2 := coord.Stats()
 	if readyActive2, err := coord.ReadyTasks(goalID, 5); err != nil || len(readyActive2) != 0 {
 		t.Fatalf("second active ReadyTasks = %v, err=%v", nonces(readyActive2), err)
@@ -290,22 +220,19 @@ func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 		t.Fatalf("expected warm task cache hit on repeated ReadyTasks: before=%+v after=%+v", beforeActive2, coord.Stats())
 	}
 
-	// At height=45 (lease expired), root becomes reclaimable and appears in ReadyTasks again.
 	readyReclaim, err := coord.ReadyTasks(goalID, 45)
 	if err != nil || !slices.Equal(nonces(readyReclaim), []string{"root"}) {
 		t.Fatalf("after lease expiry, ReadyTasks = %v, err=%v; want [root]", nonces(readyReclaim), err)
 	}
 
-	// Complete root before lease expiry -> no longer ready.
 	completeTaskAttempt(t, pf, attempts, coord, rootLease, rootSpec, "root-done", 6)
 	readyDone, err := coord.ReadyTasks(goalID, 7)
 	if err != nil || len(readyDone) != 0 {
 		t.Fatalf("after root accepted and gate unresolved, ReadyTasks = %v, err=%v", nonces(readyDone), err)
 	}
 
-	// Resolve ship-gate -> canary-rollout; ReadyTasks unlocks only canary, and repeated calls hit gate+task caches.
-	head, bundle := driveAccordInStore(t, accords, fx, "canary-rollout", nil, accordActor{})
-	if _, err := coord.RecordAccord(goalID, "ship-gate", bundle, head); err != nil {
+	head, bundle := driveV3AccordInStore(t, accords, fx, "canary-rollout")
+	if _, err := coord.RecordAccord(goalID, "ship-gate", bundle, head, TrustedSoDContextV3{}); err != nil {
 		t.Fatal(err)
 	}
 	readyAfterGate, err := coord.ReadyTasks(goalID, 11)
@@ -320,7 +247,6 @@ func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 	if coord.Stats().CacheMisses != beforeGateReady2.CacheMisses {
 		t.Fatalf("expected warm gate+task cache hits on repeated ReadyTasks: before=%+v after=%+v", beforeGateReady2, coord.Stats())
 	}
-	// Returned TaskSpec slices must be detached.
 	readyAfterGate[0].GateDependencies[0].OptionID = "mutated"
 	readyAgain, err := coord.ReadyTasks(goalID, 11)
 	if err != nil || readyAgain[0].GateDependencies[0].OptionID != "canary-rollout" {
@@ -330,7 +256,6 @@ func TestCoordinationStoreReadyTasksAndWarmCaches(t *testing.T) {
 
 func TestContractConcurrentRaceAndTryHash(t *testing.T) {
 	t.Parallel()
-	// 1. TryHash returns exact Hash on valid inputs and error (no panic) on unmarshalable inputs.
 	type sample struct {
 		Name string `json:"name"`
 		N    int    `json:"n"`
@@ -354,8 +279,6 @@ func TestContractConcurrentRaceAndTryHash(t *testing.T) {
 		_ = Hash(make(chan int))
 	}()
 
-	// 2. Concurrent *Contract methods under -race: exactly one competing lock succeeds,
-	// no data races across reads and writes.
 	buyer, err := NewIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -422,31 +345,28 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 		v4 := checkpointMeta{exists: true, version: 4}
 		v6 := checkpointMeta{exists: true, version: 6}
 
-		// AccordStore
-		as := &AccordStore{}
-		as.putCacheLocked(id, cachedAccord{meta: v5, plainDigest: [32]byte{5}}, 0)
-		as.putCacheLocked(id, cachedAccord{meta: v4, plainDigest: [32]byte{4}}, 0)
+		as := &AccordV3Store{}
+		as.putCacheLocked(id, cachedAccordV3{meta: v5, plainDigest: [32]byte{5}}, 0)
+		as.putCacheLocked(id, cachedAccordV3{meta: v4, plainDigest: [32]byte{4}}, 0)
 		if got, _ := as.cache.get(id); got.meta.version != 5 || got.plainDigest[0] != 5 {
-			t.Fatalf("AccordStore cache regressed from v5 to %+v", got.meta)
+			t.Fatalf("AccordV3Store cache regressed from v5 to %+v", got.meta)
 		}
-		as.putCacheLocked(id, cachedAccord{meta: v6, plainDigest: [32]byte{6}}, 0)
+		as.putCacheLocked(id, cachedAccordV3{meta: v6, plainDigest: [32]byte{6}}, 0)
 		if got, _ := as.cache.get(id); got.meta.version != 6 || got.plainDigest[0] != 6 {
-			t.Fatalf("AccordStore cache did not advance to v6: %+v", got.meta)
+			t.Fatalf("AccordV3Store cache did not advance to v6: %+v", got.meta)
 		}
 
-		// ProtocolStore
-		ps := &ProtocolStore{}
-		ps.putCacheLocked(id, cachedProtocol{meta: v5, plainDigest: [32]byte{5}}, 0)
-		ps.putCacheLocked(id, cachedProtocol{meta: v4, plainDigest: [32]byte{4}}, 0)
+		ps := &ProtocolV3Store{}
+		ps.putCacheLocked(id, cachedProtocolV3{meta: v5, plainDigest: [32]byte{5}}, 0)
+		ps.putCacheLocked(id, cachedProtocolV3{meta: v4, plainDigest: [32]byte{4}}, 0)
 		if got, _ := ps.cache.get(id); got.meta.version != 5 || got.plainDigest[0] != 5 {
-			t.Fatalf("ProtocolStore cache regressed from v5 to %+v", got.meta)
+			t.Fatalf("ProtocolV3Store cache regressed from v5 to %+v", got.meta)
 		}
-		ps.putCacheLocked(id, cachedProtocol{meta: v6, plainDigest: [32]byte{6}}, 0)
+		ps.putCacheLocked(id, cachedProtocolV3{meta: v6, plainDigest: [32]byte{6}}, 0)
 		if got, _ := ps.cache.get(id); got.meta.version != 6 || got.plainDigest[0] != 6 {
-			t.Fatalf("ProtocolStore cache did not advance to v6: %+v", got.meta)
+			t.Fatalf("ProtocolV3Store cache did not advance to v6: %+v", got.meta)
 		}
 
-		// GoalStore
 		gs := &GoalStore{}
 		gs.putCacheLocked(id, cachedGoal{meta: v5, plainDigest: [32]byte{5}}, 0)
 		gs.putCacheLocked(id, cachedGoal{meta: v4, plainDigest: [32]byte{4}}, 0)
@@ -458,7 +378,6 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 			t.Fatalf("GoalStore cache did not advance to v6: %+v", got.meta)
 		}
 
-		// CoordinationStore (task & gate caches)
 		cs := &CoordinationStore{}
 		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v5, plainDigest: [32]byte{5}}, 0)
 		cs.putTaskCacheLocked(id, cachedTaskCheckpoint{meta: v4, plainDigest: [32]byte{4}}, 0)
@@ -486,7 +405,7 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 		for _, dialect := range []SQLDialect{SQLDialectPostgres, SQLDialectSQLite} {
 			t.Run(string(dialect), func(t *testing.T) {
 				db, backing := newTestSQLDB(t, dialect)
-				ps, err := OpenSQLProtocolStore(ctx, db, dialect, "proto-oncommit", key)
+				ps, err := OpenSQLProtocolV3Store(ctx, db, dialect, "proto-oncommit", key)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -494,47 +413,40 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				as, err := OpenSQLAccordStore(ctx, db, dialect, "accord-oncommit", key)
+				as, err := OpenSQLAccordV3Store(ctx, db, dialect, "accord-oncommit", key)
 				if err != nil {
 					t.Fatal(err)
 				}
 
-				// 1. ProtocolStore: inject SQL commit failure -> ErrCommitUncertain, cache must stay empty.
-				pf := newProtocolFixture(t)
-				pid, err := ps.Create(pf.spec)
-				if err != nil {
-					t.Fatal(err)
-				}
-				admitCmd, err := ps.Prepare(pid, protocolPublic(pf.owner).ID(), "", "", "admit", "admit-fail", 1)
-				if err != nil {
-					t.Fatal(err)
-				}
+				// 1. ProtocolV3Store: inject SQL commit failure on Create -> ErrCommitUncertain, cache must stay empty.
+				pf := newV3TestProtoWorld(t)
+				spec := makeV3ProtocolSpec(Hash("oncommit-proto-"+string(dialect)), "test", pf.ownerPub, pf.workerPub, pf.witnessPub)
 				backing.dataMu.Lock()
 				backing.failNextCommit = errors.New("injected sql commit failure")
 				backing.dataMu.Unlock()
-				if _, err := ps.Apply(pid, admitCmd, Sign(pf.owner, "protocol", admitCmd), 1); !errors.Is(err, ErrCommitUncertain) {
-					t.Fatalf("ProtocolStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
+				if _, err := ps.Create(spec); !errors.Is(err, ErrCommitUncertain) {
+					t.Fatalf("ProtocolV3Store.Create on failed commit got %v, want ErrCommitUncertain", err)
 				}
 				ps.mu.Lock()
-				_, protoCached := ps.cache.get(pid)
+				_, protoCached := ps.cache.get(protocolV3StoreKey(spec.ProtocolID))
 				ps.mu.Unlock()
 				if protoCached {
-					t.Fatal("ProtocolStore warmed cache despite failed SQL commit")
+					t.Fatal("ProtocolV3Store warmed cache despite failed SQL commit")
 				}
-				// Retry succeeds and warms cache; subsequent View must be a cache hit.
-				if _, err := ps.Apply(pid, admitCmd, Sign(pf.owner, "protocol", admitCmd), 1); err != nil {
-					t.Fatalf("ProtocolStore.Apply retry failed: %v", err)
+				pid, err := ps.Create(spec)
+				if err != nil {
+					t.Fatalf("ProtocolV3Store.Create retry failed: %v", err)
 				}
 				beforeP := ps.Stats()
 				if _, err := ps.View(pid); err != nil {
 					t.Fatal(err)
 				}
 				if afterP := ps.Stats(); afterP.CacheMisses != beforeP.CacheMisses || afterP.CacheHits != beforeP.CacheHits+1 {
-					t.Fatalf("ProtocolStore View after committed write did not hit warm cache: before=%+v after=%+v", beforeP, afterP)
+					t.Fatalf("ProtocolV3Store View after committed write did not hit warm cache: before=%+v after=%+v", beforeP, afterP)
 				}
 
 				// 2. GoalStore: inject SQL commit failure on Apply -> cache must stay empty.
-				owner := protocolPublic(pf.owner)
+				owner := pf.ownerPub
 				gid, err := gs.Create(GoalSpec{
 					Nonce: "sql-commit-goal", Purpose: "test",
 					ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"),
@@ -573,47 +485,30 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 					t.Fatalf("GoalStore View after committed write did not hit warm cache: before=%+v after=%+v", beforeG, afterG)
 				}
 
-				// 3. AccordStore: inject SQL commit failure on Apply -> cache must stay empty.
-				fx := newAccordFixture(t)
-				fx.spec.Evidence = nil
-				fx.spec.Roles[0].Permissions = []AccordPermission{AccordPermitVote, AccordPermitResolve}
-				for i := range fx.spec.Options {
-					fx.spec.Options[i].Guard = OptionGuard{}
-				}
-				aid, err := as.Create(fx.spec)
-				if err != nil {
-					t.Fatal(err)
-				}
-				vCmd, err := as.Prepare(aid, fx.safety.pub.ID(), "safety-vote", fx.spec.Scope, "vote", "v-fail", 2)
-				if err != nil {
-					t.Fatal(err)
-				}
-				vCmd.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-				vSig, err := SignAccordCommand(fx.safety.id, vCmd)
-				if err != nil {
-					t.Fatal(err)
-				}
+				// 3. AccordV3Store: inject SQL commit failure on PutVerified -> cache must stay empty.
+				fx := newV3GateAccordFx(t, "oncommit-accord-"+string(dialect), false)
+				_, bundle := fx.resolvePublicWith(t, "canary-rollout", 10)
 				backing.dataMu.Lock()
 				backing.failNextCommit = errors.New("injected accord commit failure")
 				backing.dataMu.Unlock()
-				if _, err := as.Apply(aid, vCmd, vSig, 2); !errors.Is(err, ErrCommitUncertain) {
-					t.Fatalf("AccordStore.Apply on failed commit got %v, want ErrCommitUncertain", err)
+				if _, err := as.PutVerified(bundle, TrustedSoDContextV3{}); !errors.Is(err, ErrCommitUncertain) {
+					t.Fatalf("AccordV3Store.PutVerified on failed commit got %v, want ErrCommitUncertain", err)
 				}
 				as.mu.Lock()
-				_, accordCached := as.cache.get(aid)
+				_, accordCached := as.cache.get(accordV3StoreKey(fx.accordID))
 				as.mu.Unlock()
 				if accordCached {
-					t.Fatal("AccordStore warmed cache despite failed SQL commit")
+					t.Fatal("AccordV3Store warmed cache despite failed SQL commit")
 				}
-				if _, err := as.Apply(aid, vCmd, vSig, 2); err != nil {
-					t.Fatalf("AccordStore.Apply retry failed: %v", err)
+				if _, err := as.PutVerified(bundle, TrustedSoDContextV3{}); err != nil {
+					t.Fatalf("AccordV3Store.PutVerified retry failed: %v", err)
 				}
 				beforeA := as.Stats()
-				if _, err := as.View(aid); err != nil {
+				if _, err := as.View(fx.accordID); err != nil {
 					t.Fatal(err)
 				}
 				if afterA := as.Stats(); afterA.CacheMisses != beforeA.CacheMisses || afterA.CacheHits != beforeA.CacheHits+1 {
-					t.Fatalf("AccordStore View after committed write did not hit warm cache: before=%+v after=%+v", beforeA, afterA)
+					t.Fatalf("AccordV3Store View after committed write did not hit warm cache: before=%+v after=%+v", beforeA, afterA)
 				}
 			})
 		}
@@ -621,17 +516,17 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 
 	t.Run("ConcurrentLocalWritesKeepNewestCached", func(t *testing.T) {
 		key := bytes.Repeat([]byte{79}, 32)
-		ps, err := OpenProtocolStore(filepath.Join(t.TempDir(), "proto-conc"), key)
+		ps, err := OpenProtocolV3Store(filepath.Join(t.TempDir(), "proto-conc"), key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pf := newProtocolFixture(t)
-		pid, err := ps.Create(pf.spec)
+		pf := newV3TestProtoWorld(t)
+		spec := makeV3ProtocolSpec(Hash("proto-conc-1"), "concurrent writes", pf.ownerPub, pf.workerPub, pf.witnessPub)
+		pid, err := ps.Create(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		// Run concurrent readers + sequential writers across goroutines to exercise onCommit under -race.
 		var wg sync.WaitGroup
 		stop := make(chan struct{})
 		for g := 0; g < 4; g++ {
@@ -651,29 +546,16 @@ func TestStorePostCommitCacheWarmingAndSQLMonotonicGuard(t *testing.T) {
 				}
 			}()
 		}
-		for i, who := range []Identity{pf.owner, pf.worker, pf.witness} {
-			cmd, err := ps.Prepare(pid, protocolPublic(who).ID(), "", "", "admit", fmt.Sprintf("conc-%d", i), uint64(i+1))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := ps.Apply(pid, cmd, Sign(who, "protocol", cmd), uint64(i+1)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		commitCmd, err := ps.Prepare(pid, protocolPublic(pf.owner).ID(), "owner", pf.spec.Scope, "commit", "conc-commit", 4)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ps.Apply(pid, commitCmd, Sign(pf.owner, "protocol", commitCmd), 4); err != nil {
-			t.Fatal(err)
-		}
+		_, _ = finalizeV3ProtocolInStore(t, ps, spec, pf, v3FinalizeOpts{
+			GoalID: Hash("conc-goal"), TaskID: Hash("conc-task"), Generation: 1, FinalizedAtHeight: 5, Outcome: TaskAccepted,
+		})
 		close(stop)
 		wg.Wait()
 
 		before := ps.Stats()
-		v, err := ps.View(pid)
-		if err != nil || v.Phase != "working" {
-			t.Fatalf("final View: phase=%q err=%v", v.Phase, err)
+		idx, err := ps.View(pid)
+		if err != nil || idx.ProtocolPhase != "complete" {
+			t.Fatalf("final View: phase=%q err=%v", idx.ProtocolPhase, err)
 		}
 		if after := ps.Stats(); after.CacheMisses != before.CacheMisses || after.CacheHits != before.CacheHits+1 {
 			t.Fatalf("final View missed warm cache after concurrent access: before=%+v after=%+v", before, after)
@@ -730,70 +612,20 @@ func BenchmarkGoalStoreMultiGoalCache(b *testing.B) {
 	}
 }
 
-func BenchmarkAccordStoreSequentialVotes(b *testing.B) {
+func BenchmarkAccordV3StorePutVerified(b *testing.B) {
 	key := bytes.Repeat([]byte{73}, 32)
-	id1, err := NewIdentity()
-	if err != nil {
-		b.Fatal(err)
+	opts := []AccordOption{
+		{ID: "opt-a", Title: "A", Priority: 1, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("a")}},
 	}
-	id2, err := NewIdentity()
-	if err != nil {
-		b.Fatal(err)
-	}
-	p1, err := id1.Public()
-	if err != nil {
-		b.Fatal(err)
-	}
-	p2, err := id2.Public()
-	if err != nil {
-		b.Fatal(err)
-	}
-
+	_, expBundle, _ := buildV3ResolvedPublicAccord(b, Hash("bench-accord-v3"), "bench-0", "bench/accord", opts, "opt-a", 10)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		store, err := OpenAccordStore(filepath.Join(b.TempDir(), "bench-accord"), key)
+		store, err := OpenAccordV3Store(filepath.Join(b.TempDir(), "bench-accord"), key)
 		if err != nil {
 			b.Fatal(err)
 		}
-		scope := "bench/accord"
-		spec := AccordSpec{
-			Version: AccordVersion, Nonce: fmt.Sprintf("bench-%d", i), Purpose: "bench", Scope: scope,
-			PolicyHash: Hash("pol"), Participants: []Public{p1, p2},
-			Roles: []AccordRoleGrant{
-				{ID: "r1", Actor: p1.ID(), Scope: scope, Permissions: []AccordPermission{AccordPermitVote, AccordPermitResolve}, Weight: 1, ExpiresAtHeight: 20, LimitsHash: Hash("l1")},
-				{ID: "r2", Actor: p2.ID(), Scope: scope, Permissions: []AccordPermission{AccordPermitVote}, Weight: 1, ExpiresAtHeight: 15, LimitsHash: Hash("l2")},
-			},
-			Options: []AccordOption{
-				{ID: "opt-a", Title: "A", Priority: 1, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "continue", ActionHash: Hash("a")}},
-			},
-			VoteByHeight: 10, ResolveByHeight: 20,
-			Rules: DecisionRules{
-				BallotMode: BallotApproval, MinParticipationCount: 2, MinParticipationWeight: 2,
-				MinApprovalCount: 2, MinApprovalWeight: 2, Veto: VetoPolicy{Mode: VetoDisabled}, TieBreak: TieBreakLowestPriority,
-			},
-			MaxEvents: 16,
-		}
-		aid, err := store.Create(spec)
-		if err != nil {
+		if _, err := store.PutVerified(expBundle, TrustedSoDContextV3{}); err != nil {
 			b.Fatal(err)
-		}
-		for idx, voter := range []struct {
-			id    Identity
-			pub   Public
-			grant string
-		}{{id1, p1, "r1"}, {id2, p2, "r2"}} {
-			cmd, err := store.Prepare(aid, voter.pub.ID(), voter.grant, scope, "vote", fmt.Sprintf("v-%d", idx), uint64(idx+1))
-			if err != nil {
-				b.Fatal(err)
-			}
-			cmd.Vote = &VotePayload{OptionID: "opt-a", Position: BallotApprove, RationaleHash: Hash("ok")}
-			sig, err := SignAccordCommand(voter.id, cmd)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if _, err := store.Apply(aid, cmd, sig, uint64(idx+1)); err != nil {
-				b.Fatal(err)
-			}
 		}
 	}
 }

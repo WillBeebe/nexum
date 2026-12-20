@@ -933,14 +933,6 @@ func clonePublicProposalV3(p PublicAccordV3Proposal) PublicAccordV3Proposal {
 
 func cloneAttestPayloadV3(p AttestPayload) AttestPayload {
 	out := AttestPayload{EvidenceID: p.EvidenceID}
-	if p.Handoff != nil {
-		h := cloneTaskHandoff(*p.Handoff)
-		out.Handoff = &h
-	}
-	if p.Protocol != nil {
-		pb := cloneProtocolBundle(*p.Protocol)
-		out.Protocol = &pb
-	}
 	if p.HandoffV3 != nil {
 		h3 := cloneTaskHandoffV3(*p.HandoffV3)
 		out.HandoffV3 = &h3

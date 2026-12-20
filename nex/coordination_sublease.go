@@ -216,7 +216,7 @@ func validateParentLeaseRefFields(p *ParentLeaseRef, goalID, taskID, protocolID 
 	}
 	if !protocolHash(p.ParentGoalID) || !protocolHash(p.ParentTaskID) ||
 		p.ParentGeneration == 0 || !protocolHash(p.ParentWorkerID) ||
-		!protocolHash(p.ParentProtocolID) {
+		!validAccordID(p.ParentProtocolID) {
 		return fmt.Errorf("%w: invalid parent_lease identifiers or generation", ErrSubLease)
 	}
 	if (p.ParentGoalID == goalID && p.ParentTaskID == taskID) || p.ParentProtocolID == protocolID {
@@ -232,9 +232,9 @@ func validateParentLeaseRefFields(p *ParentLeaseRef, goalID, taskID, protocolID 
 }
 
 // checkSubLeaseAttempt enforces NX-5 fail-closed invariants inside checkAttempt
-// and VerifyTaskHandoff. When both ParentLease and Envelope are nil, it is a
-// no-op preserving 100% v2.4 compatibility.
-func checkSubLeaseAttempt(request ClaimRequest, spec ProtocolSpec) error {
+// and VerifyTaskHandoffV3. When both ParentLease and Envelope are nil, it is a
+// no-op.
+func checkSubLeaseAttempt(request ClaimRequest, spec ProtocolSpecV3) error {
 	if request.ParentLease == nil && request.Envelope == nil {
 		return nil
 	}
@@ -246,27 +246,24 @@ func checkSubLeaseAttempt(request ClaimRequest, spec ProtocolSpec) error {
 			return fmt.Errorf("%w: %w", ErrTaskResult, err)
 		}
 		// (d) Lineage SoD:
-		// workers_lineage (WorkerID ∪ ParentWorkerID ∪ AncestorWorkers)
-		//   ∩ (reviewers ∪ deciders ∪ AncestorWitnesses) = ∅
+		// workers_lineage (WorkerID ∪ ParentWorkerID ∪ AncestorWorkers ∪ AllowedWorkers)
+		//   ∩ (AllowedWitnesses ∪ AncestorWitnesses) = ∅
 		workersLineage := make(map[string]bool, len(request.ParentLease.AncestorWorkers)+2)
 		workersLineage[request.WorkerID] = true
 		workersLineage[request.ParentLease.ParentWorkerID] = true
 		for _, w := range request.ParentLease.AncestorWorkers {
 			workersLineage[w] = true
 		}
-		reviewersAndDeciders := make(map[string]bool, len(request.ParentLease.AncestorWitnesses)+len(spec.Roles)+len(spec.RequiredWitnesses))
+		reviewersAndDeciders := make(map[string]bool, len(request.ParentLease.AncestorWitnesses)+len(spec.Stages))
 		for _, w := range request.ParentLease.AncestorWitnesses {
 			reviewersAndDeciders[w] = true
 		}
-		for _, rw := range spec.RequiredWitnesses {
-			reviewersAndDeciders[rw] = true
-		}
-		for _, grant := range spec.Roles {
-			if hasPermission(grant, PermitWork) {
-				workersLineage[grant.Actor] = true
+		for _, st := range spec.Stages {
+			for _, w := range st.AllowedWorkers {
+				workersLineage[w] = true
 			}
-			if hasPermission(grant, PermitReview) || hasPermission(grant, PermitDecide) {
-				reviewersAndDeciders[grant.Actor] = true
+			for _, wit := range st.AllowedWitnesses {
+				reviewersAndDeciders[wit] = true
 			}
 		}
 		for actor := range workersLineage {
@@ -320,7 +317,7 @@ func validateSubLeaseCheckpoint(lease TaskLease) error {
 func DeriveParentLeaseRef(parent TaskLease, parentWitnesses []string) (*ParentLeaseRef, error) {
 	if !protocolHash(parent.GoalID) || !protocolHash(parent.TaskID) ||
 		parent.Generation == 0 || !protocolHash(parent.WorkerID) ||
-		!protocolHash(parent.ProtocolID) {
+		!validAccordID(parent.ProtocolID) {
 		return nil, fmt.Errorf("%w: invalid parent task lease", ErrSubLease)
 	}
 	workerSet := make(map[string]bool)

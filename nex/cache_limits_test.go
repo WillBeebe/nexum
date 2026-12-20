@@ -266,12 +266,12 @@ func TestBoundedCacheZeroLiteralLaziness(t *testing.T) {
 		t.Fatalf("zero-literal GoalStore unbounded: %+v", st)
 	}
 
-	ps := &ProtocolStore{}
+	ps := &ProtocolV3Store{}
 	for i := 0; i < maxCachedProtocols+5; i++ {
-		ps.putCacheLocked(fmt.Sprintf("p-%d", i), cachedProtocol{}, 10)
+		ps.putCacheLocked(fmt.Sprintf("p-%d", i), cachedProtocolV3{}, 10)
 	}
 	if st := ps.cache.stats(); st.entries != maxCachedProtocols || st.evictions != 5 {
-		t.Fatalf("zero-literal ProtocolStore unbounded: %+v", st)
+		t.Fatalf("zero-literal ProtocolV3Store unbounded: %+v", st)
 	}
 
 	cs := &CoordinationStore{}
@@ -288,21 +288,21 @@ func TestBoundedCacheZeroLiteralLaziness(t *testing.T) {
 		t.Fatalf("zero-literal CoordinationStore gate cache unbounded: %+v", st)
 	}
 
-	as := &AccordStore{}
+	as := &AccordV3Store{}
 	for i := 0; i < maxCachedAccords+5; i++ {
-		as.putCacheLocked(fmt.Sprintf("a-%d", i), cachedAccord{}, 10)
+		as.putCacheLocked(fmt.Sprintf("a-%d", i), cachedAccordV3{}, 10)
 	}
 	if st := as.cache.stats(); st.entries != maxCachedAccords || st.evictions != 5 {
-		t.Fatalf("zero-literal AccordStore unbounded: %+v", st)
+		t.Fatalf("zero-literal AccordV3Store unbounded: %+v", st)
 	}
 }
 
 func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 	// Nil receivers must be no-ops.
 	var nilGoal *GoalStore
-	var nilProto *ProtocolStore
+	var nilProto *ProtocolV3Store
 	var nilCoord *CoordinationStore
-	var nilAccord *AccordStore
+	var nilAccord *AccordV3Store
 	nilGoal.SetCacheLimits(10, 1024)
 	nilProto.SetCacheLimits(10, 1024)
 	nilCoord.SetCacheLimits(10, 1024)
@@ -315,7 +315,7 @@ func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	protos, err := OpenProtocolStore(filepath.Join(dir, "protos"), key)
+	protos, err := OpenProtocolV3Store(filepath.Join(dir, "protos"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,54 +323,54 @@ func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	accords, err := OpenAccordStore(filepath.Join(dir, "accords"), key)
+	accords, err := OpenAccordV3Store(filepath.Join(dir, "accords"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. writeWithMeta plainLen charging on ProtocolStore Create + Apply + Transact.
-	pf := newProtocolFixture(t)
-	pid, err := protos.Create(pf.spec)
+	// 1. writeWithMeta plainLen charging on ProtocolV3Store Create.
+	pf := newV3TestProtoWorld(t)
+	spec1 := makeV3ProtocolSpec("cache-proto-1", "cache limits check", pf.ownerPub, pf.workerPub, pf.witnessPub)
+	pid, err := protos.Create(spec1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawPlain, err := protos.store.readEncrypted(pid)
+	rawPlain, err := protos.store.readEncrypted(protocolV3StoreKey(pid))
 	if err != nil {
 		t.Fatal(err)
 	}
 	stP := protos.Stats()
 	wantBytes := int64(len(rawPlain)) + cacheEntryOverheadBytes
 	if stP.CacheEntries != 1 || stP.CacheBytes != wantBytes || stP.CacheEvictions != 0 {
-		t.Fatalf("ProtocolStore Create cache stats mismatch: got %+v want entries=1 bytes=%d", stP, wantBytes)
+		t.Fatalf("ProtocolV3Store Create cache stats mismatch: got %+v want entries=1 bytes=%d", stP, wantBytes)
 	}
 
-	// Pure byte-bounded mode on ProtocolStore: cap below 2 entries forces eviction on 2nd insert.
+	// Pure byte-bounded mode on ProtocolV3Store: cap below 2 entries forces eviction on 2nd insert.
 	protos.SetCacheLimits(0, wantBytes+100)
-	spec2 := pf.spec
-	spec2.Nonce = "proto-2"
+	spec2 := makeV3ProtocolSpec("cache-proto-2", "cache limits check 2", pf.ownerPub, pf.workerPub, pf.witnessPub)
 	pid2, err := protos.Create(spec2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stP2 := protos.Stats()
 	if stP2.CacheEntries != 1 || stP2.CacheEvictions != 1 || stP2.CacheBytes <= cacheEntryOverheadBytes {
-		t.Fatalf("ProtocolStore byte-bounded eviction mismatch: %+v", stP2)
+		t.Fatalf("ProtocolV3Store byte-bounded eviction mismatch: %+v", stP2)
 	}
 	// Disabled mode clears cache and bypasses reads/writes.
 	protos.SetCacheLimits(-1, 0)
 	if st := protos.Stats(); st.CacheEntries != 0 || st.CacheBytes != 0 || st.CacheEvictions != 2 {
-		t.Fatalf("ProtocolStore disable stats mismatch: %+v", st)
+		t.Fatalf("ProtocolV3Store disable stats mismatch: %+v", st)
 	}
 	if _, err := protos.View(pid2); err != nil {
 		t.Fatal(err)
 	}
 	if st := protos.Stats(); st.CacheEntries != 0 || st.CacheBytes != 0 {
-		t.Fatalf("ProtocolStore disabled mode cached on View: %+v", st)
+		t.Fatalf("ProtocolV3Store disabled mode cached on View: %+v", st)
 	}
 	protos.SetCacheLimits(0, 0)
 
 	// 2. GoalStore + CoordinationStore Claim / Finalize invalidateTaskCacheLocked + gateCache Stats().
-	owner := protocolPublic(pf.owner)
+	owner := pf.ownerPub
 	gid, err := goals.Create(GoalSpec{
 		Nonce: "cache-limits-goal", Purpose: "verify cache limits",
 		ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"),
@@ -383,15 +383,9 @@ func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 		t.Fatalf("GoalStore Create cache stats mismatch: %+v", stG)
 	}
 
-	fx := newAccordFixture(t)
-	fx.spec.Evidence = nil
-	fx.spec.Roles[0].Permissions = []AccordPermission{AccordPermitVote, AccordPermitResolve}
-	fx.spec.Rules.Veto.RequireEvidence = false
-	for i := range fx.spec.Options {
-		fx.spec.Options[i].Guard = OptionGuard{}
-	}
+	fx := newV3GateAccordFx(t, "cache-limits-accord", false)
 	gate := AccordGate{
-		ID: "g1", GoalID: gid, AccordID: fx.spec.ID(), Purpose: "gate",
+		ID: "g1", GoalID: gid, AccordID: fx.accordID, Purpose: "gate",
 		AllowedOptions: []string{"canary-rollout", "hold-release"},
 	}
 	t1 := makeBranchTask(gid, "t1", pf, owner, nil)
@@ -403,11 +397,11 @@ func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	head, bundle := driveAccordInStore(t, accords, fx, "canary-rollout", nil, accordActor{})
+	head, bundle := driveV3AccordInStore(t, accords, fx, "canary-rollout")
 	if stA := accords.Stats(); stA.CacheEntries != 1 || stA.CacheBytes <= cacheEntryOverheadBytes {
-		t.Fatalf("AccordStore cache stats mismatch: %+v", stA)
+		t.Fatalf("AccordV3Store cache stats mismatch: %+v", stA)
 	}
-	if _, err := coord.RecordAccord(gid, "g1", bundle, head); err != nil {
+	if _, err := coord.RecordAccord(gid, "g1", bundle, head, TrustedSoDContextV3{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -473,29 +467,7 @@ func TestCacheLimitsStoreExportsAndStats(t *testing.T) {
 	}
 	coord.SetGateCacheLimits(-1, 0)
 	beforeReclaim := coord.Stats()
-	t2Spec2 := t2Spec
-	t2Spec2.Generation = 2
-	t2Spec2.Nonce = "c2-2"
-	t2Spec2.WorkByHeight = 60
-	t2Spec2.ReturnByHeight = 80
-	t2Spec2.Roles = append([]RoleGrant(nil), t2Spec.Roles...)
-	for i := range t2Spec2.Roles {
-		t2Spec2.Roles[i].ExpiresAtHeight = 80
-	}
-	p2, err := NewProtocol(t2Spec2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t2Req2 := ClaimRequest{
-		GoalID:             gid,
-		TaskID:             t2.ID(),
-		WorkerID:           protocolPublic(pf.worker).ID(),
-		RequestID:          "c2-2",
-		ProtocolID:         p2.View().ID,
-		ExpectedGeneration: 1,
-		LeaseUntilHeight:   90,
-	}
-	t2Sig2 := Sign(pf.owner, ClaimSignatureDomain, t2Req2)
+	t2Spec2, t2Req2, t2Sig2 := makeClaimForTask(t, pf, gid, t2, "c2-2", 2, 90)
 	if _, err := coord.Claim(t2Req2, t2Sig2, t2Spec2, 46); err != nil {
 		t.Fatal(err)
 	}

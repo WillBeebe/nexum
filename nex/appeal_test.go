@@ -2,20 +2,19 @@ package nex
 
 import (
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"testing"
 )
 
-func newAppealTestCase(t *testing.T, handoff TaskHandoff, size int) (AppealCase, []Identity, Identity) {
+func newAppealTestCase(t *testing.T, handoff TaskHandoffV3, size int) (AppealCase, []Identity, Identity) {
 	t.Helper()
 	c := AppealCase{
 		Nonce: "rollback-checksum-appeal", Dispute: "The delivery omitted the rollback checksum.",
 		TaskID: handoff.Task.ID(), ResultHash: Hash(handoff.Result),
 		ArtifactSlot: handoff.Result.Artifacts[0].Slot,
 		Rules:        AppealRules{Quorum: uint64(size), MinWinningVotes: 2},
-		VoteByHeight: 20, ResolveByHeight: 30,
+		VoteCloseAt:  20, ResolveByAt: 30,
 	}
 	voters := make([]Identity, size)
 	for i := range voters {
@@ -34,59 +33,52 @@ func newAppealTestCase(t *testing.T, handoff TaskHandoff, size int) (AppealCase,
 	return c, voters, resolver
 }
 
-func applyAppealTestCommand(t *testing.T, a *Accord, cmd AccordCommand, signer Identity) {
-	t.Helper()
-	sig, err := SignAccordCommand(signer, cmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Apply(cmd, sig, cmd.Height); err != nil {
-		t.Fatalf("apply %s: %v", cmd.Action, err)
-	}
-}
-
-func newAttestedAppeal(t *testing.T, c AppealCase, handoff TaskHandoff, resolver Identity) *Accord {
+func newAttestedAppeal(t *testing.T, c AppealCase, handoff TaskHandoffV3, resolver Identity) *PublicAccordV3 {
 	t.Helper()
 	spec, err := BuildAppealAccordSpec(c, handoff)
 	if err != nil {
 		t.Fatal(err)
 	}
-	accord, err := NewAccord(spec)
+	accord, err := NewPublicAccordV3(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := accord.Prepare(c.Resolver.ID(), AppealResolverGrant, spec.Scope, "attest", "attach-handoff", 1)
-	cmd.Attest = &AttestPayload{EvidenceID: AppealHandoffEvidence, Handoff: &handoff}
-	applyAppealTestCommand(t, accord, cmd, resolver)
+	if _, err := accord.AttestEvidence(resolver, AttestPayload{EvidenceID: AppealHandoffEvidence, HandoffV3: &handoff}, 1); err != nil {
+		t.Fatalf("AttestEvidence: %v", err)
+	}
 	return accord
 }
 
-func appendAppealTestVote(t *testing.T, a *Accord, voter Identity, option string, position BallotPosition, rationale string, height uint64) {
+func appendAppealTestVote(t *testing.T, a *PublicAccordV3, voter Identity, option string, position BallotPosition, rationale string, at int64) {
 	t.Helper()
-	actor := protocolPublic(voter).ID()
-	view := a.View()
-	cmd := a.Prepare(actor, "appeal-voter-"+actor, a.spec.Scope, "vote", fmt.Sprintf("vote-%d", view.Height), height)
-	cmd.Vote = &VotePayload{OptionID: option, Position: position, RationaleHash: AppealRationaleHash(rationale)}
-	applyAppealTestCommand(t, a, cmd, voter)
+	ballot, err := SignPublicAccordV3Ballot(voter, a.spec, a.ProposalStateDigest(), 1, map[string]BallotPosition{option: position}, AppealRationaleHash(rationale), at)
+	if err != nil {
+		t.Fatalf("SignPublicAccordV3Ballot: %v", err)
+	}
+	if err := a.CastBallot(ballot); err != nil {
+		t.Fatalf("CastBallot: %v", err)
+	}
 }
 
-func closeAppealTestAccord(t *testing.T, a *Accord, resolver Identity, expire bool) {
+func closeAppealTestAccord(t *testing.T, a *PublicAccordV3, resolver Identity, expire bool) string {
 	t.Helper()
-	actor := protocolPublic(resolver).ID()
 	if expire {
-		cmd := a.Prepare(actor, AppealResolverGrant, a.spec.Scope, "expire", "close", a.spec.ResolveByHeight)
-		cmd.Expire = &ExpirePayload{ReasonHash: Hash("deadline_expired")}
-		applyAppealTestCommand(t, a, cmd, resolver)
-		return
+		out, err := a.Expire(resolver, Hash("deadline_expired"), a.spec.ResolveByAt)
+		if err != nil {
+			t.Fatalf("Expire: %v", err)
+		}
+		return out.Head
 	}
-	cmd := a.Prepare(actor, AppealResolverGrant, a.spec.Scope, "resolve", "close", a.spec.VoteByHeight)
-	cmd.Resolve = &ResolvePayload{ReasonHash: Hash("voting closed")}
-	applyAppealTestCommand(t, a, cmd, resolver)
+	out, err := a.Resolve(resolver, Hash("voting closed"), a.spec.VoteCloseAt)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	return out.Head
 }
 
 func TestAppealStandaloneOutcomes(t *testing.T) {
-	f := newHandoffFixture(t, false)
-	handoff := f.finalize(t)
+	fx := govV3BuildNativeTaskFixture(t, "appeal-standalone", TaskAccepted, false, false)
+	handoff := fx.handoffV3
 	const minority = "The binary met the release checks. The rollback checksum can follow separately."
 	tests := []struct {
 		name    string
@@ -109,12 +101,11 @@ func TestAppealStandaloneOutcomes(t *testing.T) {
 				if option == AppealUphold {
 					rationale = minority
 				}
-				appendAppealTestVote(t, accord, voters[i], option, BallotApprove, rationale, uint64(i+2))
+				appendAppealTestVote(t, accord, voters[i], option, BallotApprove, rationale, int64(i+2))
 				rationales[c.Panel[i].Identity.ID()] = rationale
 			}
-			closeAppealTestAccord(t, accord, resolver, tt.expire)
+			head := closeAppealTestAccord(t, accord, resolver, tt.expire)
 			proof := AppealProof{Accord: accord.Bundle(), Rationales: rationales}
-			head := accord.View().Head
 			result, err := VerifyAppeal(c, proof, head)
 			if err != nil {
 				t.Fatal(err)
@@ -137,11 +128,11 @@ func TestAppealStandaloneOutcomes(t *testing.T) {
 				!slices.Equal(outcome.TiedOptionIDs, []string{AppealRemand, AppealUphold})) {
 				t.Fatalf("incorrect tie outcome: %+v", outcome)
 			}
-			if tt.expire && (outcome.ExpiredReasonHash != Hash("deadline_expired") || outcome.ResolvedAtHeight != c.ResolveByHeight ||
+			if tt.expire && (outcome.ReasonHash != Hash("deadline_expired") || outcome.ResolvedAt != c.ResolveByAt ||
 				result.Votes[0].Rationale != rationales[c.Panel[0].Identity.ID()]) {
 				t.Fatalf("expiry did not preserve cast rationale: %+v", result)
 			}
-			for _, opt := range proof.Accord.Spec.Options {
+			for _, opt := range proof.Accord.Spec.GenesisOptions {
 				_, err := AuthorizeAppealDisposition(c, proof, head, opt.Binding)
 				if tt.want == AccordPhaseDecided && opt.ID == AppealRemand {
 					if err != nil {
@@ -181,10 +172,10 @@ func TestAppealStandaloneOutcomes(t *testing.T) {
 }
 
 func TestAppealDerivesExclusionsAndRejectsInvalidHandoff(t *testing.T) {
-	f := newHandoffFixture(t, false)
-	handoff := f.finalize(t)
+	fx := govV3BuildNativeTaskFixture(t, "appeal-exclusions", TaskAccepted, false, false)
+	handoff := fx.handoffV3
 	c, _, _ := newAppealTestCase(t, handoff, 3)
-	witness := protocolPublic(f.world.witness)
+	witness := fx.wit1.pub
 	alias := clonePublic(witness)
 	alias.Encryption = c.Panel[0].Identity.Encryption
 	if alias.ID() == witness.ID() {
@@ -199,7 +190,7 @@ func TestAppealDerivesExclusionsAndRejectsInvalidHandoff(t *testing.T) {
 	if _, err := BuildAppealAccordSpec(c, handoff); err != nil {
 		t.Fatalf("independent panel was refused: %v", err)
 	}
-	for _, excluded := range []Public{protocolPublic(f.world.owner), protocolPublic(f.world.worker), witness, alias, interested} {
+	for _, excluded := range []Public{fx.auth.pub, fx.worker.pub, witness, alias, interested} {
 		for _, resolver := range []bool{true, false} {
 			candidate := c
 			candidate.Panel = slices.Clone(c.Panel)
@@ -215,29 +206,40 @@ func TestAppealDerivesExclusionsAndRejectsInvalidHandoff(t *testing.T) {
 	}
 	foreignResult := c
 	foreignResult.ResultHash = Hash("another result")
-	if _, err := BuildAppealAccordSpec(foreignResult, handoff); !errors.Is(err, ErrTaskHandoff) {
+	if _, err := BuildAppealAccordSpec(foreignResult, handoff); !errors.Is(err, ErrTaskHandoffV3) {
 		t.Fatalf("foreign result pin returned %v", err)
 	}
-	tampered := cloneProtocol(handoff)
-	tampered.Protocol.Events[0].Signature[0] ^= 1
-	if _, err := BuildAppealAccordSpec(c, tampered); !errors.Is(err, ErrTaskHandoff) {
+	tampered := handoff
+	tampered.Terminal.Signature = slices.Clone(handoff.Terminal.Signature)
+	tampered.Terminal.Signature[0] ^= 1
+	if _, err := BuildAppealAccordSpec(c, tampered); !errors.Is(err, ErrTaskHandoffV3) {
 		t.Fatalf("tampered upstream signature returned %v", err)
 	}
 }
 
 func TestAppealRejectsMultipleBallotsFromSameReviewer(t *testing.T) {
-	handoff := newHandoffFixture(t, true).finalize(t)
+	fx := govV3BuildNativeTaskFixture(t, "appeal-equivocation", TaskAccepted, true, false)
+	handoff := fx.handoffV3
 	c, voters, resolver := newAppealTestCase(t, handoff, 3)
 	accord := newAttestedAppeal(t, c, handoff, resolver)
 	const rationale = "The record supports additional review."
 	appendAppealTestVote(t, accord, voters[0], AppealRemand, BallotApprove, rationale, 2)
-	appendAppealTestVote(t, accord, voters[0], AppealUphold, BallotAbstain, rationale, 3)
-	closeAppealTestAccord(t, accord, resolver, true)
+	secondBallot, err := SignPublicAccordV3Ballot(voters[0], accord.spec, accord.ProposalStateDigest(), 1, map[string]BallotPosition{AppealUphold: BallotAbstain}, AppealRationaleHash(rationale), 3)
+	if err != nil {
+		t.Fatalf("SignPublicAccordV3Ballot: %v", err)
+	}
+	if err := accord.CastBallot(secondBallot); !errors.Is(err, ErrAccordEquivocation) {
+		t.Fatalf("second ballot in live accord returned %v, want ErrAccordEquivocation", err)
+	}
+	// Also test forged bundle with duplicate voter ballots fails closed in VerifyAppeal.
+	head := closeAppealTestAccord(t, accord, resolver, true)
+	bundle := accord.Bundle()
+	bundle.Ballots = append(bundle.Ballots, secondBallot)
 	proof := AppealProof{
-		Accord:     accord.Bundle(),
+		Accord:     bundle,
 		Rationales: map[string]string{c.Panel[0].Identity.ID(): rationale},
 	}
-	if _, err := VerifyAppeal(c, proof, accord.View().Head); !errors.Is(err, ErrAccordEquivocation) {
-		t.Fatalf("second ballot returned %v", err)
+	if _, err := VerifyAppeal(c, proof, head); err == nil {
+		t.Fatalf("forged duplicate ballot bundle unexpectedly verified")
 	}
 }

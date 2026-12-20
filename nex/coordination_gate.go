@@ -91,7 +91,7 @@ func (g AccordGate) validate(goalID string) error {
 		return ErrPlan
 	}
 	if !coordinationName(g.ID) || g.GoalID != goalID || !protocolHash(g.GoalID) ||
-		!protocolHash(g.AccordID) || !coordinationText(g.Purpose) ||
+		!validAccordID(g.AccordID) || !coordinationText(g.Purpose) ||
 		!uniqueStrings(g.AllowedOptions, maxAccordOptions, validAccordID) {
 		return ErrPlan
 	}
@@ -257,7 +257,7 @@ func validateGateResolution(res GateResolution, goalID, gateID, expectedAccordID
 	}
 	if res.GoalID != goalID || !protocolHash(res.GoalID) ||
 		res.GateID != gateID || !coordinationName(res.GateID) ||
-		!protocolHash(res.AccordID) || !protocolHash(res.Head) ||
+		!validAccordID(res.AccordID) || !protocolHash(res.Head) ||
 		!protocolHash(res.OutcomeHash) || res.ResolvedAtHeight == 0 {
 		return ErrCorruptStore
 	}
@@ -349,38 +349,64 @@ func (s *CoordinationStore) invalidateGateCacheLocked(key string) {
 	s.mu.Unlock()
 }
 
-// RecordAccord offline-verifies bundle against the goal's pinned AccordGate and
-// expectedHead, enforces terminal phase and AllowedOptions, and durably persists
-// the resulting GateResolution. Exact retries confirm durability and return the
-// persisted GateResolution; conflicting terminal heads return ErrOperationConflict.
-func (s *CoordinationStore) RecordAccord(goalID, gateID string, bundle AccordBundle, expectedHead string) (GateResolution, error) {
+// RecordAccord offline-verifies a native V3 Accord export bundle against the
+// goal's pinned AccordGate and expectedHead, enforces terminal phase and
+// AllowedOptions, and durably persists the resulting GateResolution. Exact
+// retries confirm durability and return the persisted GateResolution;
+// conflicting terminal heads return ErrOperationConflict.
+func (s *CoordinationStore) RecordAccord(goalID, gateID string, bundle V3AccordExportBundle, expectedHead string, sodCtx TrustedSoDContextV3) (GateResolution, error) {
 	gate, err := s.goals.Gate(goalID, gateID)
 	if err != nil {
 		return GateResolution{}, err
 	}
-	view, err := VerifyAccordBundle(bundle, gate.AccordID, expectedHead)
+	verified, err := VerifyV3AccordBundle(bundle, gate.AccordID, expectedHead, sodCtx)
 	if err != nil {
 		return GateResolution{}, err
 	}
-	if view.Outcome == nil || view.Outcome.Phase != view.Phase || !isTerminalAccordPhase(view.Phase) {
-		return GateResolution{}, fmt.Errorf("%w: accord phase %q is not terminal", ErrAccordPhase, view.Phase)
+	if !isTerminalAccordPhase(verified.Phase) {
+		return GateResolution{}, fmt.Errorf("%w: accord phase %q is not terminal", ErrAccordPhase, verified.Phase)
 	}
-	if view.Phase == AccordPhaseDecided && len(gate.AllowedOptions) > 0 &&
-		!slices.Contains(gate.AllowedOptions, view.Outcome.WinningOptionID) {
-		return GateResolution{}, fmt.Errorf("%w: winning option %q not in gate allowed_options", ErrAccordBinding, view.Outcome.WinningOptionID)
+	if verified.Phase == AccordPhaseDecided && len(gate.AllowedOptions) > 0 &&
+		!slices.Contains(gate.AllowedOptions, verified.Decision.WinningOptionID) {
+		return GateResolution{}, fmt.Errorf("%w: winning option %q not in gate allowed_options", ErrAccordBinding, verified.Decision.WinningOptionID)
+	}
+
+	var outcomeHash string
+	var resolvedAtHeight uint64
+	switch bundle.WireKind {
+	case WireKindAccordPublicV3:
+		if bundle.Public == nil || bundle.Public.Outcome == nil || bundle.Public.Outcome.ResolvedAt <= 0 {
+			return GateResolution{}, ErrAccordPhase
+		}
+		outcomeHash = bundle.Public.Outcome.OutcomeHash
+		resolvedAtHeight = uint64(bundle.Public.Outcome.ResolvedAt)
+	case WireKindAccordTwoPhaseSealedV3:
+		if bundle.TwoPhaseSealed == nil || bundle.TwoPhaseSealed.Tally == nil || bundle.TwoPhaseSealed.Tally.TalliedAt <= 0 {
+			return GateResolution{}, ErrAccordPhase
+		}
+		outcomeHash = verified.Head
+		resolvedAtHeight = uint64(bundle.TwoPhaseSealed.Tally.TalliedAt)
+	case WireKindAccordThresholdV3:
+		if bundle.Threshold == nil || bundle.Threshold.ThresholdTally.TalliedAt <= 0 {
+			return GateResolution{}, ErrAccordPhase
+		}
+		outcomeHash = bundle.Threshold.ThresholdTally.TallyDigest
+		resolvedAtHeight = uint64(bundle.Threshold.ThresholdTally.TalliedAt)
+	default:
+		return GateResolution{}, ErrAccordSpec
 	}
 
 	candidate := GateResolution{
 		GoalID:            goalID,
 		GateID:            gateID,
 		AccordID:          gate.AccordID,
-		Head:              view.Head,
-		Phase:             view.Phase,
-		WinningOptionID:   view.Outcome.WinningOptionID,
-		WinningCommitment: view.Outcome.WinningCommitment,
-		DeadlockReason:    view.Outcome.DeadlockReason,
-		OutcomeHash:       view.Outcome.Hash(),
-		ResolvedAtHeight:  view.Outcome.ResolvedAtHeight,
+		Head:              verified.Head,
+		Phase:             verified.Phase,
+		WinningOptionID:   verified.Decision.WinningOptionID,
+		WinningCommitment: verified.WinningCommitment,
+		DeadlockReason:    verified.Decision.DeadlockReason,
+		OutcomeHash:       outcomeHash,
+		ResolvedAtHeight:  resolvedAtHeight,
 	}
 	if err := validateGateResolution(candidate, goalID, gateID, gate.AccordID, gate.AllowedOptions); err != nil {
 		return GateResolution{}, fmt.Errorf("%w: invalid accord outcome", ErrAccordSpec)

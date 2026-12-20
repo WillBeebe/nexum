@@ -116,11 +116,13 @@ func recordOK(t *testing.T, o *Outbox, w storeWorld, opID string, resp Authentic
 type protocolWorld struct {
 	owner, worker, witness, authority nex.Identity
 	authPub                           nex.Public
-	store                             *nex.ProtocolStore
+	ownerPub                          nex.Public
+	store                             *nex.ProtocolV3Store
 	dir                               string
 	key                               []byte
 	id                                string
-	spec                              nex.ProtocolSpec
+	spec                              nex.ProtocolSpecV3
+	specDigest                        string
 	inner                             *ProtocolAuthority
 }
 
@@ -142,15 +144,38 @@ func newProtocolWorld(t *testing.T) protocolWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := "research/adapter"
 	pub := func(i nex.Identity) nex.Public { return mustPublic(t, i) }
-	grant := func(id string, actor nex.Identity, label string, perms ...nex.ProtocolPermission) nex.RoleGrant {
-		return nex.RoleGrant{ID: id, Actor: pub(actor).ID(), Label: label, Scope: scope, Permissions: perms, ExpiresAtHeight: 40, LimitsHash: nex.Hash("only this"), EvidenceObligation: nex.Hash("cite")}
+	spec := nex.ProtocolSpecV3{
+		Version:      nex.ProtocolVersionV3,
+		ProtocolID:   "adapter-protocol-v3",
+		Nonce:        "adapter-v3-run",
+		Purpose:      "Reconcile a lost response without claiming success",
+		Participants: []nex.Public{pub(a), pub(b), pub(c)},
+		Stages: []nex.StageSpec{
+			{
+				ID:               "work",
+				Entry:            true,
+				Terminal:         true,
+				Kind:             nex.StageKindWork,
+				AllowedWorkers:   []string{pub(b).ID()},
+				AllowedWitnesses: []string{pub(c).ID()},
+				AllowedDeciders:  []string{pub(a).ID()},
+				Quorum:           &nex.WitnessQuorum{RequiredM: 1, TotalN: 1, RequiredFamilies: 1},
+			},
+		},
+		ReviewPolicy: nex.GradedReviewPolicy{
+			BlockOnCritical: true,
+			MaxAllowedMajor: 0,
+			MinAverageScore: 0.75,
+		},
 	}
-	spec := nex.ProtocolSpec{Version: nex.ProtocolVersion, Nonce: "adapter-protocol-v1", Purpose: "Reconcile a lost response without claiming success", IntendedOutcome: "A verified answer or a documented failure", Scope: scope, SpecificationHash: nex.Hash("spec"), AcceptanceHash: nex.Hash("accept"), FailurePolicyHash: nex.Hash("retain failure"), Initiator: pub(a).ID(), Participants: []nex.Public{pub(a), pub(b), pub(c)}, Roles: []nex.RoleGrant{grant("owner", a, "proposer", nex.PermitCommit, nex.PermitDecide, nex.PermitReturn), grant("worker", b, "worker", nex.PermitWork, nex.PermitReturn), grant("witness", c, "witness", nex.PermitReview)}, WorkByHeight: 20, ReturnByHeight: 40, RequiredWitnesses: []string{pub(c).ID()}, DissentPolicy: "record", Return: nex.ReturnRequirements{SuccessArtifacts: []string{"answer"}, FailureArtifacts: []string{"failure"}, AllowedDisposition: []string{"retry", "continue", "refuse"}, AllowSuccessors: true}, MaxEvents: 32}
+	specDigest, err := spec.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
 	key := testKey(t)
-	dir := filepath.Join(t.TempDir(), "protocols")
-	store, err := nex.OpenProtocolStore(dir, key)
+	dir := filepath.Join(t.TempDir(), "protocols-v3")
+	store, err := nex.OpenProtocolV3Store(dir, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,46 +183,191 @@ func newProtocolWorld(t *testing.T) protocolWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return protocolWorld{a, b, c, authority, mustPublic(t, authority), store, dir, key, id, spec, &ProtocolAuthority{Tenant: tenant, Store: store}}
+	return protocolWorld{
+		owner:      a,
+		worker:     b,
+		witness:    c,
+		authority:  authority,
+		authPub:    pub(authority),
+		ownerPub:   pub(a),
+		store:      store,
+		dir:        dir,
+		key:        key,
+		id:         id,
+		spec:       spec,
+		specDigest: specDigest,
+		inner:      &ProtocolAuthority{Tenant: tenant, Store: store},
+	}
 }
 
-func (w protocolWorld) enqueue(t *testing.T, o *Outbox, actor nex.Identity, grant, action, request string, height uint64, fill func(*nex.ProtocolCommand)) OutboundItem {
+func (w protocolWorld) buildTranscript(t *testing.T, approve bool) (nex.ProtocolV3Transcript, string) {
 	t.Helper()
-	cmd, err := w.store.Prepare(w.id, mustPublic(t, actor).ID(), grant, w.spec.Scope, action, request, height)
+	repDigest := nex.Hash("report-payload:" + w.id)
+	rep, err := nex.SignStageReport(w.worker, nex.StageReport{
+		ProtocolID:  w.id,
+		SpecDigest:  w.specDigest,
+		StageID:     "work",
+		WorkerID:    mustPublic(t, w.worker).ID(),
+		ModelFamily: "gemini",
+		Digest:      repDigest,
+		Summary:     "stage work output",
+		SubmittedAt: 1700000010,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if action == "admit" {
-		cmd.GrantID = ""
-		cmd.Scope = ""
-	}
-	if fill != nil {
-		fill(&cmd)
-	}
-	raw, err := EncodeProtocol(cmd, nex.Sign(actor, "protocol", cmd))
+	challenge, err := nex.ComputeReviewChallengeDigest(w.spec, "work", rep.Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	item := OutboundItem{Version: Version, Tenant: tenant, AgreementID: w.id, OperationID: request, Kind: KindProtocol, SignedObject: raw, Destination: "authority-1", CreatedAt: time.Now().UTC()}
+	sev := nex.SeverityAdvisory
+	score := 0.95
+	assess := "verified output"
+	status := nex.QuorumAccepted
+	if !approve {
+		sev = nex.SeverityBlocking
+		score = 0.10
+		assess = "missing reproduction inputs"
+		status = nex.QuorumRejected
+	}
+	rev, err := nex.SignGradedReview(w.witness, nex.GradedReview{
+		ProtocolID:      w.id,
+		StageID:         "work",
+		TargetDigest:    rep.Digest,
+		ReviewerID:      mustPublic(t, w.witness).ID(),
+		ModelFamily:     "anthropic",
+		Severity:        sev,
+		Approve:         approve,
+		Score:           score,
+		Assessment:      assess,
+		ChallengeDigest: challenge,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nex.ProtocolV3Transcript{
+		ProtocolID: w.id,
+		Stages: []nex.StageExecution{
+			{
+				StageID: "work",
+				Status:  status,
+				Report:  &rep,
+				Reviews: []nex.GradedReview{rev},
+			},
+		},
+	}, rep.Digest
+}
+
+func (w protocolWorld) buildTerminal(t *testing.T, tr nex.ProtocolV3Transcript, reportDigest string, accept bool, height uint64) nex.TaskTerminalBindingV3 {
+	t.Helper()
+	trDigest, err := nex.ComputeProtocolV3TranscriptDigest(w.spec, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDigest := nex.Hash("answer-artifact")
+	ref := nex.ArtifactRef{Digest: outDigest, Size: 128, MediaType: "application/octet-stream"}
+	manifest := &nex.EvidenceManifest{
+		MethodHash: nex.Hash("method"),
+		Outputs:    []nex.NamedArtifact{{Name: "answer", Ref: ref}},
+		Claims:     []string{nex.Hash("claim")},
+	}
+	outcome := nex.TaskAccepted
+	workOutcome := nex.WorkCompleted
+	resOutcome := "accept"
+	disposition := nex.DispositionContinue
+	artifacts := []nex.TaskArtifact{{Slot: "answer", Digest: outDigest}}
+	reasonHash := nex.Hash("accepted")
+	if !accept {
+		outcome = nex.TaskRejected
+		workOutcome = nex.WorkSpecDefect
+		resOutcome = "reject"
+		disposition = nex.DispositionRetry
+		failDigest := nex.Hash("failure-record")
+		manifest.Outputs = []nex.NamedArtifact{{Name: "failure", Ref: nex.ArtifactRef{Digest: failDigest, Size: 64, MediaType: "application/json"}}}
+		artifacts = []nex.TaskArtifact{{Slot: "failure", Digest: failDigest}}
+		reasonHash = nex.Hash("no answer")
+	}
+	term, err := nex.SignTaskTerminalBindingV3(w.owner, nex.TaskTerminalBindingV3{
+		AuthorityID:          w.ownerPub.ID(),
+		WorkerID:             mustPublic(t, w.worker).ID(),
+		ProtocolID:           w.id,
+		SpecDigest:           w.specDigest,
+		TranscriptDigest:     trDigest,
+		FinalizedAtHeight:    height,
+		SelectedStageID:      "work",
+		SelectedReportDigest: reportDigest,
+		WorkOutcome:          workOutcome,
+		ResolutionOutcome:    resOutcome,
+		Outcome:              outcome,
+		ProtocolPhase:        "complete",
+		Disposition:          disposition,
+		Manifest:             manifest,
+		Artifacts:            artifacts,
+		ReasonHash:           reasonHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return term
+}
+
+func (w protocolWorld) enqueueCmd(t *testing.T, o *Outbox, cmd ProtocolCommandV3) OutboundItem {
+	t.Helper()
+	sig, err := SignProtocolCommandV3(w.owner, cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := EncodeProtocol(cmd, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := OutboundItem{
+		Version:      Version,
+		Tenant:       tenant,
+		AgreementID:  cmd.ProtocolID,
+		OperationID:  cmd.RequestID,
+		Kind:         KindProtocol,
+		SignedObject: raw,
+		Destination:  "authority-1",
+		CreatedAt:    time.Now().UTC(),
+	}
 	if err = o.Enqueue(item); err != nil {
 		t.Fatal(err)
 	}
 	return item
 }
 
-func (w protocolWorld) apply(t *testing.T, o *Outbox, actor nex.Identity, grant, action, request string, height uint64, fill func(*nex.ProtocolCommand)) AuthenticatedResponse {
+func (w protocolWorld) enqueueTranscript(t *testing.T, o *Outbox, reqID string, tr nex.ProtocolV3Transcript) OutboundItem {
 	t.Helper()
-	w.enqueue(t, o, actor, grant, action, request, height, fill)
-	resp, err := o.Reconcile(tenant, request, w.inner)
+	return w.enqueueCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  reqID,
+		Action:     ProtocolActionTranscriptV3,
+		Transcript: &tr,
+	})
+}
+
+func (w protocolWorld) enqueueFinalize(t *testing.T, o *Outbox, reqID string, term nex.TaskTerminalBindingV3) OutboundItem {
+	t.Helper()
+	auth := w.ownerPub
+	return w.enqueueCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  reqID,
+		Action:     ProtocolActionFinalizeV3,
+		Authority:  &auth,
+		Terminal:   &term,
+	})
+}
+
+func (w protocolWorld) applyCmd(t *testing.T, o *Outbox, cmd ProtocolCommandV3) AuthenticatedResponse {
+	t.Helper()
+	w.enqueueCmd(t, o, cmd)
+	resp, err := o.Reconcile(tenant, cmd.RequestID, w.inner)
 	if err != nil {
-		t.Fatal(action, err)
+		t.Fatal(cmd.Action, err)
 	}
-	if err = o.RecordVerified(tenant, request, resp, w.authPub, SignResponse(w.authority, resp)); err != nil {
+	if err = o.RecordVerified(tenant, cmd.RequestID, resp, w.authPub, SignResponse(w.authority, resp)); err != nil {
 		t.Fatal(err)
 	}
 	return resp
-}
-
-func failManifest(v nex.ProtocolView) nex.ReturnManifest {
-	return nex.ReturnManifest{ResolutionHash: nex.Hash(v.Resolution), ReviewsHash: nex.Hash(v.Reviews), Evidence: append([]string(nil), v.Report.Evidence...), Resources: v.Report.Resources, Uncertainty: "Reproduction inputs were missing", SafeAssumptions: []string{"No answer was verified"}, Artifacts: []nex.ReturnArtifact{{ID: "failure", Commitment: nex.Hash("failure-record"), ReuseRestrictions: "Preserve dissent"}}, Disposition: "retry"}
 }

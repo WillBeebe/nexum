@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,48 +15,26 @@ import (
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
-const nonceIndexStoreKey = "__nonce_index__"
-
-type peerEnvelopeStep struct {
-	RequestID   string `json:"request_id,omitempty"`
-	CommandHash string `json:"command_hash"`
-	Envelope    []byte `json:"envelope"`
-}
-
-type protocolPeerSync struct {
-	ProtocolID   string                           `json:"protocol_id"`
-	Participants []string                         `json:"participants"`
-	Steps        []peerEnvelopeStep               `json:"steps"`
-	Acked        map[string]map[string]AckPayload `json:"acked"` // peerID -> commandHash -> verified AckPayload
-}
-
-// PeerSyncSummary reports durable per-peer delivery and cryptographic convergence
-// state for one protocol without trusting switch_accepted or local StatusResolved.
-type PeerSyncSummary struct {
-	PeerID         string `json:"peer_id"`
-	ConfirmedHead  string `json:"confirmed_head,omitempty"`
-	ConfirmedPhase string `json:"confirmed_phase,omitempty"`
-	PendingSteps   int    `json:"pending_steps"`
-	Converged      bool   `json:"converged"`
-}
-
-// Session is the local Protocol store, adapter outbox, and per-destination
-// agreement-convergence store beside a handset profile.
-// All stores hold signed Nexum objects only. Speech and ciphertext stay out.
+// Session is the local native V3 ProtocolV3Store, AccordV3Store, adapter Outbox,
+// and per-destination agreement-convergence store beside a handset profile.
+// All stores hold signed Nexum V3 objects only. Speech and ciphertext stay out.
 type Session struct {
 	mu            sync.Mutex
 	tenant        string
 	identity      nex.Identity
 	self          nex.Public
 	agreementsDir string
-	store         *nex.ProtocolStore
-	accords       *nex.AccordStore
+	store         *nex.ProtocolV3Store
+	accords       *nex.AccordV3Store
 	box           *adapter.Outbox
 	peerSync      *peerSyncStore
 	handoffs      *peerSyncStore
 	v3            *peerSyncStore
+	publicLive    map[string]*nex.PublicAccordV3
 	twoPhaseLive  map[string]*nex.TwoPhaseSealedAccord
 	auth          *adapter.ProtocolAuthority
+	accordAuth    *adapter.AccordAuthority
+	heightFn      func() uint64
 }
 
 func Open(profile string, identity nex.Identity, tenant string) (*Session, error) {
@@ -77,11 +53,11 @@ func Open(profile string, identity nex.Identity, tenant string) (*Session, error
 		return nil, err
 	}
 	agreementsDir := profile + ".agreements"
-	store, err := nex.OpenProtocolStore(agreementsDir, key)
+	store, err := nex.OpenProtocolV3Store(agreementsDir, key)
 	if err != nil {
 		return nil, err
 	}
-	accords, err := nex.OpenAccordStore(profile+".accords", key)
+	accords, err := nex.OpenAccordV3Store(profile+".accords", key)
 	if err != nil {
 		return nil, err
 	}
@@ -112,8 +88,10 @@ func Open(profile string, identity nex.Identity, tenant string) (*Session, error
 		peerSync:      peerSync,
 		handoffs:      handoffs,
 		v3:            v3Store,
+		publicLive:    make(map[string]*nex.PublicAccordV3),
 		twoPhaseLive:  make(map[string]*nex.TwoPhaseSealedAccord),
 		auth:          &adapter.ProtocolAuthority{Tenant: tenant, Store: store},
+		accordAuth:    &adapter.AccordAuthority{Tenant: tenant, Store: accords},
 	}
 	sess.mu.Lock()
 	err = sess.reconcileAllPeerSyncLocked()
@@ -124,15 +102,43 @@ func Open(profile string, identity nex.Identity, tenant string) (*Session, error
 	return sess, nil
 }
 
-// SetHeight configures an authoritative host height source on the local
-// ProtocolAuthority. Without it only version 1 agreements may be opened or advanced.
+// SetHeight configures an authoritative host height source used when stamping
+// V3 stage reports and terminal bindings.
 func (s *Session) SetHeight(fn func() uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.auth.Height = fn
+	s.heightFn = fn
 }
 
-// Stats returns storage telemetry from the local nex.ProtocolStore.
+// SetSoDContext configures the reconstructed TrustedSoDContextV3 enforced on
+// local ProtocolV3Store and AccordV3Store verification.
+func (s *Session) SetSoDContext(ctx nex.TrustedSoDContextV3) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.auth.SoDContext = ctx
+	s.accordAuth.SoDContext = ctx
+	for _, acc := range s.publicLive {
+		if acc != nil {
+			acc.SetTrustedSoDContext(ctx)
+		}
+	}
+	for _, acc := range s.twoPhaseLive {
+		if acc != nil {
+			acc.SetTrustedSoDContext(ctx)
+		}
+	}
+}
+
+func (s *Session) currentHeightLocked() uint64 {
+	if s.heightFn != nil {
+		if h := s.heightFn(); h > 0 {
+			return h
+		}
+	}
+	return 1
+}
+
+// Stats returns storage telemetry from the local nex.ProtocolV3Store.
 func (s *Session) Stats() nex.StoreStats {
 	if s == nil || s.store == nil {
 		return nex.StoreStats{}
@@ -145,7 +151,7 @@ func (s *Session) Stats() nex.StoreStats {
 func (s *Session) StopAdmission() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.box.StopAdmission()
+	_ = s.box.StopAdmission()
 }
 
 // SealAdmission durably seals new agreement admissions at generation across restarts.
@@ -169,131 +175,155 @@ func (s *Session) AdmissionSealed() (bool, uint64, error) {
 	return s.box.AdmissionSealed()
 }
 
-func (s *Session) OpenAgreement(peer nex.Public, purpose, outcome, scope, nonce string) (adapter.AuthenticatedResponse, []byte, error) {
-	return s.OpenTerms(peer, nil, purpose, outcome, scope, nonce, nil)
+// OpenAgreement opens a native V3 two-party protocol between self (decider) and peer (worker).
+func (s *Session) OpenAgreement(peer nex.Public, purpose, nonce string) (adapter.AuthenticatedResponse, []byte, error) {
+	return s.OpenTerms(peer, nil, purpose, nonce, nil)
 }
 
-func (s *Session) OpenAgreementV2(peer nex.Public, purpose, outcome, scope, nonce string) (adapter.AuthenticatedResponse, []byte, error) {
-	return s.OpenTerms(peer, nil, purpose, outcome, scope, nonce, &Terms{Version: nex.ProtocolVersionV2})
+// OpenWithWitness opens a native V3 three-party protocol with a required independent witness.
+func (s *Session) OpenWithWitness(peer, witness nex.Public, purpose, nonce string) (adapter.AuthenticatedResponse, []byte, error) {
+	return s.OpenTerms(peer, &witness, purpose, nonce, nil)
 }
 
-func (s *Session) OpenWithWitness(peer, witness nex.Public, purpose, outcome, scope, nonce string) (adapter.AuthenticatedResponse, []byte, error) {
-	return s.OpenTerms(peer, &witness, purpose, outcome, scope, nonce, nil)
-}
-
-func (s *Session) OpenWithWitnessV2(peer, witness nex.Public, purpose, outcome, scope, nonce string) (adapter.AuthenticatedResponse, []byte, error) {
-	return s.OpenTerms(peer, &witness, purpose, outcome, scope, nonce, &Terms{Version: nex.ProtocolVersionV2})
-}
-
-// OpenTerms opens a two-party or three-party agreement with optional explicit Terms,
-// enforcing exact-spec idempotency on nonce reuse and recording per-participant
-// convergence obligations for all remote participants (including witness).
-func (s *Session) OpenTerms(peer nex.Public, witness *nex.Public, purpose, outcome, scope, nonce string, terms *Terms) (adapter.AuthenticatedResponse, []byte, error) {
+// OpenTerms opens a native V3 two-party or three-party protocol with optional Terms.
+func (s *Session) OpenTerms(peer nex.Public, witness *nex.Public, purpose, nonce string, terms *Terms) (adapter.AuthenticatedResponse, []byte, error) {
 	var witnesses []nex.Public
 	if witness != nil {
 		witnesses = []nex.Public{*witness}
 	}
-	return s.OpenMultiWitnessTerms(peer, witnesses, purpose, outcome, scope, nonce, terms)
+	return s.OpenMultiWitnessTerms(peer, witnesses, purpose, nonce, terms)
 }
 
-// OpenMultiWitnessTerms opens a 2-to-10-party agreement with 0..8 distinct
-// independent witnesses and optional explicit Terms (supporting DissentPolicy
-// "record", "block", and "block_fast").
-func (s *Session) OpenMultiWitnessTerms(peer nex.Public, witnesses []nex.Public, purpose, outcome, scope, nonce string, terms *Terms) (adapter.AuthenticatedResponse, []byte, error) {
-	if err := boundedText(purpose); err != nil || boundedText(outcome) != nil || boundedText(scope) != nil || boundedText(nonce) != nil {
+// OpenMultiWitnessTerms opens a native V3 2-to-10-party protocol with 0..8 distinct
+// independent witnesses and explicit Terms.
+func (s *Session) OpenMultiWitnessTerms(peer nex.Public, witnesses []nex.Public, purpose, nonce string, terms *Terms) (adapter.AuthenticatedResponse, []byte, error) {
+	if err := boundedText(purpose); err != nil || boundedText(nonce) != nil {
 		return adapter.AuthenticatedResponse{}, nil, adapter.ErrItem
 	}
-	spec, err := MultiPartyWithTerms(s.self, peer, witnesses, purpose, outcome, scope, nonce, terms)
+	spec, err := MultiPartyWithTerms(s.self, peer, witnesses, purpose, nonce, terms)
 	if err != nil {
 		return adapter.AuthenticatedResponse{}, nil, err
 	}
-	return s.openSpec(spec)
+	return s.OpenSpecV3(spec)
 }
 
-func (s *Session) openSpec(spec nex.ProtocolSpec) (adapter.AuthenticatedResponse, []byte, error) {
-	draft, err := nex.NewProtocol(spec)
+// OpenSpecV3 opens an explicit validated native V3 ProtocolSpecV3 locally,
+// enforcing durable admission sealing, nonce conflict rejection, and exact-spec
+// idempotency on retries.
+func (s *Session) OpenSpecV3(spec nex.ProtocolSpecV3) (adapter.AuthenticatedResponse, []byte, error) {
+	if spec.Version == 0 {
+		spec.Version = nex.ProtocolVersionV3
+	}
+	if spec.Version != nex.ProtocolVersionV3 {
+		return adapter.AuthenticatedResponse{}, nil, nex.ErrProtocolV3Spec
+	}
+	if err := spec.Validate(); err != nil {
+		return adapter.AuthenticatedResponse{}, nil, err
+	}
+	specDigest, err := spec.Digest()
 	if err != nil {
 		return adapter.AuthenticatedResponse{}, nil, err
 	}
-	id := draft.View().ID
+	id := spec.ProtocolID
+	if !participantV3(spec, s.self.ID()) {
+		return adapter.AuthenticatedResponse{}, nil, adapter.ErrForeign
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if spec.Version == nex.ProtocolVersionV2 && s.auth.Height == nil {
-		return adapter.AuthenticatedResponse{}, nil, nex.ErrProtocolAuthority
-	}
 	sealed, _, gateErr := s.box.AdmissionSealed()
 	if gateErr != nil {
 		return adapter.AuthenticatedResponse{}, nil, gateErr
 	}
 	if sealed {
-		if _, expErr := s.store.Export(id); errors.Is(expErr, nex.ErrNotFound) {
+		if _, viewErr := s.store.View(id); errors.Is(viewErr, nex.ErrNotFound) {
 			return adapter.AuthenticatedResponse{}, nil, adapter.ErrAdmissionStopped
-		} else if expErr != nil {
-			return adapter.AuthenticatedResponse{}, nil, expErr
+		} else if viewErr != nil {
+			return adapter.AuthenticatedResponse{}, nil, viewErr
 		}
 	}
-	// Detect conflicting reuse of the same nonce with altered terms/participants!
-	if err := s.checkAndBindNonceLocked(spec.Nonce, id); err != nil {
-		return adapter.AuthenticatedResponse{}, nil, err
+	if spec.Nonce != "" {
+		if err := s.checkAndBindNonceLocked(spec.Nonce, id); err != nil {
+			return adapter.AuthenticatedResponse{}, nil, err
+		}
 	}
 	got, err := s.store.Create(spec)
-	if err != nil && !errors.Is(err, nex.ErrExists) {
+	if errors.Is(err, nex.ErrExists) {
+		rawSpec, _, _, _, expErr := s.store.ExportSignedBytes(id)
+		if expErr != nil {
+			return adapter.AuthenticatedResponse{}, nil, expErr
+		}
+		wantRaw, encErr := nex.EncodeProtocolSpecV3Canonical(spec)
+		if encErr != nil {
+			return adapter.AuthenticatedResponse{}, nil, encErr
+		}
+		if !bytes.Equal(rawSpec, wantRaw) {
+			return adapter.AuthenticatedResponse{}, nil, adapter.ErrConflict
+		}
+	} else if err != nil {
 		return adapter.AuthenticatedResponse{}, nil, err
-	}
-	if got != id {
+	} else if got != id {
 		return adapter.AuthenticatedResponse{}, nil, adapter.ErrForeign
 	}
-	bundle, viewErr := s.store.Export(id)
-	if viewErr != nil {
-		return adapter.AuthenticatedResponse{}, nil, viewErr
-	}
-	if bundle.Spec.Initiator != s.self.ID() || nex.Hash(bundle.Spec) != id {
-		return adapter.AuthenticatedResponse{}, nil, adapter.ErrForeign
-	}
-	spec = bundle.Spec
-	raw, err := encode(Envelope{Kind: kindOpen, ProtocolID: id, Spec: &spec, Sender: s.self, CommandHash: id})
+	specCopy := spec
+	raw, err := encode(Envelope{
+		Kind:        kindOpen,
+		ProtocolID:  id,
+		SpecV3:      &specCopy,
+		Sender:      s.self,
+		CommandHash: specDigest,
+	})
 	if err != nil {
 		return adapter.AuthenticatedResponse{}, nil, err
 	}
-	if err := s.recordSyncStepLocked(id, spec.Participants, "__open__", id, raw); err != nil {
+	if err := s.recordSyncStepLocked(id, spec.Participants, "__open__", specDigest, raw, specDigest, "open"); err != nil {
 		return adapter.AuthenticatedResponse{}, nil, err
 	}
 	resp, err := s.snapshot(id)
 	return resp, raw, err
 }
 
-// ApplyInput is one structured protocol action. Request is stable across retries.
-// A reused request never calls Prepare again; it returns the stored signed bytes.
+// ApplyInput is one structured native V3 protocol action. Request is stable
+// across retries; a reused request returns the stored signed bytes without
+// re-signing a new command.
 type ApplyInput struct {
-	ProtocolID  string
-	Request     string
-	Action      string
-	Destination string
-	Outcome     string
-	Stage       string
-	Reason      string
-	Dissent     bool
-	Assessment  string
-	Resolution  string
-	Uncertainty string
-	Assumption  string
-	Disposition string
-	Method      string
-	Claims      []string
-	Inputs      []nex.NamedArtifact
-	Artifacts   []nex.NamedArtifact
-	Attestation *nex.ExecutionAttestation
+	ProtocolID          string
+	Request             string
+	Action              string // "report", "review", "transcript", "finalize", "ack"
+	Destination         string
+	Stage               string
+	ModelFamily         string
+	Summary             string
+	Digest              string
+	Outcome             nex.TaskOutcome
+	WorkOutcome         nex.WorkOutcome
+	Disposition         string
+	Reason              string
+	Dissent             bool
+	Severity            nex.ReviewSeverity
+	Score               float64
+	Assessment          string
+	Method              string
+	Claims              []string
+	Inputs              []nex.NamedArtifact
+	Artifacts           []nex.NamedArtifact
+	IncompleteArtifacts []nex.NamedArtifact
+	GoalID              string
+	TaskID              string
+	Generation          uint64
+	Transcript          *nex.ProtocolV3Transcript
+	Terminal            *nex.TaskTerminalBindingV3
+	SoDProof            *nex.CausalSoDProofBundle
 }
 
-// Apply prepares a command at most once, persists the exact signed bytes, applies
-// them locally, and records the verified result AND per-peer convergence obligations.
-// send remains true until remote participants have confirmed convergence, even when
-// local Outbox status is already StatusResolved.
+// Apply prepares a native V3 ProtocolCommandV3 at most once, persists exact
+// signed bytes in the outbox, applies them to ProtocolV3Store, records the
+// verified response, and tracks per-peer convergence obligations.
 func (s *Session) Apply(in ApplyInput) (resp adapter.AuthenticatedResponse, envelope []byte, send bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.Action == "ack" {
-		v, verr := s.store.View(in.ProtocolID)
+		idx, verr := s.store.View(in.ProtocolID)
 		if verr != nil {
 			return adapter.AuthenticatedResponse{}, nil, false, verr
 		}
@@ -301,7 +331,7 @@ func (s *Session) Apply(in ApplyInput) (resp adapter.AuthenticatedResponse, enve
 		if perr != nil {
 			return adapter.AuthenticatedResponse{}, nil, false, perr
 		}
-		cmdHash := v.Head
+		cmdHash := derivedProtocolHead(idx)
 		if len(ps.Steps) > 0 {
 			cmdHash = ps.Steps[len(ps.Steps)-1].CommandHash
 		}
@@ -322,7 +352,8 @@ func (s *Session) Apply(in ApplyInput) (resp adapter.AuthenticatedResponse, enve
 		}
 	} else {
 		payload, decErr := adapter.DecodePayload(existing.Item.SignedObject)
-		if decErr != nil || payload.Command == nil || existing.Item.AgreementID != in.ProtocolID || payload.Command.Action != in.Action {
+		wantAction, okAction := expectedAdapterAction(in.Action)
+		if decErr != nil || payload.Protocol == nil || existing.Item.AgreementID != in.ProtocolID || !okAction || payload.Protocol.Action != wantAction {
 			return adapter.AuthenticatedResponse{}, nil, false, adapter.ErrConflict
 		}
 	}
@@ -330,16 +361,20 @@ func (s *Session) Apply(in ApplyInput) (resp adapter.AuthenticatedResponse, enve
 	if err != nil {
 		return resp, nil, false, err
 	}
-	bundle, berr := s.store.Export(in.ProtocolID)
-	if berr != nil {
-		return resp, nil, false, berr
+	spec, _, _, serr := s.loadProtocolStateLocked(in.ProtocolID)
+	if serr != nil {
+		return resp, nil, false, serr
 	}
 	rec, rerr := s.box.Get(s.tenant, in.Request)
 	if rerr != nil {
 		return resp, nil, false, rerr
 	}
 	cmdHash := adapter.CommandHash(rec.Item.SignedObject)
-	if syncErr := s.recordSyncStepLocked(in.ProtocolID, bundle.Spec.Participants, in.Request, cmdHash, envelope); syncErr != nil {
+	idx, verr := s.store.View(in.ProtocolID)
+	if verr != nil {
+		return resp, nil, false, verr
+	}
+	if syncErr := s.recordSyncStepLocked(in.ProtocolID, spec.Participants, in.Request, cmdHash, envelope, derivedProtocolHead(idx), idx.ProtocolPhase); syncErr != nil {
 		return resp, nil, false, syncErr
 	}
 	unconverged, convErr := s.hasUnconvergedPeerLocked(in.ProtocolID, cmdHash)
@@ -350,8 +385,7 @@ func (s *Session) Apply(in ApplyInput) (resp adapter.AuthenticatedResponse, enve
 	return resp, envelope, send, nil
 }
 
-// Reconcile resubmits the stored signed bytes. It never calls Prepare.
-// force ignores backoff. A crash between apply and RecordVerified is finished here.
+// Reconcile resubmits the exact stored signed V3 bytes without re-staging.
 func (s *Session) Reconcile(request string, force bool) (adapter.AuthenticatedResponse, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -363,101 +397,23 @@ func (s *Session) Reconcile(request string, force bool) (adapter.AuthenticatedRe
 	if rerr != nil {
 		return resp, nil, rerr
 	}
-	bundle, berr := s.store.Export(rec.Item.AgreementID)
-	if berr != nil {
-		return resp, nil, berr
+	spec, _, _, serr := s.loadProtocolStateLocked(rec.Item.AgreementID)
+	if serr != nil {
+		return resp, nil, serr
 	}
 	cmdHash := adapter.CommandHash(rec.Item.SignedObject)
-	if syncErr := s.recordSyncStepLocked(rec.Item.AgreementID, bundle.Spec.Participants, request, cmdHash, envelope); syncErr != nil {
+	idx, verr := s.store.View(rec.Item.AgreementID)
+	if verr != nil {
+		return resp, nil, verr
+	}
+	if syncErr := s.recordSyncStepLocked(rec.Item.AgreementID, spec.Participants, request, cmdHash, envelope, derivedProtocolHead(idx), idx.ProtocolPhase); syncErr != nil {
 		return resp, nil, syncErr
 	}
 	return resp, envelope, nil
 }
 
-// PendingPeerEnvelopes returns causal-order exact agreement envelopes (open and apply)
-// not yet cryptographically acknowledged by peerPublicID, even after local StatusResolved.
-// If requestFilter is non-empty, returns pending envelopes up to and including requestFilter.
-func (s *Session) PendingPeerEnvelopes(peerPublicID string, requestFilter string) ([][]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reconcileAllPeerSyncLocked(); err != nil {
-		return nil, err
-	}
-	ids, err := s.listTrackedProtocolsLocked()
-	if err != nil {
-		return nil, err
-	}
-	var out [][]byte
-	for _, pid := range ids {
-		ps, err := s.ensureProtocolSyncLocked(pid)
-		if err != nil {
-			return nil, err
-		}
-		if !slices.Contains(ps.Participants, peerPublicID) {
-			continue
-		}
-		if requestFilter != "" {
-			hasReq := false
-			for _, st := range ps.Steps {
-				if st.RequestID == requestFilter {
-					hasReq = true
-					break
-				}
-			}
-			if !hasReq {
-				continue
-			}
-		}
-		peerAcks := ps.Acked[peerPublicID]
-		for _, st := range ps.Steps {
-			if _, ok := peerAcks[st.CommandHash]; !ok {
-				out = append(out, bytes.Clone(st.Envelope))
-			}
-			if requestFilter != "" && st.RequestID == requestFilter {
-				break
-			}
-		}
-	}
-	return out, nil
-}
-
-// PeerConvergence summarizes per-participant convergence for protocolID.
-func (s *Session) PeerConvergence(protocolID string) (map[string]PeerSyncSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ps, err := s.ensureProtocolSyncLocked(protocolID)
-	if err != nil {
-		return nil, err
-	}
-	res := make(map[string]PeerSyncSummary)
-	for _, pid := range ps.Participants {
-		if pid == s.self.ID() {
-			continue
-		}
-		acks := ps.Acked[pid]
-		pending := 0
-		var lastHead, lastPhase string
-		for _, st := range ps.Steps {
-			if ack, ok := acks[st.CommandHash]; ok {
-				lastHead = ack.ReceiptHead
-				lastPhase = ack.Phase
-			} else {
-				pending++
-			}
-		}
-		res[pid] = PeerSyncSummary{
-			PeerID:         pid,
-			ConfirmedHead:  lastHead,
-			ConfirmedPhase: lastPhase,
-			PendingSteps:   pending,
-			Converged:      len(ps.Steps) > 0 && pending == 0,
-		}
-	}
-	return res, nil
-}
-
-// applyWithoutRecord persists and applies the signed command but does not
-// RecordVerified. Tests use it for a crash between result and recording.
+// applyWithoutRecord persists and applies the signed command without calling
+// RecordVerified. Tests use it to simulate a crash between apply and recording.
 func (s *Session) applyWithoutRecord(in ApplyInput) (adapter.AuthenticatedResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -475,29 +431,30 @@ func (s *Session) Due() ([]adapter.RecordedItem, error) {
 	return s.box.Due(s.tenant)
 }
 
-func (s *Session) View(id string) (nex.ProtocolView, bool, error) {
-	v, err := s.store.View(id)
+// View returns the local native V3 ProtocolV3DerivedIndex and whether declared
+// work was accepted (adapter.WorkSucceeded).
+func (s *Session) View(id string) (nex.ProtocolV3DerivedIndex, bool, error) {
+	idx, err := s.store.View(id)
 	if err != nil {
-		return nex.ProtocolView{}, false, err
+		return nex.ProtocolV3DerivedIndex{}, false, err
 	}
-	return v, adapter.WorkSucceeded(v), nil
+	return idx, adapter.WorkSucceeded(idx), nil
 }
 
-// ExportBundle exports the verified ProtocolBundle for independent evaluator/handoff checks.
-func (s *Session) ExportBundle(id string) (nex.ProtocolBundle, error) {
-	return s.store.Export(id)
+// ExportBundle exports the finalized offline-verifiable ProtocolV3EvidenceBundle.
+func (s *Session) ExportBundle(id string) (nex.ProtocolV3EvidenceBundle, error) {
+	return s.store.ExportBundle(id)
 }
 
-// Incoming applies an exact envelope. A foreign agreement, tenant, or command
-// is refused. Exact retry does not add a protocol transition.
+// Incoming applies an exact native V3 envelope. Foreign agreements, retired
+// V1/V2 envelopes, and unauthorized commands fail closed.
 func (s *Session) Incoming(plain []byte, sender nex.Public) error {
 	_, _, err := s.IncomingWithAck(plain, sender)
 	return err
 }
 
-// IncomingWithAck applies an incoming open, apply, or ack envelope. For valid
-// open/apply envelopes, it returns a signed kindAck envelope attesting the local
-// ProtocolStore's resulting head and phase so the sender can record convergence.
+// IncomingWithAck applies an incoming native V3 envelope and returns a signed
+// kindAck envelope attesting the local store's resulting head and phase.
 func (s *Session) IncomingWithAck(plain []byte, sender nex.Public) ([]byte, bool, error) {
 	env, err := decode(plain)
 	if err != nil {
@@ -523,11 +480,17 @@ func (s *Session) IncomingWithAck(plain []byte, sender nex.Public) ([]byte, bool
 		return ackRaw, false, err
 	case kindAck:
 		return nil, true, s.incomingAckLocked(env)
-	case kindAccordOpen:
-		ackRaw, err := s.incomingAccordOpenLocked(env, plain)
+	case kindPublicAccordOpen:
+		ackRaw, err := s.incomingPublicAccordOpenLocked(env, plain)
 		return ackRaw, false, err
-	case kindAccordApply:
-		ackRaw, err := s.incomingAccordApplyLocked(env, plain)
+	case kindPublicAccordBallot:
+		ackRaw, err := s.incomingPublicAccordBallotLocked(env, plain)
+		return ackRaw, false, err
+	case kindPublicAccordVeto:
+		ackRaw, err := s.incomingPublicAccordVetoLocked(env, plain)
+		return ackRaw, false, err
+	case kindAccordExport:
+		ackRaw, err := s.incomingAccordExportLocked(env, plain)
 		return ackRaw, false, err
 	case kindHandoff:
 		ackRaw, err := s.incomingHandoffLocked(env)
@@ -543,97 +506,84 @@ func (s *Session) IncomingWithAck(plain []byte, sender nex.Public) ([]byte, bool
 }
 
 func (s *Session) incomingOpen(env Envelope, rawPlain []byte) error {
-	if env.CommandHash != env.ProtocolID || env.Spec == nil {
+	if env.SpecV3 == nil || env.SpecV3.Version != nex.ProtocolVersionV3 {
 		return adapter.ErrForeign
 	}
-	if env.Spec.Version == nex.ProtocolVersionV2 && s.auth.Height == nil {
+	spec := *env.SpecV3
+	if err := spec.Validate(); err != nil {
 		return adapter.ErrForeign
 	}
-	draft, err := nex.NewProtocol(*env.Spec)
-	if err != nil {
+	specDigest, err := spec.Digest()
+	if err != nil || specDigest != env.CommandHash || spec.ProtocolID != env.ProtocolID {
 		return adapter.ErrForeign
 	}
-	if draft.View().ID != env.ProtocolID || env.Spec.Initiator != env.Sender.ID() {
+	if !participantV3(spec, s.self.ID()) || !participantV3(spec, env.Sender.ID()) {
 		return adapter.ErrForeign
 	}
-	if !participant(*env.Spec, s.self.ID()) {
-		return adapter.ErrForeign
-	}
-	id, err := s.store.Create(*env.Spec)
+	id, err := s.store.Create(spec)
 	if errors.Is(err, nex.ErrExists) {
-		if id != env.ProtocolID {
+		rawSpec, _, _, _, expErr := s.store.ExportSignedBytes(env.ProtocolID)
+		wantRaw, encErr := nex.EncodeProtocolSpecV3Canonical(spec)
+		if expErr != nil || encErr != nil || !bytes.Equal(rawSpec, wantRaw) {
 			return adapter.ErrForeign
 		}
+		id = env.ProtocolID
 	} else if err != nil {
 		return err
 	} else if id != env.ProtocolID {
 		return adapter.ErrForeign
 	}
-	if err := s.recordSyncStepLocked(id, env.Spec.Participants, "__open__", env.CommandHash, rawPlain); err != nil {
+	if err := s.recordSyncStepLocked(id, spec.Participants, "__open__", env.CommandHash, rawPlain, specDigest, "open"); err != nil {
 		return err
 	}
-	curView, verr := s.store.View(id)
+	idx, verr := s.store.View(id)
 	if verr != nil {
 		return verr
 	}
 	return s.markPeerAckLocked(id, env.Sender.ID(), AckPayload{
 		ProtocolID:  id,
 		CommandHash: env.CommandHash,
-		ReceiptHead: curView.Head,
-		Phase:       curView.Phase,
+		ReceiptHead: derivedProtocolHead(idx),
+		Phase:       idx.ProtocolPhase,
 	})
 }
 
 func (s *Session) incomingApply(env Envelope, _ []byte) error {
 	payload, err := adapter.DecodePayload(env.Signed)
-	if err != nil || payload.Kind != adapter.KindProtocol || payload.Command == nil {
+	if err != nil || payload.Kind != adapter.KindProtocol || payload.Protocol == nil {
 		return adapter.ErrForeign
 	}
-	cmd := *payload.Command
+	cmd := *payload.Protocol
 	if adapterID(cmd.RequestID) != nil || adapter.CommandHash(env.Signed) != env.CommandHash || cmd.ProtocolID != env.ProtocolID {
 		return adapter.ErrForeign
 	}
-	bundle, err := s.store.Export(env.ProtocolID)
+	spec, _, _, err := s.loadProtocolStateLocked(env.ProtocolID)
 	if err != nil {
 		return adapter.ErrForeign
 	}
-	if !participant(bundle.Spec, s.self.ID()) || !participant(bundle.Spec, env.Sender.ID()) || !participant(bundle.Spec, cmd.Actor) {
+	if !participantV3(spec, s.self.ID()) || !participantV3(spec, env.Sender.ID()) {
 		return adapter.ErrForeign
 	}
-	if s.auth.Height == nil {
-		_, applyErr := s.store.ApplyV1(env.ProtocolID, cmd, payload.Signature, payload.Height)
-		if errors.Is(applyErr, nex.ErrOperationConflict) {
-			return adapter.ErrForeign
-		}
-		if applyErr != nil {
-			return applyErr
-		}
-	} else {
-		alreadyCommitted := false
-		for _, ev := range bundle.Events {
-			if ev.Command.Actor == cmd.Actor && ev.Command.RequestID == cmd.RequestID {
-				alreadyCommitted = true
-				break
-			}
-		}
-		if !alreadyCommitted {
-			nowHeight := s.auth.Height()
-			if cmd.Height > nowHeight {
-				return nex.ErrProtocolStale
-			}
-			if cmd.Action != "incomplete" && nowHeight >= bundle.Spec.ReturnByHeight {
-				return nex.ErrProtocolAuthority
-			}
-		}
-		_, applyErr := s.store.Apply(env.ProtocolID, cmd, payload.Signature, cmd.Height)
-		if errors.Is(applyErr, nex.ErrOperationConflict) {
-			return adapter.ErrForeign
-		}
-		if applyErr != nil {
-			return applyErr
-		}
+	signerID, ok := verifyCommandParticipantSigner(spec.Participants, cmd, payload.Signature)
+	if !ok {
+		return adapter.ErrForeign
 	}
-	curView, verr := s.store.View(env.ProtocolID)
+	item := adapter.OutboundItem{
+		Version:      adapter.Version,
+		Tenant:       s.tenant,
+		AgreementID:  env.ProtocolID,
+		OperationID:  cmd.RequestID,
+		Kind:         adapter.KindProtocol,
+		SignedObject: env.Signed,
+		Destination:  "incoming",
+	}
+	if _, applyErr := s.auth.Apply(item); applyErr != nil {
+		if errors.Is(applyErr, nex.ErrOperationConflict) {
+			return adapter.ErrForeign
+		}
+		return applyErr
+	}
+	idx, verr := s.store.View(env.ProtocolID)
 	if verr != nil {
 		return verr
 	}
@@ -647,514 +597,68 @@ func (s *Session) incomingApply(env Envelope, _ []byte) error {
 	if encErr != nil {
 		return encErr
 	}
-	if err := s.recordSyncStepLocked(env.ProtocolID, bundle.Spec.Participants, cmd.RequestID, env.CommandHash, relayEnv); err != nil {
+	if err := s.recordSyncStepLocked(env.ProtocolID, spec.Participants, cmd.RequestID, env.CommandHash, relayEnv, derivedProtocolHead(idx), idx.ProtocolPhase); err != nil {
 		return err
 	}
 	ack := AckPayload{
 		ProtocolID:  env.ProtocolID,
 		CommandHash: env.CommandHash,
-		ReceiptHead: curView.Head,
-		Phase:       curView.Phase,
+		ReceiptHead: derivedProtocolHead(idx),
+		Phase:       idx.ProtocolPhase,
 	}
 	if err := s.markPeerAckLocked(env.ProtocolID, env.Sender.ID(), ack); err != nil {
 		return err
 	}
-	if cmd.Actor != env.Sender.ID() && cmd.Actor != s.self.ID() {
-		if err := s.markPeerAckLocked(env.ProtocolID, cmd.Actor, ack); err != nil {
+	if signerID != env.Sender.ID() && signerID != s.self.ID() {
+		if err := s.markPeerAckLocked(env.ProtocolID, signerID, ack); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Session) buildSignedAckLocked(protocolID, commandHash string) ([]byte, error) {
-	v, err := s.store.View(protocolID)
+func expectedAdapterAction(action string) (adapter.ProtocolActionV3, bool) {
+	switch action {
+	case "report", "review", "transcript":
+		return adapter.ProtocolActionTranscriptV3, true
+	case "finalize":
+		return adapter.ProtocolActionFinalizeV3, true
+	default:
+		return "", false
+	}
+}
+
+func (s *Session) loadProtocolStateLocked(protocolID string) (nex.ProtocolSpecV3, nex.ProtocolV3Transcript, bool, error) {
+	rawSpec, rawTr, rawTerm, _, err := s.store.ExportSignedBytes(protocolID)
 	if err != nil {
-		return nil, err
+		return nex.ProtocolSpecV3{}, nex.ProtocolV3Transcript{}, false, err
 	}
-	ack := AckPayload{
-		ProtocolID:  protocolID,
-		CommandHash: commandHash,
-		ReceiptHead: v.Head,
-		Phase:       v.Phase,
-	}
-	sig := nex.Sign(s.identity, ackSignDomain, ack)
-	return encode(Envelope{
-		Kind:         kindAck,
-		ProtocolID:   protocolID,
-		Ack:          &ack,
-		AckSignature: sig,
-		Sender:       s.self,
-		CommandHash:  commandHash,
-	})
-}
-
-func (s *Session) incomingAckLocked(env Envelope) error {
-	if bundle, err := s.store.Export(env.ProtocolID); err == nil {
-		if !participant(bundle.Spec, s.self.ID()) || !participant(bundle.Spec, env.Sender.ID()) {
-			return adapter.ErrForeign
-		}
-		return s.markPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
-	}
-	if s.accords != nil {
-		if ab, err := s.accords.Export(env.ProtocolID); err == nil {
-			if !accordParticipant(ab.Spec, s.self.ID()) || !accordParticipant(ab.Spec, env.Sender.ID()) {
-				return adapter.ErrForeign
-			}
-			return s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
-		}
-	}
-	if s.v3 != nil {
-		if handled, err := s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack); handled || err != nil {
-			return err
-		}
-	}
-	if s.handoffs != nil {
-		if _, err := s.handoffs.Read("handoff_" + env.ProtocolID); err == nil {
-			return nil
-		}
-	}
-	return adapter.ErrForeign
-}
-
-func (s *Session) checkAndBindNonceLocked(nonce, protocolID string) error {
-	var index map[string]string
-	raw, err := s.peerSync.Read(nonceIndexStoreKey)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err == nil {
-		if jerr := json.Unmarshal(raw, &index); jerr != nil {
-			return jerr
-		}
-	}
-	if index == nil {
-		index = make(map[string]string)
-	}
-	if prior, exists := index[nonce]; exists && prior != protocolID {
-		return adapter.ErrConflict
-	}
-	index[nonce] = protocolID
-	encoded, err := json.Marshal(index)
+	spec, err := nex.DecodeProtocolSpecV3Strict(rawSpec)
 	if err != nil {
-		return err
+		return nex.ProtocolSpecV3{}, nex.ProtocolV3Transcript{}, false, err
 	}
-	return s.peerSync.Write(nonceIndexStoreKey, encoded)
-}
-
-func (s *Session) listTrackedProtocolsLocked() ([]string, error) {
-	var list []string
-	raw, err := s.peerSync.Read("__protocol_list__")
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if err == nil {
-		if jerr := json.Unmarshal(raw, &list); jerr != nil {
-			return nil, jerr
-		}
-	}
-	return list, nil
-}
-
-func (s *Session) loadPeerSyncLocked(protocolID string) (protocolPeerSync, error) {
-	raw, err := s.peerSync.Read("sync_" + protocolID)
-	if err != nil {
-		return protocolPeerSync{}, err
-	}
-	var ps protocolPeerSync
-	if err := json.Unmarshal(raw, &ps); err != nil {
-		return protocolPeerSync{}, err
-	}
-	if ps.ProtocolID != protocolID {
-		return protocolPeerSync{}, errors.New("agreement: mismatched peer sync protocol ID")
-	}
-	if ps.Acked == nil {
-		ps.Acked = make(map[string]map[string]AckPayload)
-	}
-	return ps, nil
-}
-
-func (s *Session) savePeerSyncLocked(ps protocolPeerSync) error {
-	raw, err := json.Marshal(ps)
-	if err != nil {
-		return err
-	}
-	if err := s.peerSync.Write("sync_"+ps.ProtocolID, raw); err != nil {
-		return err
-	}
-	list, err := s.listTrackedProtocolsLocked()
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(list, ps.ProtocolID) {
-		list = append(list, ps.ProtocolID)
-		lraw, merr := json.Marshal(list)
-		if merr != nil {
-			return merr
-		}
-		if werr := s.peerSync.Write("__protocol_list__", lraw); werr != nil {
-			return werr
-		}
-	}
-	return nil
-}
-
-type protocolChainStep struct {
-	commandHash string
-	receiptHead string
-	phase       string
-}
-
-func buildProtocolChainSteps(bundle nex.ProtocolBundle) ([]protocolChainStep, error) {
-	p, err := nex.NewProtocol(bundle.Spec)
-	if err != nil {
-		return nil, err
-	}
-	v0 := p.View()
-	steps := make([]protocolChainStep, 0, len(bundle.Events)+1)
-	steps = append(steps, protocolChainStep{
-		commandHash: v0.ID,
-		receiptHead: v0.Head,
-		phase:       v0.Phase,
-	})
-	for _, ev := range bundle.Events {
-		signed, err := adapter.EncodeProtocol(ev.Command, ev.Signature)
+	tr := nex.ProtocolV3Transcript{ProtocolID: spec.ProtocolID}
+	if len(rawTr) > 0 {
+		tr, err = nex.DecodeProtocolV3TranscriptStrict(rawTr)
 		if err != nil {
-			return nil, err
-		}
-		if _, err := p.Apply(ev.Command, ev.Signature, ev.Command.Height); err != nil {
-			return nil, err
-		}
-		v := p.View()
-		steps = append(steps, protocolChainStep{
-			commandHash: adapter.CommandHash(signed),
-			receiptHead: v.Head,
-			phase:       v.Phase,
-		})
-	}
-	return steps, nil
-}
-
-// ensureProtocolSyncLocked loads sync_<protocolID>, reconstructing any missing local
-// obligations from ProtocolStore if a crash occurred between ProtocolStore commit
-// and peerSync persistence, while failing closed on any storage corruption.
-func (s *Session) ensureProtocolSyncLocked(protocolID string) (protocolPeerSync, error) {
-	ps, err := s.loadPeerSyncLocked(protocolID)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return protocolPeerSync{}, err
-	}
-	existsOnDisk := err == nil
-	bundle, berr := s.store.Export(protocolID)
-	if berr != nil {
-		if existsOnDisk {
-			return ps, nil
-		}
-		return protocolPeerSync{}, berr
-	}
-	return s.reconstructProtocolSyncFromBundleLocked(protocolID, bundle, ps, existsOnDisk)
-}
-
-func (s *Session) reconstructProtocolSyncFromBundleLocked(protocolID string, bundle nex.ProtocolBundle, ps protocolPeerSync, existsOnDisk bool) (protocolPeerSync, error) {
-	dirty := !existsOnDisk
-	if !existsOnDisk {
-		pids := make([]string, 0, len(bundle.Spec.Participants))
-		for _, p := range bundle.Spec.Participants {
-			pids = append(pids, p.ID())
-		}
-		ps = protocolPeerSync{
-			ProtocolID:   protocolID,
-			Participants: pids,
-			Acked:        make(map[string]map[string]AckPayload),
+			return nex.ProtocolSpecV3{}, nex.ProtocolV3Transcript{}, false, err
 		}
 	}
-	knownStep := make(map[string]bool, len(ps.Steps))
-	for _, st := range ps.Steps {
-		knownStep[st.CommandHash] = true
-	}
-
-	if !knownStep[protocolID] {
-		var initPub nex.Public
-		foundInit := false
-		for _, p := range bundle.Spec.Participants {
-			if p.ID() == bundle.Spec.Initiator {
-				initPub = p
-				foundInit = true
-				break
-			}
-		}
-		if foundInit {
-			specCopy := bundle.Spec
-			openRaw, err := encode(Envelope{
-				Kind:        kindOpen,
-				ProtocolID:  protocolID,
-				Spec:        &specCopy,
-				Sender:      initPub,
-				CommandHash: protocolID,
-			})
-			if err != nil {
-				return protocolPeerSync{}, err
-			}
-			ps.Steps = append([]peerEnvelopeStep{{
-				RequestID:   "__open__",
-				CommandHash: protocolID,
-				Envelope:    openRaw,
-			}}, ps.Steps...)
-			knownStep[protocolID] = true
-			if initPub.ID() != s.self.ID() {
-				if ps.Acked[initPub.ID()] == nil {
-					ps.Acked[initPub.ID()] = make(map[string]AckPayload)
-				}
-				ps.Acked[initPub.ID()][protocolID] = AckPayload{
-					ProtocolID:  protocolID,
-					CommandHash: protocolID,
-					ReceiptHead: protocolID,
-					Phase:       "admission",
-				}
-			}
-			dirty = true
-		}
-	}
-
-	chain, err := buildProtocolChainSteps(bundle)
-	if err != nil {
-		return protocolPeerSync{}, err
-	}
-
-	for idx, ev := range bundle.Events {
-		signed, err := adapter.EncodeProtocol(ev.Command, ev.Signature)
-		if err != nil {
-			return protocolPeerSync{}, err
-		}
-		cmdHash := adapter.CommandHash(signed)
-		if !knownStep[cmdHash] {
-			envBytes, err := encode(Envelope{
-				Kind:        kindApply,
-				ProtocolID:  protocolID,
-				Signed:      signed,
-				Sender:      s.self,
-				CommandHash: cmdHash,
-			})
-			if err != nil {
-				return protocolPeerSync{}, err
-			}
-			ps.Steps = append(ps.Steps, peerEnvelopeStep{
-				RequestID:   ev.Command.RequestID,
-				CommandHash: cmdHash,
-				Envelope:    envBytes,
-			})
-			knownStep[cmdHash] = true
-			dirty = true
-		}
-		if ev.Command.Actor != s.self.ID() && idx+1 < len(chain) {
-			actorAck := AckPayload{
-				ProtocolID:  protocolID,
-				CommandHash: cmdHash,
-				ReceiptHead: chain[idx+1].receiptHead,
-				Phase:       chain[idx+1].phase,
-			}
-			if ps.Acked[ev.Command.Actor] == nil {
-				ps.Acked[ev.Command.Actor] = make(map[string]AckPayload)
-			}
-			for _, st := range ps.Steps {
-				if _, already := ps.Acked[ev.Command.Actor][st.CommandHash]; !already {
-					ps.Acked[ev.Command.Actor][st.CommandHash] = actorAck
-					dirty = true
-				}
-				if st.CommandHash == cmdHash {
-					break
-				}
-			}
-		}
-	}
-
-	if bundle.Spec.Initiator == s.self.ID() {
-		if err := s.checkAndBindNonceLocked(bundle.Spec.Nonce, protocolID); err != nil {
-			return protocolPeerSync{}, err
-		}
-	}
-	if dirty {
-		if err := s.savePeerSyncLocked(ps); err != nil {
-			return protocolPeerSync{}, err
-		}
-	}
-	return ps, nil
-}
-
-func (s *Session) reconcileAllPeerSyncLocked() error {
-	// 1. Validate nonce index if present.
-	if raw, err := s.peerSync.Read(nonceIndexStoreKey); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	} else if err == nil {
-		var idx map[string]string
-		if jerr := json.Unmarshal(raw, &idx); jerr != nil {
-			return jerr
-		}
-	}
-	// 2. Collect protocols from __protocol_list__ and agreementsDir/*.nex.
-	tracked, err := s.listTrackedProtocolsLocked()
-	if err != nil {
-		return err
-	}
-	pidSet := make(map[string]bool, len(tracked))
-	for _, pid := range tracked {
-		pidSet[pid] = true
-	}
-	entries, err := os.ReadDir(s.agreementsDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for _, ent := range entries {
-		name := ent.Name()
-		if ent.IsDir() || !strings.HasSuffix(name, ".nex") {
-			continue
-		}
-		pid := strings.TrimSuffix(name, ".nex")
-		if rawID, herr := hex.DecodeString(pid); herr == nil && len(rawID) == 32 {
-			pidSet[pid] = true
-		}
-	}
-	for pid := range pidSet {
-		if _, err := s.ensureProtocolSyncLocked(pid); err != nil {
-			return err
-		}
-	}
-	// 3. Ensure no orphaned/corrupt .sync file exists in peerSync.dir that escaped index lookup.
-	expectedFiles := map[string]bool{
-		filepath.Base(s.peerSync.fileForKey(nonceIndexStoreKey)):  true,
-		filepath.Base(s.peerSync.fileForKey("__protocol_list__")): true,
-	}
-	finalTracked, err := s.listTrackedProtocolsLocked()
-	if err != nil {
-		return err
-	}
-	for _, pid := range finalTracked {
-		expectedFiles[filepath.Base(s.peerSync.fileForKey("sync_"+pid))] = true
-	}
-	syncEntries, err := os.ReadDir(s.peerSync.dir)
-	if err != nil {
-		return err
-	}
-	for _, ent := range syncEntries {
-		name := ent.Name()
-		if ent.IsDir() || !strings.HasSuffix(name, ".sync") {
-			continue
-		}
-		if !expectedFiles[name] {
-			return errors.New("agreement: unindexed or corrupt peer sync record")
-		}
-	}
-	return s.reconcileV3Locked()
-}
-
-func (s *Session) recordSyncStepLocked(protocolID string, participants []nex.Public, requestID, cmdHash string, envBytes []byte) error {
-	ps, err := s.loadPeerSyncLocked(protocolID)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		pids := make([]string, 0, len(participants))
-		for _, p := range participants {
-			pids = append(pids, p.ID())
-		}
-		ps = protocolPeerSync{
-			ProtocolID:   protocolID,
-			Participants: pids,
-			Acked:        make(map[string]map[string]AckPayload),
-		}
-	}
-	for _, st := range ps.Steps {
-		if st.CommandHash == cmdHash {
-			return nil
-		}
-	}
-	ps.Steps = append(ps.Steps, peerEnvelopeStep{
-		RequestID:   requestID,
-		CommandHash: cmdHash,
-		Envelope:    bytes.Clone(envBytes),
-	})
-	return s.savePeerSyncLocked(ps)
-}
-
-func (s *Session) markPeerAckLocked(protocolID, peerID string, ack AckPayload) error {
-	if peerID == s.self.ID() {
-		return nil
-	}
-	if ack.ProtocolID != protocolID || ack.CommandHash == "" || ack.ReceiptHead == "" || ack.Phase == "" {
-		return adapter.ErrForeign
-	}
-	ps, err := s.ensureProtocolSyncLocked(protocolID)
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(ps.Participants, peerID) {
-		return adapter.ErrForeign
-	}
-	stepIdx := -1
-	for i, st := range ps.Steps {
-		if st.CommandHash == ack.CommandHash {
-			stepIdx = i
-			break
-		}
-	}
-	if stepIdx < 0 {
-		return adapter.ErrForeign
-	}
-
-	bundle, err := s.store.Export(protocolID)
-	if err != nil {
-		return err
-	}
-	chain, err := buildProtocolChainSteps(bundle)
-	if err != nil {
-		return err
-	}
-	cmdChainIdx := -1
-	headChainIdx := -1
-	for i, st := range chain {
-		if st.commandHash == ack.CommandHash {
-			cmdChainIdx = i
-		}
-		if st.receiptHead == ack.ReceiptHead {
-			headChainIdx = i
-		}
-	}
-	if cmdChainIdx < 0 || headChainIdx < cmdChainIdx || chain[headChainIdx].phase != ack.Phase {
-		return adapter.ErrForeign
-	}
-
-	if ps.Acked[peerID] == nil {
-		ps.Acked[peerID] = make(map[string]AckPayload)
-	}
-	// Because Nexum Protocol commands form a strict hash chain (c.Head == prior view.Head),
-	// a verified command or ack at CommandHash with compatible ReceiptHead & Phase proves
-	// the peer has applied every prior step up to stepIdx!
-	for i := 0; i <= stepIdx; i++ {
-		ps.Acked[peerID][ps.Steps[i].CommandHash] = ack
-	}
-	return s.savePeerSyncLocked(ps)
-}
-
-func (s *Session) hasUnconvergedPeerLocked(protocolID, cmdHash string) (bool, error) {
-	ps, err := s.ensureProtocolSyncLocked(protocolID)
-	if err != nil {
-		return true, err
-	}
-	for _, pid := range ps.Participants {
-		if pid == s.self.ID() {
-			continue
-		}
-		if _, ok := ps.Acked[pid][cmdHash]; !ok {
-			return true, nil
-		}
-	}
-	return false, nil
+	return spec, tr, len(rawTerm) > 0, nil
 }
 
 func (s *Session) stage(in ApplyInput) error {
+	sealed, _, gateErr := s.box.AdmissionSealed()
+	if gateErr != nil {
+		return gateErr
+	}
+	if sealed {
+		return adapter.ErrAdmissionStopped
+	}
 	if err := adapterID(in.Request); err != nil || adapterID(in.ProtocolID) != nil || adapterID(in.Destination) != nil {
 		return adapter.ErrItem
 	}
-	for _, field := range []string{in.Stage, in.Reason, in.Assessment, in.Uncertainty, in.Assumption, in.Disposition, in.Outcome, in.Resolution, in.Method} {
+	for _, field := range []string{in.Stage, in.ModelFamily, in.Summary, in.Reason, in.Assessment, in.Disposition, in.Method} {
 		if field != "" && boundedText(field) != nil {
 			return adapter.ErrItem
 		}
@@ -1164,37 +668,336 @@ func (s *Session) stage(in ApplyInput) error {
 			return adapter.ErrItem
 		}
 	}
-	for _, list := range [][]nex.NamedArtifact{in.Inputs, in.Artifacts} {
+	for _, list := range [][]nex.NamedArtifact{in.Inputs, in.Artifacts, in.IncompleteArtifacts} {
 		for _, a := range list {
 			if boundedText(a.Name) != nil {
 				return adapter.ErrItem
 			}
 		}
 	}
-	bundle, err := s.store.Export(in.ProtocolID)
+	spec, tr, hasTerm, err := s.loadProtocolStateLocked(in.ProtocolID)
 	if err != nil {
 		return err
 	}
-	view, err := s.store.View(in.ProtocolID)
+	if !participantV3(spec, s.self.ID()) {
+		return adapter.ErrForeign
+	}
+	if hasTerm {
+		return nex.ErrProtocolV3Transition
+	}
+	specDigest, err := spec.Digest()
 	if err != nil {
 		return err
 	}
-	grant, scope, err := roleFor(bundle.Spec, s.self.ID(), in.Action)
+
+	var cmd adapter.ProtocolCommandV3
+	switch in.Action {
+	case "report":
+		stSpec, err := findStageSpec(spec, in.Stage)
+		if err != nil {
+			return err
+		}
+		if len(stSpec.AllowedWorkers) > 0 && !slices.Contains(stSpec.AllowedWorkers, s.self.ID()) {
+			return adapter.ErrForeign
+		}
+		summary := in.Summary
+		if summary == "" {
+			summary = in.Reason
+		}
+		if summary == "" {
+			return nex.ErrProtocolEvidence
+		}
+		digest := in.Digest
+		if digest == "" {
+			if len(in.Artifacts) > 0 && in.Artifacts[0].Ref.Digest != "" {
+				digest = in.Artifacts[0].Ref.Digest
+			} else {
+				digest = nex.Hash(summary + ":" + in.Request)
+			}
+		}
+		modelFamily := in.ModelFamily
+		if modelFamily == "" {
+			modelFamily = "nexum-v3"
+		}
+		rep, err := nex.SignStageReport(s.identity, nex.StageReport{
+			ProtocolID:  spec.ProtocolID,
+			SpecDigest:  specDigest,
+			StageID:     stSpec.ID,
+			WorkerID:    s.self.ID(),
+			ModelFamily: modelFamily,
+			Digest:      digest,
+			Summary:     summary,
+			SubmittedAt: int64(s.currentHeightLocked()),
+		})
+		if err != nil {
+			return err
+		}
+		status := nex.QuorumAccepted
+		if stSpec.Quorum != nil {
+			status = nex.QuorumPending
+		}
+		nextTr := cloneTranscriptV3(tr)
+		upsertStageExecution(&nextTr, nex.StageExecution{
+			StageID: stSpec.ID,
+			Status:  status,
+			Report:  &rep,
+		})
+		cmd = adapter.ProtocolCommandV3{
+			WireGeneration: nex.WireGenerationV3,
+			WireSchema:     nex.WireSchemaV3,
+			WireKind:       nex.WireKindProtocolTranscriptV3,
+			ProtocolID:     spec.ProtocolID,
+			RequestID:      in.Request,
+			Action:         adapter.ProtocolActionTranscriptV3,
+			Transcript:     &nextTr,
+			SoDProof:       in.SoDProof,
+		}
+
+	case "review":
+		stSpec, err := findStageSpec(spec, in.Stage)
+		if err != nil {
+			return err
+		}
+		if len(stSpec.AllowedWitnesses) > 0 && !slices.Contains(stSpec.AllowedWitnesses, s.self.ID()) {
+			return adapter.ErrForeign
+		}
+		if in.Assessment == "" {
+			return nex.ErrProtocolEvidence
+		}
+		nextTr := cloneTranscriptV3(tr)
+		seIdx := findStageExecIndex(nextTr.Stages, stSpec.ID)
+		if seIdx < 0 || nextTr.Stages[seIdx].Report == nil {
+			return nex.ErrProtocolEvidence
+		}
+		rep := nextTr.Stages[seIdx].Report
+		if rep.WorkerID == s.self.ID() {
+			return nex.ErrProtocolV3SoD
+		}
+		challenge, err := nex.ComputeReviewChallengeDigest(spec, stSpec.ID, rep.Digest)
+		if err != nil {
+			return err
+		}
+		approve := !in.Dissent
+		sev := in.Severity
+		if sev == "" {
+			if approve {
+				sev = nex.SeverityAdvisory
+			} else {
+				sev = nex.SeverityCritical
+			}
+		}
+		score := in.Score
+		if score == 0 {
+			if approve {
+				score = 0.95
+			} else {
+				score = 0.15
+			}
+		}
+		modelFamily := in.ModelFamily
+		if modelFamily == "" {
+			modelFamily = "nexum-witness"
+		}
+		rev, err := nex.SignGradedReview(s.identity, nex.GradedReview{
+			ProtocolID:      spec.ProtocolID,
+			StageID:         stSpec.ID,
+			TargetDigest:    rep.Digest,
+			ReviewerID:      s.self.ID(),
+			ModelFamily:     modelFamily,
+			Severity:        sev,
+			Approve:         approve,
+			Score:           score,
+			Assessment:      in.Assessment,
+			ChallengeDigest: challenge,
+		})
+		if err != nil {
+			return err
+		}
+		nextTr.Stages[seIdx].Reviews = append(nextTr.Stages[seIdx].Reviews, rev)
+		policy := spec.ReviewPolicy
+		if stSpec.ReviewPolicy != nil {
+			policy = *stSpec.ReviewPolicy
+		}
+		if stSpec.Quorum != nil {
+			eval, err := stSpec.Quorum.EvaluateQuorumWithContext(nextTr.Stages[seIdx].Reviews, policy, rep.ModelFamily)
+			if err != nil {
+				return err
+			}
+			nextTr.Stages[seIdx].Status = eval.Status
+		} else {
+			q := nex.WitnessQuorum{RequiredM: len(nextTr.Stages[seIdx].Reviews), TotalN: len(nextTr.Stages[seIdx].Reviews)}
+			eval, err := q.EvaluateQuorumWithContext(nextTr.Stages[seIdx].Reviews, policy, rep.ModelFamily)
+			if err != nil {
+				return err
+			}
+			nextTr.Stages[seIdx].Status = eval.Status
+		}
+		cmd = adapter.ProtocolCommandV3{
+			WireGeneration: nex.WireGenerationV3,
+			WireSchema:     nex.WireSchemaV3,
+			WireKind:       nex.WireKindProtocolTranscriptV3,
+			ProtocolID:     spec.ProtocolID,
+			RequestID:      in.Request,
+			Action:         adapter.ProtocolActionTranscriptV3,
+			Transcript:     &nextTr,
+			SoDProof:       in.SoDProof,
+		}
+
+	case "transcript":
+		if in.Transcript == nil {
+			return nex.ErrProtocolV3Transcript
+		}
+		trCopy := cloneTranscriptV3(*in.Transcript)
+		cmd = adapter.ProtocolCommandV3{
+			WireGeneration: nex.WireGenerationV3,
+			WireSchema:     nex.WireSchemaV3,
+			WireKind:       nex.WireKindProtocolTranscriptV3,
+			ProtocolID:     spec.ProtocolID,
+			RequestID:      in.Request,
+			Action:         adapter.ProtocolActionTranscriptV3,
+			Transcript:     &trCopy,
+			SoDProof:       in.SoDProof,
+		}
+
+	case "finalize":
+		var signedTerm nex.TaskTerminalBindingV3
+		if in.Terminal != nil {
+			signedTerm = *in.Terminal
+		} else {
+			stSpec, err := findStageSpec(spec, in.Stage)
+			if err != nil {
+				return err
+			}
+			if len(stSpec.AllowedDeciders) > 0 && !slices.Contains(stSpec.AllowedDeciders, s.self.ID()) {
+				return adapter.ErrForeign
+			}
+			trDigest, err := nex.ComputeProtocolV3TranscriptDigest(spec, tr)
+			if err != nil {
+				return err
+			}
+			outcome := in.Outcome
+			if outcome == "" {
+				outcome = nex.TaskAccepted
+			}
+			seIdx := findStageExecIndex(tr.Stages, stSpec.ID)
+			var workerID, selectedStageID, selectedReportDigest string
+			if seIdx >= 0 && tr.Stages[seIdx].Report != nil {
+				workerID = tr.Stages[seIdx].Report.WorkerID
+				selectedStageID = stSpec.ID
+				selectedReportDigest = tr.Stages[seIdx].Report.Digest
+			} else if len(stSpec.AllowedWorkers) > 0 {
+				workerID = stSpec.AllowedWorkers[0]
+			}
+			goalID := in.GoalID
+			if goalID == "" {
+				goalID = nex.Hash("session-goal:" + spec.ProtocolID)
+			}
+			taskID := in.TaskID
+			if taskID == "" {
+				taskID = nex.Hash("session-task:" + spec.ProtocolID)
+			}
+			gen := in.Generation
+			if gen == 0 {
+				gen = 1
+			}
+			reason := in.Reason
+			if reason == "" {
+				reason = "finalize:" + in.Request
+			}
+			term := nex.TaskTerminalBindingV3{
+				GoalID:               goalID,
+				TaskID:               taskID,
+				AuthorityID:          s.self.ID(),
+				WorkerID:             workerID,
+				ProtocolID:           spec.ProtocolID,
+				SpecDigest:           specDigest,
+				TranscriptDigest:     trDigest,
+				Generation:           gen,
+				FinalizedAtHeight:    s.currentHeightLocked(),
+				SelectedStageID:      selectedStageID,
+				SelectedReportDigest: selectedReportDigest,
+				Outcome:              outcome,
+				ReasonHash:           nex.Hash(reason),
+			}
+			switch outcome {
+			case nex.TaskAccepted:
+				if len(in.Artifacts) == 0 {
+					return nex.ErrProtocolEvidence
+				}
+				term.ProtocolPhase = "complete"
+				term.ResolutionOutcome = "accept"
+				term.WorkOutcome = in.WorkOutcome
+				if term.WorkOutcome == "" {
+					term.WorkOutcome = nex.WorkCompleted
+				}
+				term.Disposition = in.Disposition
+				if term.Disposition == "" {
+					term.Disposition = nex.DispositionContinue
+				}
+				term.Manifest = buildEvidenceManifest(stSpec.ID, in)
+				for _, a := range in.Artifacts {
+					term.Artifacts = append(term.Artifacts, nex.TaskArtifact{Slot: a.Name, Digest: a.Ref.Digest})
+				}
+			case nex.TaskRejected:
+				term.ProtocolPhase = "complete"
+				term.ResolutionOutcome = "reject"
+				term.WorkOutcome = in.WorkOutcome
+				if term.WorkOutcome == "" {
+					term.WorkOutcome = nex.WorkRejected
+				}
+				term.Disposition = in.Disposition
+				if term.Disposition == "" {
+					term.Disposition = nex.DispositionRetry
+				}
+				term.Manifest = buildEvidenceManifest(stSpec.ID, in)
+				for _, a := range in.Artifacts {
+					term.Artifacts = append(term.Artifacts, nex.TaskArtifact{Slot: a.Name, Digest: a.Ref.Digest})
+				}
+			case nex.TaskIncomplete:
+				term.ProtocolPhase = "incomplete"
+				term.ResolutionOutcome = "incomplete"
+				term.WorkOutcome = in.WorkOutcome
+				if term.WorkOutcome == "" {
+					term.WorkOutcome = nex.WorkAttempted
+				}
+				incArts := in.IncompleteArtifacts
+				if len(incArts) == 0 {
+					incArts = in.Artifacts
+				}
+				term.IncompleteArtifacts = slices.Clone(incArts)
+				for _, a := range incArts {
+					term.Artifacts = append(term.Artifacts, nex.TaskArtifact{Slot: a.Name, Digest: a.Ref.Digest})
+				}
+			default:
+				return nex.ErrProtocolEvidence
+			}
+			signedTerm, err = nex.SignTaskTerminalBindingV3(s.identity, term)
+			if err != nil {
+				return err
+			}
+		}
+		authPub := s.self
+		cmd = adapter.ProtocolCommandV3{
+			WireGeneration: nex.WireGenerationV3,
+			WireSchema:     nex.WireSchemaV3,
+			WireKind:       nex.WireKindTaskTerminalBindingV3,
+			ProtocolID:     spec.ProtocolID,
+			RequestID:      in.Request,
+			Action:         adapter.ProtocolActionFinalizeV3,
+			Authority:      &authPub,
+			Terminal:       &signedTerm,
+			SoDProof:       in.SoDProof,
+		}
+
+	default:
+		return nex.ErrProtocolPhase
+	}
+
+	sig, err := adapter.SignProtocolCommandV3(s.identity, cmd)
 	if err != nil {
 		return err
 	}
-	height := view.Height + 1
-	if s.auth.Height != nil {
-		height = s.auth.Height()
-	}
-	cmd, err := s.store.Prepare(in.ProtocolID, s.self.ID(), grant, scope, in.Action, in.Request, height)
-	if err != nil {
-		return err
-	}
-	if err = fillCommand(&cmd, view, bundle.Spec, in); err != nil {
-		return err
-	}
-	signed, err := adapter.EncodeProtocol(cmd, nex.Sign(s.identity, "protocol", cmd))
+	signed, err := adapter.EncodeProtocol(cmd, sig)
 	if err != nil {
 		return err
 	}
@@ -1207,6 +1010,23 @@ func (s *Session) stage(in ApplyInput) error {
 		SignedObject: signed,
 		Destination:  in.Destination,
 	})
+}
+
+func buildEvidenceManifest(stageID string, in ApplyInput) *nex.EvidenceManifest {
+	method := in.Method
+	if method == "" {
+		method = "method:" + stageID
+	}
+	var claims []string
+	for _, c := range in.Claims {
+		claims = append(claims, nex.Hash(c))
+	}
+	return &nex.EvidenceManifest{
+		MethodHash: nex.Hash(method),
+		Inputs:     slices.Clone(in.Inputs),
+		Outputs:    slices.Clone(in.Artifacts),
+		Claims:     claims,
+	}
 }
 
 func (s *Session) finish(request string, record, force bool) (adapter.AuthenticatedResponse, []byte, error) {
@@ -1230,7 +1050,10 @@ func (s *Session) finish(request string, record, force bool) (adapter.Authentica
 		return resp, nil, getErr
 	}
 	payload, decErr := adapter.DecodePayload(rec.Item.SignedObject)
-	if decErr != nil || payload.Command == nil || payload.Command.Actor != s.self.ID() {
+	if decErr != nil || payload.Protocol == nil {
+		return resp, nil, adapter.ErrForeign
+	}
+	if verifyErr := nex.Verify(s.self, adapter.DomainProtocolCommandV3, *payload.Protocol, payload.Signature); verifyErr != nil {
 		return resp, nil, adapter.ErrForeign
 	}
 	raw, encErr := encode(Envelope{
@@ -1271,221 +1094,91 @@ func (s *Session) record(request string, resp adapter.AuthenticatedResponse) err
 }
 
 func (s *Session) snapshot(id string) (adapter.AuthenticatedResponse, error) {
-	v, err := s.store.View(id)
+	idx, err := s.store.View(id)
 	if err != nil {
 		return adapter.AuthenticatedResponse{}, err
 	}
-	resp := adapter.AuthenticatedResponse{
+	return adapter.AuthenticatedResponse{
 		Version:     adapter.Version,
 		Tenant:      s.tenant,
 		AgreementID: id,
 		Kind:        adapter.ResultAgreement,
-		ReceiptHead: v.Head,
-		Phase:       v.Phase,
-	}
-	if v.Report != nil {
-		resp.WorkOutcome = string(v.Report.Outcome)
-	}
-	return resp, nil
+		ReceiptHead: derivedProtocolHead(idx),
+		Phase:       idx.ProtocolPhase,
+		WorkOutcome: string(idx.Outcome),
+	}, nil
 }
 
-func fillCommand(cmd *nex.ProtocolCommand, view nex.ProtocolView, spec nex.ProtocolSpec, in ApplyInput) error {
-	switch in.Action {
-	case "admit", "commit":
-		return nil
-	case "report":
-		if in.Stage == "" || in.Reason == "" || !knownOutcome(in.Outcome) || nex.WorkOutcome(in.Outcome) == nex.WorkUnreported {
-			return nex.ErrProtocolEvidence
-		}
-		report := &nex.WorkReport{
-			Outcome:     nex.WorkOutcome(in.Outcome),
-			Stage:       in.Stage,
-			ReasonHash:  nex.Hash(in.Reason),
-			Evidence:    []string{nex.Hash(in.Reason)},
-			Attestation: in.Attestation,
-		}
-		if len(in.Artifacts) > 0 {
-			evDigests := make([]string, 0, len(in.Artifacts))
-			seen := make(map[string]bool, len(in.Artifacts))
-			for _, a := range in.Artifacts {
-				if !seen[a.Ref.Digest] {
-					seen[a.Ref.Digest] = true
-					evDigests = append(evDigests, a.Ref.Digest)
-				}
-			}
-			report.Evidence = evDigests
-		}
-		if spec.Version == nex.ProtocolVersionV2 && (report.Outcome == nex.WorkCompleted || len(in.Artifacts) > 0 || len(in.Inputs) > 0 || in.Method != "" || len(in.Claims) > 0) {
-			method := in.Method
-			if method == "" {
-				method = "method:" + in.Stage
-			}
-			var claims []string
-			for _, claim := range in.Claims {
-				claims = append(claims, nex.Hash(claim))
-			}
-			manifest := &nex.EvidenceManifest{
-				Inputs:     append([]nex.NamedArtifact(nil), in.Inputs...),
-				Outputs:    append([]nex.NamedArtifact(nil), in.Artifacts...),
-				MethodHash: nex.Hash(method),
-				Claims:     claims,
-			}
-			if err := manifest.Validate(); err != nil {
-				return err
-			}
-			report.Manifest = manifest
-		}
-		cmd.Report = report
-		return nil
-	case "failure":
-		if in.Stage == "" || in.Reason == "" {
-			return nex.ErrProtocolEvidence
-		}
-		cmd.Report = &nex.WorkReport{
-			Outcome:    nex.WorkUnreported,
-			Stage:      in.Stage,
-			ReasonHash: nex.Hash(in.Reason),
-			Evidence:   []string{nex.Hash(in.Reason)},
-		}
-		return nil
-	case "review":
-		if view.Report == nil || in.Assessment == "" {
-			return nex.ErrProtocolEvidence
-		}
-		cmd.Review = &nex.WitnessReview{
-			ReportHash:     nex.Hash(view.Report),
-			AssessmentHash: nex.Hash(in.Assessment),
-			Dissent:        in.Dissent,
-			Attestation:    in.Attestation,
-		}
-		return nil
-	case "resolve":
-		if view.Report == nil || (in.Resolution != "accept" && in.Resolution != "reject" && in.Resolution != "breach") || in.Reason == "" {
-			return nex.ErrProtocolEvidence
-		}
-		cmd.Resolution = &nex.Resolution{
-			ReportHash: nex.Hash(view.Report),
-			Outcome:    in.Resolution,
-			ReasonHash: nex.Hash(in.Reason),
-		}
-		return nil
-	case "return":
-		if view.Resolution == nil || view.Report == nil || in.Uncertainty == "" || in.Assumption == "" || in.Disposition == "" {
-			return nex.ErrProtocolEvidence
-		}
-		required := spec.Return.FailureArtifacts
-		if view.Resolution.Outcome == "accept" {
-			required = spec.Return.SuccessArtifacts
-		}
-		if len(required) == 0 {
-			return nex.ErrProtocolEvidence
-		}
-		artifacts := make([]nex.ReturnArtifact, 0, len(required))
-		for _, id := range required {
-			commitment := nex.Hash(in.Uncertainty)
-			if view.Resolution.Outcome == "accept" && view.Report.Manifest != nil {
-				matched := false
-				for _, output := range view.Report.Manifest.Outputs {
-					if output.Name == id {
-						commitment = output.Ref.Digest
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return nex.ErrProtocolEvidence
-				}
-			}
-			artifacts = append(artifacts, nex.ReturnArtifact{
-				ID:                id,
-				Commitment:        commitment,
-				ReuseRestrictions: "preserve the recorded limitation",
-			})
-		}
-		cmd.Return = &nex.ReturnManifest{
-			ResolutionHash:  nex.Hash(view.Resolution),
-			ReviewsHash:     nex.Hash(view.Reviews),
-			Evidence:        append([]string(nil), view.Report.Evidence...),
-			Resources:       view.Report.Resources,
-			Uncertainty:     in.Uncertainty,
-			SafeAssumptions: []string{in.Assumption},
-			Artifacts:       artifacts,
-			Disposition:     in.Disposition,
-		}
-		return nil
-	case "incomplete":
-		if spec.Version != nex.ProtocolVersionV2 || in.Reason == "" {
-			return nex.ErrProtocolEvidence
-		}
-		cmd.Incomplete = &nex.IncompleteReturn{
-			ReasonHash: nex.Hash(in.Reason),
-			Evidence:   []string{nex.Hash(in.Reason)},
-			Artifacts:  append([]nex.NamedArtifact(nil), in.Artifacts...),
-		}
-		return nil
-	default:
-		return nex.ErrProtocolPhase
+func derivedProtocolHead(v nex.ProtocolV3DerivedIndex) string {
+	if v.TerminalHead != "" {
+		return v.TerminalHead
 	}
+	if v.TranscriptDigest != "" {
+		return v.TranscriptDigest
+	}
+	return v.SpecDigest
 }
 
-func roleFor(spec nex.ProtocolSpec, actor, action string) (grant, scope string, err error) {
-	if action == "admit" {
-		return "", "", nil
+func findStageSpec(spec nex.ProtocolSpecV3, stageID string) (nex.StageSpec, error) {
+	if stageID == "" && len(spec.Stages) > 0 {
+		return spec.Stages[0], nil
 	}
-	need := permission(action)
-	if need == "" {
-		return "", "", nex.ErrProtocolPhase
-	}
-	for _, g := range spec.Roles {
-		if g.Actor == actor && hasPermission(g, need) {
-			return g.ID, spec.Scope, nil
+	for _, st := range spec.Stages {
+		if st.ID == stageID {
+			return st, nil
 		}
 	}
-	return "", "", adapter.ErrForeign
+	return nex.StageSpec{}, nex.ErrProtocolV3Stage
 }
 
-func permission(action string) nex.ProtocolPermission {
-	switch action {
-	case "commit":
-		return nex.PermitCommit
-	case "report":
-		return nex.PermitWork
-	case "review":
-		return nex.PermitReview
-	case "resolve", "failure":
-		return nex.PermitDecide
-	case "return", "incomplete":
-		return nex.PermitReturn
-	default:
-		return ""
-	}
-}
-
-func hasPermission(g nex.RoleGrant, p nex.ProtocolPermission) bool {
-	for _, v := range g.Permissions {
-		if v == p {
-			return true
+func findStageExecIndex(stages []nex.StageExecution, stageID string) int {
+	for i := range stages {
+		if stages[i].StageID == stageID {
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
-func participant(spec nex.ProtocolSpec, id string) bool {
-	for _, p := range spec.Participants {
-		if p.ID() == id {
-			return true
+func upsertStageExecution(tr *nex.ProtocolV3Transcript, se nex.StageExecution) {
+	idx := findStageExecIndex(tr.Stages, se.StageID)
+	if idx >= 0 {
+		tr.Stages[idx] = se
+		return
+	}
+	tr.Stages = append(tr.Stages, se)
+}
+
+func cloneTranscriptV3(in nex.ProtocolV3Transcript) nex.ProtocolV3Transcript {
+	out := nex.ProtocolV3Transcript{
+		ProtocolID:  in.ProtocolID,
+		Stages:      make([]nex.StageExecution, len(in.Stages)),
+		Transitions: slices.Clone(in.Transitions),
+	}
+	for i, st := range in.Stages {
+		cp := st
+		if st.Report != nil {
+			r := *st.Report
+			r.Signature = bytes.Clone(st.Report.Signature)
+			cp.Report = &r
+		}
+		cp.Reviews = slices.Clone(st.Reviews)
+		out.Stages[i] = cp
+	}
+	return out
+}
+
+func participantV3(spec nex.ProtocolSpecV3, id string) bool {
+	return publicSliceHasID(spec.Participants, id)
+}
+
+func verifyCommandParticipantSigner(participants []nex.Public, cmd adapter.ProtocolCommandV3, sig []byte) (string, bool) {
+	for _, p := range participants {
+		if nex.Verify(p, adapter.DomainProtocolCommandV3, cmd, sig) == nil {
+			return p.ID(), true
 		}
 	}
-	return false
-}
-
-func knownOutcome(outcome string) bool {
-	switch nex.WorkOutcome(outcome) {
-	case nex.WorkCompleted, nex.WorkAttempted, nex.WorkRejected, nex.WorkFailedSafely, nex.WorkViolated, nex.WorkSpecDefect, nex.WorkUnreported:
-		return true
-	default:
-		return false
-	}
+	return "", false
 }
 
 func adapterID(id string) error {

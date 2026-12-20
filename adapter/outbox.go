@@ -1042,36 +1042,53 @@ func validKind(kind Kind) bool {
 
 const (
 	maxDefaultSignedObjectBytes      = 64 << 10
-	maxAccordAttestSignedObjectBytes = (512 << 10) + 4096
-	maxAccordSealedSignedObjectBytes = (4 << 20) + 4096
+	maxProtocolSpecSignedObjectBytes = nex.MaxWireSpecBytes + (64 << 10)
+	maxProtocolSignedObjectBytes     = nex.MaxWireBundleBytes + (64 << 10)
+	maxAccordPublicSignedObjectBytes = nex.MaxWireAttestBytes + (64 << 10)
+	maxAccordSealedSignedObjectBytes = nex.MaxWireBundleBytes + (64 << 10)
 )
 
 func maxSignedObjectBytes(kind Kind) int {
-	if kind == KindAccord {
-		// nex.Accord permits up to 4 MiB commands for 8-round sealed ballots
-		// and 32-option sealed tallies; allow SignedPayload envelope overhead.
+	switch kind {
+	case KindProtocol:
+		return maxProtocolSignedObjectBytes
+	case KindAccord:
+		// Native V3 Accord bundles permit up to nex.MaxWireBundleBytes plus envelope overhead.
 		return maxAccordSealedSignedObjectBytes
+	default:
+		return maxDefaultSignedObjectBytes
 	}
-	return maxDefaultSignedObjectBytes
 }
 
-func maxAccordActionSignedObjectBytes(cmd *nex.AccordCommand) int {
+func maxProtocolActionSignedObjectBytes(cmd *ProtocolCommandV3) int {
 	if cmd == nil {
-		return maxDefaultSignedObjectBytes + 4096
+		return maxProtocolSpecSignedObjectBytes
 	}
 	switch cmd.Action {
-	case "attest":
-		return maxAccordAttestSignedObjectBytes
-	case "vote":
-		if cmd.Vote != nil && cmd.Vote.Sealed != nil {
-			return maxAccordSealedSignedObjectBytes
-		}
-	case "resolve":
-		if cmd.Resolve != nil && cmd.Resolve.SealedTally != nil {
-			return maxAccordSealedSignedObjectBytes
-		}
+	case ProtocolActionCreateV3:
+		return maxProtocolSpecSignedObjectBytes
+	case ProtocolActionTranscriptV3, ProtocolActionFinalizeV3:
+		return maxProtocolSignedObjectBytes
+	default:
+		return maxProtocolSpecSignedObjectBytes
 	}
-	return maxDefaultSignedObjectBytes + 4096
+}
+
+func maxAccordActionSignedObjectBytes(cmd *AccordCommandV3) int {
+	if cmd == nil {
+		return maxAccordPublicSignedObjectBytes
+	}
+	switch cmd.Bundle.WireKind {
+	case nex.WireKindAccordPublicV3:
+		if cmd.Bundle.Public != nil && len(cmd.Bundle.Public.Attests) > 0 {
+			return maxAccordSealedSignedObjectBytes
+		}
+		return maxAccordPublicSignedObjectBytes
+	case nex.WireKindAccordTwoPhaseSealedV3, nex.WireKindAccordThresholdV3:
+		return maxAccordSealedSignedObjectBytes
+	default:
+		return maxAccordPublicSignedObjectBytes
+	}
 }
 
 func validateItem(item OutboundItem) error {
@@ -1106,11 +1123,14 @@ func validateItem(item OutboundItem) error {
 			return ErrItem
 		}
 	case KindProtocol:
-		if payload.Command == nil || payload.Command.RequestID != item.OperationID || payload.Command.ProtocolID != item.AgreementID {
+		if payload.Protocol == nil || payload.Protocol.RequestID != item.OperationID || payload.Protocol.ProtocolID != item.AgreementID {
+			return ErrItem
+		}
+		if len(item.SignedObject) > maxProtocolActionSignedObjectBytes(payload.Protocol) {
 			return ErrItem
 		}
 	case KindAccord:
-		if payload.Accord == nil || payload.Accord.RequestID != item.OperationID || payload.Accord.AccordID != item.AgreementID || payload.Accord.Height == 0 {
+		if payload.Accord == nil || payload.Accord.RequestID != item.OperationID || payload.Accord.AccordID != item.AgreementID {
 			return ErrItem
 		}
 		if len(item.SignedObject) > maxAccordActionSignedObjectBytes(payload.Accord) {

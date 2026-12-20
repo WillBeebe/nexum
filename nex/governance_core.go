@@ -401,7 +401,7 @@ func NormalizeV3BallotPrivacy(raw, defaultMode BallotPrivacy) (BallotPrivacy, er
 	switch mode {
 	case BallotPrivacyPublic, BallotPrivacyTwoPhaseSealed, BallotPrivacyThresholdPaillier:
 		return mode, nil
-	case BallotPrivacySealedPaillier:
+	case BallotPrivacy("sealed_paillier"):
 		return "", fmt.Errorf("%w: %q is retired and not permitted on V3", ErrGovernanceRetiredPrivacy, mode)
 	default:
 		return "", fmt.Errorf("%w: unsupported ballot privacy %q", ErrGovernancePolicy, mode)

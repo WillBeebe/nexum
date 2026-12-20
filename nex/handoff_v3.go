@@ -975,6 +975,19 @@ func VerifyTaskHandoffV3(h TaskHandoffV3, pins TaskHandoffV3Pins) (TaskResult, V
 	if h.Spec.ProtocolID != h.Claim.ProtocolID {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: spec protocol_id mismatch", ErrTaskHandoffV3)
 	}
+	if err := checkSubLeaseAttempt(ClaimRequest{
+		GoalID:             h.Claim.GoalID,
+		TaskID:             h.Claim.TaskID,
+		WorkerID:           h.Claim.WorkerID,
+		RequestID:          h.Claim.RequestID,
+		ProtocolID:         h.Claim.ProtocolID,
+		ExpectedGeneration: h.Claim.ExpectedGeneration,
+		LeaseUntilHeight:   h.Claim.LeaseUntilHeight,
+		ParentLease:        h.Claim.ParentLease,
+		Envelope:           h.Claim.Envelope,
+	}, h.Spec); err != nil {
+		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
+	}
 	if err := VerifyTaskTerminalBindingV3(h.Task.Authority, h.Terminal); err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}

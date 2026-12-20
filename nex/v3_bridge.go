@@ -1961,19 +1961,7 @@ func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBund
 		if slot.RequiredAttester != "" && at.AttesterID != slot.RequiredAttester {
 			return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
 		}
-		var (
-			fact    VerifiedEvidenceFact
-			govFact GovernanceEvidenceFact
-		)
-		if slot.Kind == EvidenceTaskHandoffV3 || slot.Kind == EvidenceProtocolV3 {
-			govFact, fact, err = VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
-		} else {
-			// RETIRE-IN-T2: remove legacy V2 evidence branch once session/ migrates.
-			fact, err = verifyAttestEvidence(slot, at.Payload, at.AttesterID, at.Height)
-			if err == nil {
-				govFact = mintGovernanceEvidenceFact(scope, fact)
-			}
-		}
+		govFact, fact, err := VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
 		if err != nil {
 			return verifiedTwoPhasePreTally{}, err
 		}

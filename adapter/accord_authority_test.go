@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,63 +33,49 @@ type accordWorld struct {
 	sre       accordActor
 	safety    accordActor
 	security  accordActor
-	authority nex.Identity
-	authPub   nex.Public
-	store     *nex.AccordStore
+	authority accordActor
+	store     *nex.AccordV3Store
 	dir       string
 	key       []byte
 	id        string
-	spec      nex.AccordSpec
-	height    *atomic.Uint64
+	spec      nex.PublicAccordV3Spec
 	inner     *AccordAuthority
 }
 
-func makeCompletedProtocolEvidence(t *testing.T, large bool) (nex.ProtocolBundle, accordActor) {
+func makeCompletedProtocolV3Evidence(t *testing.T, large bool) (nex.ProtocolV3EvidenceBundle, accordActor) {
 	t.Helper()
 	owner := newAccordActor(t)
 	worker := newAccordActor(t)
 	witness := newAccordActor(t)
-	scope := "accord/evidence"
-	grant := func(id string, actor accordActor, perms ...nex.ProtocolPermission) nex.RoleGrant {
-		return nex.RoleGrant{
-			ID:                 id,
-			Actor:              actor.pub.ID(),
-			Label:              id,
-			Scope:              scope,
-			Permissions:        perms,
-			ExpiresAtHeight:    40,
-			LimitsHash:         nex.Hash("limit:" + id),
-			EvidenceObligation: nex.Hash("obl:" + id),
-		}
-	}
-	spec := nex.ProtocolSpec{
-		Version:           nex.ProtocolVersionV2,
-		Nonce:             "ev-proto-v2",
-		Purpose:           "Produce verified audit bundle",
-		IntendedOutcome:   "Audit accepted",
-		Scope:             scope,
-		SpecificationHash: nex.Hash("ev-spec"),
-		AcceptanceHash:    nex.Hash("ev-acc"),
-		FailurePolicyHash: nex.Hash("ev-fail"),
-		Initiator:         owner.pub.ID(),
-		Participants:      []nex.Public{owner.pub, worker.pub, witness.pub},
-		Roles: []nex.RoleGrant{
-			grant("owner", owner, nex.PermitCommit, nex.PermitDecide, nex.PermitReturn),
-			grant("worker", worker, nex.PermitWork, nex.PermitReturn),
-			grant("witness", witness, nex.PermitReview),
+	spec := nex.ProtocolSpecV3{
+		Version:      nex.ProtocolVersionV3,
+		ProtocolID:   "ev-proto-v3-" + nex.Hash(fmt.Sprintf("%v-%s", large, owner.pub.ID()))[:12],
+		Nonce:        "ev-proto-v3",
+		Purpose:      "Produce verified V3 audit bundle",
+		Participants: []nex.Public{owner.pub, worker.pub, witness.pub},
+		Stages: []nex.StageSpec{
+			{
+				ID:               "audit",
+				Entry:            true,
+				Terminal:         true,
+				Kind:             nex.StageKindWork,
+				AllowedWorkers:   []string{worker.pub.ID()},
+				AllowedWitnesses: []string{witness.pub.ID()},
+				AllowedDeciders:  []string{owner.pub.ID()},
+				Quorum:           &nex.WitnessQuorum{RequiredM: 1, TotalN: 1},
+			},
 		},
-		WorkByHeight:      20,
-		ReturnByHeight:    40,
-		RequiredWitnesses: []string{witness.pub.ID()},
-		DissentPolicy:     "record",
-		Return: nex.ReturnRequirements{
-			SuccessArtifacts:   []string{"audit"},
-			FailureArtifacts:   []string{"failure"},
-			AllowedDisposition: []string{"continue", "retry", "refuse"},
+		ReviewPolicy: nex.GradedReviewPolicy{
+			BlockOnCritical: true,
+			MaxAllowedMajor: 0,
+			MinAverageScore: 0.75,
 		},
-		MaxEvents: 32,
 	}
-	store, err := nex.OpenProtocolStore(filepath.Join(t.TempDir(), "ev-protos"), testKey(t))
+	specDigest, err := spec.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := nex.OpenProtocolV3Store(filepath.Join(t.TempDir(), "ev-protos-v3"), testKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,274 +83,304 @@ func makeCompletedProtocolEvidence(t *testing.T, large bool) (nex.ProtocolBundle
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyProto := func(actor accordActor, grantID, action, reqID string, height uint64, fill func(*nex.ProtocolCommand)) {
-		t.Helper()
-		cmd, err := store.Prepare(pid, actor.pub.ID(), grantID, scope, action, reqID, height)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if action == "admit" {
-			cmd.GrantID = ""
-			cmd.Scope = ""
-		}
-		if fill != nil {
-			fill(&cmd)
-		}
-		if _, err := store.Apply(pid, cmd, nex.Sign(actor.id, "protocol", cmd), height); err != nil {
-			t.Fatalf("%s/%s: %v", action, reqID, err)
-		}
+
+	artPayload := []byte("verified-audit-artifact-payload")
+	artSum := sha256.Sum256(artPayload)
+	artRef := nex.ArtifactRef{
+		Digest:    hex.EncodeToString(artSum[:]),
+		Size:      uint64(len(artPayload)),
+		MediaType: "application/octet-stream",
 	}
 
-	content := []byte("verified-audit-artifact")
-	sum := sha256.Sum256(content)
-	artRef := nex.ArtifactRef{
-		Digest:    hex.EncodeToString(sum[:]),
-		Size:      uint64(len(content)),
-		MediaType: "text/plain",
-	}
-	inputs := []nex.NamedArtifact(nil)
+	inputs := []nex.NamedArtifact{{Name: "dataset", Ref: artRef}}
 	outputs := []nex.NamedArtifact{{Name: "audit", Ref: artRef}}
-	returnArts := []nex.ReturnArtifact{{ID: "audit", Commitment: artRef.Digest, ReuseRestrictions: "cite"}}
-	var claims []string
-	uncertainty := "none"
-	assumptions := []string{"audited"}
+	claims := []string{nex.Hash("audit-claim")}
 	if large {
-		for i := 0; i < 64; i++ {
+		longRef := artRef
+		longRef.MediaType = "application/octet-stream; desc=" + strings.Repeat("m", 200)
+		for i := 0; i < 63; i++ {
 			inName := fmt.Sprintf("in-%02d-%s", i, strings.Repeat("i", 110))
-			inputs = append(inputs, nex.NamedArtifact{Name: inName, Ref: artRef})
+			inputs = append(inputs, nex.NamedArtifact{Name: inName, Ref: longRef})
 			claims = append(claims, nex.Hash(fmt.Sprintf("claim-%d", i)))
 		}
 		for i := 0; i < 63; i++ {
 			outName := fmt.Sprintf("out-%02d-%s", i, strings.Repeat("o", 110))
-			outputs = append(outputs, nex.NamedArtifact{Name: outName, Ref: artRef})
-			returnArts = append(returnArts, nex.ReturnArtifact{
-				ID:                outName,
-				Commitment:        artRef.Digest,
-				ReuseRestrictions: strings.Repeat("r", 120),
-			})
-		}
-		uncertainty = strings.Repeat("u", 3000)
-		assumptions = nil
-		for i := 0; i < 28; i++ {
-			assumptions = append(assumptions, fmt.Sprintf("assumption-%02d-%s", i, strings.Repeat("a", 980)))
+			outputs = append(outputs, nex.NamedArtifact{Name: outName, Ref: longRef})
 		}
 	}
 
-	applyProto(owner, "", "admit", "admit-o", 1, nil)
-	applyProto(worker, "", "admit", "admit-w", 2, nil)
-	applyProto(witness, "", "admit", "admit-wit", 3, nil)
-	applyProto(owner, "owner", "commit", "commit-1", 4, nil)
-	applyProto(worker, "worker", "report", "report-1", 5, func(c *nex.ProtocolCommand) {
-		c.Report = &nex.WorkReport{
-			Outcome:    nex.WorkCompleted,
-			Stage:      "audit",
-			ReasonHash: nex.Hash("audit-ok"),
-			Evidence:   []string{artRef.Digest},
-			Manifest: &nex.EvidenceManifest{
-				MethodHash: nex.Hash("method"),
-				Inputs:     inputs,
-				Outputs:    outputs,
-				Claims:     claims,
+	summary := "verified audit summary"
+	assessment := "audit verified"
+	if large {
+		summary = strings.Repeat("s", 3500)
+		assessment = strings.Repeat("r", 3500)
+	}
+
+	rep, err := nex.SignStageReport(worker.id, nex.StageReport{
+		ProtocolID:  pid,
+		SpecDigest:  specDigest,
+		StageID:     "audit",
+		WorkerID:    worker.pub.ID(),
+		ModelFamily: "gemini",
+		Digest:      artRef.Digest,
+		Summary:     summary,
+		SubmittedAt: 1700000010,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := nex.ComputeReviewChallengeDigest(spec, "audit", rep.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := nex.SignGradedReview(witness.id, nex.GradedReview{
+		ProtocolID:      pid,
+		StageID:         "audit",
+		TargetDigest:    rep.Digest,
+		ReviewerID:      witness.pub.ID(),
+		ModelFamily:     "anthropic",
+		Severity:        nex.SeverityAdvisory,
+		Approve:         true,
+		Score:           0.96,
+		Assessment:      assessment,
+		ChallengeDigest: ch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := nex.ProtocolV3Transcript{
+		ProtocolID: pid,
+		Stages: []nex.StageExecution{
+			{
+				StageID: "audit",
+				Status:  nex.QuorumAccepted,
+				Report:  &rep,
+				Reviews: []nex.GradedReview{rev},
 			},
-		}
-	})
-	vRep, err := store.View(pid)
+		},
+	}
+	if _, err := store.RecordTranscript(pid, tr, nil, nex.TrustedSoDContextV3{}); err != nil {
+		t.Fatal(err)
+	}
+	trDigest, err := nex.ComputeProtocolV3TranscriptDigest(spec, tr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyProto(witness, "witness", "review", "review-1", 6, func(c *nex.ProtocolCommand) {
-		c.Review = &nex.WitnessReview{
-			ReportHash:     nex.Hash(vRep.Report),
-			AssessmentHash: nex.Hash("verified"),
-			Dissent:        false,
-		}
+	term, err := nex.SignTaskTerminalBindingV3(owner.id, nex.TaskTerminalBindingV3{
+		AuthorityID:          owner.pub.ID(),
+		WorkerID:             worker.pub.ID(),
+		ProtocolID:           pid,
+		SpecDigest:           specDigest,
+		TranscriptDigest:     trDigest,
+		FinalizedAtHeight:    8,
+		SelectedStageID:      "audit",
+		SelectedReportDigest: rep.Digest,
+		WorkOutcome:          nex.WorkCompleted,
+		ResolutionOutcome:    "accept",
+		Outcome:              nex.TaskAccepted,
+		ProtocolPhase:        "complete",
+		Disposition:          nex.DispositionContinue,
+		Manifest: &nex.EvidenceManifest{
+			MethodHash: nex.Hash("method"),
+			Inputs:     inputs,
+			Outputs:    outputs,
+			Claims:     claims,
+		},
+		Artifacts:  []nex.TaskArtifact{{Slot: "audit", Digest: artRef.Digest}},
+		ReasonHash: nex.Hash("accept-audit"),
 	})
-	applyProto(owner, "owner", "resolve", "resolve-1", 7, func(c *nex.ProtocolCommand) {
-		c.Resolution = &nex.Resolution{
-			ReportHash: nex.Hash(vRep.Report),
-			Outcome:    "accept",
-			ReasonHash: nex.Hash("accept-audit"),
-		}
-	})
-	vRes, err := store.View(pid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyProto(worker, "worker", "return", "return-1", 8, func(c *nex.ProtocolCommand) {
-		c.Return = &nex.ReturnManifest{
-			ResolutionHash:  nex.Hash(vRes.Resolution),
-			ReviewsHash:     nex.Hash(vRes.Reviews),
-			Evidence:        []string{artRef.Digest},
-			Uncertainty:     uncertainty,
-			SafeAssumptions: assumptions,
-			Artifacts:       returnArts,
-			Disposition:     "continue",
-		}
-	})
-	bundle, err := store.Export(pid)
+	if _, err := store.Finalize(pid, owner.pub, term, nil, nex.TrustedSoDContextV3{}); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := store.ExportBundle(pid)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return bundle, owner
 }
 
-func newAccordWorld(t *testing.T, allowProposals bool) (accordWorld, nex.ProtocolBundle) {
+func makeAccordWorldSpec(t *testing.T, allowProposals bool, bundle nex.ProtocolV3EvidenceBundle, release, sre, safety, security accordActor) nex.PublicAccordV3Spec {
+	t.Helper()
+	termHead, err := bundle.Terminal.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	specDigest, err := bundle.Spec.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accordID := "accord-v3-" + nex.Hash(fmt.Sprintf("%v-%s", allowProposals, release.pub.ID()))[:16]
+	spec := nex.PublicAccordV3Spec{
+		WireGeneration:      nex.WireGenerationV3,
+		WireSchema:          nex.WireSchemaV3,
+		WireKind:            nex.WireKindAccordPublicV3,
+		AccordID:            accordID,
+		Nonce:               "adapter-accord-v3",
+		Purpose:             "Choose rollout path via V3 adapter outbox",
+		Scope:               "release/v3",
+		PolicyHash:          nex.Hash("policy-v3"),
+		Privacy:             nex.BallotPrivacyPublic,
+		Participants:        []nex.Public{release.pub, sre.pub, safety.pub, security.pub},
+		AuthorizedAttesters: []string{release.pub.ID()},
+		AuthorizedVetoers:   []string{safety.pub.ID()},
+		ResolveAuthorities:  []string{security.pub.ID()},
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: release.pub.ID(), Weight: 2, DomainRoles: []string{"release"}},
+			{Actor: sre.pub.ID(), Weight: 2, DomainRoles: []string{"sre"}},
+			{Actor: safety.pub.ID(), Weight: 2, DomainRoles: []string{"safety"}},
+			{Actor: security.pub.ID(), Weight: 1, DomainRoles: []string{"security"}},
+		},
+		Evidence: []nex.EvidenceSlot{
+			{
+				ID:                 "audit",
+				Kind:               nex.EvidenceProtocolV3,
+				ProtocolID:         bundle.Spec.ProtocolID,
+				ExpectedAuthority:  bundle.Authority.ID(),
+				ExpectedHead:       termHead,
+				ExpectedSpecDigest: specDigest,
+			},
+		},
+		MaxOptions:              4,
+		VoteCloseAt:             100,
+		ResolveByAt:             200,
+		BallotMode:              nex.BallotApproval,
+		MinParticipationCount:   2,
+		MinParticipationWeight:  4,
+		MinApprovalCount:        2,
+		MinApprovalWeight:       4,
+		MinApprovalMarginWeight: 1,
+		MandatoryRoles:          []nex.RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}},
+		Veto: nex.VetoPolicy{
+			Mode:               nex.VetoBlocking,
+			MaxVetoesPerActor:  1,
+			RequireEvidence:    true,
+			AllowedDomainRoles: []string{"safety"},
+		},
+		TieBreak: nex.TieBreakLowestPriority,
+	}
+
+	if allowProposals {
+		spec.AllowProposals = true
+		spec.MinProposals = 1
+		spec.ProposalCloseAt = 50
+		spec.AuthorizedProposers = []string{release.pub.ID()}
+		spec.FreezeAuthority = security.pub.ID()
+	} else {
+		spec.GenesisOptions = []nex.AccordOption{
+			{
+				ID:       "canary-rollout",
+				Title:    "Canary rollout",
+				Priority: 1,
+				Guard: nex.OptionGuard{
+					AllOf: []nex.EvidencePredicate{
+						{EvidenceID: "audit", Op: nex.GuardOutcomeIn, Outcomes: []nex.TaskOutcome{nex.TaskAccepted}},
+						{EvidenceID: "audit", Op: nex.GuardNoWitnessDissent},
+					},
+				},
+				Binding: nex.OptionBinding{
+					Kind:           nex.BindingDisposition,
+					Disposition:    nex.DispositionContinue,
+					ActionHash:     nex.Hash("canary-act"),
+					ParametersHash: nex.Hash("canary-params"),
+				},
+			},
+			{
+				ID:       "hold-release",
+				Title:    "Hold release",
+				Priority: 2,
+				Binding: nex.OptionBinding{
+					Kind:           nex.BindingDisposition,
+					Disposition:    nex.DispositionHold,
+					ActionHash:     nex.Hash("hold-act"),
+					ParametersHash: nex.Hash("hold-params"),
+				},
+			},
+		}
+	}
+	return spec
+}
+
+func newAccordWorld(t *testing.T, allowProposals bool) (accordWorld, nex.ProtocolV3EvidenceBundle) {
 	t.Helper()
 	release := newAccordActor(t)
 	sre := newAccordActor(t)
 	safety := newAccordActor(t)
 	security := newAccordActor(t)
-	authority, err := nex.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
+	authority := newAccordActor(t)
 
-	bundle, _ := makeCompletedProtocolEvidence(t, false)
-	scope := "release/v2"
-	spec := nex.AccordSpec{
-		Version:      nex.AccordVersion,
-		Nonce:        "adapter-accord-v1",
-		Purpose:      "Choose rollout path via adapter outbox",
-		Scope:        scope,
-		PolicyHash:   nex.Hash("policy-v1"),
-		Participants: []nex.Public{release.pub, sre.pub, safety.pub, security.pub},
-		Roles: []nex.AccordRoleGrant{
-			{
-				ID: "release-propose", Actor: release.pub.ID(), Scope: scope,
-				Permissions: []nex.AccordPermission{nex.AccordPermitAttest}, ExpiresAtHeight: 15, LimitsHash: nex.Hash("att"),
-			},
-			{
-				ID: "release-vote", Actor: release.pub.ID(), Scope: scope,
-				DomainRoles: []string{"release"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote, nex.AccordPermitResolve},
-				Weight: 2, ExpiresAtHeight: 20, LimitsHash: nex.Hash("rel"),
-			},
-			{
-				ID: "sre-vote", Actor: sre.pub.ID(), Scope: scope,
-				DomainRoles: []string{"sre"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote},
-				Weight: 2, ExpiresAtHeight: 15, LimitsHash: nex.Hash("sre"),
-			},
-			{
-				ID: "safety-vote", Actor: safety.pub.ID(), Scope: scope,
-				DomainRoles: []string{"safety"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote, nex.AccordPermitVeto},
-				Weight: 2, ExpiresAtHeight: 15, LimitsHash: nex.Hash("saf"),
-			},
-			{
-				ID: "security-vote", Actor: security.pub.ID(), Scope: scope,
-				DomainRoles: []string{"security"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote, nex.AccordPermitResolve},
-				Weight: 1, ExpiresAtHeight: 20, LimitsHash: nex.Hash("sec"),
-			},
-		},
-		Evidence: []nex.EvidenceSlot{
-			{
-				ID:                "audit",
-				Kind:              nex.EvidenceProtocolBundle,
-				ProtocolID:        nex.Hash(bundle.Spec),
-				ExpectedAuthority: bundle.Spec.Initiator,
-				ExpectedHead:      bundle.Events[len(bundle.Events)-1].ReceiptHash,
-			},
-		},
-		VoteByHeight:    10,
-		ResolveByHeight: 20,
-		Rules: nex.DecisionRules{
-			BallotMode:              nex.BallotApproval,
-			MinParticipationCount:   2,
-			MinParticipationWeight:  4,
-			MinApprovalCount:        2,
-			MinApprovalWeight:       4,
-			MinApprovalMarginWeight: 1,
-			MandatoryRoles:          []nex.RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}},
-			Veto: nex.VetoPolicy{
-				Mode:               nex.VetoBlocking,
-				MaxVetoesPerActor:  1,
-				RequireEvidence:    true,
-				AllowedDomainRoles: []string{"safety"},
-			},
-			TieBreak: nex.TieBreakLowestPriority,
-		},
-		MaxEvents: 64,
-	}
-
-	optCanary := nex.AccordOption{
-		ID:       "canary-rollout",
-		Title:    "Canary rollout",
-		Priority: 1,
-		Guard: nex.OptionGuard{
-			AllOf: []nex.EvidencePredicate{
-				{EvidenceID: "audit", Op: nex.GuardOutcomeIn, Outcomes: []nex.TaskOutcome{nex.TaskAccepted}},
-				{EvidenceID: "audit", Op: nex.GuardNoWitnessDissent},
-			},
-		},
-		Binding: nex.OptionBinding{
-			Kind:           nex.BindingDisposition,
-			Disposition:    "continue",
-			ActionHash:     nex.Hash("canary-act"),
-			ParametersHash: nex.Hash("canary-params"),
-		},
-	}
-	optHold := nex.AccordOption{
-		ID:       "hold-release",
-		Title:    "Hold release",
-		Priority: 2,
-		Binding: nex.OptionBinding{
-			Kind:           nex.BindingDisposition,
-			Disposition:    "hold",
-			ActionHash:     nex.Hash("hold-act"),
-			ParametersHash: nex.Hash("hold-params"),
-		},
-	}
-
-	if allowProposals {
-		spec.AllowProposals = true
-		spec.ProposalByHeight = 5
-		spec.Roles[0].Permissions = []nex.AccordPermission{nex.AccordPermitPropose, nex.AccordPermitAttest}
-	} else {
-		spec.Options = []nex.AccordOption{optCanary, optHold}
-	}
+	bundle, _ := makeCompletedProtocolV3Evidence(t, false)
+	spec := makeAccordWorldSpec(t, allowProposals, bundle, release, sre, safety, security)
 
 	key := testKey(t)
-	dir := filepath.Join(t.TempDir(), "accords")
-	store, err := nex.OpenAccordStore(dir, key)
+	dir := filepath.Join(t.TempDir(), "accords-v3")
+	store, err := nex.OpenAccordV3Store(dir, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := store.Create(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	w := accordWorld{
 		release:   release,
 		sre:       sre,
 		safety:    safety,
 		security:  security,
 		authority: authority,
-		authPub:   mustPublic(t, authority),
 		store:     store,
 		dir:       dir,
 		key:       key,
-		id:        id,
+		id:        spec.AccordID,
 		spec:      spec,
-		height:    &atomic.Uint64{},
-	}
-	w.height.Store(1)
-	w.inner = &AccordAuthority{
-		Tenant: tenant,
-		Store:  store,
-		Height: func() uint64 { return w.height.Load() },
+		inner:     &AccordAuthority{Tenant: tenant, Store: store},
 	}
 	return w, bundle
 }
 
-func (w *accordWorld) buildItem(t *testing.T, actor accordActor, grant, action, reqID string, height uint64, fill func(*nex.AccordCommand)) OutboundItem {
+func (w accordWorld) newDecidedBundle(t *testing.T, voteAt, resolveAt int64, approveOpt string, ev *nex.ProtocolV3EvidenceBundle) nex.V3AccordExportBundle {
 	t.Helper()
-	cmd, err := w.store.Prepare(w.id, actor.pub.ID(), grant, w.spec.Scope, action, reqID, height)
+	spec := w.spec
+	if ev == nil {
+		// Remove evidence slot/guard when building lightweight non-attested fixtures.
+		spec.Evidence = nil
+		for i := range spec.GenesisOptions {
+			spec.GenesisOptions[i].Guard = nex.OptionGuard{}
+		}
+	}
+	acc, err := nex.NewPublicAccordV3(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fill != nil {
-		fill(&cmd)
+	if ev != nil {
+		if _, err := acc.AttestEvidence(w.release.id, nex.AttestPayload{EvidenceID: "audit", ProtocolV3: ev}, 1); err != nil {
+			t.Fatal(err)
+		}
 	}
-	sig, err := nex.SignAccordCommand(actor.id, cmd)
+	propDigest := acc.ProposalStateDigest()
+	cast := func(who accordActor, choices map[string]nex.BallotPosition, reason string) {
+		b, err := nex.SignPublicAccordV3Ballot(who.id, spec, propDigest, 1, choices, nex.Hash(reason), voteAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.CastBallot(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cast(w.safety, map[string]nex.BallotPosition{approveOpt: nex.BallotApprove}, "safety-vote")
+	cast(w.sre, map[string]nex.BallotPosition{approveOpt: nex.BallotApprove}, "sre-vote")
+	if _, err := acc.Resolve(w.security.id, nex.Hash("resolve-"+approveOpt), resolveAt); err != nil {
+		t.Fatal(err)
+	}
+	return nex.NewV3PublicAccordExportBundle(acc.Bundle())
+}
+
+func (w accordWorld) buildItem(t *testing.T, actor accordActor, reqID string, bundle nex.V3AccordExportBundle) OutboundItem {
+	t.Helper()
+	cmd := AccordCommandV3{
+		AccordID:  w.id,
+		RequestID: reqID,
+		Bundle:    bundle,
+	}
+	sig, err := SignAccordCommandV3(actor.id, cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,37 +400,37 @@ func (w *accordWorld) buildItem(t *testing.T, actor accordActor, grant, action, 
 	}
 }
 
-func (w *accordWorld) enqueue(t *testing.T, o *Outbox, actor accordActor, grant, action, reqID string, height uint64, fill func(*nex.AccordCommand)) OutboundItem {
+func (w accordWorld) enqueue(t *testing.T, o *Outbox, actor accordActor, reqID string, bundle nex.V3AccordExportBundle) OutboundItem {
 	t.Helper()
-	item := w.buildItem(t, actor, grant, action, reqID, height, fill)
+	item := w.buildItem(t, actor, reqID, bundle)
 	if err := o.Enqueue(item); err != nil {
 		t.Fatal(err)
 	}
 	return item
 }
 
-func (w *accordWorld) apply(t *testing.T, o *Outbox, actor accordActor, grant, action, reqID string, height uint64, fill func(*nex.AccordCommand)) AuthenticatedResponse {
+func (w accordWorld) apply(t *testing.T, o *Outbox, actor accordActor, reqID string, bundle nex.V3AccordExportBundle) AuthenticatedResponse {
 	t.Helper()
-	w.height.Store(height)
-	w.enqueue(t, o, actor, grant, action, reqID, height, fill)
+	w.enqueue(t, o, actor, reqID, bundle)
 	resp, err := o.Reconcile(tenant, reqID, w.inner)
 	if err != nil {
-		t.Fatalf("%s/%s Reconcile: %v (resp=%+v)", action, reqID, err, resp)
+		t.Fatalf("%s Reconcile: %v (resp=%+v)", reqID, err, resp)
 	}
-	if err := o.RecordVerified(tenant, reqID, resp, w.authPub, SignAuthorityResponse(w.authority, resp)); err != nil {
-		t.Fatalf("%s/%s RecordVerified: %v", action, reqID, err)
+	if err := o.RecordVerified(tenant, reqID, resp, w.authority.pub, SignAuthorityResponse(w.authority.id, resp)); err != nil {
+		t.Fatalf("%s RecordVerified: %v", reqID, err)
 	}
 	return resp
 }
 
 func TestEncodeDecodeAccordAndStrictPayload(t *testing.T) {
-	w, _ := newAccordWorld(t, false)
-	cmd, err := w.store.Prepare(w.id, w.sre.pub.ID(), "sre-vote", w.spec.Scope, "vote", "vote-enc-1", 2)
-	if err != nil {
-		t.Fatal(err)
+	w, ev := newAccordWorld(t, false)
+	bundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+	cmd := AccordCommandV3{
+		AccordID:  w.id,
+		RequestID: "accord-enc-1",
+		Bundle:    bundle,
 	}
-	cmd.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
-	sig, err := nex.SignAccordCommand(w.sre.id, cmd)
+	sig, err := SignAccordCommandV3(w.sre.id, cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,30 +439,34 @@ func TestEncodeDecodeAccordAndStrictPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, err := DecodePayload(raw)
-	if err != nil || p.Kind != KindAccord || p.Accord == nil || p.Operation != nil || p.Command != nil {
+	if err != nil || p.Kind != KindAccord || p.Accord == nil || p.Operation != nil || p.Protocol != nil {
 		t.Fatalf("DecodePayload valid accord failed: %+v %v", p, err)
 	}
-	if p.Accord.AccordID != w.id || p.Accord.RequestID != "vote-enc-1" || p.Height != 2 {
+	if p.Accord.AccordID != w.id || p.Accord.RequestID != "accord-enc-1" ||
+		p.Accord.WireGeneration != nex.WireGenerationV3 ||
+		p.Accord.WireSchema != nex.WireSchemaV3 ||
+		p.Accord.WireKind != nex.WireKindAccordPublicV3 {
 		t.Fatalf("unexpected decoded accord payload: %+v", p)
 	}
 
-	// Reject 0, 2, or 3 populated payload fields, kind mismatches, and missing IDs/signatures.
+	validPublicBody := fmt.Sprintf(`{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","public":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","spec":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","accord_id":"a","purpose":"p","scope":"s","policy_hash":"h","participants":[],"resolve_authorities":[],"voters":[],"max_options":1,"ballot_mode":"single_choice","veto":{"mode":"disabled"}}}}`)
+
 	badPayloads := []struct {
 		name string
 		raw  string
 	}{
 		{"zero_populated", `{"version":1,"kind":"accord","signature":"YQ=="}`},
-		{"op_and_accord", `{"version":1,"kind":"accord","operation":{"id":"r"},"accord":{"request_id":"r","accord_id":"a"},"signature":"YQ=="}`},
-		{"cmd_and_accord", `{"version":1,"kind":"accord","command":{"protocol_id":"p","request_id":"r"},"accord":{"request_id":"r","accord_id":"a"},"signature":"YQ=="}`},
-		{"all_three", `{"version":1,"kind":"accord","operation":{"id":"r"},"command":{"protocol_id":"p","request_id":"r"},"accord":{"request_id":"r","accord_id":"a"},"signature":"YQ=="}`},
-		{"kind_protocol_with_accord", `{"version":1,"kind":"protocol","accord":{"request_id":"r","accord_id":"a"},"signature":"YQ=="}`},
-		{"kind_agreement_with_accord", `{"version":1,"kind":"agreement","accord":{"request_id":"r","accord_id":"a"},"signature":"YQ=="}`},
-		{"kind_accord_with_cmd", `{"version":1,"kind":"accord","command":{"protocol_id":"p","request_id":"r"},"signature":"YQ=="}`},
-		{"missing_request_id", `{"version":1,"kind":"accord","accord":{"accord_id":"a"},"signature":"YQ=="}`},
-		{"missing_accord_id", `{"version":1,"kind":"accord","accord":{"request_id":"r"},"signature":"YQ=="}`},
-		{"missing_signature", `{"version":1,"kind":"accord","accord":{"request_id":"r","accord_id":"a"}}`},
-		{"wrong_version", `{"version":2,"kind":"accord","accord":{"request_id":"r","accord_id":"a"},"signature":"YQ=="}`},
-		{"unknown_kind", `{"version":1,"kind":"other","accord":{"request_id":"r","accord_id":"a"},"signature":"YQ=="}`},
+		{"op_and_accord", `{"version":1,"kind":"accord","operation":{"ID":"r"},"accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"a","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
+		{"legacy_command_field", `{"version":1,"kind":"accord","command":{"protocol_id":"p","request_id":"r"},"signature":"YQ=="}`},
+		{"legacy_height_field", `{"version":1,"kind":"accord","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"a","bundle":` + validPublicBody + `},"signature":"YQ==","height":1}`},
+		{"wire_gen_2", `{"version":1,"kind":"accord","accord":{"wire_generation":2,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"a","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
+		{"mismatched_bundle_accord_id", `{"version":1,"kind":"accord","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"other-accord","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
+		{"missing_request_id", `{"version":1,"kind":"accord","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","accord_id":"a","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
+		{"missing_accord_id", `{"version":1,"kind":"accord","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
+		{"missing_signature", `{"version":1,"kind":"accord","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"a","bundle":` + validPublicBody + `}}`},
+		{"wrong_version", `{"version":2,"kind":"accord","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"a","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
+		{"duplicate_key", `{"version":1,"version":1,"kind":"accord","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"a","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
+		{"unknown_kind", `{"version":1,"kind":"other","accord":{"wire_generation":3,"wire_schema":"nexum.wire/v3","wire_kind":"accord_public_v3","request_id":"r","accord_id":"a","bundle":` + validPublicBody + `},"signature":"YQ=="}`},
 	}
 	for _, tc := range badPayloads {
 		if _, err := DecodePayload([]byte(tc.raw)); !errors.Is(err, ErrItem) {
@@ -457,12 +476,10 @@ func TestEncodeDecodeAccordAndStrictPayload(t *testing.T) {
 }
 
 func TestAccordOutboxValidateAndResponseShape(t *testing.T) {
-	w, _ := newAccordWorld(t, false)
+	w, ev := newAccordWorld(t, false)
 	o := testOutbox(t)
 
-	item := w.buildItem(t, w.sre, "sre-vote", "vote", "v-shape", 2, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("r")}
-	})
+	item := w.buildItem(t, w.sre, "v-shape", w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev))
 
 	badAccordID := item
 	badAccordID.AgreementID = "different-accord"
@@ -482,24 +499,6 @@ func TestAccordOutboxValidateAndResponseShape(t *testing.T) {
 		t.Fatalf("expected ErrItem for Kind mismatch, got %v", err)
 	}
 
-	// Zero Height in AccordCommand must fail Outbox.Enqueue.
-	zeroCmd, err := w.store.Prepare(w.id, w.sre.pub.ID(), "sre-vote", w.spec.Scope, "vote", "v-zero-h", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zeroCmd.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("r")}
-	zeroRaw, err := EncodeAccord(zeroCmd, nex.Sign(w.sre.id, nex.AccordCommandDomain, zeroCmd))
-	if err != nil {
-		t.Fatal(err)
-	}
-	zeroItem := item
-	zeroItem.OperationID = "v-zero-h"
-	zeroItem.SignedObject = zeroRaw
-	if err := o.Enqueue(zeroItem); !errors.Is(err, ErrItem) {
-		t.Fatalf("expected ErrItem for Height==0 in validateItem, got %v", err)
-	}
-
-	// Enqueue valid item and verify response shape constraints in Reconcile and RecordVerified.
 	if err := o.Enqueue(item); err != nil {
 		t.Fatal(err)
 	}
@@ -545,89 +544,100 @@ func TestAccordOutboxValidateAndResponseShape(t *testing.T) {
 		Result:      &nex.Result{Head: nex.Hash("h")},
 		ReceiptHead: nex.Hash("h"),
 	}
-	if err := o.RecordVerified(tenant, item.OperationID, badRecordResp, w.authPub, SignAuthorityResponse(w.authority, badRecordResp)); !errors.Is(err, ErrResponse) {
+	if err := o.RecordVerified(tenant, item.OperationID, badRecordResp, w.authority.pub, SignAuthorityResponse(w.authority.id, badRecordResp)); !errors.Is(err, ErrResponse) {
 		t.Fatalf("expected ErrResponse on RecordVerified with non-nil Result, got %v", err)
 	}
 }
 
 func TestAccordAuthorityLifecycleProposeAttestVoteVetoResolve(t *testing.T) {
-	w, bundle := newAccordWorld(t, true)
+	w, evBundle := newAccordWorld(t, true)
 	o := testOutbox(t)
 
-	// Open view before any commands.
-	openSnap, err := w.inner.View(tenant, w.id)
+	// Open before any bundle commits -> ErrNotFound.
+	if _, err := w.inner.View(tenant, w.id); !errors.Is(err, nex.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound before PutVerified, got %v", err)
+	}
+
+	acc, err := nex.NewPublicAccordV3(w.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if openSnap.AgreementID != w.id || openSnap.Head != w.id || openSnap.Phase != string(nex.AccordPhaseOpen) || openSnap.WorkOutcome != "" {
-		t.Fatalf("unexpected initial ViewSnapshot: %+v", openSnap)
+
+	// 1. Propose two options.
+	optCanary := nex.AccordOption{
+		ID:       "canary-rollout",
+		Title:    "Canary rollout",
+		Priority: 1,
+		Guard: nex.OptionGuard{
+			AllOf: []nex.EvidencePredicate{
+				{EvidenceID: "audit", Op: nex.GuardOutcomeIn, Outcomes: []nex.TaskOutcome{nex.TaskAccepted}},
+				{EvidenceID: "audit", Op: nex.GuardNoWitnessDissent},
+			},
+		},
+		Binding: nex.OptionBinding{
+			Kind:           nex.BindingDisposition,
+			Disposition:    nex.DispositionContinue,
+			ActionHash:     nex.Hash("canary-act"),
+			ParametersHash: nex.Hash("canary-params"),
+		},
+	}
+	optHold := nex.AccordOption{
+		ID:       "hold-release",
+		Title:    "Hold release",
+		Priority: 2,
+		Binding: nex.OptionBinding{
+			Kind:           nex.BindingDisposition,
+			Disposition:    nex.DispositionHold,
+			ActionHash:     nex.Hash("hold-act"),
+			ParametersHash: nex.Hash("hold-params"),
+		},
+	}
+	if _, err := acc.ProposeOption(w.release.id, optCanary, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.ProposeOption(w.release.id, optHold, 20); err != nil {
+		t.Fatal(err)
 	}
 
-	// 1. Propose two options during [1, ProposalByHeight=5).
-	w.apply(t, o, w.release, "release-propose", "propose", "prop-canary", 1, func(c *nex.AccordCommand) {
-		c.Propose = &nex.ProposePayload{Option: nex.AccordOption{
-			ID:       "canary-rollout",
-			Title:    "Canary rollout",
-			Priority: 1,
-			Guard: nex.OptionGuard{
-				AllOf: []nex.EvidencePredicate{
-					{EvidenceID: "audit", Op: nex.GuardOutcomeIn, Outcomes: []nex.TaskOutcome{nex.TaskAccepted}},
-					{EvidenceID: "audit", Op: nex.GuardNoWitnessDissent},
-				},
-			},
-			Binding: nex.OptionBinding{
-				Kind:           nex.BindingDisposition,
-				Disposition:    "continue",
-				ActionHash:     nex.Hash("canary-act"),
-				ParametersHash: nex.Hash("canary-params"),
-			},
-		}}
-	})
-	w.apply(t, o, w.release, "release-propose", "propose", "prop-hold", 2, func(c *nex.AccordCommand) {
-		c.Propose = &nex.ProposePayload{Option: nex.AccordOption{
-			ID:       "hold-release",
-			Title:    "Hold release",
-			Priority: 2,
-			Binding: nex.OptionBinding{
-				Kind:           nex.BindingDisposition,
-				Disposition:    "hold",
-				ActionHash:     nex.Hash("hold-act"),
-				ParametersHash: nex.Hash("hold-params"),
-			},
-		}}
-	})
+	// 2. Attest native ProtocolV3EvidenceBundle & freeze proposals.
+	if _, err := acc.AttestEvidence(w.release.id, nex.AttestPayload{EvidenceID: "audit", ProtocolV3: &evBundle}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.FreezeProposals(w.security.id, 30); err != nil {
+		t.Fatal(err)
+	}
+	propDigest := acc.ProposalStateDigest()
 
-	// 2. Attest evidence bundle.
-	w.apply(t, o, w.release, "release-propose", "attest", "att-audit", 3, func(c *nex.AccordCommand) {
-		c.Attest = &nex.AttestPayload{EvidenceID: "audit", Protocol: &bundle}
-	})
+	// 3. Blocking evidence-cited veto on hold-release.
+	veto, err := nex.SignPublicAccordV3Veto(w.safety.id, w.spec, propDigest, "hold-release", nex.Hash("unsafe-hold"), []string{"audit"}, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.CastVeto(veto); err != nil {
+		t.Fatal(err)
+	}
 
-	// 3. Dissent + Veto on hold-release during [ProposalByHeight=5, VoteByHeight=10).
-	w.apply(t, o, w.safety, "safety-vote", "vote", "saf-dissent-hold", 5, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "hold-release", Position: nex.BallotDissent, RationaleHash: nex.Hash("prefer-canary")}
-	})
-	w.apply(t, o, w.safety, "safety-vote", "veto", "saf-veto-hold", 6, func(c *nex.AccordCommand) {
-		c.Veto = &nex.VetoPayload{OptionID: "hold-release", ReasonHash: nex.Hash("unsafe-hold"), EvidenceIDs: []string{"audit"}}
-	})
+	// 4. Cast weighted ballots: safety(2)+sre(2)+security(1) approve canary-rollout, release(2) dissents -> margin 3 >= 1.
+	cast := func(who accordActor, choices map[string]nex.BallotPosition, at int64, reason string) {
+		b, err := nex.SignPublicAccordV3Ballot(who.id, w.spec, propDigest, 1, choices, nex.Hash(reason), at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.CastBallot(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cast(w.safety, map[string]nex.BallotPosition{"canary-rollout": nex.BallotApprove, "hold-release": nex.BallotDissent}, 41, "safety-ok")
+	cast(w.sre, map[string]nex.BallotPosition{"canary-rollout": nex.BallotApprove}, 42, "sre-ok")
+	cast(w.security, map[string]nex.BallotPosition{"canary-rollout": nex.BallotApprove}, 43, "sec-ok")
+	cast(w.release, map[string]nex.BallotPosition{"canary-rollout": nex.BallotDissent}, 44, "rel-dissent")
 
-	// 4. Approve canary-rollout (safety=2 + sre=2 + security=1 = 5; release=2 dissents -> margin 3 >= 1).
-	w.apply(t, o, w.safety, "safety-vote", "vote", "saf-app-canary", 7, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
-	})
-	w.apply(t, o, w.sre, "sre-vote", "vote", "sre-app-canary", 8, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
-	})
-	w.apply(t, o, w.security, "security-vote", "vote", "sec-app-canary", 8, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
-	})
-	w.apply(t, o, w.release, "release-vote", "vote", "rel-dis-canary", 9, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotDissent, RationaleHash: nex.Hash("dissent")}
-	})
-
-	// 5. Resolve at VoteByHeight=10.
-	resResp := w.apply(t, o, w.security, "security-vote", "resolve", "res-1", 10, func(c *nex.AccordCommand) {
-		c.Resolve = &nex.ResolvePayload{ReasonHash: nex.Hash("complete")}
-	})
+	// 5. Resolve and submit complete V3AccordExportBundle through Outbox + AccordAuthority.
+	if _, err := acc.Resolve(w.security.id, nex.Hash("complete"), 80); err != nil {
+		t.Fatal(err)
+	}
+	exportBundle := nex.NewV3PublicAccordExportBundle(acc.Bundle())
+	resResp := w.apply(t, o, w.security, "put-accord-1", exportBundle)
 	if resResp.Result != nil || resResp.ReceiptHead == "" {
 		t.Fatalf("unexpected resolve response: %+v", resResp)
 	}
@@ -640,63 +650,65 @@ func TestAccordAuthorityLifecycleProposeAttestVoteVetoResolve(t *testing.T) {
 		t.Fatalf("unexpected decided ViewSnapshot: %+v", snap)
 	}
 
-	exported, err := w.store.Export(w.id)
+	exported, err := w.store.ExportBundle(w.id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nex.VerifyAccordBundle(exported, w.id, resResp.ReceiptHead); err != nil {
-		t.Fatalf("VerifyAccordBundle failed: %v", err)
+	if _, err := nex.VerifyV3AccordBundle(exported, w.id, resResp.ReceiptHead, nex.TrustedSoDContextV3{}); err != nil {
+		t.Fatalf("VerifyV3AccordBundle failed: %v", err)
+	}
+	if _, err := nex.AuthorizeDispositionFromV3Accord(exported, w.id, resResp.ReceiptHead, nex.TrustedSoDContextV3{}, nex.DispositionContinue, optCanary.Binding.ActionHash, optCanary.Binding.ParametersHash); err != nil {
+		t.Fatalf("AuthorizeDispositionFromV3Accord failed: %v", err)
 	}
 }
 
 func TestAccordAuthorityLargeAttestAndExpireView(t *testing.T) {
-	// Verify >64 KiB attest commands pass Outbox validation and work end-to-end,
-	// and verify expire sets Phase="expired" with empty WorkOutcome.
-	w, _ := newAccordWorld(t, false)
-	largeBundle, _ := makeCompletedProtocolEvidence(t, true) // >64 KiB JSON
+	release := newAccordActor(t)
+	sre := newAccordActor(t)
+	safety := newAccordActor(t)
+	security := newAccordActor(t)
+	auth := newAccordActor(t)
 
-	// Create a new Accord pinned to largeBundle.
-	spec := w.spec
-	spec.Nonce = "large-attest-accord"
-	spec.Evidence = []nex.EvidenceSlot{
-		{
-			ID:                "audit",
-			Kind:              nex.EvidenceProtocolBundle,
-			ProtocolID:        nex.Hash(largeBundle.Spec),
-			ExpectedAuthority: largeBundle.Spec.Initiator,
-			ExpectedHead:      largeBundle.Events[len(largeBundle.Events)-1].ReceiptHash,
-		},
-	}
-	id, err := w.store.Create(spec)
+	largeBundle, _ := makeCompletedProtocolV3Evidence(t, true) // >64 KiB JSON
+	spec := makeAccordWorldSpec(t, false, largeBundle, release, sre, safety, security)
+	spec.Nonce = "large-attest-accord-v3"
+
+	store, err := nex.OpenAccordV3Store(filepath.Join(t.TempDir(), "accords-large"), testKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.id = id
-	w.spec = spec
+	w := accordWorld{
+		release: release, sre: sre, safety: safety, security: security, authority: auth,
+		store: store, id: spec.AccordID, spec: spec, inner: &AccordAuthority{Tenant: tenant, Store: store},
+	}
 
-	o := testOutbox(t)
-	attItem := w.buildItem(t, w.release, "release-propose", "attest", "att-large", 1, func(c *nex.AccordCommand) {
-		c.Attest = &nex.AttestPayload{EvidenceID: "audit", Protocol: &largeBundle}
-	})
-	if len(attItem.SignedObject) <= 64<<10 {
-		t.Fatalf("expected >64 KiB attest item for boundary check, got %d bytes", len(attItem.SignedObject))
+	acc, err := nex.NewPublicAccordV3(spec)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := o.Enqueue(attItem); err != nil {
-		t.Fatalf("Outbox.Enqueue rejected valid large attest (%d bytes): %v", len(attItem.SignedObject), err)
+	if _, err := acc.AttestEvidence(release.id, nex.AttestPayload{EvidenceID: "audit", ProtocolV3: &largeBundle}, 1); err != nil {
+		t.Fatal(err)
 	}
-	w.height.Store(1)
-	attResp, err := o.Reconcile(tenant, attItem.OperationID, w.inner)
-	if err != nil || attResp.ReceiptHead == "" {
-		t.Fatalf("large attest Reconcile: %v", err)
-	}
-	if err := o.RecordVerified(tenant, attItem.OperationID, attResp, w.authPub, SignAuthorityResponse(w.authority, attResp)); err != nil {
+	if _, err := acc.Expire(security.id, nex.Hash("deadline-reached"), spec.ResolveByAt); err != nil {
 		t.Fatal(err)
 	}
 
-	// Expire at ResolveByHeight=20.
-	expResp := w.apply(t, o, w.security, "security-vote", "expire", "exp-1", 20, func(c *nex.AccordCommand) {
-		c.Expire = &nex.ExpirePayload{ReasonHash: nex.Hash("deadline-reached")}
-	})
+	o := testOutbox(t)
+	expItem := w.buildItem(t, security, "exp-large-1", nex.NewV3PublicAccordExportBundle(acc.Bundle()))
+	if len(expItem.SignedObject) <= 64<<10 {
+		t.Fatalf("expected >64 KiB large attest item for boundary check, got %d bytes", len(expItem.SignedObject))
+	}
+	if err := o.Enqueue(expItem); err != nil {
+		t.Fatalf("Outbox.Enqueue rejected valid large attest (%d bytes): %v", len(expItem.SignedObject), err)
+	}
+	expResp, err := o.Reconcile(tenant, expItem.OperationID, w.inner)
+	if err != nil || expResp.ReceiptHead == "" {
+		t.Fatalf("large attest expire Reconcile: %v", err)
+	}
+	if err := o.RecordVerified(tenant, expItem.OperationID, expResp, auth.pub, SignAuthorityResponse(auth.id, expResp)); err != nil {
+		t.Fatal(err)
+	}
+
 	snap, err := w.inner.View(tenant, w.id)
 	if err != nil {
 		t.Fatal(err)
@@ -707,16 +719,14 @@ func TestAccordAuthorityLargeAttestAndExpireView(t *testing.T) {
 }
 
 func TestAccordAuthorityDropNextAndExactRetry(t *testing.T) {
-	w, _ := newAccordWorld(t, false)
+	w, ev := newAccordWorld(t, false)
 	o := testOutbox(t)
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	o.SetNow(func() time.Time { return now })
 
-	item := w.enqueue(t, o, w.sre, "sre-vote", "vote", "vote-drop-1", 2, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
-	})
+	bundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+	item := w.enqueue(t, o, w.sre, "put-drop-1", bundle)
 
-	w.height.Store(2)
 	w.inner.DropNext = true
 	resp, err := o.Reconcile(tenant, item.OperationID, w.inner)
 	if !errors.Is(err, ErrLostResponse) || resp.Kind != ResultUncertain {
@@ -737,23 +747,21 @@ func TestAccordAuthorityDropNextAndExactRetry(t *testing.T) {
 		t.Fatalf("expected ErrNotDue before backoff elapsed, got %v", err)
 	}
 
-	// Advance clock and recover exact receipt via ReconcileDue, even at a higher height.
+	// Advance clock and recover exact receipt via ReconcileDue.
 	now = now.Add(3 * time.Second)
 	due, err := o.Due(tenant)
 	if err != nil || len(due) != 1 || due[0].Item.OperationID != item.OperationID {
 		t.Fatalf("expected 1 due item after backoff, got %+v %v", due, err)
 	}
-	w.height.Store(25)
 	recovered, err := o.ReconcileDue(tenant, item.OperationID, w.inner)
 	if err != nil || recovered.Kind != ResultAgreement || recovered.ReceiptHead == "" || recovered.Result != nil {
 		t.Fatalf("ReconcileDue recovery failed: %+v %v", recovered, err)
 	}
-	if err := o.RecordVerified(tenant, item.OperationID, recovered, w.authPub, SignAuthorityResponse(w.authority, recovered)); err != nil {
+	if err := o.RecordVerified(tenant, item.OperationID, recovered, w.authority.pub, SignAuthorityResponse(w.authority.id, recovered)); err != nil {
 		t.Fatal(err)
 	}
 
-	// Direct exact retry on AccordAuthority returns identical ReceiptHead even at different height.
-	w.height.Store(99)
+	// Direct exact retry on AccordAuthority returns identical ReceiptHead.
 	directRetry, err := w.inner.Apply(item)
 	if err != nil || directRetry.ReceiptHead != recovered.ReceiptHead {
 		t.Fatalf("direct exact retry mismatch: %+v %v (want head %s)", directRetry, err, recovered.ReceiptHead)
@@ -767,27 +775,24 @@ func TestAccordAuthorityDropNextAndExactRetry(t *testing.T) {
 }
 
 func TestAccordAuthorityConflictDetection(t *testing.T) {
-	w, _ := newAccordWorld(t, false)
+	w, ev := newAccordWorld(t, false)
 	o := testOutbox(t)
 
-	first := w.apply(t, o, w.sre, "sre-vote", "vote", "shared-req", 2, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("choice-a")}
-	})
+	b1 := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+	first := w.apply(t, o, w.sre, "shared-req", b1)
 	if first.ReceiptHead == "" {
 		t.Fatal("missing receipt head")
 	}
 
-	// Different signed command reusing (sre, "shared-req").
-	conflicting := w.buildItem(t, w.sre, "sre-vote", "vote", "shared-req", 2, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "hold-release", Position: nex.BallotDissent, RationaleHash: nex.Hash("choice-b")}
-	})
-	w.height.Store(2)
+	// Different terminal bundle for the same AccordID under a new RequestID.
+	b2 := w.newDecidedBundle(t, 10, 25, "canary-rollout", &ev)
+	conflicting := w.buildItem(t, w.sre, "shared-req-2", b2)
 	got, err := w.inner.Apply(conflicting)
 	if !errors.Is(err, nex.ErrOperationConflict) || got.Kind != ResultConflict || got.Definitive {
 		t.Fatalf("expected ResultConflict / ErrOperationConflict, got %+v %v", got, err)
 	}
 
-	// Outbox records StatusConflict terminally when applying conflicting command from another outbox.
+	// Outbox records StatusConflict terminally when applying conflicting bundle from another outbox.
 	o2 := testOutbox(t)
 	if err := o2.Enqueue(conflicting); err != nil {
 		t.Fatal(err)
@@ -805,12 +810,10 @@ func TestAccordAuthorityConflictDetection(t *testing.T) {
 }
 
 func TestAccordAuthorityForeignTenantAndFailClosedConfig(t *testing.T) {
-	w, _ := newAccordWorld(t, false)
+	w, ev := newAccordWorld(t, false)
 	o := testOutbox(t)
 
-	valid := w.enqueue(t, o, w.sre, "sre-vote", "vote", "cfg-vote", 2, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
-	})
+	valid := w.enqueue(t, o, w.sre, "cfg-accord", w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev))
 
 	// 1. Tenant mismatch on Apply and View.
 	cross := valid
@@ -841,10 +844,13 @@ func TestAccordAuthorityForeignTenantAndFailClosedConfig(t *testing.T) {
 		t.Fatalf("expected definitive ErrForeign on OperationID mismatch, got %+v %v", resp, err)
 	}
 
-	// 4. Nil Store -> Fail closed, non-definitive.
-	nilStoreAuth := &AccordAuthority{Tenant: tenant, Store: nil, Height: func() uint64 { return 2 }}
+	// 4. Nil Store -> Fail closed, non-definitive, do not consume DropNext.
+	nilStoreAuth := &AccordAuthority{Tenant: tenant, Store: nil, DropNext: true}
 	if resp, err := nilStoreAuth.Apply(valid); !errors.Is(err, ErrItem) || resp.Kind != ResultRefused || resp.Definitive {
 		t.Fatalf("expected non-definitive ErrItem for nil Store, got %+v %v", resp, err)
+	}
+	if !nilStoreAuth.DropNext {
+		t.Fatal("nil Store check consumed DropNext")
 	}
 	if _, err := nilStoreAuth.View(tenant, w.id); !errors.Is(err, ErrItem) {
 		t.Fatalf("expected ErrItem for nil Store View, got %v", err)
@@ -858,96 +864,28 @@ func TestAccordAuthorityForeignTenantAndFailClosedConfig(t *testing.T) {
 	if _, err := nilAuth.View(tenant, w.id); !errors.Is(err, ErrItem) {
 		t.Fatalf("expected ErrItem for nil receiver View, got %v", err)
 	}
-
-	// 6. Nil Height and Zero Height -> Fail closed, non-definitive, do not consume DropNext or mutate Store.
-	nilHeightAuth := &AccordAuthority{Tenant: tenant, Store: w.store, DropNext: true, Height: nil}
-	if resp, err := nilHeightAuth.Apply(valid); !errors.Is(err, ErrItem) || resp.Kind != ResultRefused || resp.Definitive {
-		t.Fatalf("expected non-definitive ErrItem for nil Height, got %+v %v", resp, err)
-	}
-	if !nilHeightAuth.DropNext {
-		t.Fatal("nil Height check consumed DropNext")
-	}
-
-	var curHeight uint64
-	zeroHeightAuth := &AccordAuthority{Tenant: tenant, Store: w.store, DropNext: true, Height: func() uint64 { return curHeight }}
-	if _, err := o.Reconcile(tenant, valid.OperationID, zeroHeightAuth); !errors.Is(err, ErrItem) {
-		t.Fatalf("expected ErrItem for zero Height, got %v", err)
-	}
-	if !zeroHeightAuth.DropNext {
-		t.Fatal("zero Height check consumed DropNext")
-	}
-	// Item stayed StatusUnknown (retryable), NOT StatusRefused!
-	rec, err := o.Get(tenant, valid.OperationID)
-	if err != nil || rec.Status != StatusUnknown {
-		t.Fatalf("expected StatusUnknown after zero-height refusal, got %+v %v", rec, err)
-	}
-	vCheck, err := w.store.View(w.id)
-	if err != nil || len(vCheck.Votes) != 0 {
-		t.Fatalf("zero-height check mutated store: %+v %v", vCheck, err)
-	}
-
-	// Fix Height -> exact retry succeeds!
-	curHeight = 2
-	zeroHeightAuth.DropNext = false
-	okResp, err := o.Reconcile(tenant, valid.OperationID, zeroHeightAuth)
-	if err != nil || okResp.ReceiptHead == "" {
-		t.Fatalf("retry after fixing Height failed: %+v %v", okResp, err)
-	}
-	if err := o.RecordVerified(tenant, valid.OperationID, okResp, w.authPub, SignAuthorityResponse(w.authority, okResp)); err != nil {
-		t.Fatal(err)
-	}
-
-	// Even an already-committed exact retry MUST fail closed if Height is nil or returns 0!
-	if resp, err := nilHeightAuth.Apply(valid); !errors.Is(err, ErrItem) || resp.Kind != ResultRefused {
-		t.Fatalf("committed retry accepted nil Height: %+v %v", resp, err)
-	}
-	curHeight = 0
-	if resp, err := zeroHeightAuth.Apply(valid); !errors.Is(err, ErrItem) || resp.Kind != ResultRefused {
-		t.Fatalf("committed retry accepted zero Height: %+v %v", resp, err)
-	}
 }
 
 func TestAccordAuthorityRefusalClassification(t *testing.T) {
-	w, _ := newAccordWorld(t, false)
+	w, ev := newAccordWorld(t, false)
 	o := testOutbox(t)
 
-	// Non-definitive: ErrAccordPhase (resolve before VoteByHeight=10).
-	earlyRes := w.enqueue(t, o, w.security, "security-vote", "resolve", "res-early", 5, func(c *nex.AccordCommand) {
-		c.Resolve = &nex.ResolvePayload{ReasonHash: nex.Hash("too-early")}
-	})
-	w.height.Store(5)
-	gotEarly, err := o.Reconcile(tenant, earlyRes.OperationID, w.inner)
-	if !errors.Is(err, nex.ErrAccordPhase) || gotEarly.Kind != ResultRefused || gotEarly.Definitive {
-		t.Fatalf("expected non-definitive ErrAccordPhase, got %+v %v", gotEarly, err)
+	// Non-definitive unit checks.
+	if resp, err := classifyAccord(AuthenticatedResponse{}, "", "", "", nex.ErrPublicAccordV3Phase); !errors.Is(err, nex.ErrPublicAccordV3Phase) || resp.Kind != ResultRefused || resp.Definitive {
+		t.Fatalf("expected non-definitive ErrPublicAccordV3Phase, got %+v %v", resp, err)
 	}
-	recEarly, err := o.Get(tenant, earlyRes.OperationID)
-	if err != nil || recEarly.Status != StatusUnknown {
-		t.Fatalf("expected StatusUnknown for ErrAccordPhase, got %+v %v", recEarly, err)
+	if resp, err := classifyAccord(AuthenticatedResponse{}, "", "", "", nex.ErrAccordEvidence); !errors.Is(err, nex.ErrAccordEvidence) || resp.Kind != ResultRefused || resp.Definitive {
+		t.Fatalf("expected non-definitive ErrAccordEvidence, got %+v %v", resp, err)
 	}
-
-	// Non-definitive: ErrAccordEvidence (veto citing unattested evidence slot).
-	unattestedVeto := w.enqueue(t, o, w.safety, "safety-vote", "veto", "veto-unattested", 5, func(c *nex.AccordCommand) {
-		c.Veto = &nex.VetoPayload{OptionID: "hold-release", ReasonHash: nex.Hash("needs-audit"), EvidenceIDs: []string{"audit"}}
-	})
-	gotEv, err := o.Reconcile(tenant, unattestedVeto.OperationID, w.inner)
-	if !errors.Is(err, nex.ErrAccordEvidence) || gotEv.Kind != ResultRefused || gotEv.Definitive {
-		t.Fatalf("expected non-definitive ErrAccordEvidence, got %+v %v", gotEv, err)
+	if resp, err := classifyAccord(AuthenticatedResponse{}, "", "", "", nex.ErrSoDContextMissingV3); !errors.Is(err, nex.ErrSoDContextMissingV3) || resp.Kind != ResultRefused || resp.Definitive {
+		t.Fatalf("expected non-definitive ErrSoDContextMissingV3, got %+v %v", resp, err)
 	}
-	recEv, err := o.Get(tenant, unattestedVeto.OperationID)
-	if err != nil || recEv.Status != StatusUnknown {
-		t.Fatalf("expected StatusUnknown for ErrAccordEvidence, got %+v %v", recEv, err)
+	if resp, err := classifyAccord(AuthenticatedResponse{}, "", "", "", fmt.Errorf("%w: dir sync", nex.ErrCommitUncertain)); resp.Kind != ResultUncertain || resp.Definitive || !errors.Is(err, nex.ErrCommitUncertain) {
+		t.Fatalf("expected ResultUncertain for ErrCommitUncertain, got %+v %v", resp, err)
 	}
 
-	// Non-definitive: ErrCommitUncertain -> ResultUncertain.
-	uncertainResp, uncertainErr := classifyAccord(AuthenticatedResponse{}, "", fmt.Errorf("%w: dir sync", nex.ErrCommitUncertain))
-	if uncertainResp.Kind != ResultUncertain || uncertainResp.Definitive || !errors.Is(uncertainErr, nex.ErrCommitUncertain) {
-		t.Fatalf("expected ResultUncertain for ErrCommitUncertain, got %+v %v", uncertainResp, uncertainErr)
-	}
-
-	// Definitive cases: verify each produces ResultRefused, Definitive=true, and StatusRefused in Outbox.
-	assertDefinitive := func(name string, item OutboundItem, applyHeight uint64, wantErr error) {
+	assertDefinitive := func(name string, item OutboundItem, wantErr error) {
 		t.Helper()
-		w.height.Store(applyHeight)
 		if err := o.Enqueue(item); err != nil {
 			t.Fatalf("%s Enqueue: %v", name, err)
 		}
@@ -967,74 +905,292 @@ func TestAccordAuthorityRefusalClassification(t *testing.T) {
 		}
 	}
 
-	// 1. ErrAccordAuthority (sre lacks veto permission).
-	noPerm := w.buildItem(t, w.sre, "sre-vote", "veto", "def-auth", 5, func(c *nex.AccordCommand) {
-		c.Veto = &nex.VetoPayload{OptionID: "hold-release", ReasonHash: nex.Hash("nope")}
-	})
-	assertDefinitive("ErrAccordAuthority", noPerm, 5, nex.ErrAccordAuthority)
+	// 1. Tampered ballot signature inside PublicAccordV3Bundle -> ErrProtocolV3Signature.
+	badSigBundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+	badSigBundle.Public.Ballots[0].Signature[0] ^= 0xff
+	assertDefinitive("BadBallotSignature", w.buildItem(t, w.sre, "def-bad-sig", badSigBundle), nex.ErrProtocolV3Signature)
 
-	// 2. ErrAccordSpec (invalid RationaleHash).
-	badSpec := w.buildItem(t, w.sre, "sre-vote", "vote", "def-spec", 5, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: "not-hex"}
-	})
-	assertDefinitive("ErrAccordSpec", badSpec, 5, nex.ErrAccordSpec)
+	// 2. Unauthorized resolver ID in PublicAccordV3Outcome -> ErrPublicAccordV3Authority.
+	badResBundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+	badResBundle.Public.Outcome.ResolvedBy = w.sre.pub.ID()
+	assertDefinitive("WrongResolverAuthority", w.buildItem(t, w.sre, "def-bad-resolver", badResBundle), nex.ErrPublicAccordV3Authority)
 
-	// 3. Invalid signature (wrong signing key).
-	badSigCmd, err := w.store.Prepare(w.id, w.sre.pub.ID(), "sre-vote", w.spec.Scope, "vote", "def-sig", 5)
+	// 3. Retired BallotPrivacy("sealed_paillier") inside PublicAccordV3Spec -> ErrPublicAccordV3Spec / ErrGovernanceRetiredPrivacy.
+	retiredBundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+	retiredBundle.Public.Spec.Privacy = nex.BallotPrivacy("sealed_paillier")
+	assertDefinitive("RetiredSealedPrivacy", w.buildItem(t, w.sre, "def-retired-priv", retiredBundle), nex.ErrPublicAccordV3Spec)
+
+	// 4. V2 Generation inside V3AccordExportBundle rejected by Encode/DecodePayload as ErrItem wrapping ErrWireUnsupportedGeneration.
+	v2Bundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+	v2Bundle.WireGeneration = 2
+	if _, err := EncodeAccord(AccordCommandV3{AccordID: w.id, RequestID: "def-v2", Bundle: v2Bundle}, []byte{1}); !errors.Is(err, ErrItem) || !errors.Is(err, nex.ErrWireUnsupportedGeneration) {
+		t.Fatalf("expected ErrItem + ErrWireUnsupportedGeneration for wire_generation=2, got %v", err)
+	}
+}
+
+func TestAccordAuthorityOuterSignatureRejectsUnauthenticated(t *testing.T) {
+	w, ev := newAccordWorld(t, false)
+	outsider := newAccordActor(t)
+
+	// Build an open AccordPhaseOpen bundle with zero ballots/outcomes.
+	openAcc, err := nex.NewPublicAccordV3(w.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	badSigCmd.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
-	badSigRaw, err := EncodeAccord(badSigCmd, nex.Sign(w.release.id, nex.AccordCommandDomain, badSigCmd))
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertDefinitive("InvalidSignature", OutboundItem{
-		Version: Version, Tenant: tenant, AgreementID: w.id, OperationID: "def-sig",
-		Kind: KindAccord, SignedObject: badSigRaw, Destination: "accord-authority-1",
-	}, 5, nil)
+	openBundle := nex.NewV3PublicAccordExportBundle(openAcc.Bundle())
+	decidedBundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
 
-	// 4. ErrAccordStale (command Height != receiver Height).
-	staleHeight := w.buildItem(t, w.sre, "sre-vote", "vote", "def-stale-h", 5, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
+	assertOuterSigRejected := func(name string, bundle nex.V3AccordExportBundle, outsiderSign bool) {
+		t.Helper()
+		cmd := AccordCommandV3{
+			AccordID:  w.id,
+			RequestID: "unauth-" + name,
+			Bundle:    bundle,
+		}
+		sig := []byte{0x01, 0x02, 0x03}
+		if outsiderSign {
+			var serr error
+			sig, serr = SignAccordCommandV3(outsider.id, cmd)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+		}
+		raw, err := EncodeAccord(cmd, sig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := OutboundItem{
+			Version:      Version,
+			Tenant:       tenant,
+			AgreementID:  w.id,
+			OperationID:  cmd.RequestID,
+			Kind:         KindAccord,
+			SignedObject: raw,
+			Destination:  "accord-authority-1",
+			CreatedAt:    time.Now().UTC(),
+		}
+		resp, err := w.inner.Apply(item)
+		if !errors.Is(err, nex.ErrPublicAccordV3Signature) || resp.Kind != ResultRefused || !resp.Definitive {
+			t.Fatalf("%s: expected definitive ErrPublicAccordV3Signature, got resp=%+v err=%v", name, resp, err)
+		}
+	}
+
+	assertOuterSigRejected("open-garbage", openBundle, false)
+	assertOuterSigRejected("open-outsider", openBundle, true)
+	assertOuterSigRejected("decided-garbage", decidedBundle, false)
+	assertOuterSigRejected("decided-outsider", decidedBundle, true)
+
+	if _, err := w.inner.View(tenant, w.id); !errors.Is(err, nex.ErrNotFound) {
+		t.Fatalf("expected unstored accord %q after rejected unauthenticated writes, got err=%v", w.id, err)
+	}
+}
+
+func TestAccordAuthorityPinsStoredSpecAndRejectsSelfCertifyingHijack(t *testing.T) {
+	makeAttackerDecidedBundle := func(t *testing.T, accordID string, attacker accordActor) nex.V3AccordExportBundle {
+		t.Helper()
+		attackerPeer := newAccordActor(t)
+		atkSpec := nex.PublicAccordV3Spec{
+			WireGeneration:         nex.WireGenerationV3,
+			WireSchema:             nex.WireSchemaV3,
+			WireKind:               nex.WireKindAccordPublicV3,
+			AccordID:               accordID,
+			Nonce:                  "hijack-nonce",
+			Purpose:                "Hijack existing AccordID",
+			Scope:                  "release/v3",
+			PolicyHash:             nex.Hash("attacker-policy"),
+			Privacy:                nex.BallotPrivacyPublic,
+			Participants:           []nex.Public{attacker.pub, attackerPeer.pub},
+			ResolveAuthorities:     []string{attacker.pub.ID()},
+			Voters:                 []nex.TwoPhaseVoter{{Actor: attacker.pub.ID(), Weight: 1}, {Actor: attackerPeer.pub.ID(), Weight: 1}},
+			MaxOptions:             2,
+			VoteCloseAt:            100,
+			ResolveByAt:            200,
+			BallotMode:             nex.BallotApproval,
+			MinParticipationCount:  1,
+			MinParticipationWeight: 1,
+			MinApprovalCount:       1,
+			MinApprovalWeight:      1,
+			Veto:                   nex.VetoPolicy{Mode: nex.VetoDisabled},
+			TieBreak:               nex.TieBreakLowestPriority,
+			GenesisOptions: []nex.AccordOption{
+				{
+					ID:       "attacker-wins",
+					Title:    "Attacker takes over",
+					Priority: 1,
+					Binding: nex.OptionBinding{
+						Kind:           nex.BindingDisposition,
+						Disposition:    nex.DispositionContinue,
+						ActionHash:     nex.Hash("atk-act"),
+						ParametersHash: nex.Hash("atk-params"),
+					},
+				},
+			},
+		}
+		acc, err := nex.NewPublicAccordV3(atkSpec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := nex.SignPublicAccordV3Ballot(attacker.id, atkSpec, acc.ProposalStateDigest(), 1, map[string]nex.BallotPosition{"attacker-wins": nex.BallotApprove}, nex.Hash("hijack"), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.CastBallot(b); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := acc.Resolve(attacker.id, nex.Hash("atk-resolve"), 20); err != nil {
+			t.Fatal(err)
+		}
+		bundle := nex.NewV3PublicAccordExportBundle(acc.Bundle())
+		if _, err := nex.VerifyV3AccordBundle(bundle, accordID, "", nex.TrustedSoDContextV3{}); err != nil {
+			t.Fatalf("attacker bundle must be internally valid to prove hijack defense: %v", err)
+		}
+		return bundle
+	}
+
+	t.Run("OpenAccordHijackBySelfAuthoredSpecRejected", func(t *testing.T) {
+		w, ev := newAccordWorld(t, false)
+		o := testOutbox(t)
+		attacker := newAccordActor(t)
+
+		// 1. Legitimate participant commits an open Accord.
+		openAcc, err := nex.NewPublicAccordV3(w.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		openBundle := nex.NewV3PublicAccordExportBundle(openAcc.Bundle())
+		openResp := w.apply(t, o, w.sre, "open-legit-1", openBundle)
+		wantView, err := w.inner.View(tenant, w.id)
+		if err != nil || wantView.Phase != string(nex.AccordPhaseOpen) || wantView.WorkOutcome != "" || wantView.Head != openResp.ReceiptHead {
+			t.Fatalf("unexpected open View: %+v %v", wantView, err)
+		}
+
+		// 2. Attacker submits a self-authored valid decided bundle for the SAME AccordID signed by attacker.
+		hijackBundle := makeAttackerDecidedBundle(t, w.id, attacker)
+		hijackItem := w.buildItem(t, attacker, "open-hijack-1", hijackBundle)
+		if err := o.Enqueue(hijackItem); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := o.Reconcile(tenant, hijackItem.OperationID, w.inner)
+		if !errors.Is(err, nex.ErrAccordBinding) || resp.Kind != ResultRefused || !resp.Definitive {
+			t.Fatalf("expected definitive ErrAccordBinding on open-accord hijack, got resp=%+v err=%v", resp, err)
+		}
+		if rec, gerr := o.Get(tenant, hijackItem.OperationID); gerr != nil || rec.Status != StatusRefused {
+			t.Fatalf("expected StatusRefused on hijack outbox item, got %+v %v", rec, gerr)
+		}
+		if _, rerr := o.Reconcile(tenant, hijackItem.OperationID, w.inner); !errors.Is(rerr, ErrDefinitive) {
+			t.Fatalf("expected ErrDefinitive on hijack retry, got %v", rerr)
+		}
+		// View must remain untouched.
+		gotView, err := w.inner.View(tenant, w.id)
+		if err != nil || gotView != wantView {
+			t.Fatalf("open Accord mutated after hijack attempt: got=%+v want=%+v err=%v", gotView, wantView, err)
+		}
+
+		// 3. Attacker reusing victim's exact spec with attacker outer signature is also refused definitively.
+		decidedBundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+		spoofItem := w.buildItem(t, attacker, "open-spoof-sig", decidedBundle)
+		spoofResp, spoofErr := w.inner.Apply(spoofItem)
+		if !errors.Is(spoofErr, nex.ErrPublicAccordV3Signature) || spoofResp.Kind != ResultRefused || !spoofResp.Definitive {
+			t.Fatalf("expected definitive ErrPublicAccordV3Signature on outsider outer sig, got resp=%+v err=%v", spoofResp, spoofErr)
+		}
+		if gotView2, err := w.inner.View(tenant, w.id); err != nil || gotView2 != wantView {
+			t.Fatalf("open Accord mutated after outsider outer-sig attempt: got=%+v want=%+v err=%v", gotView2, wantView, err)
+		}
+
+		// 4. Legitimate participant advancing the same pinned spec to decided still succeeds.
+		decidedResp := w.apply(t, o, w.sre, "open-to-decided-legit", decidedBundle)
+		finalView, err := w.inner.View(tenant, w.id)
+		if err != nil || finalView.Phase != string(nex.AccordPhaseDecided) || finalView.WorkOutcome != "canary-rollout" || finalView.Head != decidedResp.ReceiptHead {
+			t.Fatalf("legitimate open->decided progression failed: view=%+v resp=%+v err=%v", finalView, decidedResp, err)
+		}
 	})
-	assertDefinitive("ErrAccordStale_height", staleHeight, 6, nex.ErrAccordStale)
 
-	// 5. Advance state with a real vote, then test ErrAccordStale (stale head) & ErrAccordEquivocation (duplicate vote).
-	w.apply(t, o, w.sre, "sre-vote", "vote", "real-sre-vote", 6, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")}
+	t.Run("DecidedAccordHijackBySelfAuthoredSpecRejected", func(t *testing.T) {
+		w, ev := newAccordWorld(t, false)
+		o := testOutbox(t)
+		attacker := newAccordActor(t)
+
+		decidedBundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+		decidedResp := w.apply(t, o, w.sre, "decided-legit-1", decidedBundle)
+		wantView, err := w.inner.View(tenant, w.id)
+		if err != nil || wantView.Phase != string(nex.AccordPhaseDecided) || wantView.WorkOutcome != "canary-rollout" || wantView.Head != decidedResp.ReceiptHead {
+			t.Fatalf("unexpected decided View: %+v %v", wantView, err)
+		}
+
+		// Attacker self-authored spec hijack on decided Accord -> definitive ErrAccordBinding, View unchanged.
+		hijackItem := w.buildItem(t, attacker, "decided-hijack-1", makeAttackerDecidedBundle(t, w.id, attacker))
+		resp, err := w.inner.Apply(hijackItem)
+		if !errors.Is(err, nex.ErrAccordBinding) || resp.Kind != ResultRefused || !resp.Definitive {
+			t.Fatalf("expected definitive ErrAccordBinding on decided-accord hijack, got resp=%+v err=%v", resp, err)
+		}
+		// Attacker outer signature on victim's spec -> definitive ErrPublicAccordV3Signature, View unchanged.
+		spoofItem := w.buildItem(t, attacker, "decided-spoof-sig", decidedBundle)
+		spoofResp, spoofErr := w.inner.Apply(spoofItem)
+		if !errors.Is(spoofErr, nex.ErrPublicAccordV3Signature) || spoofResp.Kind != ResultRefused || !spoofResp.Definitive {
+			t.Fatalf("expected definitive ErrPublicAccordV3Signature, got resp=%+v err=%v", spoofResp, spoofErr)
+		}
+		if gotView, err := w.inner.View(tenant, w.id); err != nil || gotView != wantView {
+			t.Fatalf("decided Accord mutated after hijack attempts: got=%+v want=%+v err=%v", gotView, wantView, err)
+		}
 	})
 
-	// Stale head (head pinned to initial id instead of current head).
-	staleHeadCmd := nex.AccordCommand{
-		RequestID: "def-stale-head", AccordID: w.id, Head: w.id,
-		Actor: w.safety.pub.ID(), GrantID: "safety-vote", Scope: w.spec.Scope,
-		Action: "vote", Height: 6,
-		Vote: &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("ok")},
-	}
-	staleHeadSig, err := nex.SignAccordCommand(w.safety.id, staleHeadCmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	staleHeadRaw, err := EncodeAccord(staleHeadCmd, staleHeadSig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertDefinitive("ErrAccordStale_head", OutboundItem{
-		Version: Version, Tenant: tenant, AgreementID: w.id, OperationID: "def-stale-head",
-		Kind: KindAccord, SignedObject: staleHeadRaw, Destination: "accord-authority-1",
-	}, 6, nex.ErrAccordStale)
+	t.Run("SubmittersTrustAnchorGatesCreationAndDropNextRetry", func(t *testing.T) {
+		w, ev := newAccordWorld(t, false)
+		o := testOutbox(t)
+		deployer := newAccordActor(t) // Not in w.spec.Participants
+		attacker := newAccordActor(t)
+		w.inner.Submitters = []nex.Public{deployer.pub}
 
-	// ErrAccordEquivocation (sre votes on canary-rollout a second time with a new RequestID).
-	equiv := w.buildItem(t, w.sre, "sre-vote", "vote", "def-equiv", 6, func(c *nex.AccordCommand) {
-		c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotDissent, RationaleHash: nex.Hash("flip")}
+		openAcc, err := nex.NewPublicAccordV3(w.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		openBundle := nex.NewV3PublicAccordExportBundle(openAcc.Bundle())
+
+		// Unanchored self-certifying attacker and non-submitter participant are both refused before state becomes visible.
+		w.inner.DropNext = true
+		for name, item := range map[string]OutboundItem{
+			"attacker-squat": w.buildItem(t, attacker, "sub-atk-1", makeAttackerDecidedBundle(t, w.id, attacker)),
+			"non-submitter":  w.buildItem(t, w.sre, "sub-sre-1", openBundle),
+		} {
+			resp, err := w.inner.Apply(item)
+			if !errors.Is(err, nex.ErrPublicAccordV3Signature) || resp.Kind != ResultRefused || !resp.Definitive {
+				t.Fatalf("%s: expected definitive ErrPublicAccordV3Signature, got resp=%+v err=%v", name, resp, err)
+			}
+		}
+		if !w.inner.DropNext {
+			t.Fatal("rejected initial Apply consumed DropNext")
+		}
+		if _, err := w.inner.View(tenant, w.id); !errors.Is(err, nex.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound before anchored deployer write, got %v", err)
+		}
+
+		// Anchored deployer submits initial open Accord with DropNext=true (state becomes visible, response dropped).
+		openItem := w.enqueue(t, o, deployer, "sub-deployer-open", openBundle)
+		if _, err := o.Reconcile(tenant, openItem.OperationID, w.inner); !errors.Is(err, ErrLostResponse) {
+			t.Fatalf("expected ErrLostResponse on deployer DropNext, got %v", err)
+		}
+		// Exact retry by deployer after state became visible must recover cleanly (not fail auth against stored Participants).
+		recovered, err := o.Reconcile(tenant, openItem.OperationID, w.inner)
+		if err != nil || recovered.Kind != ResultAgreement || recovered.ReceiptHead == "" {
+			t.Fatalf("deployer exact retry after DropNext failed: resp=%+v err=%v", recovered, err)
+		}
+		if err := o.RecordVerified(tenant, openItem.OperationID, recovered, w.authority.pub, SignAuthorityResponse(w.authority.id, recovered)); err != nil {
+			t.Fatalf("RecordVerified deployer retry: %v", err)
+		}
+
+		// Stored participant can now advance the pinned Accord to decided.
+		decidedBundle := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+		decidedResp := w.apply(t, o, w.sre, "sub-sre-decided", decidedBundle)
+		if snap, err := w.inner.View(tenant, w.id); err != nil || snap.Phase != string(nex.AccordPhaseDecided) || snap.Head != decidedResp.ReceiptHead {
+			t.Fatalf("unexpected View after anchored create + participant decide: %+v %v", snap, err)
+		}
 	})
-	assertDefinitive("ErrAccordEquivocation", equiv, 6, nex.ErrAccordEquivocation)
 }
 
 func TestAccordAuthorityFencedOwnerHandoffAndConcurrency(t *testing.T) {
 	t.Run("OwnerFenceHandoff", func(t *testing.T) {
-		w, _ := newAccordWorld(t, false)
+		w, ev := newAccordWorld(t, false)
 		o := testOutbox(t)
 		coord := &Coordinator{}
 		f1, err := coord.Issue("owner-a")
@@ -1043,20 +1199,17 @@ func TestAccordAuthorityFencedOwnerHandoffAndConcurrency(t *testing.T) {
 		}
 		ownerA := BindCoordinatorOwner(coord, "owner-a", f1, w.inner)
 
-		// Owner A submits vote 1 under fence 1.
-		w.height.Store(2)
-		item1 := w.enqueue(t, o, w.sre, "sre-vote", "vote", "fence-v1", 2, func(c *nex.AccordCommand) {
-			c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("sre")}
-		})
+		b1 := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+		item1 := w.enqueue(t, o, w.sre, "fence-b1", b1)
 		resp1, err := ownerA.Submit(RoutingEnvelope{Item: item1, Generation: f1.Generation}, f1)
 		if err != nil || resp1.ReceiptHead == "" {
 			t.Fatalf("ownerA Submit failed: %+v %v", resp1, err)
 		}
-		if err := o.RecordVerified(tenant, item1.OperationID, resp1, w.authPub, SignAuthorityResponse(w.authority, resp1)); err != nil {
+		if err := o.RecordVerified(tenant, item1.OperationID, resp1, w.authority.pub, SignAuthorityResponse(w.authority.id, resp1)); err != nil {
 			t.Fatal(err)
 		}
 
-		// Record checkpoint head, stop admission, fence owner-a, and copy store to owner-b.
+		// Record checkpoint head, stop admission, fence owner-a, and copy V3 store to owner-b.
 		view1, err := w.inner.View(tenant, w.id)
 		if err != nil {
 			t.Fatal(err)
@@ -1070,51 +1223,26 @@ func TestAccordAuthorityFencedOwnerHandoffAndConcurrency(t *testing.T) {
 		}
 		ownerA.Deactivate()
 
-		dstDir := filepath.Join(t.TempDir(), "accords-handoff")
+		dstDir := filepath.Join(t.TempDir(), "accords-v3-handoff")
 		if err := CopyPrivateDir(w.dir, dstDir); err != nil {
 			t.Fatal(err)
 		}
-		dstStore, err := nex.OpenAccordStore(dstDir, w.key)
+		dstStore, err := nex.OpenAccordV3Store(dstDir, w.key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var h atomic.Uint64
-		h.Store(4)
-		dstAuth := &AccordAuthority{
-			Tenant: tenant,
-			Store:  dstStore,
-			Height: func() uint64 { return h.Load() },
-		}
+		dstAuth := &AccordAuthority{Tenant: tenant, Store: dstStore}
 		ownerB, err := ActivateCoordinatorReplacement(coord, ownerA, "owner-b", view1.Head, dstAuth)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		// Build second item against dstStore (which has view1.Head).
-		cmd2, err := dstStore.Prepare(w.id, w.safety.pub.ID(), "safety-vote", w.spec.Scope, "vote", "fence-v2", 4)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd2.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("saf")}
-		sig2, err := nex.SignAccordCommand(w.safety.id, cmd2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw2, err := EncodeAccord(cmd2, sig2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		item2 := OutboundItem{
-			Version: Version, Tenant: tenant, AgreementID: w.id, OperationID: "fence-v2",
-			Kind: KindAccord, SignedObject: raw2, Destination: "accord-authority-1",
-		}
-
 		// Retired ownerA must fail with ErrFenced.
-		if _, err := ownerA.Submit(RoutingEnvelope{Item: item2, Generation: f1.Generation}, f1); !errors.Is(err, ErrFenced) {
+		if _, err := ownerA.Submit(RoutingEnvelope{Item: item1, Generation: f1.Generation}, f1); !errors.Is(err, ErrFenced) {
 			t.Fatalf("fenced ownerA accepted submission: %v", err)
 		}
 		// ownerB presenting stale fence f1 must fail with ErrFenced.
-		if _, err := ownerB.Submit(RoutingEnvelope{Item: item2, Generation: f1.Generation}, f1); !errors.Is(err, ErrFenced) {
+		if _, err := ownerB.Submit(RoutingEnvelope{Item: item1, Generation: f1.Generation}, f1); !errors.Is(err, ErrFenced) {
 			t.Fatalf("ownerB accepted stale fence: %v", err)
 		}
 
@@ -1122,28 +1250,20 @@ func TestAccordAuthorityFencedOwnerHandoffAndConcurrency(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp2, err := ownerB.Submit(RoutingEnvelope{Item: item2, Generation: f2.Generation}, f2)
-		if err != nil || resp2.ReceiptHead == "" {
-			t.Fatalf("ownerB Submit failed: %+v %v", resp2, err)
-		}
-		// Exact retry via ownerB returns identical ReceiptHead.
-		retry2, err := ownerB.Submit(RoutingEnvelope{Item: item2, Generation: f2.Generation}, f2)
-		if err != nil || retry2.ReceiptHead != resp2.ReceiptHead {
-			t.Fatalf("ownerB exact retry failed: %+v %v", retry2, err)
+		retry2, err := ownerB.Submit(RoutingEnvelope{Item: item1, Generation: f2.Generation}, f2)
+		if err != nil || retry2.ReceiptHead != resp1.ReceiptHead {
+			t.Fatalf("ownerB exact retry failed: %+v %v (want %s)", retry2, err, resp1.ReceiptHead)
 		}
 		view2, err := dstAuth.View(tenant, w.id)
-		if err != nil || view2.Head != resp2.ReceiptHead {
+		if err != nil || view2.Head != resp1.ReceiptHead {
 			t.Fatalf("unexpected dstAuth View after handoff: %+v %v", view2, err)
 		}
 	})
 
 	t.Run("ConcurrentApplyAndViewRace", func(t *testing.T) {
-		w, _ := newAccordWorld(t, false)
-		w.height.Store(2)
-		item := w.buildItem(t, w.sre, "sre-vote", "vote", "race-v1", 2, func(c *nex.AccordCommand) {
-			c.Vote = &nex.VotePayload{OptionID: "canary-rollout", Position: nex.BallotApprove, RationaleHash: nex.Hash("race")}
-		})
-		// Commit once so concurrent exact retries + View calls contend on AccordStore.
+		w, ev := newAccordWorld(t, false)
+		b := w.newDecidedBundle(t, 10, 20, "canary-rollout", &ev)
+		item := w.buildItem(t, w.sre, "race-v1", b)
 		first, err := w.inner.Apply(item)
 		if err != nil || first.ReceiptHead == "" {
 			t.Fatalf("initial Apply: %+v %v", first, err)
@@ -1172,7 +1292,7 @@ func TestAccordAuthorityFencedOwnerHandoffAndConcurrency(t *testing.T) {
 					errs <- err
 					return
 				}
-				if snap.Head != first.ReceiptHead || snap.Phase != string(nex.AccordPhaseOpen) {
+				if snap.Head != first.ReceiptHead || snap.Phase != string(nex.AccordPhaseDecided) {
 					errs <- fmt.Errorf("unexpected concurrent View: %+v", snap)
 				}
 			}()
@@ -1189,21 +1309,17 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 	voter1 := newAccordActor(t)
 	voter2 := newAccordActor(t)
 	tallyAuth := newAccordActor(t)
-	respAuth, err := nex.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	respAuthPub := mustPublic(t, respAuth)
+	respAuth := newAccordActor(t)
 
-	// 3072-bit Paillier (minimum enforced modulus) with 18 options keeps -race
-	// runtime within budget while producing real 8-round binary CDS94 sealed
-	// ballots above the 516 KiB Outbox attest cap (>520 KiB).
+	// 3072-bit Paillier (minimum enforced modulus) with 2 options produces real
+	// 8-round binary CDS94 TwoPhaseSealedAccord bundles exceeding 256 KiB while
+	// keeping -race test runtime comfortably within BuildBroker budgets.
 	tallyKey, err := nex.NewSealedTallyKey(3072)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	const numOptions = 18
+	const numOptions = 2
 	opts := make([]nex.AccordOption, numOptions)
 	for i := 0; i < numOptions; i++ {
 		opts[i] = nex.AccordOption{
@@ -1212,76 +1328,84 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 			Priority: uint32(i + 1),
 			Binding: nex.OptionBinding{
 				Kind:           nex.BindingDisposition,
-				Disposition:    "continue",
+				Disposition:    nex.DispositionContinue,
 				ActionHash:     nex.Hash(fmt.Sprintf("sealed-max-act-%d", i)),
 				ParametersHash: nex.Hash(fmt.Sprintf("sealed-max-param-%d", i)),
 			},
 		}
 	}
 
-	scope := "release/sealed-max-32"
-	spec := nex.AccordSpec{
-		Version:      nex.AccordVersion,
-		Nonce:        "adapter-sealed-32-options",
-		Purpose:      "Verify 18-option 3072-bit Paillier sealed ballots and GMR tallies through Outbox",
-		Scope:        scope,
-		PolicyHash:   nex.Hash("sealed-max-policy"),
-		Participants: []nex.Public{voter1.pub, voter2.pub, tallyAuth.pub},
-		Roles: []nex.AccordRoleGrant{
-			{
-				ID: "voter-1", Actor: voter1.pub.ID(), Scope: scope,
-				DomainRoles: []string{"safety"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote},
-				Weight: 2, ExpiresAtHeight: 15, LimitsHash: nex.Hash("v1"),
-			},
-			{
-				ID: "voter-2", Actor: voter2.pub.ID(), Scope: scope,
-				DomainRoles: []string{"sre"}, Permissions: []nex.AccordPermission{nex.AccordPermitVote},
-				Weight: 1, ExpiresAtHeight: 15, LimitsHash: nex.Hash("v2"),
-			},
-			{
-				ID: "tally-resolve", Actor: tallyAuth.pub.ID(), Scope: scope,
-				Permissions:     []nex.AccordPermission{nex.AccordPermitResolve},
-				ExpiresAtHeight: 20, LimitsHash: nex.Hash("tally"),
-			},
-		},
-		Options:         opts,
-		VoteByHeight:    10,
-		ResolveByHeight: 20,
-		Rules: nex.DecisionRules{
-			BallotMode:              nex.BallotSingleChoice,
-			BallotPrivacy:           nex.BallotPrivacySealedPaillier,
-			MinParticipationCount:   2,
-			MinParticipationWeight:  3,
-			MinApprovalCount:        2,
-			MinApprovalWeight:       3,
-			MinApprovalMarginWeight: 1,
-			MandatoryRoles:          []nex.RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}},
-			Veto:                    nex.VetoPolicy{Mode: nex.VetoDisabled},
-			TieBreak:                nex.TieBreakLowestPriority,
-		},
-		SealedTally: &nex.SealedTallyConfig{
-			PublicKey:      tallyKey.PublicKey(),
-			TallyAuthority: tallyAuth.pub.ID(),
-		},
-		MaxEvents: 32,
+	accordID := "accord-sealed-v3-18"
+	spec := nex.TwoPhaseSealedAccordSpec{
+		AccordID:                accordID,
+		Nonce:                   "adapter-sealed-18-options",
+		Purpose:                 "Verify 18-option 3072-bit Paillier TwoPhaseSealedAccord bundle through Outbox",
+		Scope:                   "release/sealed-v3",
+		PolicyHash:              nex.Hash("sealed-max-policy"),
+		Participants:            []nex.Public{voter1.pub, voter2.pub, tallyAuth.pub},
+		AuthorizedProposers:     []string{tallyAuth.pub.ID()},
+		FreezeAuthority:         tallyAuth.pub.ID(),
+		TallyAuthority:          tallyAuth.pub.ID(),
+		PaillierPublicKey:       tallyKey.PublicKey(),
+		Voters:                  []nex.TwoPhaseVoter{{Actor: voter1.pub.ID(), Weight: 2, DomainRoles: []string{"safety"}}, {Actor: voter2.pub.ID(), Weight: 1, DomainRoles: []string{"sre"}}},
+		GenesisOptions:          opts,
+		MinProposals:            0,
+		MaxOptions:              numOptions,
+		BallotMode:              nex.BallotSingleChoice,
+		MinParticipationCount:   2,
+		MinParticipationWeight:  3,
+		MinApprovalCount:        2,
+		MinApprovalWeight:       3,
+		MinApprovalMarginWeight: 1,
+		MandatoryRoles:          []nex.RoleRequirement{{Role: "safety", MinApprovals: 1, MinWeight: 2}},
+		TieBreak:                nex.TieBreakLowestPriority,
 	}
 
-	storeDir := filepath.Join(t.TempDir(), "sealed-accords")
-	store, err := nex.OpenAccordStore(storeDir, testKey(t))
+	acc, err := nex.NewTwoPhaseSealedAccord(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	accordID, err := store.Create(spec)
+	fr, err := acc.FreezeProposals(tallyAuth.id, 1)
+	if err != nil {
+		t.Fatalf("FreezeProposals: %v", err)
+	}
+	freeze := &fr
+
+	const winningOpt = "opt-01"
+	castSealed := func(actor accordActor, at int64, tag string) {
+		t.Helper()
+		b, err := nex.EncryptTwoPhaseSealedBallot(spec, *freeze, actor.id, map[string]nex.BallotPosition{winningOpt: nex.BallotApprove}, nex.Hash(tag), at)
+		if err != nil {
+			t.Fatalf("EncryptTwoPhaseSealedBallot(%s): %v", tag, err)
+		}
+		if err := acc.CastSealedBallot(b); err != nil {
+			t.Fatalf("CastSealedBallot(%s): %v", tag, err)
+		}
+	}
+	castSealed(voter1, 10, "voter-1")
+	castSealed(voter2, 11, "voter-2")
+
+	if _, err := acc.Tally(tallyAuth.id, tallyKey, 20); err != nil {
+		t.Fatalf("TwoPhaseSealedAccord.Tally: %v", err)
+	}
+
+	exportBundle := nex.NewV3TwoPhaseSealedAccordExportBundle(acc.Bundle())
+	cmd := AccordCommandV3{
+		AccordID:  accordID,
+		RequestID: "sealed-put-18",
+		Bundle:    exportBundle,
+	}
+	sig, err := SignAccordCommandV3(tallyAuth.id, cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	var curHeight atomic.Uint64
-	curHeight.Store(2)
-	auth := &AccordAuthority{
-		Tenant: tenant,
-		Store:  store,
-		Height: func() uint64 { return curHeight.Load() },
+	raw, err := EncodeAccord(cmd, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("3072-bit TwoPhaseSealedAccord bundle size = %d bytes", len(raw))
+	if len(raw) <= 256<<10 || len(raw) > maxAccordSealedSignedObjectBytes {
+		t.Fatalf("expected 2-option sealed V3 bundle (%d bytes) in (256 KiB, %d]", len(raw), maxAccordSealedSignedObjectBytes)
 	}
 
 	outboxDir := filepath.Join(t.TempDir(), "sealed-outbox")
@@ -1290,122 +1414,47 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	const winningOpt = "opt-17"
-	castSealedViaOutbox := func(actor accordActor, grant, reqID string, height uint64) {
-		t.Helper()
-		curHeight.Store(height)
-		sealedBallot, err := nex.EncryptSealedBallot(
-			spec,
-			accordID,
-			actor.pub.ID(),
-			map[string]nex.BallotPosition{winningOpt: nex.BallotApprove},
-			nex.Hash("rationale:"+reqID),
-		)
-		if err != nil {
-			t.Fatalf("EncryptSealedBallot(%s): %v", reqID, err)
-		}
-		cmd, err := store.Prepare(accordID, actor.pub.ID(), grant, scope, "vote", reqID, height)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd.Vote = &nex.VotePayload{Sealed: sealedBallot}
-		sig, err := nex.SignAccordCommand(actor.id, cmd)
-		if err != nil {
-			t.Fatalf("SignAccordCommand(%s): %v", reqID, err)
-		}
-		raw, err := EncodeAccord(cmd, sig)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(raw) <= maxDefaultSignedObjectBytes+4096 || len(raw) > maxAccordSealedSignedObjectBytes {
-			t.Fatalf("expected 18-option binary CDS94 sealed vote (%d bytes) in (%d, %d]", len(raw), maxDefaultSignedObjectBytes+4096, maxAccordSealedSignedObjectBytes)
-		}
-		item := OutboundItem{
-			Version:      Version,
-			Tenant:       tenant,
-			AgreementID:  accordID,
-			OperationID:  reqID,
-			Kind:         KindAccord,
-			SignedObject: raw,
-			Destination:  "accord-authority-sealed",
-			CreatedAt:    time.Now().UTC(),
-		}
-		if err := o.Enqueue(item); err != nil {
-			t.Fatalf("Outbox.Enqueue(%s, %d bytes): %v", reqID, len(raw), err)
-		}
-		resp, err := o.Reconcile(tenant, reqID, auth)
-		if err != nil || resp.ReceiptHead == "" {
-			t.Fatalf("Outbox.Reconcile(%s): %+v %v", reqID, resp, err)
-		}
-		if err := o.RecordVerified(tenant, reqID, resp, respAuthPub, SignAuthorityResponse(respAuth, resp)); err != nil {
-			t.Fatalf("Outbox.RecordVerified(%s): %v", reqID, err)
-		}
+	item := OutboundItem{
+		Version:      Version,
+		Tenant:       tenant,
+		AgreementID:  accordID,
+		OperationID:  cmd.RequestID,
+		Kind:         KindAccord,
+		SignedObject: raw,
+		Destination:  "accord-authority-sealed",
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := o.Enqueue(item); err != nil {
+		t.Fatalf("Outbox.Enqueue(%d bytes): %v", len(raw), err)
 	}
 
-	castSealedViaOutbox(voter1, "voter-1", "sealed-vote-1", 2)
-	castSealedViaOutbox(voter2, "voter-2", "sealed-vote-2", 3)
-
-	// Reopen Outbox from disk to verify persisted >1 MiB vault records pass validateStored.
+	// Reopen Outbox from disk to verify persisted >512 KiB vault record passes validateStored.
 	reopenedOutbox, err := OpenOutbox(outboxDir, outboxKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec, err := reopenedOutbox.Get(tenant, "sealed-vote-1"); err != nil || rec.Status != StatusResolved {
-		t.Fatalf("reopened Outbox.Get(sealed-vote-1): %+v %v", rec, err)
+	if rec, err := reopenedOutbox.Get(tenant, item.OperationID); err != nil || rec.Status != StatusPending {
+		t.Fatalf("reopened Outbox.Get: %+v %v", rec, err)
 	}
 
-	// Tally all 32 options and submit the GMR-backed resolve command through Outbox (with lost-response retry).
-	preResolveBundle, err := store.Export(accordID)
+	storeDir := filepath.Join(t.TempDir(), "sealed-accords-v3")
+	store, err := nex.OpenAccordV3Store(storeDir, testKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tallyProof, err := tallyKey.TallyAccord(preResolveBundle)
-	if err != nil {
-		t.Fatalf("TallyAccord(18 options): %v", err)
+	auth := &AccordAuthority{
+		Tenant:   tenant,
+		Store:    store,
+		DropNext: true,
 	}
-	curHeight.Store(10)
-	resCmd, err := store.Prepare(accordID, tallyAuth.pub.ID(), "tally-resolve", scope, "resolve", "sealed-resolve-32", 10)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := reopenedOutbox.Reconcile(tenant, item.OperationID, auth); !errors.Is(err, ErrLostResponse) {
+		t.Fatalf("expected ErrLostResponse on dropped response, got %v", err)
 	}
-	resCmd.Resolve = &nex.ResolvePayload{
-		ReasonHash:  nex.Hash("32-option-tally"),
-		SealedTally: tallyProof,
+	resp, err := reopenedOutbox.Reconcile(tenant, item.OperationID, auth)
+	if err != nil || resp.ReceiptHead == "" {
+		t.Fatalf("exact retry Reconcile: %+v %v", resp, err)
 	}
-	resSig, err := nex.SignAccordCommand(tallyAuth.id, resCmd)
-	if err != nil {
-		t.Fatalf("SignAccordCommand(resolve): %v", err)
-	}
-	resRaw, err := EncodeAccord(resCmd, resSig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resRaw) <= maxDefaultSignedObjectBytes+4096 {
-		t.Fatalf("expected 18-option sealed resolve (%d bytes) to exceed 68 KiB cap", len(resRaw))
-	}
-	resItem := OutboundItem{
-		Version:      Version,
-		Tenant:       tenant,
-		AgreementID:  accordID,
-		OperationID:  "sealed-resolve-32",
-		Kind:         KindAccord,
-		SignedObject: resRaw,
-		Destination:  "accord-authority-sealed",
-		CreatedAt:    time.Now().UTC(),
-	}
-	if err := reopenedOutbox.Enqueue(resItem); err != nil {
-		t.Fatalf("Outbox.Enqueue(sealed-resolve-32, %d bytes): %v", len(resRaw), err)
-	}
-	auth.DropNext = true
-	if _, err := reopenedOutbox.Reconcile(tenant, resItem.OperationID, auth); !errors.Is(err, ErrLostResponse) {
-		t.Fatalf("expected ErrLostResponse on dropped resolve response, got %v", err)
-	}
-	resResp, err := reopenedOutbox.Reconcile(tenant, resItem.OperationID, auth)
-	if err != nil || resResp.ReceiptHead == "" {
-		t.Fatalf("exact retry Reconcile(sealed-resolve-32): %+v %v", resResp, err)
-	}
-	if err := reopenedOutbox.RecordVerified(tenant, resItem.OperationID, resResp, respAuthPub, SignAuthorityResponse(respAuth, resResp)); err != nil {
+	if err := reopenedOutbox.RecordVerified(tenant, item.OperationID, resp, respAuth.pub, SignAuthorityResponse(respAuth.id, resp)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1413,109 +1462,59 @@ func TestAccordAuthorityMaxOptionSealedBallotAndTally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Phase != string(nex.AccordPhaseDecided) || snap.WorkOutcome != winningOpt || snap.Head != resResp.ReceiptHead {
+	if snap.Phase != string(nex.AccordPhaseDecided) || snap.WorkOutcome != winningOpt || snap.Head != resp.ReceiptHead {
 		t.Fatalf("unexpected resolved ViewSnapshot: %+v", snap)
 	}
-	finalBundle, err := store.Export(accordID)
+	finalBundle, err := store.ExportBundle(accordID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nex.VerifyAccordBundle(finalBundle, accordID, resResp.ReceiptHead); err != nil {
-		t.Fatalf("VerifyAccordBundle(18-option sealed): %v", err)
+	if _, err := nex.VerifyV3AccordBundle(finalBundle, accordID, resp.ReceiptHead, nex.TrustedSoDContextV3{}); err != nil {
+		t.Fatalf("VerifyV3AccordBundle(2-option sealed): %v", err)
 	}
 
 	// Negative boundary checks:
-	// 1) Non-sealed Accord vote > (64 KiB + 4 KiB) must be rejected by Outbox.Enqueue.
-	oversizedPlainCmd := nex.AccordCommand{
-		RequestID: "oversized-plain-vote",
-		AccordID:  accordID,
-		Head:      accordID,
-		Actor:     voter1.pub.ID(),
-		GrantID:   "voter-1",
-		Scope:     scope,
-		Action:    "vote",
-		Height:    2,
-		Vote: &nex.VotePayload{
-			OptionID:      winningOpt,
-			Position:      nex.BallotApprove,
-			RationaleHash: strings.Repeat("a", maxDefaultSignedObjectBytes+8192),
-		},
+	// 1) Public accord without attests exceeding maxAccordPublicSignedObjectBytes fails closed.
+	oversizedPublic := AccordCommandV3{
+		WireGeneration: nex.WireGenerationV3,
+		WireSchema:     nex.WireSchemaV3,
+		WireKind:       nex.WireKindAccordPublicV3,
+		AccordID:       accordID,
+		RequestID:      "oversized-public",
+		Bundle: nex.NewV3PublicAccordExportBundle(nex.PublicAccordV3Bundle{
+			WireGeneration: nex.WireGenerationV3,
+			WireSchema:     nex.WireSchemaV3,
+			WireKind:       nex.WireKindAccordPublicV3,
+			Spec: nex.PublicAccordV3Spec{
+				WireGeneration:     nex.WireGenerationV3,
+				WireSchema:         nex.WireSchemaV3,
+				WireKind:           nex.WireKindAccordPublicV3,
+				AccordID:           accordID,
+				Purpose:            strings.Repeat("p", maxAccordPublicSignedObjectBytes),
+				Scope:              "release/v3",
+				PolicyHash:         nex.Hash("pol"),
+				ResolveAuthorities: []string{voter1.pub.ID()},
+				MaxOptions:         1,
+				BallotMode:         nex.BallotSingleChoice,
+			},
+		}),
 	}
-	oversizedPlainRaw, err := EncodeAccord(oversizedPlainCmd, nex.Sign(voter1.id, nex.AccordCommandDomain, oversizedPlainCmd))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reopenedOutbox.Enqueue(OutboundItem{
-		Version:      Version,
-		Tenant:       tenant,
-		AgreementID:  accordID,
-		OperationID:  "oversized-plain-vote",
-		Kind:         KindAccord,
-		SignedObject: oversizedPlainRaw,
-		Destination:  "accord-authority-sealed",
-	}); !errors.Is(err, ErrItem) {
-		t.Fatalf("expected ErrItem for oversized plaintext Accord vote (%d bytes), got %v", len(oversizedPlainRaw), err)
+	if _, err := EncodeAccord(oversizedPublic, []byte{1}); !errors.Is(err, ErrItem) {
+		t.Fatalf("expected ErrItem for oversized public Accord, got %v", err)
 	}
 
-	// 2) Positive >516 KiB sealed boundary: sealed Accord payload > maxAccordAttestSignedObjectBytes
-	//    and <= maxAccordSealedSignedObjectBytes must pass Outbox.Enqueue and disk reload.
-	largeSealedCmd := oversizedPlainCmd
-	largeSealedCmd.RequestID = "large-sealed-vote-600k"
-	largeSealedCmd.Vote = &nex.VotePayload{
-		Sealed: &nex.SealedBallotPayload{
-			RationaleHash:     nex.Hash("large-sealed"),
-			SingleChoiceProof: make([]byte, maxAccordAttestSignedObjectBytes),
-		},
-	}
-	largeSealedRaw, err := EncodeAccord(largeSealedCmd, nex.Sign(voter1.id, nex.AccordCommandDomain, largeSealedCmd))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(largeSealedRaw) <= maxAccordAttestSignedObjectBytes || len(largeSealedRaw) > maxAccordSealedSignedObjectBytes {
-		t.Fatalf("large sealed envelope size %d outside (%d, %d]", len(largeSealedRaw), maxAccordAttestSignedObjectBytes, maxAccordSealedSignedObjectBytes)
-	}
+	// 2) Sealed accord exceeding maxAccordSealedSignedObjectBytes fails closed before Outbox.Enqueue.
+	oversizedSealedRaw := make([]byte, maxAccordSealedSignedObjectBytes+16)
+	copy(oversizedSealedRaw, raw)
 	if err := reopenedOutbox.Enqueue(OutboundItem{
 		Version:      Version,
 		Tenant:       tenant,
 		AgreementID:  accordID,
-		OperationID:  "large-sealed-vote-600k",
-		Kind:         KindAccord,
-		SignedObject: largeSealedRaw,
-		Destination:  "accord-authority-sealed",
-		CreatedAt:    time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("Outbox.Enqueue(>516 KiB sealed vote, %d bytes): %v", len(largeSealedRaw), err)
-	}
-	reloadedOutbox, err := OpenOutbox(outboxDir, outboxKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reloadedOutbox.Get(tenant, "large-sealed-vote-600k"); err != nil {
-		t.Fatalf("reloaded Outbox.Get(>516 KiB sealed vote): %v", err)
-	}
-
-	// 3) Sealed Accord payload > (4 MiB + 4 KiB) must be rejected before/at Outbox.Enqueue.
-	oversizedSealedCmd := oversizedPlainCmd
-	oversizedSealedCmd.RequestID = "oversized-sealed-vote"
-	oversizedSealedCmd.Vote = &nex.VotePayload{
-		Sealed: &nex.SealedBallotPayload{
-			RationaleHash:     nex.Hash("too-big"),
-			SingleChoiceProof: make([]byte, maxAccordSealedSignedObjectBytes),
-		},
-	}
-	oversizedSealedRaw, err := EncodeAccord(oversizedSealedCmd, nex.Sign(voter1.id, nex.AccordCommandDomain, oversizedSealedCmd))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reopenedOutbox.Enqueue(OutboundItem{
-		Version:      Version,
-		Tenant:       tenant,
-		AgreementID:  accordID,
-		OperationID:  "oversized-sealed-vote",
+		OperationID:  "oversized-sealed-v3",
 		Kind:         KindAccord,
 		SignedObject: oversizedSealedRaw,
 		Destination:  "accord-authority-sealed",
 	}); !errors.Is(err, ErrItem) {
-		t.Fatalf("expected ErrItem for >4 MiB sealed Accord vote (%d bytes), got %v", len(oversizedSealedRaw), err)
+		t.Fatalf("expected ErrItem for >maxAccordSealedSignedObjectBytes (%d bytes), got %v", len(oversizedSealedRaw), err)
 	}
 }

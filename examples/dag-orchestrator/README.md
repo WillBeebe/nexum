@@ -1,12 +1,12 @@
-# In-Process Multi-Agent DAG Orchestrator
+# In-Process Multi-Agent DAG Orchestrator (Native V3)
 
 Run `go run ./examples/dag-orchestrator` from the repository root (or verify with
 `go test -race ./examples/dag-orchestrator`).
 
 This example demonstrates a complete single-host, in-process multi-agent DAG
-orchestrator built on Nexum v3 using a reusable `RunLedger` helper
-(`ledger.go`) over encrypted local stores (`GoalStore`, `ProtocolStore`,
-`CoordinationStore`, and `AccordStore`).
+orchestrator built on native Nexum V3 using a reusable `RunLedger` helper
+(`ledger.go`) over encrypted local stores (`GoalStore`, `ProtocolV3Store`,
+`CoordinationStore`, and `AccordV3Store`).
 
 ## Architecture
 
@@ -14,7 +14,7 @@ orchestrator built on Nexum v3 using a reusable `RunLedger` helper
 Wave 1 (parallel)                Wave 2 (synthesis)         Wave 3 (AccordGate)           Wave 4 (exclusive branch)
 ─────────────────                ──────────────────         ───────────────────           ─────────────────────────
 design (gen1 stale -> gen2 ok) ─┐
-build  (gen1 reject -> gen2 ok) ├─► release-packet ───────► release-gate (Accord) ──────► deploy-staged [unlocked]
+build  (gen1 reject -> gen2 ok) ├─► release-packet ───────► release-gate (V3 Accord) ───► deploy-staged [unlocked]
 compat (honest TaskRejected)   ─┤   (pins all 4 outcomes)   ├─ arch: approve direct /     deploy-direct [blocked]
 canary-probe (TaskIncomplete)  ─┘   fast-ship-blocked       │        dissent staged       hold-release  [blocked]
                                     [refused: mismatch]     ├─ security: veto direct /
@@ -34,20 +34,21 @@ minimal orchestration surface that applications can adapt directly:
   `AccordGate` declarations and appends signed `PlanRevision` entries.
 - `ReadyTasksWithGates` / `StoreReadyTasks` / `DiscoverGoal`: schedules unblocked
   tasks across both task dependencies and `AccordGate` resolutions.
-- `ClaimTask`: builds a `ProtocolVersionV2` specification matching the task's
-  `Outputs` (`SuccessArtifacts`) and `FailureOutputs` (`FailureArtifacts`) and
-  installs a generation-fenced `TaskLease`.
-- `ExecuteAccepted`, `ExecuteRejected`, `ExecuteIncomplete`: drive full
-  `ProtocolV2` transitions (`admit`, `commit`, `report`, witness `review`,
-  `resolve`, `return`, or deadline `incomplete` closeout).
+- `ClaimTask`: builds a native `ProtocolSpecV3` specification with an independent
+  witness quorum and installs a generation-fenced `TaskLease`.
+- `ExecuteAccepted`, `ExecuteRejected`, `ExecuteIncomplete`: drive native V3
+  stage reports (`SignStageReport`), graded witness reviews (`SignGradedReview`),
+  transcript recording (`RecordTranscript`), and authority-signed terminal
+  bindings (`SignTaskTerminalBindingV3` / `Finalize`).
 - `FinalizeAndExport` & `CompletedTask.VerifyOffline`: finalizes attempts,
-  exports wire-portable JSON `TaskHandoff` proofs, replays them offline via
-  `nex.VerifyTaskHandoff`, and verifies raw artifact bytes against committed
+  exports wire-portable JSON `TaskHandoffV3` proofs, replays them offline via
+  `nex.VerifyTaskHandoffV3`, and verifies raw artifact bytes against committed
   SHA-256 digests (`nex.ArtifactRef.Verify`).
-- `CreateAccord`, `AttestHandoff`, `CastVote`, `CastVeto`, `ResolveAccord`,
-  `RecordAccordGate`: manages evidence-gated reviewer consensus with serialized
-  head commits for concurrent reviewer goroutines and offline
-  `nex.VerifyAccordBundle` verification before recording the `AccordGate`.
+- `CreateAccord`, `AttestHandoff`, `CastBallot`, `CastVeto`, `ResolveAccord`,
+  `RecordAccordGate`: manages evidence-gated `PublicAccordV3` reviewer consensus
+  for concurrent reviewer goroutines, persists verified bundles to
+  `AccordV3Store`, and offline-verifies `V3AccordExportBundle` via
+  `nex.VerifyV3AccordBundle` before recording the `AccordGate`.
 
 ## Scenario walkthrough
 
@@ -56,20 +57,21 @@ minimal orchestration surface that applications can adapt directly:
      lease expiry; generation 2 reclaims (`ExpectedGeneration: 1`) and finalizes
      `accepted`, while generation 1's late `Finalize` fails with
      `nex.ErrTaskStale`.
-   - `build`: generation 1 fails independent witness review (`Dissent: true`),
-     confirming `"accept"` is blocked (`nex.ErrProtocolEvidence` under
-     `DissentPolicy: "block"`). The owner resolves `"reject"` and returns the
-     `diagnostic` failure artifact (`TaskRejected`). Generation 2 verifies
-     generation 1's rejected handoff offline, reclaims (`ExpectedGeneration: 1`),
-     fixes the defect, and finalizes `accepted`.
-   - `compat`: detects a breaking schema field, receives witness dissent, closes
-     honestly as `TaskRejected` with its `diagnostic` failure artifact preserved,
-     and stays rejected for downstream gating.
-   - `canary-probe`: required witness is unavailable at `ReturnByHeight`; the
-     owner closes honestly as `TaskIncomplete`, preserving the partial
+   - `build`: generation 1 fails independent graded witness review
+     (`Approve: false`, `Severity: critical`, `QuorumRejected`), confirming an
+     attempted `TaskAccepted` terminal binding fails closed with
+     `nex.ErrTerminalBindingMismatch`. The authority finalizes honestly as
+     `TaskRejected` with the `diagnostic` failure artifact preserved. Generation 2
+     verifies generation 1's rejected handoff offline, reclaims
+     (`ExpectedGeneration: 1`), fixes the defect, and finalizes `accepted`.
+   - `compat`: detects a breaking schema field, receives blocking witness review,
+     closes honestly as `TaskRejected` with its `diagnostic` failure artifact
+     preserved, and stays rejected for downstream gating.
+   - `canary-probe`: required witness is unavailable at the return deadline; the
+     authority closes honestly as `TaskIncomplete`, preserving the partial
      `observation` artifact.
 2. **Wave 2 — offline handoff verification and outcome-pinned synthesis**:
-   - Every Wave-1 handoff is replayed offline via `nex.VerifyTaskHandoff` with
+   - Every Wave-1 handoff is replayed offline via `nex.VerifyTaskHandoffV3` with
      SHA-256 content verification (`ArtifactRef.Verify`) before any bytes are
      passed downstream.
    - `release-packet` explicitly pins `design` (`accepted`), `build` (`accepted`),
@@ -86,71 +88,28 @@ minimal orchestration surface that applications can adapt directly:
    - Before gate resolution, `ReadyTasksWithGates` returns `[]` and claiming
      `deploy-staged` returns `nex.ErrTaskDependency`.
    - The coordinator attests wire-decoded `packet`, `compat`, and `probe`
-     handoffs into `AccordStore`. Three reviewer goroutines (`architecture`,
-     `security`, `operations`) independently verify upstream handoffs offline
-     and commit their signed votes and bounded evidence-cited blocking veto.
+     `TaskHandoffV3` proofs into `PublicAccordV3`. Three reviewer goroutines
+     (`architecture`, `security`, `operations`) independently verify upstream
+     handoffs offline and submit signed ballots and `security`'s bounded
+     evidence-cited blocking veto.
    - `direct-release` fails both its evidence guard (`compat` rejected, `probe`
      incomplete) and `security`'s blocking veto. `staged-rollout` wins
      deterministically (`approve_weight: 5`, `dissent_weight: 2`, mandatory
      `security` role satisfied) while preserving `architecture`'s minority
      dissent digest.
 4. **Wave 4 — gate-driven branching (`ReadyTasksWithGates`) and reopen verification**:
-   - After offline `nex.VerifyAccordBundle` replay and
-     `CoordinationStore.RecordAccord`, `GoalPlan.ReadyTasksWithGates` returns
-     exclusively `["deploy-staged"]` (and `CoordinationStore.ReadyTasks` includes
-     `deploy-staged` while excluding both non-winning branches and the
+   - After persisting to `AccordV3Store`, decoding via
+     `DecodeV3AccordExportBundleStrict`, offline `nex.VerifyV3AccordBundle`
+     replay, and `CoordinationStore.RecordAccord`, `GoalPlan.ReadyTasksWithGates`
+     returns exclusively `["deploy-staged"]` (and `CoordinationStore.ReadyTasks`
+     includes `deploy-staged` while excluding both non-winning branches and the
      mismatched control task).
    - Direct `Claim` attempts on `deploy-direct` and `hold-release` fail with
      `nex.ErrTaskDependency`.
    - `deploy-staged` verifies `release-packet`'s handoff offline, runs its
-     reviewed `ProtocolV2` attempt, and finalizes `accepted`.
+     reviewed native V3 attempt, and finalizes `accepted`.
    - All four encrypted stores are reopened with the same key to verify
      `nex.VerifyGoalPlan`, persisted `GateStatus`, and `DiscoverGoal` states.
-
-## Sample output
-
-```json
-{
-  "example": "dag-orchestrator",
-  "wave1_ready": [
-    "design",
-    "build",
-    "compat",
-    "canary-probe"
-  ],
-  "wave1_outcomes": {
-    "build": "accepted",
-    "canary-probe": "incomplete",
-    "compat": "rejected",
-    "design": "accepted"
-  },
-  "build_gen1_outcome": "rejected",
-  "build_gen1_accept_blocked": true,
-  "build_gen2_generation": 2,
-  "stale_lease_finalize_rejected": true,
-  "wave2_ready": [
-    "release-packet"
-  ],
-  "blocked_control_claim_refused": true,
-  "wave2_outcome": "accepted",
-  "offline_handoffs_verified": 7,
-  "wave4_ready_before_gate": [],
-  "pre_gate_branch_claim_refused": true,
-  "accord_phase": "decided",
-  "accord_winning_option": "staged-rollout",
-  "accord_participating_count": 3,
-  "accord_participating_weight": 7,
-  "accord_dissents_preserved": 1,
-  "wave4_ready_after_gate": [
-    "deploy-staged"
-  ],
-  "store_ready_includes_winner": true,
-  "store_ready_excludes_losers": true,
-  "final_executed_branch": "deploy-staged",
-  "final_branch_outcome": "accepted",
-  "reopen_plan_and_gate_verified": true
-}
-```
 
 ## Trust boundaries
 

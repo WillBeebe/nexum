@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"slices"
-	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/nex"
 )
@@ -34,7 +32,7 @@ func runAppeal(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	out := json.NewEncoder(stdout)
 	if args[0] == "spec" {
-		var handoff nex.TaskHandoff
+		var handoff nex.TaskHandoffV3
 		if err := readAppealJSON(args[2], stdin, &handoff); err != nil {
 			return err
 		}
@@ -83,16 +81,8 @@ func readAppealJSON(path string, stdin io.Reader, target any) error {
 	if len(raw) > maxAppealFileBytes {
 		return fmt.Errorf("nex appeal: input %q exceeds %d bytes", path, maxAppealFileBytes)
 	}
-	if !utf8.Valid(raw) {
-		return fmt.Errorf("nex appeal: input %q contains invalid UTF-8", path)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
+	if err := nex.DecodeStrictJSON(raw, maxAppealFileBytes, target); err != nil {
 		return fmt.Errorf("nex appeal: decode %q: %w", path, err)
-	}
-	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
-		return fmt.Errorf("nex appeal: input %q must contain exactly one JSON value", path)
 	}
 	return nil
 }

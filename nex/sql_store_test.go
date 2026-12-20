@@ -798,9 +798,9 @@ func TestSQLOpenValidationFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenSQLGoalStore valid: %v", err)
 		}
-		validAttempts, err := OpenSQLProtocolStore(ctx, db, dialect, "valid-attempts", key)
+		validAttempts, err := OpenSQLProtocolV3Store(ctx, db, dialect, "valid-attempts", key)
 		if err != nil {
-			t.Fatalf("OpenSQLProtocolStore valid: %v", err)
+			t.Fatalf("OpenSQLProtocolV3Store valid: %v", err)
 		}
 
 		badCases := []struct {
@@ -824,9 +824,9 @@ func TestSQLOpenValidationFailClosed(t *testing.T) {
 			{"too_long_ns", func() error { _, err := OpenSQLStore(ctx, db, dialect, strings.Repeat("a", 129), key); return err }},
 			{"short_key", func() error { _, err := OpenSQLStore(ctx, db, dialect, "ns", key[:16]); return err }},
 			{"long_key", func() error { _, err := OpenSQLStore(ctx, db, dialect, "ns", append(bytes.Clone(key), 1)); return err }},
-			{"protocol_bad_ns", func() error { _, err := OpenSQLProtocolStore(ctx, db, dialect, "a/b", key); return err }},
+			{"protocol_bad_ns", func() error { _, err := OpenSQLProtocolV3Store(ctx, db, dialect, "a/b", key); return err }},
 			{"goal_canceled", func() error { _, err := OpenSQLGoalStore(canceledCtx, db, dialect, "g", key); return err }},
-			{"accord_bad_key", func() error { _, err := OpenSQLAccordStore(ctx, db, dialect, "a", key[:31]); return err }},
+			{"accord_bad_key", func() error { _, err := OpenSQLAccordV3Store(ctx, db, dialect, "a", key[:31]); return err }},
 			{"coord_nil_goals", func() error {
 				_, err := OpenSQLCoordinationStore(ctx, db, dialect, "c", key, nil, validAttempts)
 				return err
@@ -985,43 +985,23 @@ func TestSQLProtocolStoreLifecycleFailoverAndCache(t *testing.T) {
 		dbB := openPeerSQLDB(t, backing)
 		key := randomTestKey(t)
 
-		podA, err := OpenSQLProtocolStore(ctx, dbA, dialect, "protocols", key)
+		podA, err := OpenSQLProtocolV3Store(ctx, dbA, dialect, "protocols", key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		podB, err := OpenSQLProtocolStore(ctx, dbB, dialect, "protocols", key)
+		podB, err := OpenSQLProtocolV3Store(ctx, dbB, dialect, "protocols", key)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		f := newProtocolFixture(t)
-		f.spec.DissentPolicy = "block"
-		id, err := podA.Create(f.spec)
+		f := newV3TestProtoWorld(t)
+		spec := makeV3ProtocolSpec(Hash("sql-proto-"+string(dialect)), "SQL protocol failover", f.ownerPub, f.workerPub, f.witnessPub)
+		id, err := podA.Create(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := podB.Create(f.spec); !errors.Is(err, ErrExists) {
+		if _, err := podB.Create(spec); !errors.Is(err, ErrExists) {
 			t.Fatalf("duplicate Create got %v want ErrExists", err)
-		}
-
-		// Pod A atomically admits + commits via Transact.
-		admitStep := func(actor Identity, role string) ProtocolStep {
-			return func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				cmd := ProtocolCommand{ProtocolID: v.ID, Head: v.Head, Actor: protocolPublic(actor).ID(), Action: "admit", RequestID: "admit-" + role, Height: 1}
-				return cmd, Sign(actor, "protocol", cmd), true, nil
-			}
-		}
-		v1, err := podA.Transact(id, 1,
-			admitStep(f.owner, "owner"),
-			admitStep(f.worker, "worker"),
-			admitStep(f.witness, "witness"),
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				cmd := ProtocolCommand{ProtocolID: v.ID, Head: v.Head, Actor: protocolPublic(f.owner).ID(), GrantID: "owner", Scope: f.spec.Scope, Action: "commit", RequestID: "commit", Height: 1}
-				return cmd, Sign(f.owner, "protocol", cmd), true, nil
-			},
-		)
-		if err != nil || v1.Phase != "working" {
-			t.Fatalf("Pod A Transact: v=%+v err=%v", v1, err)
 		}
 
 		// Warm Pod B cache and verify cache hit on 2nd View (authenticating ciphertext without replay).
@@ -1037,79 +1017,32 @@ func TestSQLProtocolStoreLifecycleFailoverAndCache(t *testing.T) {
 			t.Fatalf("expected warm SQL cache hit with AEAD auth and zero replay: before=%+v after=%+v", sBefore, sAfter)
 		}
 
-		// Mid-batch Transact error on Pod B rolls back cleanly (zero partial persistence).
-		_, err = podB.Transact(id, 5,
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				cmd := ProtocolCommand{ProtocolID: v.ID, Head: v.Head, Actor: protocolPublic(f.worker).ID(), GrantID: "worker", Scope: f.spec.Scope, Action: "report", RequestID: "rep-rollback", Height: 5}
-				cmd.Report = &WorkReport{Outcome: WorkCompleted, Stage: "v", ReasonHash: Hash("ok"), Evidence: []string{Hash("e")}}
-				return cmd, Sign(f.worker, "protocol", cmd), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				// Early resolve before required witness review fails with ErrProtocolEvidence!
-				cmd := ProtocolCommand{ProtocolID: v.ID, Head: v.Head, Actor: protocolPublic(f.owner).ID(), GrantID: "owner", Scope: f.spec.Scope, Action: "resolve", RequestID: "res-early", Height: 5}
-				cmd.Resolution = &Resolution{ReportHash: Hash(v.Report), Outcome: "accept", ReasonHash: Hash("r")}
-				return cmd, Sign(f.owner, "protocol", cmd), true, nil
-			},
-		)
-		if !errors.Is(err, ErrProtocolEvidence) {
-			t.Fatalf("mid-batch Transact got %v want ErrProtocolEvidence", err)
-		}
-		vCheck, err := podA.View(id)
-		if err != nil || vCheck.Phase != "working" || vCheck.Report != nil {
-			t.Fatalf("rolled-back Transact leaked state: %+v err=%v", vCheck, err)
-		}
-
-		// Warm Pod A cache, then advance state on Pod B -> Pod A MUST detect bumped SQL version and complete!
+		// Warm Pod A cache, then finalize on Pod B -> Pod A MUST detect bumped SQL version and see complete!
 		if _, err := podA.View(id); err != nil {
 			t.Fatal(err)
 		}
-		repCmd, err := podB.Prepare(id, protocolPublic(f.worker).ID(), "worker", f.spec.Scope, "report", "rep-1", 5)
-		if err != nil {
-			t.Fatal(err)
-		}
-		repCmd.Report = &WorkReport{Outcome: WorkCompleted, Stage: "v", ReasonHash: Hash("ok"), Evidence: []string{Hash("e")}}
-		if _, err := podB.Apply(id, repCmd, Sign(f.worker, "protocol", repCmd), 5); err != nil {
-			t.Fatal(err)
-		}
-
 		sABefore := podA.Stats()
-		finalView, err := podA.Transact(id, 8,
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				if v.Phase != "review" {
-					return ProtocolCommand{}, nil, false, fmt.Errorf("Pod A served stale phase %q", v.Phase)
-				}
-				cmd := ProtocolCommand{ProtocolID: v.ID, Head: v.Head, Actor: protocolPublic(f.witness).ID(), GrantID: "witness", Scope: f.spec.Scope, Action: "review", RequestID: "rev-1", Height: 8}
-				cmd.Review = &WitnessReview{ReportHash: Hash(v.Report), AssessmentHash: Hash("ok")}
-				return cmd, Sign(f.witness, "protocol", cmd), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				cmd := ProtocolCommand{ProtocolID: v.ID, Head: v.Head, Actor: protocolPublic(f.owner).ID(), GrantID: "owner", Scope: f.spec.Scope, Action: "resolve", RequestID: "res-1", Height: 8}
-				cmd.Resolution = &Resolution{ReportHash: Hash(v.Report), Outcome: "accept", ReasonHash: Hash("ok")}
-				return cmd, Sign(f.owner, "protocol", cmd), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				cmd := ProtocolCommand{ProtocolID: v.ID, Head: v.Head, Actor: protocolPublic(f.worker).ID(), GrantID: "worker", Scope: f.spec.Scope, Action: "return", RequestID: "ret-1", Height: 8}
-				cmd.Return = &ReturnManifest{
-					ResolutionHash: Hash(v.Resolution), ReviewsHash: Hash(v.Reviews), Evidence: v.Report.Evidence,
-					Uncertainty: "bounded", SafeAssumptions: []string{"ok"},
-					Artifacts: []ReturnArtifact{{ID: "answer", Commitment: Hash("ans"), ReuseRestrictions: "cite"}}, Disposition: "continue",
-				}
-				return cmd, Sign(f.worker, "protocol", cmd), true, nil
-			},
-		)
-		if err != nil || finalView.Phase != "complete" {
-			t.Fatalf("Pod A completion Transact: v=%+v err=%v", finalView, err)
+		_, finalHead := finalizeV3ProtocolInStore(t, podB, spec, f, v3FinalizeOpts{
+			GoalID: Hash("sql-proto-goal"), TaskID: Hash("sql-proto-task"), Generation: 1, FinalizedAtHeight: 8, Outcome: TaskAccepted,
+		})
+		idxA, err := podA.View(id)
+		if err != nil || idxA.ProtocolPhase != "complete" || idxA.TerminalHead != finalHead {
+			t.Fatalf("Pod A post-failover View: idx=%+v err=%v", idxA, err)
 		}
 		if podA.Stats().CacheMisses <= sABefore.CacheMisses {
 			t.Fatalf("expected Pod A cache miss after Pod B write: before=%+v after=%+v", sABefore, podA.Stats())
 		}
 
-		bundle, err := podB.Export(id)
+		bundle, err := podB.ExportBundle(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := VerifyProtocolBundle(bundle, id, finalView.Head); err != nil {
-			t.Fatalf("VerifyProtocolBundle: %v", err)
+		if _, err := VerifyProtocolV3EvidenceBundle(bundle, ProtocolV3EvidencePins{
+			ExpectedProtocolID: id,
+			ExpectedAuthority:  f.ownerPub.ID(),
+			ExpectedHead:       finalHead,
+		}); err != nil {
+			t.Fatalf("VerifyProtocolV3EvidenceBundle: %v", err)
 		}
 		if backing.metrics().nonTxQueries != 0 {
 			t.Fatalf("non-tx queries=%d want 0", backing.metrics().nonTxQueries)
@@ -1124,8 +1057,6 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 		dbA, backing := newTestSQLDB(t, dialect)
 		dbB := openPeerSQLDB(t, backing)
 		if dialect == SQLDialectSQLite {
-			// Exercise Go's common SQLite MaxOpenConns(1) configuration to prove
-			// CoordinationStore.Claim / Finalize calling ProtocolStore NEVER deadlocks!
 			dbA.SetMaxOpenConns(1)
 			dbB.SetMaxOpenConns(1)
 		}
@@ -1135,7 +1066,7 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		attemptsA, err := OpenSQLProtocolStore(ctx, dbA, dialect, "attempts", key)
+		attemptsA, err := OpenSQLProtocolV3Store(ctx, dbA, dialect, "attempts", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1148,7 +1079,7 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		attemptsB, err := OpenSQLProtocolStore(ctx, dbB, dialect, "attempts", key)
+		attemptsB, err := OpenSQLProtocolV3Store(ctx, dbB, dialect, "attempts", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1157,8 +1088,8 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		f := newProtocolFixture(t)
-		owner := protocolPublic(f.owner)
+		f := newV3TestProtoWorld(t)
+		owner := f.ownerPub
 		goal := GoalSpec{
 			Nonce: "sql-goal-failover", Purpose: "Coordinate across stateless pods",
 			ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"), Planners: []Public{owner},
@@ -1167,19 +1098,17 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Idempotent Create on Pod B succeeds cleanly.
 		if gid2, err := goalsB.Create(goal); err != nil || gid2 != goalID {
 			t.Fatalf("Pod B idempotent GoalStore.Create: id=%s err=%v", gid2, err)
 		}
 
-		task1 := v202MakeTask(goalID, "task-1", f, owner)
+		task1 := v202MakeTask(goalID, "task-1", owner)
 		rev1 := PlanRevision{GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "rev-1", Tasks: []TaskSpec{task1}}
 		head1, err := goalsA.Apply(rev1, Sign(f.owner, PlanSignatureDomain, rev1))
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		// Pod B loads task1 (warms GoalStore.cached), then Pod A appends rev2 with task2.
 		if got, err := goalsB.Task(goalID, task1.ID()); err != nil || got.ID() != task1.ID() {
 			t.Fatalf("Pod B Task(task1): %v", err)
 		}
@@ -1190,28 +1119,18 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 			t.Fatalf("expected GoalStore.Task cache hit on Pod B: %+v", goalsB.Stats())
 		}
 
-		spec1 := f.spec
-		spec1.Version = ProtocolVersionV2
-		spec1.TaskID = task1.ID()
-		spec1.Generation = 1
-		spec1.Nonce = "attempt-1"
-		p1, err := NewProtocol(spec1)
-		if err != nil {
-			t.Fatal(err)
-		}
+		spec1 := makeV3ProtocolSpec(Hash("attempt-1-"+string(dialect)), task1.Purpose, f.ownerPub, f.workerPub, f.witnessPub)
 		claim1 := ClaimRequest{
-			GoalID: goalID, TaskID: task1.ID(), WorkerID: protocolPublic(f.worker).ID(),
-			RequestID: "claim-1", ProtocolID: p1.View().ID, LeaseUntilHeight: 41,
+			GoalID: goalID, TaskID: task1.ID(), WorkerID: f.workerPub.ID(),
+			RequestID: "claim-1", ProtocolID: spec1.ProtocolID, LeaseUntilHeight: 41,
 		}
 		claimSig1 := Sign(f.owner, ClaimSignatureDomain, claim1)
 
-		// Pod A claims task1 (creates attempt1 inside attempts namespace + writes task1 checkpoint).
 		lease1, err := tasksA.Claim(claim1, claimSig1, spec1, 1)
 		if err != nil {
 			t.Fatalf("Pod A Claim: %v", err)
 		}
 
-		// Pod A Claim warms DiscoverGoal cache on commit (sees task1 active without replay).
 		beforeA1 := tasksA.Stats()
 		discA1, missesA1, err := tasksA.DiscoverGoal(goalID, 2)
 		afterA1 := tasksA.Stats()
@@ -1226,7 +1145,6 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 			t.Fatalf("Pod A DiscoverGoal 2 (cached): misses=%d disc=%+v err=%v", missesA2, discA2, err)
 		}
 
-		// Pod B cold read still misses once, then hits warm cache.
 		discB1, missesB1, err := tasksB.DiscoverGoal(goalID, 2)
 		if err != nil || missesB1 != 1 || len(discB1) != 1 || discB1[0].Status != "active" {
 			t.Fatalf("Pod B cold DiscoverGoal 1: misses=%d disc=%+v err=%v", missesB1, discB1, err)
@@ -1235,37 +1153,20 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 			t.Fatalf("Pod B warm DiscoverGoal 2: misses=%d disc=%+v err=%v", missesB2, discB2, err)
 		}
 
-		// Fail over to Pod B: drive protocol attempt1 to accepted completion & finalize task1!
-		pRun := enterProtocol(t, protocolFixture{owner: f.owner, worker: f.worker, witness: f.witness, spec: spec1})
+		// Fail over to Pod B: finalize protocol attempt1 & finalize task1!
 		answerRef := testArtifactRef("sql-pod-b-answer")
-		protocolApply(t, pRun, f.worker, "worker", "report", func(c *ProtocolCommand) {
-			c.Report = &WorkReport{
-				Outcome: WorkCompleted, Stage: "work", ReasonHash: Hash("ok"), Evidence: []string{answerRef.Digest},
-				Manifest: &EvidenceManifest{MethodHash: Hash("m"), Outputs: []NamedArtifact{{Name: "answer", Ref: answerRef}}},
-			}
+		_, pHead := finalizeV3ProtocolInStore(t, attemptsB, spec1, f, v3FinalizeOpts{
+			GoalID: goalID, TaskID: task1.ID(), Generation: 1, FinalizedAtHeight: 10, Outcome: TaskAccepted,
+			Outputs: []NamedArtifact{{Name: "answer", Ref: answerRef}},
 		})
-		reviewProtocol(t, pRun, f, false)
-		resolveProtocol(t, pRun, f, "accept")
-		protocolApply(t, pRun, f.worker, "worker", "return", func(c *ProtocolCommand) {
-			m := manifestFor(pRun)
-			m.Artifacts[0].Commitment = answerRef.Digest
-			c.Return = &m
-		})
-		for _, ev := range pRun.Bundle().Events {
-			if _, err := attemptsB.Apply(claim1.ProtocolID, ev.Command, ev.Signature, ev.Command.Height); err != nil {
-				t.Fatalf("Pod B attempts.Apply(%s): %v", ev.Command.Action, err)
-			}
-		}
-		pView := pRun.View()
-		res1, err := tasksB.Finalize(lease1, pView.Head, pView.Height)
+		res1, err := tasksB.Finalize(lease1, pHead, 10)
 		if err != nil || res1.Outcome != TaskAccepted {
 			t.Fatalf("Pod B Finalize: res=%+v err=%v", res1, err)
 		}
 
-		// Append rev2 with task2 depending on task1's accepted artifact on Pod A, then verify Pod B's warm GoalStore sees task2!
-		task2 := v202MakeTask(goalID, "task-2", f, owner, TaskDependency{
+		task2 := v202MakeTask(goalID, "task-2", owner, TaskDependency{
 			Input: "upstream", TaskID: task1.ID(), ProtocolID: claim1.ProtocolID,
-			Head: pView.Head, Slot: "answer", Digest: answerRef.Digest, Outcome: TaskAccepted,
+			Head: pHead, Slot: "answer", Digest: answerRef.Digest, Outcome: TaskAccepted,
 		})
 		rev2 := PlanRevision{GoalID: goalID, Head: head1, Planner: owner.ID(), RequestID: "rev-2", Tasks: []TaskSpec{task2}}
 		head2, err := goalsA.Apply(rev2, Sign(f.owner, PlanSignatureDomain, rev2))
@@ -1283,8 +1184,7 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 			t.Fatalf("VerifyGoalPlan: %v", err)
 		}
 
-		// Pod A DiscoverGoal MUST immediately detect Pod B's finalize (cache miss on bumped SQL version) and report task2 DependenciesReady=true!
-		discA3, missesA3, err := tasksA.DiscoverGoal(goalID, pView.Height)
+		discA3, missesA3, err := tasksA.DiscoverGoal(goalID, 10)
 		if err != nil || missesA3 != 1 || len(discA3) != 2 {
 			t.Fatalf("Pod A post-failover DiscoverGoal: misses=%d len=%d err=%v", missesA3, len(discA3), err)
 		}
@@ -1292,13 +1192,21 @@ func TestSQLGoalAndCoordinationStoresFailoverSingleDB(t *testing.T) {
 			t.Fatalf("Pod A post-failover discovery mismatch: %+v", discA3)
 		}
 
-		// ExportHandoff on Pod A succeeds and verifies offline!
-		handoff, err := tasksA.ExportHandoff(claim1, claimSig1)
+		sd1, _ := spec1.Digest()
+		claimV31, err := SignTaskClaimV3(f.owner, TaskClaimV3{
+			GoalID: goalID, TaskID: task1.ID(), AuthorityID: owner.ID(),
+			WorkerID: f.workerPub.ID(), RequestID: claim1.RequestID, ProtocolID: claim1.ProtocolID,
+			SpecDigest: sd1, ExpectedGeneration: 0, Generation: 1, LeaseUntilHeight: claim1.LeaseUntilHeight,
+		})
 		if err != nil {
-			t.Fatalf("ExportHandoff: %v", err)
+			t.Fatal(err)
 		}
-		if _, err := VerifyTaskHandoff(handoff, task1.ID(), Hash(res1)); err != nil {
-			t.Fatalf("VerifyTaskHandoff: %v", err)
+		handoff, err := tasksA.ExportHandoffV3(claimV31, pHead, TrustedSoDContextV3{})
+		if err != nil {
+			t.Fatalf("ExportHandoffV3: %v", err)
+		}
+		if _, _, err := VerifyTaskHandoffV3(handoff, TaskHandoffV3Pins{ExpectedTaskID: task1.ID(), ExpectedResultHash: Hash(res1)}); err != nil {
+			t.Fatalf("VerifyTaskHandoffV3: %v", err)
 		}
 		if backing.metrics().nonTxQueries != 0 {
 			t.Fatalf("non-tx queries=%d want 0", backing.metrics().nonTxQueries)
@@ -1314,126 +1222,50 @@ func TestSQLAccordStoreLifecycleFailoverAndRollback(t *testing.T) {
 		dbB := openPeerSQLDB(t, backing)
 		key := randomTestKey(t)
 
-		podA, err := OpenSQLAccordStore(ctx, dbA, dialect, "accords", key)
+		podA, err := OpenSQLAccordV3Store(ctx, dbA, dialect, "accords", key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		podB, err := OpenSQLAccordStore(ctx, dbB, dialect, "accords", key)
+		podB, err := OpenSQLAccordV3Store(ctx, dbB, dialect, "accords", key)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		fx := newAccordFixture(t)
-		id, err := podA.Create(fx.spec)
+		fx := newV3GateAccordFx(t, "sql-accord-"+string(dialect), false)
+		finalHead, bundle := fx.resolvePublicWith(t, "canary-rollout", 10)
+		idxA, err := podA.PutVerified(bundle, TrustedSoDContextV3{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := podB.Create(fx.spec); !errors.Is(err, ErrExists) {
-			t.Fatalf("duplicate Create got %v want ErrExists", err)
+		// Exact idempotent PutVerified on Pod B succeeds cleanly!
+		idxB, err := podB.PutVerified(bundle, TrustedSoDContextV3{})
+		if err != nil || idxB.Head != idxA.Head {
+			t.Fatalf("Pod B idempotent PutVerified: idx=%+v err=%v", idxB, err)
+		}
+		// Conflicting terminal bundle for same AccordID on Pod B fails with ErrOperationConflict!
+		_, conflictBundle := fx.expirePublic(t, "conflict")
+		if _, err := podB.PutVerified(conflictBundle, TrustedSoDContextV3{}); !errors.Is(err, ErrOperationConflict) {
+			t.Fatalf("Pod B conflicting PutVerified got %v want ErrOperationConflict", err)
 		}
 
-		// Pod A applies vote 1 and warms cache.
-		v1Cmd, err := podA.Prepare(id, fx.sre.pub.ID(), "sre-vote", fx.spec.Scope, "vote", "v1", 2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		v1Cmd.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("r1")}
-		v1Sig, err := SignAccordCommand(fx.sre.id, v1Cmd)
-		if err != nil {
-			t.Fatal(err)
-		}
-		v1Head, err := podA.Apply(id, v1Cmd, v1Sig, 2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := podA.View(id); err != nil {
-			t.Fatal(err)
-		}
 		sBefore := podA.Stats()
-		if _, err := podA.View(id); err != nil {
+		if _, err := podA.View(fx.accordID); err != nil {
 			t.Fatal(err)
 		}
 		if podA.Stats().CacheHits != sBefore.CacheHits+1 || podA.Stats().ReplayValidationOps != sBefore.ReplayValidationOps {
-			t.Fatalf("expected AccordStore SQL cache hit: before=%+v after=%+v", sBefore, podA.Stats())
+			t.Fatalf("expected AccordV3Store SQL cache hit: before=%+v after=%+v", sBefore, podA.Stats())
 		}
 
-		// Pod B mid-batch Transact error rolls back cleanly.
-		_, err = podB.Transact(id, 3,
-			func(v AccordView) (AccordCommand, []byte, bool, error) {
-				cmd := AccordCommand{
-					RequestID: "v2-rb", AccordID: v.ID, Head: v.Head, Actor: fx.safety.pub.ID(),
-					GrantID: "safety-vote", Scope: fx.spec.Scope, Action: "vote", Height: 3,
-					Vote: &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("r2")},
-				}
-				sig, err := SignAccordCommand(fx.safety.id, cmd)
-				return cmd, sig, true, err
-			},
-			func(v AccordView) (AccordCommand, []byte, bool, error) {
-				cmd := AccordCommand{
-					RequestID: "res-early", AccordID: v.ID, Head: v.Head, Actor: fx.security.pub.ID(),
-					GrantID: "security-vote", Scope: fx.spec.Scope, Action: "resolve", Height: 3,
-					Resolve: &ResolvePayload{ReasonHash: Hash("early")},
-				}
-				sig, err := SignAccordCommand(fx.security.id, cmd)
-				return cmd, sig, true, err
-			},
-		)
-		if !errors.Is(err, ErrAccordPhase) {
-			t.Fatalf("mid-batch Accord Transact got %v want ErrAccordPhase", err)
+		vB, err := podB.View(fx.accordID)
+		if err != nil || vB.Phase != AccordPhaseDecided || vB.Head != finalHead || vB.WinningOptionID != "canary-rollout" {
+			t.Fatalf("Pod B View: %+v err=%v", vB, err)
 		}
-
-		// Pod B completes votes via Transact and resolves.
-		if _, err := podB.Transact(id, 4,
-			func(v AccordView) (AccordCommand, []byte, bool, error) {
-				cmd := AccordCommand{
-					RequestID: "v2", AccordID: v.ID, Head: v.Head, Actor: fx.safety.pub.ID(),
-					GrantID: "safety-vote", Scope: fx.spec.Scope, Action: "vote", Height: 4,
-					Vote: &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("r2")},
-				}
-				sig, err := SignAccordCommand(fx.safety.id, cmd)
-				return cmd, sig, true, err
-			},
-			func(v AccordView) (AccordCommand, []byte, bool, error) {
-				cmd := AccordCommand{
-					RequestID: "v3", AccordID: v.ID, Head: v.Head, Actor: fx.security.pub.ID(),
-					GrantID: "security-vote", Scope: fx.spec.Scope, Action: "vote", Height: 4,
-					Vote: &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("r3")},
-				}
-				sig, err := SignAccordCommand(fx.security.id, cmd)
-				return cmd, sig, true, err
-			},
-		); err != nil {
-			t.Fatal(err)
-		}
-		resCmd, err := podB.Prepare(id, fx.security.pub.ID(), "security-vote", fx.spec.Scope, "resolve", "res-1", 10)
+		exported, err := podB.ExportBundle(fx.accordID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resCmd.Resolve = &ResolvePayload{ReasonHash: Hash("done")}
-		resSig, err := SignAccordCommand(fx.security.id, resCmd)
-		if err != nil {
-			t.Fatal(err)
-		}
-		finalHead, err := podB.Apply(id, resCmd, resSig, 10)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Pod A (with stale warm cache from v1) immediately detects bumped SQL version and sees AccordPhaseDecided!
-		vA, err := podA.View(id)
-		if err != nil || vA.Phase != AccordPhaseDecided || vA.Head != finalHead || vA.Outcome.WinningOptionID != "canary-rollout" {
-			t.Fatalf("Pod A post-failover View: %+v err=%v", vA, err)
-		}
-		// Historical exact retry on Pod A returns v1Head without overwriting finalHead.
-		if got, err := podA.Apply(id, v1Cmd, v1Sig, 999); err != nil || got != v1Head {
-			t.Fatalf("historical retry got %s %v want %s", got, err, v1Head)
-		}
-		bundle, err := podA.Export(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := VerifyAccordBundle(bundle, id, finalHead); err != nil {
-			t.Fatalf("VerifyAccordBundle: %v", err)
+		if _, err := VerifyV3AccordBundle(exported, fx.accordID, finalHead, TrustedSoDContextV3{}); err != nil {
+			t.Fatalf("VerifyV3AccordBundle: %v", err)
 		}
 		if backing.metrics().nonTxQueries != 0 {
 			t.Fatalf("non-tx queries=%d want 0", backing.metrics().nonTxQueries)
@@ -1567,19 +1399,26 @@ func TestSQLSecurityAADWrongKeyAndWarmCacheTamper(t *testing.T) {
 			)
 		})
 
-		t.Run("ProtocolStore", func(t *testing.T) {
-			sA, _ := OpenSQLProtocolStore(ctx, db, dialect, "sec-p-a", key)
-			sB, _ := OpenSQLProtocolStore(ctx, db, dialect, "sec-p-b", key)
-			sWrong, _ := OpenSQLProtocolStore(ctx, db, dialect, "sec-p-a", wrongKey)
-			f := newProtocolFixture(t)
-			id, err := sA.Create(f.spec)
+		t.Run("ProtocolV3Store", func(t *testing.T) {
+			sA, _ := OpenSQLProtocolV3Store(ctx, db, dialect, "sec-p-a", key)
+			sB, _ := OpenSQLProtocolV3Store(ctx, db, dialect, "sec-p-b", key)
+			sWrong, _ := OpenSQLProtocolV3Store(ctx, db, dialect, "sec-p-a", wrongKey)
+			f := newV3TestProtoWorld(t)
+			spec := makeV3ProtocolSpec(Hash("sec-proto-"+string(dialect)), "sec", f.ownerPub, f.workerPub, f.witnessPub)
+			id, err := sA.Create(spec)
 			if err != nil {
 				t.Fatal(err)
 			}
 			verifySecurity(t, "sec-p-a", "sec-p-b", id,
 				func(id string) error { _, err := sA.View(id); return err },
 				func(id string) error { _, err := sB.View(id); return err },
-				func(id string) error { _, err := sWrong.View(id); return err },
+				func(id string) error {
+					if sWrong == nil {
+						return ErrCorruptStore
+					}
+					_, err := sWrong.View(id)
+					return err
+				},
 				sA.Stats, true,
 			)
 		})
@@ -1603,28 +1442,24 @@ func TestSQLSecurityAADWrongKeyAndWarmCacheTamper(t *testing.T) {
 
 		t.Run("CoordinationStore", func(t *testing.T) {
 			goals, _ := OpenSQLGoalStore(ctx, db, dialect, "sec-cg", key)
-			attempts, _ := OpenSQLProtocolStore(ctx, db, dialect, "sec-cp", key)
+			attempts, _ := OpenSQLProtocolV3Store(ctx, db, dialect, "sec-cp", key)
 			sA, _ := OpenSQLCoordinationStore(ctx, db, dialect, "sec-ct-a", key, goals, attempts)
 			sB, _ := OpenSQLCoordinationStore(ctx, db, dialect, "sec-ct-b", key, goals, attempts)
 			sWrong, _ := OpenSQLCoordinationStore(ctx, db, dialect, "sec-ct-a", wrongKey, goals, attempts)
 
-			f := newProtocolFixture(t)
-			owner := protocolPublic(f.owner)
+			f := newV3TestProtoWorld(t)
+			owner := f.ownerPub
 			gid, err := goals.Create(GoalSpec{Nonce: "sec-coord", Purpose: "sec", ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"), Planners: []Public{owner}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			task := v202MakeTask(gid, "sec-task", f, owner)
+			task := v202MakeTask(gid, "sec-task", owner)
 			rev := PlanRevision{GoalID: gid, Head: gid, Planner: owner.ID(), RequestID: "r1", Tasks: []TaskSpec{task}}
 			if _, err := goals.Apply(rev, Sign(f.owner, PlanSignatureDomain, rev)); err != nil {
 				t.Fatal(err)
 			}
-			spec := f.spec
-			spec.Version = ProtocolVersionV2
-			spec.TaskID = task.ID()
-			spec.Generation = 1
-			p, _ := NewProtocol(spec)
-			req := ClaimRequest{GoalID: gid, TaskID: task.ID(), WorkerID: protocolPublic(f.worker).ID(), RequestID: "c1", ProtocolID: p.View().ID, LeaseUntilHeight: 41}
+			spec := makeV3ProtocolSpec(Hash("sec-coord-proto-"+string(dialect)), task.Purpose, f.ownerPub, f.workerPub, f.witnessPub)
+			req := ClaimRequest{GoalID: gid, TaskID: task.ID(), WorkerID: f.workerPub.ID(), RequestID: "c1", ProtocolID: spec.ProtocolID, LeaseUntilHeight: 41}
 			if _, err := sA.Claim(req, Sign(f.owner, ClaimSignatureDomain, req), spec, 1); err != nil {
 				t.Fatal(err)
 			}
@@ -1643,19 +1478,25 @@ func TestSQLSecurityAADWrongKeyAndWarmCacheTamper(t *testing.T) {
 			)
 		})
 
-		t.Run("AccordStore", func(t *testing.T) {
-			sA, _ := OpenSQLAccordStore(ctx, db, dialect, "sec-a-a", key)
-			sB, _ := OpenSQLAccordStore(ctx, db, dialect, "sec-a-b", key)
-			sWrong, _ := OpenSQLAccordStore(ctx, db, dialect, "sec-a-a", wrongKey)
-			fx := newAccordFixture(t)
-			id, err := sA.Create(fx.spec)
-			if err != nil {
+		t.Run("AccordV3Store", func(t *testing.T) {
+			sA, _ := OpenSQLAccordV3Store(ctx, db, dialect, "sec-a-a", key)
+			sB, _ := OpenSQLAccordV3Store(ctx, db, dialect, "sec-a-b", key)
+			sWrong, _ := OpenSQLAccordV3Store(ctx, db, dialect, "sec-a-a", wrongKey)
+			fx := newV3GateAccordFx(t, "sec-accord-"+string(dialect), false)
+			_, bundle := fx.resolvePublicWith(t, "canary-rollout", 10)
+			if _, err := sA.PutVerified(bundle, TrustedSoDContextV3{}); err != nil {
 				t.Fatal(err)
 			}
-			verifySecurity(t, "sec-a-a", "sec-a-b", id,
+			verifySecurity(t, "sec-a-a", "sec-a-b", fx.accordID,
 				func(id string) error { _, err := sA.View(id); return err },
 				func(id string) error { _, err := sB.View(id); return err },
-				func(id string) error { _, err := sWrong.View(id); return err },
+				func(id string) error {
+					if sWrong == nil {
+						return ErrCorruptStore
+					}
+					_, err := sWrong.View(id)
+					return err
+				},
 				sA.Stats, true,
 			)
 		})
@@ -1686,16 +1527,15 @@ func TestSQLCacheBoundedEvictionAndWriteCommitFaults(t *testing.T) {
 		db, backing := newTestSQLDB(t, dialect)
 		key := randomTestKey(t)
 
-		// Bounded 256-entry FIFO cache on SQL ProtocolStore and AccordStore.
-		pStore, err := OpenSQLProtocolStore(ctx, db, dialect, "bounded-proto", key)
+		// Bounded FIFO cache on SQL ProtocolV3Store and AccordV3Store.
+		pStore, err := OpenSQLProtocolV3Store(ctx, db, dialect, "bounded-proto", key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		f := newProtocolFixture(t)
+		f := newV3TestProtoWorld(t)
 		var firstPID string
 		for i := 0; i < maxCachedProtocols+20; i++ {
-			spec := f.spec
-			spec.Nonce = fmt.Sprintf("sql-proto-%03d", i)
+			spec := makeV3ProtocolSpec(Hash(fmt.Sprintf("sql-proto-%s-%03d", dialect, i)), "bounded cache", f.ownerPub, f.workerPub, f.witnessPub)
 			id, err := pStore.Create(spec)
 			if err != nil {
 				t.Fatal(err)
@@ -1711,65 +1551,45 @@ func TestSQLCacheBoundedEvictionAndWriteCommitFaults(t *testing.T) {
 		pCacheLen, pOrderLen := len(pStore.cache.entries), len(pStore.cache.order)
 		pStore.mu.Unlock()
 		if pCacheLen > maxCachedProtocols || pOrderLen > maxCachedProtocols*2 {
-			t.Fatalf("ProtocolStore SQL cache bounds exceeded: cache=%d order=%d", pCacheLen, pOrderLen)
+			t.Fatalf("ProtocolV3Store SQL cache bounds exceeded: cache=%d order=%d", pCacheLen, pOrderLen)
 		}
 		if _, err := pStore.View(firstPID); err != nil {
 			t.Fatalf("reload evicted SQL protocol: %v", err)
 		}
 
-		// Write failure rolls back cleanly; commit failure returns ErrCommitUncertain + invalidates cache!
-		aStore, err := OpenSQLAccordStore(ctx, db, dialect, "fault-accord", key)
+		// Write failure rolls back cleanly; commit failure returns ErrCommitUncertain + leaves cache unpopulated!
+		aStore, err := OpenSQLAccordV3Store(ctx, db, dialect, "fault-accord", key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		fx := newAccordFixture(t)
-		aid, err := aStore.Create(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Warm cache.
-		if _, err := aStore.View(aid); err != nil {
-			t.Fatal(err)
-		}
-		cmd, err := aStore.Prepare(aid, fx.sre.pub.ID(), "sre-vote", fx.spec.Scope, "vote", "fault-v1", 2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("r")}
-		sig, err := SignAccordCommand(fx.sre.id, cmd)
-		if err != nil {
-			t.Fatal(err)
-		}
+		fx := newV3GateAccordFx(t, "fault-accord-"+string(dialect), false)
+		_, bundle := fx.resolvePublicWith(t, "canary-rollout", 10)
 
-		// 1. Write error -> rolls back cleanly (NOT ErrCommitUncertain).
 		writeFault := errors.New("injected SQL write failure")
 		backing.setFailNextWrite(writeFault)
-		if _, err := aStore.Apply(aid, cmd, sig, 2); !errors.Is(err, writeFault) || errors.Is(err, ErrCommitUncertain) {
+		if _, err := aStore.PutVerified(bundle, TrustedSoDContextV3{}); !errors.Is(err, writeFault) || errors.Is(err, ErrCommitUncertain) {
 			t.Fatalf("write failure got %v want wrapped writeFault (not ErrCommitUncertain)", err)
 		}
-		vAfterWriteErr, err := aStore.View(aid)
-		if err != nil || len(vAfterWriteErr.Votes) != 0 {
-			t.Fatalf("rolled-back write leaked state: %+v err=%v", vAfterWriteErr, err)
+		if _, err := aStore.View(fx.accordID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("rolled-back write leaked state: err=%v", err)
 		}
 
-		// 2. Commit error -> returns ErrCommitUncertain and leaves cache invalidated.
 		backing.setFailNextCommit(errors.New("injected SQL commit drop"))
-		if _, err := aStore.Apply(aid, cmd, sig, 2); !errors.Is(err, ErrCommitUncertain) {
+		if _, err := aStore.PutVerified(bundle, TrustedSoDContextV3{}); !errors.Is(err, ErrCommitUncertain) {
 			t.Fatalf("commit failure got %v want ErrCommitUncertain", err)
 		}
 		aStore.mu.Lock()
-		_, stillCached := aStore.cache.get(aid)
+		_, stillCached := aStore.cache.get(accordV3StoreKey(fx.accordID))
 		aStore.mu.Unlock()
 		if stillCached {
-			t.Fatal("cache entry was not invalidated before uncertain SQL commit")
+			t.Fatal("cache entry was populated despite uncertain SQL commit")
 		}
-		// Exact retry succeeds cleanly!
-		if _, err := aStore.Apply(aid, cmd, sig, 2); err != nil {
+		if _, err := aStore.PutVerified(bundle, TrustedSoDContextV3{}); err != nil {
 			t.Fatalf("retry after uncertain commit failed: %v", err)
 		}
-		vFinal, err := aStore.View(aid)
-		if err != nil || len(vFinal.Votes) != 1 {
-			t.Fatalf("expected 1 vote after retry, got %+v err=%v", vFinal, err)
+		vFinal, err := aStore.View(fx.accordID)
+		if err != nil || vFinal.Phase != AccordPhaseDecided {
+			t.Fatalf("expected decided accord after retry, got %+v err=%v", vFinal, err)
 		}
 	})
 }
@@ -1925,17 +1745,17 @@ func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			attempts, err := OpenSQLProtocolStore(ctx, dbA, dialect, "race-attempts", key)
+			attempts, err := OpenSQLProtocolV3Store(ctx, dbA, dialect, "race-attempts", key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			f := newProtocolFixture(t)
-			owner := protocolPublic(f.owner)
+			f := newV3TestProtoWorld(t)
+			owner := f.ownerPub
 			gid, err := goals.Create(GoalSpec{Nonce: "race-g", Purpose: "race", ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"), Planners: []Public{owner}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			task := v202MakeTask(gid, "race-t", f, owner)
+			task := v202MakeTask(gid, "race-t", owner)
 			rev := PlanRevision{GoalID: gid, Head: gid, Planner: owner.ID(), RequestID: "r1", Tasks: []TaskSpec{task}}
 			if _, err := goals.Apply(rev, Sign(f.owner, PlanSignatureDomain, rev)); err != nil {
 				t.Fatal(err)
@@ -1952,24 +1772,20 @@ func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
 			for i := 0; i < pods; i++ {
 				peerDB := openPeerSQLDB(t, backing)
 				gPeer, _ := OpenSQLGoalStore(ctx, peerDB, dialect, "race-goals", key)
-				aPeer, _ := OpenSQLProtocolStore(ctx, peerDB, dialect, "race-attempts", key)
+				aPeer, _ := OpenSQLProtocolV3Store(ctx, peerDB, dialect, "race-attempts", key)
 				cPeer, err := OpenSQLCoordinationStore(ctx, peerDB, dialect, "race-tasks", key, gPeer, aPeer)
 				if err != nil {
 					t.Fatal(err)
 				}
-				spec := f.spec
-				spec.Version = ProtocolVersionV2
-				spec.TaskID = task.ID()
-				spec.Generation = 1
-				spec.Nonce = fmt.Sprintf("cand-%d", i)
-				p, _ := NewProtocol(spec)
+				nonce := fmt.Sprintf("cand-%d", i)
+				spec := makeV3ProtocolSpec(Hash(fmt.Sprintf("race-cand-%s-%d", dialect, i)), task.Purpose, f.ownerPub, f.workerPub, f.witnessPub)
 				req := ClaimRequest{
-					GoalID: gid, TaskID: task.ID(), WorkerID: protocolPublic(f.worker).ID(),
-					RequestID: spec.Nonce, ProtocolID: p.View().ID, ExpectedGeneration: 0, LeaseUntilHeight: 41,
+					GoalID: gid, TaskID: task.ID(), WorkerID: f.workerPub.ID(),
+					RequestID: nonce, ProtocolID: spec.ProtocolID, ExpectedGeneration: 0, LeaseUntilHeight: 41,
 				}
 				sig := Sign(f.owner, ClaimSignatureDomain, req)
 				wg.Add(1)
-				go func(cs *CoordinationStore, r ClaimRequest, sg []byte, sp ProtocolSpec) {
+				go func(cs *CoordinationStore, r ClaimRequest, sg []byte, sp ProtocolSpecV3) {
 					defer wg.Done()
 					<-start
 					l, e := cs.Claim(r, sg, sp, 1)
@@ -2000,28 +1816,13 @@ func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
 		})
 
 		t.Run("ConcurrentAccordMultiPodRace", func(t *testing.T) {
-			sInit, err := OpenSQLAccordStore(ctx, dbA, dialect, "race-accord", key)
+			sInit, err := OpenSQLAccordV3Store(ctx, dbA, dialect, "race-accord", key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			fx := newAccordFixture(t)
-			rid, err := sInit.Create(fx.spec)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sharedCmd, err := sInit.Prepare(rid, fx.sre.pub.ID(), "sre-vote", fx.spec.Scope, "vote", "race-shared", 2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sharedCmd.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("s")}
-			sharedSig, _ := SignAccordCommand(fx.sre.id, sharedCmd)
-
-			competeCmd, err := sInit.Prepare(rid, fx.safety.pub.ID(), "safety-vote", fx.spec.Scope, "vote", "race-compete", 2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			competeCmd.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("c")}
-			competeSig, _ := SignAccordCommand(fx.safety.id, competeCmd)
+			fx := newV3GateAccordFx(t, "race-accord-"+string(dialect), false)
+			sharedHead, sharedBundle := fx.resolvePublicWith(t, "canary-rollout", 10)
+			_, competeBundle := fx.expirePublic(t, "compete")
 
 			var wg sync.WaitGroup
 			start := make(chan struct{})
@@ -2031,36 +1832,36 @@ func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
 
 			for i := 0; i < 8; i++ {
 				peerDB := openPeerSQLDB(t, backing)
-				pod, _ := OpenSQLAccordStore(ctx, peerDB, dialect, "race-accord", key)
+				pod, _ := OpenSQLAccordV3Store(ctx, peerDB, dialect, "race-accord", key)
 				wg.Add(1)
-				go func(st *AccordStore) {
+				go func(st *AccordV3Store) {
 					defer wg.Done()
 					<-start
-					h, e := st.Apply(rid, sharedCmd, sharedSig, 2)
-					sharedHeads <- h
+					idx, e := st.PutVerified(sharedBundle, TrustedSoDContextV3{})
+					sharedHeads <- idx.Head
 					sharedErrs <- e
 				}(pod)
 			}
 			for i := 0; i < 4; i++ {
 				peerDB := openPeerSQLDB(t, backing)
-				pod, _ := OpenSQLAccordStore(ctx, peerDB, dialect, "race-accord", key)
+				pod, _ := OpenSQLAccordV3Store(ctx, peerDB, dialect, "race-accord", key)
 				wg.Add(1)
-				go func(st *AccordStore) {
+				go func(st *AccordV3Store) {
 					defer wg.Done()
 					<-start
-					_, e := st.Apply(rid, competeCmd, competeSig, 2)
+					_, e := st.PutVerified(competeBundle, TrustedSoDContextV3{})
 					competeErrs <- e
 				}(pod)
 			}
 			for i := 0; i < 4; i++ {
 				peerDB := openPeerSQLDB(t, backing)
-				pod, _ := OpenSQLAccordStore(ctx, peerDB, dialect, "race-accord", key)
+				pod, _ := OpenSQLAccordV3Store(ctx, peerDB, dialect, "race-accord", key)
 				wg.Add(1)
-				go func(st *AccordStore) {
+				go func(st *AccordV3Store) {
 					defer wg.Done()
 					<-start
-					_, _ = st.View(rid)
-					_, _ = st.Export(rid)
+					_, _ = st.View(fx.accordID)
+					_, _ = st.ExportBundle(fx.accordID)
 				}(pod)
 			}
 			close(start)
@@ -2070,51 +1871,47 @@ func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
 			close(competeErrs)
 
 			sharedOK, competeOK := 0, 0
-			var seenHead string
 			for err := range sharedErrs {
 				h := <-sharedHeads
 				if err == nil {
 					sharedOK++
-					if seenHead == "" {
-						seenHead = h
-					} else if seenHead != h {
-						t.Fatalf("divergent exact retries: %s vs %s", seenHead, h)
+					if h != sharedHead {
+						t.Fatalf("divergent exact retries: %s vs %s", h, sharedHead)
 					}
-				} else if !errors.Is(err, ErrAccordStale) {
+				} else if !errors.Is(err, ErrOperationConflict) {
 					t.Fatalf("unexpected shared error: %v", err)
 				}
 			}
 			for err := range competeErrs {
 				if err == nil {
 					competeOK++
-				} else if !errors.Is(err, ErrAccordStale) {
+				} else if !errors.Is(err, ErrOperationConflict) {
 					t.Fatalf("unexpected competing error: %v", err)
 				}
 			}
 			if !((sharedOK == 8 && competeOK == 0) || (sharedOK == 0 && competeOK == 4)) {
 				t.Fatalf("multi-pod CAS race invariant broken: sharedOK=%d competeOK=%d", sharedOK, competeOK)
 			}
-			v, err := sInit.View(rid)
-			if err != nil || len(v.Votes) != 1 {
-				t.Fatalf("expected 1 committed vote, got %+v err=%v", v, err)
+			v, err := sInit.View(fx.accordID)
+			if err != nil || !isTerminalAccordPhase(v.Phase) {
+				t.Fatalf("expected terminal accord, got %+v err=%v", v, err)
 			}
 		})
 
 		t.Run("ConcurrentProtocolAndGoalMultiPodRace", func(t *testing.T) {
-			pInit, err := OpenSQLProtocolStore(ctx, dbA, dialect, "race-proto", key)
+			pInit, err := OpenSQLProtocolV3Store(ctx, dbA, dialect, "race-proto", key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			f := newProtocolFixture(t)
-			pid, err := pInit.Create(f.spec)
+			f := newV3TestProtoWorld(t)
+			spec := makeV3ProtocolSpec(Hash("race-proto-"+string(dialect)), "race proto", f.ownerPub, f.workerPub, f.witnessPub)
+			pid, err := pInit.Create(spec)
 			if err != nil {
 				t.Fatal(err)
 			}
-			admitOwner, err := pInit.Prepare(pid, protocolPublic(f.owner).ID(), "", "", "admit", "admit-owner", 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sigOwner := Sign(f.owner, "protocol", admitOwner)
+			bundle, finalHead := finalizeV3ProtocolInStore(t, pInit, spec, f, v3FinalizeOpts{
+				GoalID: Hash("rp-goal"), TaskID: Hash("rp-task"), Generation: 1, FinalizedAtHeight: 5, Outcome: TaskAccepted,
+			})
 
 			var wg sync.WaitGroup
 			start := make(chan struct{})
@@ -2122,13 +1919,13 @@ func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
 			pErrs := make(chan error, 8)
 			for i := 0; i < 8; i++ {
 				peerDB := openPeerSQLDB(t, backing)
-				pod, _ := OpenSQLProtocolStore(ctx, peerDB, dialect, "race-proto", key)
+				pod, _ := OpenSQLProtocolV3Store(ctx, peerDB, dialect, "race-proto", key)
 				wg.Add(1)
-				go func(st *ProtocolStore) {
+				go func(st *ProtocolV3Store) {
 					defer wg.Done()
 					<-start
-					h, e := st.Apply(pid, admitOwner, sigOwner, 1)
-					pHeads <- h
+					idx, e := st.Finalize(pid, f.ownerPub, bundle.Terminal, nil, TrustedSoDContextV3{})
+					pHeads <- idx.TerminalHead
 					pErrs <- e
 				}(pod)
 			}
@@ -2137,16 +1934,13 @@ func TestSQLBlockingLocksAndMultiPodRaceStress(t *testing.T) {
 			close(pHeads)
 			close(pErrs)
 
-			var firstHead string
 			for err := range pErrs {
 				h := <-pHeads
 				if err != nil {
 					t.Fatalf("concurrent protocol exact retry failed: %v", err)
 				}
-				if firstHead == "" {
-					firstHead = h
-				} else if firstHead != h {
-					t.Fatalf("divergent protocol heads: %s vs %s", firstHead, h)
+				if h != finalHead {
+					t.Fatalf("divergent protocol heads: %s vs %s", h, finalHead)
 				}
 			}
 

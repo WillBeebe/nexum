@@ -210,6 +210,7 @@ func (s *Session) reconcileV3Locked() error {
 			if err != nil {
 				return err
 			}
+			acc.SetTrustedSoDContext(s.accordAuth.SoDContext)
 			for _, p := range st.Bundle.Proposals {
 				if err := acc.RecordSignedProposal(p); err != nil {
 					return err
@@ -608,12 +609,14 @@ func (s *Session) ensureLivePreFreezeLocked(st TwoPhaseAccordState) (*nex.TwoPha
 		return nil, nex.ErrTwoPhasePhase
 	}
 	if acc, ok := s.twoPhaseLive[id]; ok {
+		acc.SetTrustedSoDContext(s.accordAuth.SoDContext)
 		return acc, nil
 	}
 	acc, err := nex.NewTwoPhaseSealedAccord(st.Bundle.Spec)
 	if err != nil {
 		return nil, err
 	}
+	acc.SetTrustedSoDContext(s.accordAuth.SoDContext)
 	for _, p := range st.Bundle.Proposals {
 		if err := acc.RecordSignedProposal(p); err != nil {
 			return nil, err
@@ -713,6 +716,7 @@ func (s *Session) OpenTwoPhaseAccord(spec nex.TwoPhaseSealedAccordSpec) (TwoPhas
 	if err != nil {
 		return TwoPhaseAccordView{}, nil, err
 	}
+	acc.SetTrustedSoDContext(s.accordAuth.SoDContext)
 	st := TwoPhaseAccordState{
 		SpecDigest: specDigest,
 		Phase:      acc.Phase(),
@@ -814,7 +818,8 @@ func (s *Session) AttestTwoPhaseEvidence(accordID string, payload nex.AttestPayl
 	if acc == nil {
 		return TwoPhaseAccordView{}, nil, nex.ErrTwoPhasePhase
 	}
-	if _, err := acc.AttestEvidence(s.identity, payload, height); err != nil {
+	acc.SetTrustedSoDContext(s.accordAuth.SoDContext)
+	if _, err := acc.AttestEvidenceV3(s.identity, payload, height, s.accordAuth.SoDContext); err != nil {
 		return TwoPhaseAccordView{}, nil, err
 	}
 	attests := acc.Bundle().Attests
@@ -980,7 +985,7 @@ func (s *Session) TallyTwoPhaseAccord(accordID string, tallyKey *nex.SealedTally
 		return TwoPhaseAccordView{}, nil, err
 	}
 	bundle := acc.Bundle()
-	if err := nex.VerifyTwoPhaseSealedAccord(bundle); err != nil {
+	if err := nex.VerifyTwoPhaseSealedAccordWithContext(bundle, s.accordAuth.SoDContext); err != nil {
 		return TwoPhaseAccordView{}, nil, err
 	}
 	cmdHash, err := hashV3Object(nex.TwoPhaseTallySignDomain, bundle.Tally)
@@ -1161,7 +1166,7 @@ func (s *Session) FinalizeTwoPhaseThresholdTally(accordID string, talliedAt int6
 	if err != nil {
 		return nex.TwoPhaseThresholdAccordBundle{}, TwoPhaseAccordView{}, nil, err
 	}
-	if err := nex.VerifyTwoPhaseThresholdAccord(tbundle); err != nil {
+	if err := nex.VerifyTwoPhaseThresholdAccordWithContext(tbundle, s.accordAuth.SoDContext); err != nil {
 		return nex.TwoPhaseThresholdAccordBundle{}, TwoPhaseAccordView{}, nil, err
 	}
 	st.Phase = acc.Phase()
@@ -1459,6 +1464,7 @@ func (s *Session) incomingTwoPhaseOpenLocked(env Envelope, rawPlain []byte) ([]b
 	if err != nil {
 		return nil, err
 	}
+	acc.SetTrustedSoDContext(s.accordAuth.SoDContext)
 	st := TwoPhaseAccordState{
 		SpecDigest: specDigest,
 		Phase:      acc.Phase(),
@@ -1510,59 +1516,21 @@ func (s *Session) incomingTwoPhaseProposeLocked(env Envelope, rawPlain []byte) (
 	return s.signAckEnvelopeLocked(ack)
 }
 
-func verifyAttestPayloadForSlot(slot nex.EvidenceSlot, payload nex.AttestPayload) error {
-	switch slot.Kind {
-	case nex.EvidenceTaskHandoff:
-		if payload.Handoff == nil || payload.Protocol != nil {
-			return nex.ErrAccordEvidence
-		}
-		h := *payload.Handoff
-		if h.Task.GoalID != slot.GoalID || h.Task.ID() != slot.TaskID ||
-			h.Task.Authority.ID() != slot.ExpectedAuthority ||
-			h.Protocol.Spec.Version != nex.ProtocolVersionV2 {
-			return nex.ErrAccordEvidence
-		}
-		if slot.MinGeneration > 0 && h.Protocol.Spec.Generation < slot.MinGeneration {
-			return nex.ErrAccordEvidence
-		}
-		expectedResHash := slot.ExpectedResultHash
-		if expectedResHash == "" {
-			expectedResHash = nex.Hash(h.Result)
-		}
-		res, err := nex.VerifyTaskHandoff(h, slot.TaskID, expectedResHash)
-		if err != nil {
-			return nex.ErrAccordEvidence
-		}
-		if _, err := nex.VerifyProtocolBundle(h.Protocol, h.Claim.ProtocolID, res.Head); err != nil {
-			return nex.ErrAccordEvidence
-		}
-		return nil
-	case nex.EvidenceProtocolBundle:
-		if payload.Protocol == nil || payload.Handoff != nil {
-			return nex.ErrAccordEvidence
-		}
-		b := *payload.Protocol
-		if b.Spec.Version != nex.ProtocolVersionV2 || len(b.Events) == 0 || b.Spec.Initiator != slot.ExpectedAuthority {
-			return nex.ErrAccordEvidence
-		}
-		head := b.Events[len(b.Events)-1].ReceiptHash
-		if !isValid64Hex(head) {
-			return nex.ErrAccordEvidence
-		}
-		if slot.ExpectedHead != "" && head != slot.ExpectedHead {
-			return nex.ErrAccordEvidence
-		}
-		view, err := nex.VerifyProtocolBundle(b, slot.ProtocolID, head)
-		if err != nil {
-			return nex.ErrAccordEvidence
-		}
-		if view.Phase != "complete" && view.Phase != "incomplete" {
-			return nex.ErrAccordEvidence
-		}
-		return nil
-	default:
-		return nex.ErrAccordEvidence
-	}
+func verifyAttestPayloadForSlot(spec nex.TwoPhaseSealedAccordSpec, slot nex.EvidenceSlot, at nex.TwoPhaseSignedAttest, sodCtx nex.TrustedSoDContextV3) error {
+	_, _, err := nex.VerifyEvidenceAttestationV3(
+		slot,
+		at.Payload,
+		at.AttesterID,
+		at.Height,
+		nex.GovernanceEvidenceScope{
+			GateID:             spec.AccordID,
+			AuthorityID:        spec.TallyAuthority,
+			Purpose:            spec.Purpose,
+			ProtocolGeneration: nex.WireGenerationV3,
+		},
+		sodCtx,
+	)
+	return err
 }
 
 func (s *Session) incomingTwoPhaseAttestLocked(env Envelope, rawPlain []byte) ([]byte, error) {
@@ -1623,7 +1591,7 @@ func (s *Session) incomingTwoPhaseAttestLocked(env Envelope, rawPlain []byte) ([
 			return nil, nex.ErrAccordEvidence
 		}
 	}
-	if err := verifyAttestPayloadForSlot(*slot, at.Payload); err != nil {
+	if err := verifyAttestPayloadForSlot(st.Bundle.Spec, *slot, at, s.accordAuth.SoDContext); err != nil {
 		return nil, err
 	}
 	st.Bundle.Attests = append(st.Bundle.Attests, at)
@@ -2032,7 +2000,7 @@ func validateIncomingTallyAgainstExistingLocked(
 func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, error) {
 	if env.TwoPhaseThresholdBundle != nil {
 		tb := *env.TwoPhaseThresholdBundle
-		if err := nex.VerifyTwoPhaseThresholdAccord(tb); err != nil {
+		if err := nex.VerifyTwoPhaseThresholdAccordWithContext(tb, s.accordAuth.SoDContext); err != nil {
 			return nil, err
 		}
 		if _, ok := twoPhaseParticipant(tb.Accord.Spec, s.self.ID()); !ok {
@@ -2081,7 +2049,7 @@ func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, e
 	}
 
 	b := *env.TwoPhaseBundle
-	if err := nex.VerifyTwoPhaseSealedAccord(b); err != nil {
+	if err := nex.VerifyTwoPhaseSealedAccordWithContext(b, s.accordAuth.SoDContext); err != nil {
 		return nil, err
 	}
 	if _, ok := twoPhaseParticipant(b.Spec, s.self.ID()); !ok {

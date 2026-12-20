@@ -109,13 +109,13 @@ const maxCachedTasks = 1024
 type CoordinationStore struct {
 	store     *Store
 	goals     *GoalStore
-	attempts  *ProtocolStore
+	attempts  *ProtocolV3Store
 	mu        sync.Mutex
 	cache     boundedCache[cachedTaskCheckpoint]
 	gateCache boundedCache[cachedGateCheckpoint]
 }
 
-func OpenCoordinationStore(dir string, key []byte, goals *GoalStore, attempts *ProtocolStore) (*CoordinationStore, error) {
+func OpenCoordinationStore(dir string, key []byte, goals *GoalStore, attempts *ProtocolV3Store) (*CoordinationStore, error) {
 	if goals == nil || attempts == nil {
 		return nil, ErrTaskResult
 	}
@@ -688,7 +688,7 @@ func matchPlannedDependencies(planned []PlannedDependency, resolved []TaskDepend
 	seen := make(map[string]bool, len(resolved))
 	for _, rd := range resolved {
 		if !coordinationName(rd.Input) || seen[rd.Input] || !coordinationName(rd.Slot) ||
-			!protocolHash(rd.TaskID) || !protocolHash(rd.ProtocolID) ||
+			!protocolHash(rd.TaskID) || !validAccordID(rd.ProtocolID) ||
 			!protocolHash(rd.Head) || !protocolHash(rd.Digest) {
 			return ErrTaskDependency
 		}
@@ -734,21 +734,38 @@ func (s *CoordinationStore) checkDependencies(task TaskSpec, resolved []TaskDepe
 	return s.checkGateDependencies(task)
 }
 
-func checkAttempt(task TaskSpec, request ClaimRequest, spec ProtocolSpec) error {
-	if spec.Version != ProtocolVersionV2 || spec.TaskID != request.TaskID ||
-		spec.Generation == 0 || spec.Generation != request.ExpectedGeneration+1 ||
-		spec.Initiator != task.Authority.ID() || spec.Purpose != task.Purpose ||
-		spec.Scope != task.Scope || spec.SpecificationHash != task.SpecificationHash ||
-		spec.AcceptanceHash != task.AcceptanceHash || spec.FailurePolicyHash != task.FailurePolicyHash ||
-		!sameTaskSlots(task.Outputs, spec.Return.SuccessArtifacts) ||
-		!sameTaskSlots(task.FailureOutputs, spec.Return.FailureArtifacts) ||
-		spec.ReturnByHeight >= request.LeaseUntilHeight {
+func checkAttempt(task TaskSpec, request ClaimRequest, spec ProtocolSpecV3) error {
+	if spec.Version != ProtocolVersionV3 || spec.ProtocolID != request.ProtocolID ||
+		request.LeaseUntilHeight < 2 || !protocolHash(request.WorkerID) {
 		return ErrTaskResult
 	}
-	for _, grant := range spec.Roles {
-		if hasPermission(grant, PermitWork) && grant.Actor != request.WorkerID {
-			return ErrTaskResult
+	if err := spec.Validate(); err != nil {
+		return ErrTaskResult
+	}
+	hasAuthority := false
+	hasWorker := false
+	for _, p := range spec.Participants {
+		if p.ID() == task.Authority.ID() && slices.Equal(p.Signing, task.Authority.Signing) {
+			hasAuthority = true
 		}
+		if p.ID() == request.WorkerID {
+			hasWorker = true
+		}
+	}
+	if !hasAuthority || !hasWorker {
+		return ErrTaskResult
+	}
+	workerInStage := false
+	for _, st := range spec.Stages {
+		for _, w := range st.AllowedWorkers {
+			if w != request.WorkerID {
+				return ErrTaskResult
+			}
+			workerInStage = true
+		}
+	}
+	if !workerInStage {
+		return ErrTaskResult
 	}
 	if err := checkSubLeaseAttempt(request, spec); err != nil {
 		return err
@@ -756,22 +773,10 @@ func checkAttempt(task TaskSpec, request ClaimRequest, spec ProtocolSpec) error 
 	return nil
 }
 
-func sameTaskSlots(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for _, slot := range a {
-		if !slices.Contains(b, slot) {
-			return false
-		}
-	}
-	return true
-}
-
 // Claim installs a lease with compare-and-swap on ExpectedGeneration. A task
 // may be reclaimed when its current lease expires or ends without acceptance.
 // An exact resend can recover a still-active claim.
-func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec ProtocolSpec, height uint64) (TaskLease, error) {
+func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec ProtocolSpecV3, height uint64) (TaskLease, error) {
 	var lease TaskLease
 	if height == 0 || request.ExpectedGeneration == ^uint64(0) || validateOperationID(request.RequestID) != nil {
 		return lease, ErrTaskResult
@@ -786,12 +791,9 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 	if err := checkAttempt(task, request, spec); err != nil {
 		return lease, err
 	}
-	p, err := NewProtocol(spec)
+	specDigest, err := spec.Digest()
 	if err != nil {
 		return lease, err
-	}
-	if p.view.ID != request.ProtocolID {
-		return lease, ErrTaskResult
 	}
 	if err := s.checkDependencies(task, request.ResolvedDependencies); err != nil {
 		return lease, err
@@ -825,22 +827,26 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 		if active {
 			return ErrTaskBusy
 		}
-		if height >= spec.WorkByHeight {
+		if height >= request.LeaseUntilHeight {
 			return ErrTaskStale
 		}
 
-		// Create the agreement first. If the task write is interrupted, a retry
-		// can reuse that exact agreement. An orphan cannot finalize a task.
+		// Create the native V3 protocol record first. If the task write is
+		// interrupted, a retry can reuse that exact protocol (pinned by SpecDigest).
 		if _, err := s.attempts.createWithParent(tx, spec); err != nil && !errors.Is(err, ErrExists) {
 			return err
 		}
-		if _, err := s.attempts.viewWithParent(tx, request.ProtocolID); err != nil {
+		idx, err := s.attempts.viewWithParent(tx, request.ProtocolID)
+		if err != nil {
 			return err
+		}
+		if idx.SpecDigest != specDigest {
+			return ErrTaskResult
 		}
 		lease = TaskLease{
 			GoalID: request.GoalID, TaskID: request.TaskID, ProtocolID: request.ProtocolID,
 			WorkerID: request.WorkerID, RequestID: request.RequestID,
-			Generation: spec.Generation, LeaseUntilHeight: request.LeaseUntilHeight,
+			Generation: request.ExpectedGeneration + 1, LeaseUntilHeight: request.LeaseUntilHeight,
 			ParentLease: cloneParentLeaseRef(request.ParentLease),
 			Envelope:    cloneAttenuatedEnvelope(request.Envelope),
 		}
@@ -873,9 +879,8 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 	return lease, nil
 }
 
-// Finalize reads the authoritative protocol and requires an explicit terminal
-// outcome and matching head. This records the handoff; external effects belong
-// to a destination that enforces the task's generation and resource precondition.
+// Finalize reads the authoritative finalized native V3 protocol bundle and
+// requires an explicit terminal outcome and matching terminal head.
 func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, height uint64) (TaskResult, error) {
 	var result TaskResult
 	if height == 0 || !protocolHash(expectedHead) {
@@ -902,14 +907,39 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 		if !TaskLeasesEqual(state.Lease, lease) || height >= lease.LeaseUntilHeight {
 			return ErrTaskStale
 		}
-		view, err := s.attempts.viewWithParent(tx, lease.ProtocolID)
+		idx, err := s.attempts.viewWithParent(tx, lease.ProtocolID)
 		if err != nil {
 			return err
 		}
-		if view.Head != expectedHead || view.Height > height {
+		if idx.TerminalHead == "" {
+			return ErrTaskResult
+		}
+		if idx.TerminalHead != expectedHead {
 			return ErrTaskStale
 		}
-		result, err = taskResult(task, lease, view, state.ResolvedDeps[lease.ProtocolID])
+		bundle, err := s.attempts.exportBundleWithParent(tx, lease.ProtocolID)
+		if err != nil {
+			return ErrTaskResult
+		}
+		if bundle.Terminal.FinalizedAtHeight > height || bundle.Terminal.FinalizedAtHeight >= lease.LeaseUntilHeight {
+			return ErrTaskStale
+		}
+		if bundle.Authority.ID() != task.Authority.ID() {
+			return ErrTaskResult
+		}
+		if bundle.Terminal.GoalID != "" && bundle.Terminal.GoalID != lease.GoalID {
+			return ErrTaskResult
+		}
+		if bundle.Terminal.TaskID != "" && bundle.Terminal.TaskID != lease.TaskID {
+			return ErrTaskResult
+		}
+		if bundle.Terminal.WorkerID != "" && bundle.Terminal.WorkerID != lease.WorkerID {
+			return ErrTaskResult
+		}
+		if bundle.Terminal.Generation != 0 && bundle.Terminal.Generation != lease.Generation {
+			return ErrTaskResult
+		}
+		result, err = taskResultV3(task, lease, bundle, expectedHead, state.ResolvedDeps[lease.ProtocolID])
 		if err != nil {
 			return err
 		}
@@ -942,54 +972,81 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 	return result, nil
 }
 
-func taskResult(task TaskSpec, lease TaskLease, view ProtocolView, resolvedDeps []TaskDependency) (TaskResult, error) {
-	result := TaskResult{Lease: cloneTaskLease(lease), Head: view.Head}
-	switch {
-	case view.Phase == "incomplete" && view.Incomplete != nil:
-		result.Outcome = TaskIncomplete
-		for _, artifact := range view.Incomplete.Artifacts {
-			if slices.Contains(task.Outputs, artifact.Name) || slices.Contains(task.FailureOutputs, artifact.Name) {
-				result.Artifacts = append(result.Artifacts, TaskArtifact{Slot: artifact.Name, Digest: artifact.Ref.Digest})
-			}
-		}
-	case view.Phase == "complete" && view.Resolution != nil && view.Return != nil:
-		slots := task.Outputs
-		switch view.Resolution.Outcome {
-		case "accept":
-			if view.Report == nil || view.Report.Manifest == nil {
-				return TaskResult{}, ErrTaskResult
-			}
-			if err := matchPlannedDependencies(task.PlannedDependencies, resolvedDeps); err != nil {
-				return TaskResult{}, err
-			}
-			for _, dep := range task.Dependencies {
-				if !slices.ContainsFunc(view.Report.Manifest.Inputs, func(input NamedArtifact) bool {
-					return input.Name == dep.Input && input.Ref.Digest == dep.Digest
-				}) {
-					return TaskResult{}, fmt.Errorf("%w: report input %s", ErrTaskDependency, dep.Input)
-				}
-			}
-			for _, dep := range resolvedDeps {
-				if !slices.ContainsFunc(view.Report.Manifest.Inputs, func(input NamedArtifact) bool {
-					return input.Name == dep.Input && input.Ref.Digest == dep.Digest
-				}) {
-					return TaskResult{}, fmt.Errorf("%w: report input %s", ErrTaskDependency, dep.Input)
-				}
-			}
-			result.Outcome = TaskAccepted
-		case "reject", "breach":
-			result.Outcome = TaskRejected
-			slots = task.FailureOutputs
-		default:
+func taskResultV3(task TaskSpec, lease TaskLease, bundle ProtocolV3EvidenceBundle, head string, resolvedDeps []TaskDependency) (TaskResult, error) {
+	term := bundle.Terminal
+	result := TaskResult{Lease: cloneTaskLease(lease), Head: head}
+	switch term.Outcome {
+	case TaskIncomplete:
+		if term.ProtocolPhase != "incomplete" {
 			return TaskResult{}, ErrTaskResult
 		}
-		for _, artifact := range view.Return.Artifacts {
-			if slices.Contains(slots, artifact.ID) {
-				result.Artifacts = append(result.Artifacts, TaskArtifact{Slot: artifact.ID, Digest: artifact.Commitment})
+		result.Outcome = TaskIncomplete
+	case TaskAccepted:
+		if term.ProtocolPhase != "complete" || term.ResolutionOutcome != "accept" || term.Manifest == nil {
+			return TaskResult{}, ErrTaskResult
+		}
+		if err := matchPlannedDependencies(task.PlannedDependencies, resolvedDeps); err != nil {
+			return TaskResult{}, err
+		}
+		for _, dep := range task.Dependencies {
+			if !slices.ContainsFunc(term.Manifest.Inputs, func(input NamedArtifact) bool {
+				return input.Name == dep.Input && input.Ref.Digest == dep.Digest
+			}) {
+				return TaskResult{}, fmt.Errorf("%w: report input %s", ErrTaskDependency, dep.Input)
 			}
 		}
+		for _, dep := range resolvedDeps {
+			if !slices.ContainsFunc(term.Manifest.Inputs, func(input NamedArtifact) bool {
+				return input.Name == dep.Input && input.Ref.Digest == dep.Digest
+			}) {
+				return TaskResult{}, fmt.Errorf("%w: report input %s", ErrTaskDependency, dep.Input)
+			}
+		}
+		for _, reqSlot := range task.Outputs {
+			if !slices.ContainsFunc(term.Artifacts, func(a TaskArtifact) bool { return a.Slot == reqSlot }) {
+				return TaskResult{}, ErrTaskResult
+			}
+		}
+		result.Outcome = TaskAccepted
+	case TaskRejected:
+		if term.ProtocolPhase != "complete" || (term.ResolutionOutcome != "reject" && term.ResolutionOutcome != "breach") {
+			return TaskResult{}, ErrTaskResult
+		}
+		for _, reqSlot := range task.FailureOutputs {
+			if !slices.ContainsFunc(term.Artifacts, func(a TaskArtifact) bool { return a.Slot == reqSlot }) {
+				return TaskResult{}, ErrTaskResult
+			}
+		}
+		result.Outcome = TaskRejected
 	default:
 		return TaskResult{}, ErrTaskResult
 	}
+	// Preserve all terminal artifacts unfiltered to stay aligned with BuildTaskHandoffV3
+	// and VerifyTaskHandoffV3 when extra slots (e.g., child_rollup:*, remote_proof_archive:*) exist.
+	result.Artifacts = slices.Clone(term.Artifacts)
 	return result, nil
+}
+
+// ExportHandoffV3 exports and self-verifies a native V3 TaskHandoffV3 for a
+// finalized task attempt backed by s's GoalStore and ProtocolV3Store.
+func (s *CoordinationStore) ExportHandoffV3(claim TaskClaimV3, expectedHead string, sodCtx TrustedSoDContextV3) (TaskHandoffV3, error) {
+	if s == nil || s.goals == nil || s.attempts == nil {
+		return TaskHandoffV3{}, ErrTaskHandoffV3
+	}
+	task, err := s.goals.Task(claim.GoalID, claim.TaskID)
+	if err != nil {
+		return TaskHandoffV3{}, err
+	}
+	res, err := s.Result(claim.GoalID, claim.TaskID, claim.ProtocolID)
+	if err != nil {
+		return TaskHandoffV3{}, err
+	}
+	if expectedHead != "" && res.Head != expectedHead {
+		return TaskHandoffV3{}, ErrTaskStale
+	}
+	bundle, err := s.attempts.ExportBundle(claim.ProtocolID)
+	if err != nil {
+		return TaskHandoffV3{}, err
+	}
+	return BuildTaskHandoffV3(task, claim, bundle.Spec, bundle.Transcript, bundle.Terminal, bundle.SoDProof, sodCtx)
 }

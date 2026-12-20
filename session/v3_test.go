@@ -83,6 +83,7 @@ func deliverV3(t *testing.T, from, to *Session, raw []byte) {
 }
 
 func TestV3TwoPhaseSealedAccordEndToEndAndBackwardCompat(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	aliceID, alicePub := newV3TestID(t)
 	bobID, bobPub := newV3TestID(t)
@@ -271,20 +272,21 @@ func TestV3TwoPhaseSealedAccordEndToEndAndBackwardCompat(t *testing.T) {
 		t.Fatalf("reopened view = %+v, err=%v", vReopened, err)
 	}
 
-	// Verify comlink-agreement-v1 continues working seamlessly in same Session.
-	_, v1Open, err := aliceReopened.OpenAgreement(bobPub, "ship check", "accepted", "compat/v1", "v1-nonce")
+	// Verify native V3 ProtocolSpecV3 agreements work seamlessly in the same Session.
+	_, v3Open, err := aliceReopened.OpenAgreement(bobPub, "ship check", "v3-nonce")
 	if err != nil {
-		t.Fatalf("v1 OpenAgreement after v3: %v", err)
+		t.Fatalf("v3 OpenAgreement after two-phase accord: %v", err)
 	}
-	if !bytes.HasPrefix(v1Open, []byte(magic)) {
-		t.Fatalf("expected %q prefix for v1 envelope", magic)
+	if !bytes.HasPrefix(v3Open, []byte(magicV3)) {
+		t.Fatalf("expected %q prefix for v3 envelope", magicV3)
 	}
-	if _, _, err := bob.IncomingWithAck(v1Open, alicePub); err != nil {
-		t.Fatalf("bob v1 IncomingWithAck: %v", err)
+	if _, _, err := bob.IncomingWithAck(v3Open, alicePub); err != nil {
+		t.Fatalf("bob v3 IncomingWithAck: %v", err)
 	}
 }
 
 func TestV3TwoPhaseThresholdAccordChaumPedersenAndTamper(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	a0ID, a0Pub := newV3TestID(t)
 	a1ID, a1Pub := newV3TestID(t)
@@ -658,9 +660,9 @@ func TestV3EnvelopeValidationAndStoreTamperFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cross-version smuggling test: wrap v3 kind under v2 header.
+	// Cross-version smuggling test: wrap v3 kind under retired v2 header.
 	smuggledBody, _ := json.Marshal(Envelope{
-		Version:         versionV2,
+		Version:         2,
 		Kind:            kindStreamingReport,
 		ProtocolID:      "task-tamp-1",
 		StreamingReport: rep,
@@ -668,8 +670,8 @@ func TestV3EnvelopeValidationAndStoreTamperFailsClosed(t *testing.T) {
 		Sender:          pub,
 		CommandHash:     rep.SealedRootDigest,
 	})
-	if _, err := decode(append([]byte(magicV2), smuggledBody...)); !errors.Is(err, adapter.ErrForeign) {
-		t.Fatalf("smuggled v3 under v2 err = %v, want ErrForeign", err)
+	if _, err := decode(append([]byte(retiredMagicV2), smuggledBody...)); !errors.Is(err, adapter.ErrForeign) {
+		t.Fatalf("smuggled v3 under retired v2 err = %v, want ErrForeign", err)
 	}
 	// Ensure plain ed25519 signature helper compiles cleanly with CausalSoD check if needed.
 	_ = ed25519.PublicKeySize
@@ -702,6 +704,7 @@ func TestV3EnvelopeValidationAndStoreTamperFailsClosed(t *testing.T) {
 }
 
 func TestV3TwoPhaseTallyAntiEquivocationAndCensorshipFailsClosed(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	aliceID, alicePub := newV3TestID(t)
 	bobID, bobPub := newV3TestID(t)

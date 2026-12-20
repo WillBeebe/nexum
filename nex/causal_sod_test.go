@@ -640,53 +640,58 @@ func TestCausalSoDAntiDissentToSeizeAndRemediationInvariants(t *testing.T) {
 	})
 
 	t.Run("verified_accord_commit_remediation_authorization", func(t *testing.T) {
-		fx := newAccordFixture(t)
+		fx := newV3GateAccordFx(t, "causal-sod-rem", false)
 		remediationTask := TaskSpec{
 			GoalID:            Hash("remediation-goal"),
 			Nonce:             "rem-task-e2",
 			Purpose:           "Authorized remediation of e1",
-			Scope:             fx.spec.Scope,
+			Scope:             fx.pubSpec.Scope,
 			SpecificationHash: Hash("rem-spec"),
 			AcceptanceHash:    Hash("rem-acc"),
 			FailurePolicyHash: Hash("rem-fail"),
-			Authority:         fx.release.pub,
+			Authority:         fx.resolver.pub,
 			Outputs:           []string{"patch"},
 			FailureOutputs:    []string{"diag"},
 		}
-		fx.spec.Options = []AccordOption{
+		spec := fx.pubSpec
+		spec.GenesisOptions = []AccordOption{
 			{
-				ID:      "authorize-rem",
-				Title:   "Authorize w-dissent remediation for e2",
-				Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remediationTask},
+				ID:       "authorize-rem",
+				Title:    "Authorize w-dissent remediation for e2",
+				Priority: 1,
+				Binding:  OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remediationTask},
 			},
 			{
-				ID:      "deny-rem",
-				Title:   "Refuse remediation",
-				Binding: OptionBinding{Kind: BindingDisposition, Disposition: "refuse", ActionHash: Hash("refuse")},
+				ID:       "deny-rem",
+				Title:    "Refuse remediation",
+				Priority: 2,
+				Binding:  OptionBinding{Kind: BindingDisposition, Disposition: "refuse", ActionHash: Hash("refuse")},
 			},
 		}
-		acc, err := NewAccord(fx.spec)
+		acc, err := NewPublicAccordV3(spec)
 		if err != nil {
-			t.Fatalf("NewAccord: %v", err)
+			t.Fatalf("NewPublicAccordV3: %v", err)
 		}
-		for _, v := range []struct {
-			act   accordActor
-			grant string
-		}{{fx.release, "release-vote"}, {fx.sre, "sre-vote"}, {fx.safety, "safety-vote"}} {
-			accordMustApply(t, acc, v.act, v.grant, "vote", "v-"+v.grant, 2, func(c *AccordCommand) {
-				c.Vote = &VotePayload{OptionID: "authorize-rem", Position: BallotApprove, RationaleHash: Hash("ok")}
-			})
+		for i, v := range []govV3Actor{fx.safety, fx.sre, fx.security} {
+			b, err := SignPublicAccordV3Ballot(v.id, spec, acc.ProposalStateDigest(), 1, map[string]BallotPosition{"authorize-rem": BallotApprove}, Hash("ok"), int64(i+2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := acc.CastBallot(b); err != nil {
+				t.Fatal(err)
+			}
 		}
-		head := accordMustApply(t, acc, fx.release, "release-vote", "resolve", "res-1", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("decided")}
-		})
-		accBundle := acc.Bundle()
-		accID := acc.View().ID
+		out, err := acc.Resolve(fx.resolver.id, Hash("decided"), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accBundle := NewV3PublicAccordExportBundle(acc.Bundle())
+		accID := spec.AccordID
 
 		accAuth, err := NewAccordRemediationAuthorization("e2", "e1", "w-dissent", "@coordinator", coordPriv, AccordRemediationProof{
 			Bundle:           accBundle,
 			ExpectedAccordID: accID,
-			ExpectedHead:     head,
+			ExpectedHead:     out.Head,
 			Task:             remediationTask,
 		})
 		if err != nil {
@@ -696,9 +701,9 @@ func TestCausalSoDAntiDissentToSeizeAndRemediationInvariants(t *testing.T) {
 		// Register the Accord voters as independent non-tainted actors so their
 		// keys are pinned in CausalSoDGraph (blocking key rotation & puppet voters).
 		accordActors := append(slices.Clone(actors),
-			ActorIdentity{ID: "accord-release", PubKey: append(ed25519.PublicKey(nil), fx.release.pub.Signing...), ModelFamily: "gemini", ConvID: "conv-acc-rel"},
+			ActorIdentity{ID: "accord-safety", PubKey: append(ed25519.PublicKey(nil), fx.safety.pub.Signing...), ModelFamily: "gemini", ConvID: "conv-acc-rel"},
 			ActorIdentity{ID: "accord-sre", PubKey: append(ed25519.PublicKey(nil), fx.sre.pub.Signing...), ModelFamily: "openai", ConvID: "conv-acc-sre"},
-			ActorIdentity{ID: "accord-safety", PubKey: append(ed25519.PublicKey(nil), fx.safety.pub.Signing...), ModelFamily: "anthropic", ConvID: "conv-acc-saf"},
+			ActorIdentity{ID: "accord-security", PubKey: append(ed25519.PublicKey(nil), fx.security.pub.Signing...), ModelFamily: "anthropic", ConvID: "conv-acc-saf"},
 		)
 		policy := CausalSoDPolicy{
 			TrustedAuthorizers:              map[string]ed25519.PublicKey{"@coordinator": coordPub},
@@ -721,9 +726,9 @@ func TestCausalSoDAntiDissentToSeizeAndRemediationInvariants(t *testing.T) {
 		// Also verify explicit policy.TrustedAccordVoters pinning works when voters are not in Actors.
 		policyPinnedVoters := policy
 		policyPinnedVoters.TrustedAccordVoters = map[string]ed25519.PublicKey{
-			fx.release.pub.ID(): append(ed25519.PublicKey(nil), fx.release.pub.Signing...),
-			fx.sre.pub.ID():     append(ed25519.PublicKey(nil), fx.sre.pub.Signing...),
-			fx.safety.pub.ID():  append(ed25519.PublicKey(nil), fx.safety.pub.Signing...),
+			fx.safety.pub.ID():   append(ed25519.PublicKey(nil), fx.safety.pub.Signing...),
+			fx.sre.pub.ID():      append(ed25519.PublicKey(nil), fx.sre.pub.Signing...),
+			fx.security.pub.ID(): append(ed25519.PublicKey(nil), fx.security.pub.Signing...),
 		}
 		if err := VerifyCausalSoDProof(CausalSoDProofBundle{Actors: actors, Stages: []StageArtifactEvent{e1, e2}, Policy: policyPinnedVoters}); err != nil {
 			t.Fatalf("verified Accord remediation with TrustedAccordVoters expected PASS, got %v", err)
@@ -987,41 +992,44 @@ func TestCausalSoDRegressionD1DefaultPolicyFailClosed(t *testing.T) {
 
 	t.Run("accord_puppet_voted_by_dissenter_and_fork_tainted_coordinator_rejected", func(t *testing.T) {
 		// Puppet Accord where w-dissent's own signing key votes to authorize remediation.
-		fx := newAccordFixture(t)
+		fx := newV3GateAccordFx(t, "causal-puppet", false)
 		taintedDissenter := ActorIdentity{
 			ID: "w-dissent", PubKey: append(ed25519.PublicKey(nil), fx.sre.pub.Signing...),
 			ModelFamily: "opus", ConvID: "conv-wd-puppet",
 		}
 		puppetActors := []ActorIdentity{
 			w1, taintedDissenter, rFresh, dec, coordActor,
-			{ID: "clean-rel", PubKey: append(ed25519.PublicKey(nil), fx.release.pub.Signing...), ModelFamily: "gemini", ConvID: "conv-clean-rel"},
-			{ID: "clean-saf", PubKey: append(ed25519.PublicKey(nil), fx.safety.pub.Signing...), ModelFamily: "openai", ConvID: "conv-clean-saf"},
+			{ID: "clean-saf", PubKey: append(ed25519.PublicKey(nil), fx.safety.pub.Signing...), ModelFamily: "gemini", ConvID: "conv-clean-rel"},
+			{ID: "clean-sec", PubKey: append(ed25519.PublicKey(nil), fx.security.pub.Signing...), ModelFamily: "openai", ConvID: "conv-clean-saf"},
 		}
 		remTask := TaskSpec{
 			GoalID: Hash("rem-goal"), Nonce: "puppet-rem", Purpose: "Puppet remediation",
-			Scope: fx.spec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
-			FailurePolicyHash: Hash("f"), Authority: fx.release.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
+			Scope: fx.pubSpec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
+			FailurePolicyHash: Hash("f"), Authority: fx.resolver.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
 		}
-		fx.spec.Options = []AccordOption{
-			{ID: "opt-rem", Title: "Authorize puppet", Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
+		spec := fx.pubSpec
+		spec.GenesisOptions = []AccordOption{
+			{ID: "opt-rem", Title: "Authorize puppet", Priority: 1, Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
 		}
-		acc, err := NewAccord(fx.spec)
+		acc, err := NewPublicAccordV3(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, v := range []struct {
-			act   accordActor
-			grant string
-		}{{fx.release, "release-vote"}, {fx.sre, "sre-vote"}, {fx.safety, "safety-vote"}} {
-			accordMustApply(t, acc, v.act, v.grant, "vote", "v-"+v.grant, 2, func(c *AccordCommand) {
-				c.Vote = &VotePayload{OptionID: "opt-rem", Position: BallotApprove, RationaleHash: Hash("ok")}
-			})
+		for i, v := range []govV3Actor{fx.safety, fx.sre, fx.security} {
+			b, err := SignPublicAccordV3Ballot(v.id, spec, acc.ProposalStateDigest(), 1, map[string]BallotPosition{"opt-rem": BallotApprove}, Hash("ok"), int64(i+2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := acc.CastBallot(b); err != nil {
+				t.Fatal(err)
+			}
 		}
-		head := accordMustApply(t, acc, fx.release, "release-vote", "resolve", "res-1", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("decided")}
-		})
+		out, err := acc.Resolve(fx.resolver.id, Hash("decided"), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
 		accAuth, err := NewAccordRemediationAuthorization("e2", "e1", "w-dissent", "@coordinator", coordPriv, AccordRemediationProof{
-			Bundle: acc.Bundle(), ExpectedAccordID: acc.View().ID, ExpectedHead: head, Task: remTask,
+			Bundle: NewV3PublicAccordExportBundle(acc.Bundle()), ExpectedAccordID: spec.AccordID, ExpectedHead: out.Head, Task: remTask,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1256,44 +1264,59 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 	t.Parallel()
 	coordPub, coordPriv := newCausalTestKeypair(t)
 
-	buildAccordProof := func(t *testing.T, fx accordFixture, votes []struct {
-		act   accordActor
-		grant string
-		pos   BallotPosition
-	}) (*RemediationAuthorization, AccordRemediationProof) {
+	type v3VoteInput struct {
+		act govV3Actor
+		pos BallotPosition
+	}
+	buildAccordProof := func(t *testing.T, fx v3GateAccordFx, minApprove uint64, votes []v3VoteInput) (*RemediationAuthorization, AccordRemediationProof, V3AccordVerifiedResult) {
 		t.Helper()
 		remTask := TaskSpec{
-			GoalID: Hash("f4-goal"), Nonce: "f4-rem-" + fx.spec.Nonce, Purpose: "Finding 4 remediation",
-			Scope: fx.spec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
-			FailurePolicyHash: Hash("f"), Authority: fx.release.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
+			GoalID: Hash("f4-goal"), Nonce: "f4-rem-" + fx.pubSpec.Nonce, Purpose: "Finding 4 remediation",
+			Scope: fx.pubSpec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
+			FailurePolicyHash: Hash("f"), Authority: fx.resolver.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
 		}
-		fx.spec.Options = []AccordOption{
-			{ID: "opt-rem", Title: "Authorize remediation", Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
-			{ID: "opt-deny", Title: "Deny remediation", Binding: OptionBinding{Kind: BindingDisposition, Disposition: "refuse", ActionHash: Hash("deny")}},
+		spec := fx.pubSpec
+		if minApprove > 0 {
+			spec.MinApprovalCount = minApprove
+			spec.MinApprovalWeight = minApprove
 		}
-		acc, err := NewAccord(fx.spec)
+		spec.GenesisOptions = []AccordOption{
+			{ID: "opt-rem", Title: "Authorize remediation", Priority: 1, Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
+			{ID: "opt-deny", Title: "Deny remediation", Priority: 2, Binding: OptionBinding{Kind: BindingDisposition, Disposition: "refuse", ActionHash: Hash("deny")}},
+		}
+		acc, err := NewPublicAccordV3(spec)
 		if err != nil {
-			t.Fatalf("NewAccord: %v", err)
+			t.Fatalf("NewPublicAccordV3: %v", err)
 		}
-		for _, v := range votes {
-			accordMustApply(t, acc, v.act, v.grant, "vote", "v-"+v.grant, 2, func(c *AccordCommand) {
-				c.Vote = &VotePayload{OptionID: "opt-rem", Position: v.pos, RationaleHash: Hash("ok")}
-			})
+		for i, v := range votes {
+			b, err := SignPublicAccordV3Ballot(v.act.id, spec, acc.ProposalStateDigest(), 1, map[string]BallotPosition{"opt-rem": v.pos}, Hash("ok"), int64(i+2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := acc.CastBallot(b); err != nil {
+				t.Fatal(err)
+			}
 		}
-		head := accordMustApply(t, acc, fx.release, "release-vote", "resolve", "res-1", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("decided")}
-		})
+		out, err := acc.Resolve(fx.resolver.id, Hash("decided"), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expBundle := NewV3PublicAccordExportBundle(acc.Bundle())
+		verified, err := VerifyV3AccordBundle(expBundle, spec.AccordID, out.Head, TrustedSoDContextV3{})
+		if err != nil {
+			t.Fatal(err)
+		}
 		proof := AccordRemediationProof{
-			Bundle:           acc.Bundle(),
-			ExpectedAccordID: acc.View().ID,
-			ExpectedHead:     head,
+			Bundle:           expBundle,
+			ExpectedAccordID: spec.AccordID,
+			ExpectedHead:     out.Head,
 			Task:             remTask,
 		}
 		auth, err := NewAccordRemediationAuthorization("e2", "e1", "w-dissent", "@coordinator", coordPriv, proof)
 		if err != nil {
 			t.Fatalf("NewAccordRemediationAuthorization: %v", err)
 		}
-		return auth, proof
+		return auth, proof, verified
 	}
 
 	baseE1 := StageArtifactEvent{
@@ -1303,26 +1326,22 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 	}
 
 	t.Run("tainted_actor_without_pubkey_fails_closed_no_empty_taintedPubs_bypass", func(t *testing.T) {
-		fx := newAccordFixture(t)
-		auth, _ := buildAccordProof(t, fx, []struct {
-			act   accordActor
-			grant string
-			pos   BallotPosition
-		}{
-			{fx.release, "release-vote", BallotApprove},
-			{fx.sre, "sre-vote", BallotApprove},
-			{fx.safety, "safety-vote", BallotApprove},
+		fx := newV3GateAccordFx(t, "f4-nokey", false)
+		auth, _, _ := buildAccordProof(t, fx, 0, []v3VoteInput{
+			{fx.safety, BallotApprove},
+			{fx.sre, BallotApprove},
+			{fx.security, BallotApprove},
 		})
-		// ALL tainted actors (w1, w-dissent) lack PubKey -> previously len(taintedPubs)==0 bypassed ALL checks!
+		// ALL tainted actors (w1, w-dissent) lack PubKey -> must fail closed!
 		actorsNoTaintedKeys := []ActorIdentity{
 			{ID: "w1", ModelFamily: "hydrogen", ConvID: "conv-w1"},
 			{ID: "w-dissent", ModelFamily: "opus", ConvID: "conv-wd"},
 			makeCausalActor(t, "v-fresh", "gemini", "conv-vf", "", ""),
 			makeCausalActor(t, "decider", "sonnet", "conv-dec", "", ""),
 			{ID: "@coordinator", PubKey: coordPub, ModelFamily: "gemini", ConvID: "conv-coord", IsCoordinator: true},
-			{ID: "acc-rel", PubKey: append(ed25519.PublicKey(nil), fx.release.pub.Signing...), ModelFamily: "gemini", ConvID: "conv-r"},
+			{ID: "acc-saf", PubKey: append(ed25519.PublicKey(nil), fx.safety.pub.Signing...), ModelFamily: "gemini", ConvID: "conv-r"},
 			{ID: "acc-sre", PubKey: append(ed25519.PublicKey(nil), fx.sre.pub.Signing...), ModelFamily: "openai", ConvID: "conv-s"},
-			{ID: "acc-saf", PubKey: append(ed25519.PublicKey(nil), fx.safety.pub.Signing...), ModelFamily: "anthropic", ConvID: "conv-f"},
+			{ID: "acc-sec", PubKey: append(ed25519.PublicKey(nil), fx.security.pub.Signing...), ModelFamily: "anthropic", ConvID: "conv-f"},
 		}
 		e2 := StageArtifactEvent{
 			StageID: "e2", Generation: 2, WorkerID: "w-dissent",
@@ -1332,7 +1351,6 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 		if err := VerifyCausalSoDProof(CausalSoDProofBundle{Actors: actorsNoTaintedKeys, Stages: []StageArtifactEvent{baseE1, e2}}); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("tainted actors lacking PubKey must fail closed, got %v", err)
 		}
-		// Even when only ONE tainted actor (w1) lacks PubKey while w-dissent has a PubKey, MUST fail closed!
 		actorsOneMissing := slices.Clone(actorsNoTaintedKeys)
 		wDisPub, _ := newCausalTestKeypair(t)
 		actorsOneMissing[1].PubKey = wDisPub
@@ -1342,56 +1360,61 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 	})
 
 	t.Run("tainted_actor_id_match_rejected_even_without_taintedPubs_hit", func(t *testing.T) {
-		fx := newAccordFixture(t)
-		// Register w-dissent under the exact 64-hex Accord voter ID of fx.sre (with a different/unmatched key in unit check).
+		fx := newV3GateAccordFx(t, "f4-id-match", false)
 		remTask := TaskSpec{
 			GoalID: Hash("f4-id-goal"), Nonce: "f4-id", Purpose: "Actor ID match check",
-			Scope: fx.spec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
-			FailurePolicyHash: Hash("f"), Authority: fx.release.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
+			Scope: fx.pubSpec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
+			FailurePolicyHash: Hash("f"), Authority: fx.resolver.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
 		}
-		fx.spec.Options = []AccordOption{
-			{ID: "opt-rem", Title: "Authorize", Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
+		spec := fx.pubSpec
+		spec.GenesisOptions = []AccordOption{
+			{ID: "opt-rem", Title: "Authorize", Priority: 1, Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
 		}
-		acc, err := NewAccord(fx.spec)
+		acc, err := NewPublicAccordV3(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, v := range []struct {
-			act   accordActor
-			grant string
-		}{{fx.release, "release-vote"}, {fx.sre, "sre-vote"}, {fx.safety, "safety-vote"}} {
-			accordMustApply(t, acc, v.act, v.grant, "vote", "v-"+v.grant, 2, func(c *AccordCommand) {
-				c.Vote = &VotePayload{OptionID: "opt-rem", Position: BallotApprove, RationaleHash: Hash("ok")}
-			})
+		for i, v := range []govV3Actor{fx.safety, fx.sre, fx.security} {
+			b, err := SignPublicAccordV3Ballot(v.id, spec, acc.ProposalStateDigest(), 1, map[string]BallotPosition{"opt-rem": BallotApprove}, Hash("ok"), int64(i+2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := acc.CastBallot(b); err != nil {
+				t.Fatal(err)
+			}
 		}
-		head := accordMustApply(t, acc, fx.release, "release-vote", "resolve", "res-1", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("decided")}
-		})
+		out, err := acc.Resolve(fx.resolver.id, Hash("decided"), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expBundle := NewV3PublicAccordExportBundle(acc.Bundle())
+		verified, err := VerifyV3AccordBundle(expBundle, spec.AccordID, out.Head, TrustedSoDContextV3{})
+		if err != nil {
+			t.Fatal(err)
+		}
 		sreID := fx.sre.pub.ID()
 		auth, err := NewAccordRemediationAuthorization("e2", "e1", sreID, "@coordinator", coordPriv, AccordRemediationProof{
-			Bundle: acc.Bundle(), ExpectedAccordID: acc.View().ID, ExpectedHead: head, Task: remTask,
+			Bundle: expBundle, ExpectedAccordID: spec.AccordID, ExpectedHead: out.Head, Task: remTask,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Direct check: empty taintedPubs, non-empty taintedActorIDs containing sreID -> MUST reject!
 		regPubs := map[string]ed25519.PublicKey{
-			fx.release.pub.ID(): fx.release.pub.Signing,
-			fx.safety.pub.ID():  fx.safety.pub.Signing,
+			fx.safety.pub.ID():   fx.safety.pub.Signing,
+			fx.security.pub.ID(): fx.security.pub.Signing,
 		}
 		taint := remediationTaintContext{
 			taintedActorIDs: map[string]bool{sreID: true},
-			taintedPubs:     map[string]bool{}, // deliberately empty to verify Actor-ID intersection!
+			taintedPubs:     map[string]bool{},
 			registeredByPub: map[string]string{
-				string(fx.release.pub.Signing): fx.release.pub.ID(),
-				string(fx.sre.pub.Signing):     sreID,
-				string(fx.safety.pub.Signing):  fx.safety.pub.ID(),
+				string(fx.safety.pub.Signing):   fx.safety.pub.ID(),
+				string(fx.sre.pub.Signing):      sreID,
+				string(fx.security.pub.Signing): fx.security.pub.ID(),
 			},
 		}
-		if err := verifyAccordVoterIndependence(*auth, acc.View(), CausalSoDPolicy{}, regPubs, taint); !errors.Is(err, ErrDissentSeizeViolation) {
+		if err := verifyAccordVoterIndependence(*auth, verified, CausalSoDPolicy{}, regPubs, taint); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("actor-ID match with empty taintedPubs must fail closed, got %v", err)
 		}
-		// Full proof bundle where tainted actor has ID==sreID and a rotated PubKey -> MUST reject!
 		rotatedKey, _ := newCausalTestKeypair(t)
 		actorsRotated := []ActorIdentity{
 			makeCausalActor(t, "w1", "hydrogen", "conv-w1", "", ""),
@@ -1399,8 +1422,8 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 			makeCausalActor(t, "v-fresh", "gemini", "conv-vf", "", ""),
 			makeCausalActor(t, "decider", "sonnet", "conv-dec", "", ""),
 			{ID: "@coordinator", PubKey: coordPub, ModelFamily: "gemini", ConvID: "conv-coord", IsCoordinator: true},
-			{ID: fx.release.pub.ID(), PubKey: fx.release.pub.Signing, ModelFamily: "gemini", ConvID: "conv-rel"},
-			{ID: fx.safety.pub.ID(), PubKey: fx.safety.pub.Signing, ModelFamily: "openai", ConvID: "conv-saf"},
+			{ID: fx.safety.pub.ID(), PubKey: fx.safety.pub.Signing, ModelFamily: "gemini", ConvID: "conv-rel"},
+			{ID: fx.security.pub.ID(), PubKey: fx.security.pub.Signing, ModelFamily: "openai", ConvID: "conv-saf"},
 		}
 		e1ID := StageArtifactEvent{
 			StageID: "e1", Generation: 1, WorkerID: "w1",
@@ -1418,17 +1441,11 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 	})
 
 	t.Run("key_rotation_and_ephemeral_puppet_voters_rejected", func(t *testing.T) {
-		// Dissenting witness w-dissent is pinned with K_w, but rotates to fresh keys (fx.release/sre/safety)
-		// that are NOT registered in CausalSoDGraph or policy.TrustedAccordVoters!
-		fx := newAccordFixture(t)
-		auth, _ := buildAccordProof(t, fx, []struct {
-			act   accordActor
-			grant string
-			pos   BallotPosition
-		}{
-			{fx.release, "release-vote", BallotApprove},
-			{fx.sre, "sre-vote", BallotApprove},
-			{fx.safety, "safety-vote", BallotApprove},
+		fx := newV3GateAccordFx(t, "f4-keyrot", false)
+		auth, _, _ := buildAccordProof(t, fx, 0, []v3VoteInput{
+			{fx.safety, BallotApprove},
+			{fx.sre, BallotApprove},
+			{fx.security, BallotApprove},
 		})
 		actorsOnlyOriginal := []ActorIdentity{
 			makeCausalActor(t, "w1", "hydrogen", "conv-w1", "", ""),
@@ -1448,10 +1465,9 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 		if err := VerifyCausalSoDProof(CausalSoDProofBundle{Actors: actorsOnlyOriginal, Stages: []StageArtifactEvent{baseE1, e2}}); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("unpinned ephemeral/rotated Accord voters must fail VerifyCausalSoDProof, got %v", err)
 		}
-		// Partial pinning (2 pinned + 1 unpinned rotated puppet voter) must ALSO fail!
 		partialActors := append(slices.Clone(actorsOnlyOriginal),
-			ActorIdentity{ID: "acc-rel", PubKey: fx.release.pub.Signing, ModelFamily: "gemini", ConvID: "conv-r"},
-			ActorIdentity{ID: "acc-saf", PubKey: fx.safety.pub.Signing, ModelFamily: "openai", ConvID: "conv-f"},
+			ActorIdentity{ID: "acc-saf", PubKey: fx.safety.pub.Signing, ModelFamily: "gemini", ConvID: "conv-r"},
+			ActorIdentity{ID: "acc-sec", PubKey: fx.security.pub.Signing, ModelFamily: "openai", ConvID: "conv-f"},
 		)
 		if err := VerifyCausalSoDProof(CausalSoDProofBundle{Actors: partialActors, Stages: []StageArtifactEvent{baseE1, e2}}); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("partial unpinned rotated puppet voter must fail closed, got %v", err)
@@ -1459,58 +1475,49 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 	})
 
 	t.Run("non_approving_votes_cannot_satisfy_independent_voters", func(t *testing.T) {
-		fx := newAccordFixture(t)
-		fx.spec.Rules.MinApprovalCount = 1
-		fx.spec.Rules.MinApprovalWeight = 1
-		fx.spec.Rules.MinApprovalMarginWeight = 0
-		fx.spec.Rules.MandatoryRoles = nil
-		auth, proof := buildAccordProof(t, fx, []struct {
-			act   accordActor
-			grant string
-			pos   BallotPosition
-		}{
-			{fx.release, "release-vote", BallotApprove},
-			{fx.sre, "sre-vote", BallotDissent},
-			{fx.safety, "safety-vote", BallotAbstain},
+		fx := newV3GateAccordFx(t, "f4-nonapprove", false)
+		auth, _, verified := buildAccordProof(t, fx, 1, []v3VoteInput{
+			{fx.safety, BallotApprove},
+			{fx.sre, BallotDissent},
+			{fx.security, BallotAbstain},
 		})
-		// Construct a synthetic bundle with ONLY BallotDissent and BallotAbstain events to test
+		// Construct a synthetic bundle with ONLY BallotDissent and BallotAbstain ballots to test
 		// verifyAccordVoterIndependence directly (must reject: zero independent approving voters).
 		nonApproveAuth := cloneRemediationAuth(auth)
-		filteredEvents := make([]AccordEvent, 0, len(proof.Bundle.Events))
-		for _, ev := range nonApproveAuth.AccordProof.Bundle.Events {
-			if ev.Command.Action == "vote" && ev.Command.Vote != nil && ev.Command.Vote.Position == BallotApprove {
+		filteredBallots := make([]PublicAccordV3Ballot, 0, len(nonApproveAuth.AccordProof.Bundle.Public.Ballots))
+		for _, b := range nonApproveAuth.AccordProof.Bundle.Public.Ballots {
+			if b.VoterID == fx.safety.pub.ID() {
 				continue
 			}
-			filteredEvents = append(filteredEvents, ev)
+			filteredBallots = append(filteredBallots, b)
 		}
-		nonApproveAuth.AccordProof.Bundle.Events = filteredEvents
+		nonApproveAuth.AccordProof.Bundle.Public.Ballots = filteredBallots
 		regPubs := map[string]ed25519.PublicKey{
-			fx.release.pub.ID(): fx.release.pub.Signing,
-			fx.sre.pub.ID():     fx.sre.pub.Signing,
-			fx.safety.pub.ID():  fx.safety.pub.Signing,
+			fx.safety.pub.ID():   fx.safety.pub.Signing,
+			fx.sre.pub.ID():      fx.sre.pub.Signing,
+			fx.security.pub.ID(): fx.security.pub.Signing,
 		}
 		taint := remediationTaintContext{
 			taintedActorIDs: map[string]bool{"w-dissent": true},
 			taintedPubs:     map[string]bool{},
 			registeredByPub: map[string]string{
-				string(fx.release.pub.Signing): fx.release.pub.ID(),
-				string(fx.sre.pub.Signing):     fx.sre.pub.ID(),
-				string(fx.safety.pub.Signing):  fx.safety.pub.ID(),
+				string(fx.safety.pub.Signing):   fx.safety.pub.ID(),
+				string(fx.sre.pub.Signing):      fx.sre.pub.ID(),
+				string(fx.security.pub.Signing): fx.security.pub.ID(),
 			},
 		}
-		view := AccordView{Outcome: &AccordOutcome{WinningOptionID: "opt-rem"}}
-		if err := verifyAccordVoterIndependence(*nonApproveAuth, view, CausalSoDPolicy{}, regPubs, taint); !errors.Is(err, ErrDissentSeizeViolation) {
+		if err := verifyAccordVoterIndependence(*nonApproveAuth, verified, CausalSoDPolicy{}, regPubs, taint); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("non-approving votes (dissent/abstain only) must fail closed, got %v", err)
 		}
 		// Full proof where the ONLY approving vote came from tainted w-dissent while clean voters dissented/abstained -> MUST fail!
 		actorsTaintedApprover := []ActorIdentity{
 			makeCausalActor(t, "w1", "hydrogen", "conv-w1", "", ""),
-			{ID: "w-dissent", PubKey: append(ed25519.PublicKey(nil), fx.release.pub.Signing...), ModelFamily: "opus", ConvID: "conv-wd"},
+			{ID: "w-dissent", PubKey: append(ed25519.PublicKey(nil), fx.safety.pub.Signing...), ModelFamily: "opus", ConvID: "conv-wd"},
 			makeCausalActor(t, "v-fresh", "gemini", "conv-vf", "", ""),
 			makeCausalActor(t, "decider", "sonnet", "conv-dec", "", ""),
 			{ID: "@coordinator", PubKey: coordPub, ModelFamily: "gemini", ConvID: "conv-coord", IsCoordinator: true},
 			{ID: "acc-sre", PubKey: fx.sre.pub.Signing, ModelFamily: "openai", ConvID: "conv-s"},
-			{ID: "acc-saf", PubKey: fx.safety.pub.Signing, ModelFamily: "anthropic", ConvID: "conv-f"},
+			{ID: "acc-sec", PubKey: fx.security.pub.Signing, ModelFamily: "anthropic", ConvID: "conv-f"},
 		}
 		e2 := StageArtifactEvent{
 			StageID: "e2", Generation: 2, WorkerID: "w-dissent",
@@ -1523,70 +1530,79 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 	})
 
 	t.Run("standalone_VerifyRemediationAuthorization_rejects_unpinned_and_tainted_voters", func(t *testing.T) {
-		fx := newAccordFixture(t)
-		auth, _ := buildAccordProof(t, fx, []struct {
-			act   accordActor
-			grant string
-			pos   BallotPosition
-		}{
-			{fx.release, "release-vote", BallotApprove},
-			{fx.sre, "sre-vote", BallotApprove},
-			{fx.safety, "safety-vote", BallotApprove},
+		fx := newV3GateAccordFx(t, "f4-standalone", false)
+		auth, _, _ := buildAccordProof(t, fx, 0, []v3VoteInput{
+			{fx.safety, BallotApprove},
+			{fx.sre, BallotApprove},
+			{fx.security, BallotApprove},
 		})
 		wDisPub, _ := newCausalTestKeypair(t)
 		pol := CausalSoDPolicy{TrustedAuthorizers: map[string]ed25519.PublicKey{"@coordinator": coordPub}}
-		// Missing w-dissent PubKey in actorPubs fails closed.
 		if err := VerifyRemediationAuthorization(*auth, pol, map[string]ed25519.PublicKey{
-			"@coordinator":      coordPub,
-			fx.release.pub.ID(): fx.release.pub.Signing,
-			fx.sre.pub.ID():     fx.sre.pub.Signing,
-			fx.safety.pub.ID():  fx.safety.pub.Signing,
+			"@coordinator":       coordPub,
+			fx.safety.pub.ID():   fx.safety.pub.Signing,
+			fx.sre.pub.ID():      fx.sre.pub.Signing,
+			fx.security.pub.ID(): fx.security.pub.Signing,
 		}); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("standalone VerifyRemediationAuthorization missing worker PubKey err = %v, want ErrDissentSeizeViolation", err)
 		}
-		// Unpinned voter fails closed.
 		if err := VerifyRemediationAuthorization(*auth, pol, map[string]ed25519.PublicKey{
 			"@coordinator": coordPub,
 			"w-dissent":    wDisPub,
 		}); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("standalone VerifyRemediationAuthorization unpinned voters err = %v, want ErrDissentSeizeViolation", err)
 		}
-		// All voters pinned & worker pinned (disjoint) PASSES!
 		if err := VerifyRemediationAuthorization(*auth, pol, map[string]ed25519.PublicKey{
-			"@coordinator":      coordPub,
-			"w-dissent":         wDisPub,
-			fx.release.pub.ID(): fx.release.pub.Signing,
-			fx.sre.pub.ID():     fx.sre.pub.Signing,
-			fx.safety.pub.ID():  fx.safety.pub.Signing,
+			"@coordinator":       coordPub,
+			"w-dissent":          wDisPub,
+			fx.safety.pub.ID():   fx.safety.pub.Signing,
+			fx.sre.pub.ID():      fx.sre.pub.Signing,
+			fx.security.pub.ID(): fx.security.pub.Signing,
 		}); err != nil {
 			t.Fatalf("standalone VerifyRemediationAuthorization pinned clean voters expected PASS, got %v", err)
 		}
 	})
 
-	t.Run("sealed_paillier_accord_remediation_voter_pinning_and_taint", func(t *testing.T) {
-		sfx := newSealedAccordFixture(t, tpGetTestPaillierKey(t))
-		sfx.fx.spec.Rules.MandatoryRoles = nil
-		sfx.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
-		sfx.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
+	t.Run("sealed_two_phase_accord_remediation_voter_pinning_and_taint", func(t *testing.T) {
+		sfx := newV3GateAccordFx(t, "f4-sealed-rem", true)
 		remTask := TaskSpec{
 			GoalID: Hash("f4-sealed-goal"), Nonce: "f4-sealed-rem", Purpose: "Sealed Accord remediation",
-			Scope: sfx.fx.spec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
-			FailurePolicyHash: Hash("f"), Authority: sfx.fx.release.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
+			Scope: sfx.sealedSpec.Scope, SpecificationHash: Hash("s"), AcceptanceHash: Hash("a"),
+			FailurePolicyHash: Hash("f"), Authority: sfx.freezer.pub, Outputs: []string{"out"}, FailureOutputs: []string{"err"},
 		}
-		sfx.fx.spec.Options = []AccordOption{
-			{ID: "opt-rem", Title: "Authorize sealed remediation", Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
+		spec := sfx.sealedSpec
+		spec.GenesisOptions = []AccordOption{
+			{ID: "opt-rem", Title: "Authorize sealed remediation", Priority: 1, Binding: OptionBinding{Kind: BindingTaskSpec, TaskSpec: &remTask}},
 		}
-		acc, err := NewAccord(sfx.fx.spec)
+		spec.MaxOptions = 1
+		acc, err := NewTwoPhaseSealedAccord(spec)
 		if err != nil {
-			t.Fatalf("NewAccord(sealed): %v", err)
+			t.Fatalf("NewTwoPhaseSealedAccord: %v", err)
 		}
-		castSealedVote(t, acc, sfx.fx.release, "release-vote", 2, "sv-1", map[string]BallotPosition{"opt-rem": BallotApprove}, "ok1")
-		castSealedVote(t, acc, sfx.fx.sre, "sre-vote", 3, "sv-2", map[string]BallotPosition{"opt-rem": BallotApprove}, "ok2")
-		castSealedVote(t, acc, sfx.fx.safety, "safety-vote", 4, "sv-3", map[string]BallotPosition{"opt-rem": BallotApprove}, "ok3")
-		head := resolveSealedAccord(t, acc, sfx.tallyKey, sfx.tally, "tally-resolve", 10, "sres-1")
+		freeze, err := acc.FreezeProposals(sfx.freezer.id, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range []govV3Actor{sfx.safety, sfx.sre, sfx.security} {
+			sb, err := EncryptTwoPhaseSealedBallot(spec, freeze, v.id, map[string]BallotPosition{"opt-rem": BallotApprove}, Hash("ok"), int64(i+2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := acc.CastSealedBallot(sb); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := acc.Tally(sfx.tallyAuth.id, sfx.sealedKey, 10); err != nil {
+			t.Fatal(err)
+		}
+		sb := acc.Bundle()
+		head, err := TwoPhaseSealedAccordHead(sb)
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		sealedAuth, err := NewAccordRemediationAuthorization("e2", "e1", "w-dissent", "@coordinator", coordPriv, AccordRemediationProof{
-			Bundle: acc.Bundle(), ExpectedAccordID: acc.View().ID, ExpectedHead: head, Task: remTask,
+			Bundle: NewV3TwoPhaseSealedAccordExportBundle(sb), ExpectedAccordID: spec.AccordID, ExpectedHead: head, Task: remTask,
 		})
 		if err != nil {
 			t.Fatalf("NewAccordRemediationAuthorization(sealed): %v", err)
@@ -1603,28 +1619,25 @@ func TestCausalSoDFinding4AccordVoterIndependenceHardening(t *testing.T) {
 			ParentStageIDs: []string{"e1"}, Reviewers: []string{"v-fresh"}, Deciders: []string{"decider"},
 			RemediationAuth: sealedAuth,
 		}
-		// Unpinned sealed Accord voters rejected!
 		if err := VerifyCausalSoDProof(CausalSoDProofBundle{Actors: baseActors, Stages: []StageArtifactEvent{baseE1, e2}}); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("unpinned sealed Accord voters err = %v, want ErrDissentSeizeViolation", err)
 		}
-		// Pinned clean non-tainted sealed Accord voters PASS!
 		pinnedActors := append(slices.Clone(baseActors),
-			ActorIdentity{ID: "sv-rel", PubKey: sfx.fx.release.pub.Signing, ModelFamily: "gemini", ConvID: "conv-svr"},
-			ActorIdentity{ID: "sv-sre", PubKey: sfx.fx.sre.pub.Signing, ModelFamily: "openai", ConvID: "conv-svs"},
-			ActorIdentity{ID: "sv-saf", PubKey: sfx.fx.safety.pub.Signing, ModelFamily: "anthropic", ConvID: "conv-svf2"},
+			ActorIdentity{ID: "sv-saf", PubKey: sfx.safety.pub.Signing, ModelFamily: "gemini", ConvID: "conv-svr"},
+			ActorIdentity{ID: "sv-sre", PubKey: sfx.sre.pub.Signing, ModelFamily: "openai", ConvID: "conv-svs"},
+			ActorIdentity{ID: "sv-sec", PubKey: sfx.security.pub.Signing, ModelFamily: "anthropic", ConvID: "conv-svf2"},
 		)
 		if err := VerifyCausalSoDProof(CausalSoDProofBundle{Actors: pinnedActors, Stages: []StageArtifactEvent{baseE1, e2}}); err != nil {
 			t.Fatalf("pinned clean sealed Accord remediation expected PASS, got %v", err)
 		}
-		// Tainted sealed Accord voter (w-dissent holds sfx.fx.sre's key) rejected!
 		taintedSealedActors := []ActorIdentity{
 			makeCausalActor(t, "w1", "hydrogen", "conv-sw1", "", ""),
-			{ID: "w-dissent", PubKey: sfx.fx.sre.pub.Signing, ModelFamily: "opus", ConvID: "conv-swd"},
+			{ID: "w-dissent", PubKey: sfx.sre.pub.Signing, ModelFamily: "opus", ConvID: "conv-swd"},
 			makeCausalActor(t, "v-fresh", "gemini", "conv-svf", "", ""),
 			makeCausalActor(t, "decider", "sonnet", "conv-sdec", "", ""),
 			{ID: "@coordinator", PubKey: coordPub, ModelFamily: "gemini", ConvID: "conv-scoord", IsCoordinator: true},
-			{ID: "sv-rel", PubKey: sfx.fx.release.pub.Signing, ModelFamily: "gemini", ConvID: "conv-svr"},
-			{ID: "sv-saf", PubKey: sfx.fx.safety.pub.Signing, ModelFamily: "anthropic", ConvID: "conv-svf2"},
+			{ID: "sv-saf", PubKey: sfx.safety.pub.Signing, ModelFamily: "gemini", ConvID: "conv-svr"},
+			{ID: "sv-sec", PubKey: sfx.security.pub.Signing, ModelFamily: "anthropic", ConvID: "conv-svf2"},
 		}
 		if err := VerifyCausalSoDProof(CausalSoDProofBundle{Actors: taintedSealedActors, Stages: []StageArtifactEvent{baseE1, e2}}); !errors.Is(err, ErrDissentSeizeViolation) {
 			t.Fatalf("tainted sealed Accord voter err = %v, want ErrDissentSeizeViolation", err)

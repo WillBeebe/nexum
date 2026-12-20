@@ -137,15 +137,6 @@ type SubLeaseEdge struct {
 	StageID          string `json:"stage_id,omitempty"`
 }
 
-// AccordRemediationProof carries an offline-verifiable AccordBundle and TaskSpec
-// verified via AuthorizeTaskFromAccord for Accord-backed remediation grants.
-type AccordRemediationProof struct {
-	Bundle           AccordBundle `json:"bundle"`
-	ExpectedAccordID string       `json:"expected_accord_id"`
-	ExpectedHead     string       `json:"expected_head"`
-	Task             TaskSpec     `json:"task"`
-}
-
 // RemediationAuthorization authorizes a cross-generation witness-to-remediator
 // transition from FromStageID to TargetStageID for AuthorizedWorkerID.
 type RemediationAuthorization struct {
@@ -253,18 +244,11 @@ func cloneRemediationAuth(in *RemediationAuthorization) *RemediationAuthorizatio
 	}
 	if in.AccordProof != nil {
 		cp := *in.AccordProof
-		cp.Bundle = cloneAccordBundle(in.AccordProof.Bundle)
+		cp.Bundle = cloneV3AccordExportBundle(in.AccordProof.Bundle)
 		cp.Task = cloneTaskSpec(in.AccordProof.Task)
 		out.AccordProof = &cp
 	}
 	return &out
-}
-
-func cloneAccordBundle(b AccordBundle) AccordBundle {
-	return AccordBundle{
-		Spec:   cloneAccordSpec(b.Spec),
-		Events: cloneAccordEvents(b.Events),
-	}
 }
 
 func cloneStageArtifactEvent(in StageArtifactEvent) StageArtifactEvent {
@@ -365,37 +349,6 @@ func SignRemediationAuthorization(priv ed25519.PrivateKey, auth *RemediationAuth
 	}
 	auth.Signature = ed25519.Sign(priv, msg)
 	return nil
-}
-
-// NewAccordRemediationAuthorization verifies proof offline via
-// AuthorizeTaskFromAccord and constructs a signed Kind="accord"
-// RemediationAuthorization bound to the decided Accord commit.
-func NewAccordRemediationAuthorization(targetStageID, fromStageID, authorizedWorkerID, authorizerID string, priv ed25519.PrivateKey, proof AccordRemediationProof) (*RemediationAuthorization, error) {
-	if !protocolHash(proof.ExpectedAccordID) || !protocolHash(proof.ExpectedHead) {
-		return nil, newCausalErr(targetStageID, authorizedWorkerID, "", "invalid accord identifiers", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if _, err := AuthorizeTaskFromAccord(proof.Bundle, proof.ExpectedAccordID, proof.ExpectedHead, proof.Task); err != nil {
-		return nil, newCausalErr(targetStageID, authorizedWorkerID, "", fmt.Sprintf("AuthorizeTaskFromAccord failed: %v", err), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	cp := AccordRemediationProof{
-		Bundle:           cloneAccordBundle(proof.Bundle),
-		ExpectedAccordID: proof.ExpectedAccordID,
-		ExpectedHead:     proof.ExpectedHead,
-		Task:             cloneTaskSpec(proof.Task),
-	}
-	auth := &RemediationAuthorization{
-		TargetStageID:      targetStageID,
-		FromStageID:        fromStageID,
-		AuthorizedWorkerID: authorizedWorkerID,
-		Kind:               "accord",
-		AuthorizerID:       authorizerID,
-		AccordCommitHash:   proof.ExpectedHead,
-		AccordProof:        &cp,
-	}
-	if err := SignRemediationAuthorization(priv, auth); err != nil {
-		return nil, err
-	}
-	return auth, nil
 }
 
 func isDesignatedCoordinatorID(id string) bool {
@@ -509,133 +462,25 @@ func verifyRemediationAuthorizationInternal(
 		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "invalid Ed25519 signature on remediation authorization", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
 
-	// Kind="accord" ALWAYS requires an offline-verifiable AccordProof via AuthorizeTaskFromAccord.
+	// Kind="accord" ALWAYS requires an offline-verifiable AccordProof via AuthorizeTaskFromV3Accord.
 	if auth.Kind == "accord" {
 		if auth.AccordProof == nil {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord remediation authorization requires non-nil AccordProof verified by AuthorizeTaskFromAccord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord remediation authorization requires non-nil AccordProof verified by AuthorizeTaskFromV3Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
-		view, err := AuthorizeTaskFromAccord(auth.AccordProof.Bundle, auth.AccordProof.ExpectedAccordID, auth.AccordProof.ExpectedHead, auth.AccordProof.Task)
-		if err != nil {
+		if _, err := AuthorizeTaskFromV3Accord(auth.AccordProof.Bundle, auth.AccordProof.ExpectedAccordID, auth.AccordProof.ExpectedHead, TrustedSoDContextV3{}, auth.AccordProof.Task); err != nil {
 			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("accord remediation proof failed: %v", err), ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		}
+		verified, err := VerifyV3AccordBundle(auth.AccordProof.Bundle, auth.AccordProof.ExpectedAccordID, auth.AccordProof.ExpectedHead, TrustedSoDContextV3{})
+		if err != nil {
+			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("accord remediation verify failed: %v", err), ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 		taskID := auth.AccordProof.Task.ID()
 		if auth.AccordCommitHash != auth.AccordProof.ExpectedHead && auth.AccordCommitHash != taskID {
 			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord_commit_hash does not match verified Accord commitment", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 		// Reject puppet Accords controlled by tainted writers/dissenters or unpinned/rotated keys.
-		if err := verifyAccordVoterIndependence(auth, view, policy, actorPubs, taint); err != nil {
+		if err := verifyAccordVoterIndependence(auth, verified, policy, actorPubs, taint); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-func verifyAccordVoterIndependence(
-	auth RemediationAuthorization,
-	view AccordView,
-	policy CausalSoDPolicy,
-	actorPubs map[string]ed25519.PublicKey,
-	taint remediationTaintContext,
-) error {
-	if auth.AccordProof == nil {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord remediation authorization requires non-nil AccordProof", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if taint.taintedMissingKey {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "cannot verify remediation Accord voter independence: tainted actor lacks a registered Ed25519 public key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	bundle := auth.AccordProof.Bundle
-	partKey := make(map[string]ed25519.PublicKey, len(bundle.Spec.Participants))
-	for _, p := range bundle.Spec.Participants {
-		if len(p.Signing) != ed25519.PublicKeySize {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord participant has invalid Ed25519 signing key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		partKey[p.ID()] = ed25519.PublicKey(p.Signing)
-	}
-
-	var trustedByPub map[string]string
-	if len(policy.TrustedAccordVoters) > 0 {
-		trustedByPub = make(map[string]string, len(policy.TrustedAccordVoters))
-		for id, pub := range policy.TrustedAccordVoters {
-			if len(pub) != ed25519.PublicKeySize {
-				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("policy trusted Accord voter %q has invalid Ed25519 public key", id), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-			trustedByPub[string(pub)] = id
-		}
-	}
-
-	isSealed := bundle.Spec.Rules.BallotPrivacy == BallotPrivacySealedPaillier
-	winningOptionID := ""
-	var winningApproveCount uint64
-	if view.Outcome != nil {
-		winningOptionID = view.Outcome.WinningOptionID
-		for _, ot := range view.Outcome.Tallies {
-			if ot.OptionID == winningOptionID {
-				winningApproveCount = ot.ApproveCount
-				break
-			}
-		}
-	}
-
-	seenVoters := make(map[string]bool)
-	approvingVoters := make(map[string]bool)
-	for _, ev := range bundle.Events {
-		if ev.Command.Action != "vote" {
-			continue
-		}
-		voterID := ev.Command.Actor
-		pub, ok := partKey[voterID]
-		if !ok || len(pub) != ed25519.PublicKeySize {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter missing valid participant signing key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		pubKeyStr := string(pub)
-
-		// 1. Fail closed on tainted actor ID or tainted public key.
-		if taint.taintedActorIDs[voterID] || taint.taintedPubs[pubKeyStr] {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "tainted writer, reviewer, or dissenter cannot vote in remediation Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if regPub, exists := actorPubs[voterID]; exists {
-			if len(regPub) != ed25519.PublicKeySize || !bytes.Equal(regPub, pub) {
-				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter signing key conflicts with registered actor PubKey", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-		}
-		regID, inRegistry := taint.registeredByPub[pubKeyStr]
-		if inRegistry && taint.taintedActorIDs[regID] {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "tainted writer, reviewer, or dissenter cannot vote in remediation Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-
-		// 2. Pin Accord voters against policy.TrustedAccordVoters (if configured)
-		//    or registered non-tainted actors in CausalSoDGraph, blocking key
-		//    rotation and ephemeral puppet voters in Bundle.Spec.Participants.
-		if len(policy.TrustedAccordVoters) > 0 {
-			if pinnedByID, okID := policy.TrustedAccordVoters[voterID]; okID {
-				if !bytes.Equal(pinnedByID, pub) {
-					return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter signing key mismatches policy.TrustedAccordVoters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-				}
-			} else if trustedID, okPub := trustedByPub[pubKeyStr]; !okPub || taint.taintedActorIDs[trustedID] {
-				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter is not pinned in policy.TrustedAccordVoters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-		} else if !inRegistry {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter is not pinned to any registered non-tainted actor", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-
-		seenVoters[voterID] = true
-		if isSealed {
-			if ev.Command.Vote != nil && ev.Command.Vote.Sealed != nil {
-				approvingVoters[voterID] = true
-			}
-		} else if ev.Command.Vote != nil &&
-			ev.Command.Vote.Position == BallotApprove &&
-			(winningOptionID == "" || ev.Command.Vote.OptionID == winningOptionID) {
-			approvingVoters[voterID] = true
-		}
-	}
-
-	if len(seenVoters) == 0 || len(approvingVoters) == 0 {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord has no independent approving voters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if isSealed {
-		if winningOptionID == "" || winningApproveCount == 0 || uint64(len(approvingVoters)) < winningApproveCount {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation sealed Accord lacks verified independent approving tally", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 	}
 	return nil

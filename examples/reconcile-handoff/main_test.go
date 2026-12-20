@@ -18,6 +18,10 @@ func TestReconcileHandoffExample(t *testing.T) {
 	if out["example"] != "reconcile-handoff" {
 		t.Fatalf("unexpected example: %v", out["example"])
 	}
+	if out["protocol_phase"] != "complete" || out["work_succeeded"] != false || out["dissent_preserved"] != true {
+		t.Fatalf("unexpected V3 protocol failure flags: phase=%v succeeded=%v dissent=%v",
+			out["protocol_phase"], out["work_succeeded"], out["dissent_preserved"])
+	}
 	if out["durable_coordinator"] != true {
 		t.Fatalf("expected durable_coordinator=true, got %v", out["durable_coordinator"])
 	}

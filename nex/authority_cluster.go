@@ -1011,22 +1011,37 @@ func (l *ReplicatedAuthorityLog) ApplyCertifiedCheckpoint(cp CertifiedCheckpoint
 	return nil
 }
 
-// CommitProtocolView anchors a Nexum ProtocolView (ID, Head) with a quorum-certified EpochCommit.
-func (l *ReplicatedAuthorityLog) CommitProtocolView(v ProtocolView, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
+// CommitProtocolV3Index anchors a Nexum ProtocolV3DerivedIndex (ProtocolID -> active/terminal Head)
+// with a quorum-certified EpochCommit.
+func (l *ReplicatedAuthorityLog) CommitProtocolV3Index(idx ProtocolV3DerivedIndex, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
+	if !validAccordID(idx.ProtocolID) {
+		return CertifiedCheckpoint{}, ErrInvalidCheckpointPayload
+	}
+	head := idx.TerminalHead
+	if head == "" {
+		head = idx.TranscriptDigest
+	}
+	if head == "" {
+		head = idx.SpecDigest
+	}
 	return l.CommitCheckpoint(CheckpointPayload{
 		Domain: CheckpointProtocol,
 		Entries: []StateRootEntry{
-			{Domain: CheckpointProtocol, ObjectID: v.ID, Head: v.Head},
+			{Domain: CheckpointProtocol, ObjectID: AnchorObjectID(CheckpointProtocol, idx.ProtocolID), Head: head},
 		},
 	}, signers, ts)
 }
 
-// CommitAccordView anchors a Nexum AccordView (ID, Head) with a quorum-certified EpochCommit.
-func (l *ReplicatedAuthorityLog) CommitAccordView(v AccordView, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
+// CommitAccordV3Index anchors a Nexum AccordV3DerivedIndex (AccordID -> Head)
+// with a quorum-certified EpochCommit.
+func (l *ReplicatedAuthorityLog) CommitAccordV3Index(idx AccordV3DerivedIndex, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
+	if !validAccordID(idx.AccordID) {
+		return CertifiedCheckpoint{}, ErrInvalidCheckpointPayload
+	}
 	return l.CommitCheckpoint(CheckpointPayload{
 		Domain: CheckpointAccord,
 		Entries: []StateRootEntry{
-			{Domain: CheckpointAccord, ObjectID: v.ID, Head: v.Head},
+			{Domain: CheckpointAccord, ObjectID: AnchorObjectID(CheckpointAccord, idx.AccordID), Head: idx.Head},
 		},
 	}, signers, ts)
 }
@@ -1041,30 +1056,30 @@ func (l *ReplicatedAuthorityLog) CommitGoalPlan(plan GoalPlan, signers map[strin
 	}, signers, ts)
 }
 
-// CommitProtocolStoreHead reads the durable ProtocolView for protocolID from ps and
-// commits its current head into the quorum-certified ReplicatedAuthorityLog.
-func (l *ReplicatedAuthorityLog) CommitProtocolStoreHead(ps *ProtocolStore, protocolID string, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
+// CommitProtocolV3StoreHead reads the durable ProtocolV3DerivedIndex for protocolID
+// from ps and commits its current head into the quorum-certified ReplicatedAuthorityLog.
+func (l *ReplicatedAuthorityLog) CommitProtocolV3StoreHead(ps *ProtocolV3Store, protocolID string, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
 	if ps == nil {
 		return CertifiedCheckpoint{}, ErrInvalidCheckpointPayload
 	}
-	view, err := ps.View(protocolID)
+	idx, err := ps.View(protocolID)
 	if err != nil {
 		return CertifiedCheckpoint{}, err
 	}
-	return l.CommitProtocolView(view, signers, ts)
+	return l.CommitProtocolV3Index(idx, signers, ts)
 }
 
-// CommitAccordStoreHead reads the durable AccordView for accordID from as and
-// commits its current head into the quorum-certified ReplicatedAuthorityLog.
-func (l *ReplicatedAuthorityLog) CommitAccordStoreHead(as *AccordStore, accordID string, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
+// CommitAccordV3StoreHead reads the durable AccordV3DerivedIndex for accordID
+// from as and commits its current head into the quorum-certified ReplicatedAuthorityLog.
+func (l *ReplicatedAuthorityLog) CommitAccordV3StoreHead(as *AccordV3Store, accordID string, signers map[string]ed25519.PrivateKey, ts time.Time) (CertifiedCheckpoint, error) {
 	if as == nil {
 		return CertifiedCheckpoint{}, ErrInvalidCheckpointPayload
 	}
-	view, err := as.View(accordID)
+	idx, err := as.View(accordID)
 	if err != nil {
 		return CertifiedCheckpoint{}, err
 	}
-	return l.CommitAccordView(view, signers, ts)
+	return l.CommitAccordV3Index(idx, signers, ts)
 }
 
 // CommitGoalStoreHead reads the durable GoalPlan for goalID from gs and

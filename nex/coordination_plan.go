@@ -117,7 +117,7 @@ func (s TaskSpec) validate(goalID string) error {
 	inputs := make(map[string]bool, len(s.Dependencies)+len(s.PlannedDependencies))
 	for _, dep := range s.Dependencies {
 		if !coordinationName(dep.Input) || inputs[dep.Input] || !coordinationName(dep.Slot) ||
-			!protocolHash(dep.TaskID) || !protocolHash(dep.ProtocolID) ||
+			!protocolHash(dep.TaskID) || !validAccordID(dep.ProtocolID) ||
 			!protocolHash(dep.Head) || !protocolHash(dep.Digest) ||
 			(dep.Outcome != TaskAccepted && dep.Outcome != TaskRejected && dep.Outcome != TaskIncomplete) {
 			return ErrTaskSpec
@@ -222,7 +222,7 @@ func (p GoalPlan) ReadyTasksWithGates(completed map[string]TaskOutcome, gates ma
 				return nil
 			}
 			if !validAccordGateStrings(g) || !coordinationName(g.ID) || !protocolHash(g.GoalID) ||
-				!protocolHash(g.AccordID) || !coordinationText(g.Purpose) ||
+				!validAccordID(g.AccordID) || !coordinationText(g.Purpose) ||
 				!uniqueStrings(g.AllowedOptions, maxAccordOptions, validAccordID) {
 				return nil
 			}

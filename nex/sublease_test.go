@@ -15,7 +15,7 @@ type subleaseWorld struct {
 	owner     Identity
 	ownerPub  Public
 	goals     *GoalStore
-	attempts  *ProtocolStore
+	attempts  *ProtocolV3Store
 	tasks     *CoordinationStore
 	goalID    string
 	goalHead  string
@@ -38,7 +38,7 @@ func newSubleaseWorld(t *testing.T) *subleaseWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempts, err := OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+	attempts, err := OpenProtocolV3Store(filepath.Join(dir, "attempts"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func (w *subleaseWorld) addTask(t *testing.T, nonce, scope string) TaskSpec {
 	return task
 }
 
-func (w *subleaseWorld) buildSpec(task TaskSpec, workerPub, witnessPub, deciderPub Public, generation uint64) ProtocolSpec {
+func (w *subleaseWorld) buildSpec(task TaskSpec, workerPub, witnessPub, deciderPub Public, generation uint64) ProtocolSpecV3 {
 	participants := []Public{w.ownerPub}
 	addPart := func(p Public) {
 		for _, existing := range participants {
@@ -124,136 +124,72 @@ func (w *subleaseWorld) buildSpec(task TaskSpec, workerPub, witnessPub, deciderP
 	addPart(witnessPub)
 	addPart(deciderPub)
 
-	roles := []RoleGrant{
-		{
-			ID: "owner-commit", Actor: w.ownerPub.ID(), Label: "owner", Scope: task.Scope,
-			Permissions:     []ProtocolPermission{PermitCommit, PermitReturn},
-			ExpiresAtHeight: 40, LimitsHash: Hash("owner-limits"), EvidenceObligation: Hash("ev"),
-		},
-		{
-			ID: "worker", Actor: workerPub.ID(), Label: "worker", Scope: task.Scope,
-			Permissions:     []ProtocolPermission{PermitWork, PermitReturn},
-			ExpiresAtHeight: 40, LimitsHash: Hash("worker-limits"), EvidenceObligation: Hash("ev"),
-		},
-		{
-			ID: "witness", Actor: witnessPub.ID(), Label: "witness", Scope: task.Scope,
-			Permissions:     []ProtocolPermission{PermitReview},
-			ExpiresAtHeight: 40, LimitsHash: Hash("witness-limits"), EvidenceObligation: Hash("ev"),
-		},
-		{
-			ID: "decider", Actor: deciderPub.ID(), Label: "decider", Scope: task.Scope,
-			Permissions:     []ProtocolPermission{PermitDecide, PermitReturn},
-			ExpiresAtHeight: 40, LimitsHash: Hash("decider-limits"), EvidenceObligation: Hash("ev"),
-		},
+	witnesses := []string{witnessPub.ID()}
+	if deciderPub.ID() != witnessPub.ID() && deciderPub.ID() != w.ownerPub.ID() {
+		witnesses = append(witnesses, deciderPub.ID())
 	}
-	return ProtocolSpec{
-		Version:           ProtocolVersionV2,
-		Nonce:             fmt.Sprintf("attempt-%s-g%d", task.Nonce, generation),
-		Purpose:           task.Purpose,
-		IntendedOutcome:   "Verified deliverable",
-		Scope:             task.Scope,
-		SpecificationHash: task.SpecificationHash,
-		AcceptanceHash:    task.AcceptanceHash,
-		FailurePolicyHash: task.FailurePolicyHash,
-		Initiator:         w.ownerPub.ID(),
-		Participants:      participants,
-		Roles:             roles,
-		WorkByHeight:      20,
-		ReturnByHeight:    40,
-		RequiredWitnesses: []string{witnessPub.ID()},
-		DissentPolicy:     "block_fast",
-		Return: ReturnRequirements{
-			SuccessArtifacts:   []string{"answer"},
-			FailureArtifacts:   []string{"failure"},
-			AllowedDisposition: []string{"continue", "retry", "refuse"},
-			AllowSuccessors:    true,
-		},
-		MaxEvents:  32,
-		TaskID:     task.ID(),
-		Generation: generation,
+	return ProtocolSpecV3{
+		Version:      ProtocolVersionV3,
+		ProtocolID:   Hash(fmt.Sprintf("attempt-%s-g%d", task.Nonce, generation)),
+		Purpose:      task.Purpose,
+		Participants: participants,
+		Stages: []StageSpec{{
+			ID:               "execute",
+			Entry:            true,
+			Terminal:         true,
+			Kind:             StageKindWork,
+			AllowedWorkers:   []string{workerPub.ID()},
+			AllowedWitnesses: witnesses,
+			Quorum:           &WitnessQuorum{RequiredM: 1, TotalN: len(witnesses), RequiredFamilies: 1},
+		}},
+		ReviewPolicy: GradedReviewPolicy{BlockOnCritical: true, MaxAllowedMajor: 1, MinAverageScore: 0.50},
 	}
 }
 
-func (w *subleaseWorld) completeAttempt(t *testing.T, spec ProtocolSpec, workerID, witnessID, deciderID Identity, content string) (ProtocolView, ProtocolBundle) {
+func (w *subleaseWorld) completeAttempt(t *testing.T, task TaskSpec, spec ProtocolSpecV3, workerID, witnessID Identity, generation uint64, content string) (ProtocolV3EvidenceBundle, string) {
 	t.Helper()
-	p, err := NewProtocol(spec)
-	if err != nil {
-		t.Fatalf("NewProtocol: %v", err)
+	workerPub := protocolPublic(workerID)
+	witnessPub := protocolPublic(witnessID)
+	pw := v3TestProtoWorld{
+		owner: w.owner, worker: workerID, witness: witnessID,
+		ownerPub: w.ownerPub, workerPub: workerPub, witnessPub: witnessPub,
 	}
-	pid := p.View().ID
-	var h uint64 = 1
-	apply := func(actor Identity, grant, scope, action, reqID string, fill func(*ProtocolCommand)) {
-		t.Helper()
-		pub, err := actor.Public()
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd := p.Prepare(pub.ID(), grant, scope, action, reqID, h)
-		if fill != nil {
-			fill(&cmd)
-		}
-		sig := Sign(actor, "protocol", cmd)
-		if _, err := p.Apply(cmd, sig, h); err != nil {
-			t.Fatalf("p.Apply(%s/%s): %v", action, reqID, err)
-		}
-		if _, err := w.attempts.Apply(pid, cmd, sig, h); err != nil {
-			t.Fatalf("attempts.Apply(%s/%s): %v", action, reqID, err)
-		}
-		h++
-	}
-
-	identities := map[string]Identity{
-		w.ownerPub.ID(): w.owner,
-	}
-	for _, id := range []Identity{workerID, witnessID, deciderID} {
-		pub, _ := id.Public()
-		identities[pub.ID()] = id
-	}
-	for i, part := range spec.Participants {
-		apply(identities[part.ID()], "", "", "admit", fmt.Sprintf("admit-%d", i), nil)
-	}
-	apply(w.owner, "owner-commit", spec.Scope, "commit", "commit", nil)
-
 	ref := testArtifactRef(content)
-	apply(workerID, "worker", spec.Scope, "report", "report", func(c *ProtocolCommand) {
-		c.Report = &WorkReport{
-			Outcome:    WorkCompleted,
-			Stage:      "work",
-			ReasonHash: Hash("done"),
-			Evidence:   []string{ref.Digest},
-			Manifest: &EvidenceManifest{
-				MethodHash: Hash("method"),
-				Outputs:    []NamedArtifact{{Name: "answer", Ref: ref}},
-			},
-		}
+	return finalizeV3ProtocolInStore(t, w.attempts, spec, pw, v3FinalizeOpts{
+		GoalID:            w.goalID,
+		TaskID:            task.ID(),
+		Generation:        generation,
+		FinalizedAtHeight: 10,
+		Outcome:           TaskAccepted,
+		Outputs:           []NamedArtifact{{Name: "answer", Ref: ref}},
 	})
-	apply(witnessID, "witness", spec.Scope, "review", "review", func(c *ProtocolCommand) {
-		c.Review = &WitnessReview{
-			ReportHash:     Hash(p.View().Report),
-			AssessmentHash: Hash("verified"),
-			Dissent:        false,
-		}
+}
+
+func (w *subleaseWorld) makeTaskClaimV3(t *testing.T, req ClaimRequest, spec ProtocolSpecV3, generation uint64) TaskClaimV3 {
+	t.Helper()
+	specDigest, err := spec.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := SignTaskClaimV3(w.owner, TaskClaimV3{
+		GoalID:               req.GoalID,
+		TaskID:               req.TaskID,
+		AuthorityID:          w.ownerPub.ID(),
+		WorkerID:             req.WorkerID,
+		RequestID:            req.RequestID,
+		ProtocolID:           req.ProtocolID,
+		SpecDigest:           specDigest,
+		ExpectedGeneration:   req.ExpectedGeneration,
+		Generation:           generation,
+		LeaseUntilHeight:     req.LeaseUntilHeight,
+		ResolvedDependencies: req.ResolvedDependencies,
+		ParentLease:          req.ParentLease,
+		Envelope:             req.Envelope,
 	})
-	apply(deciderID, "decider", spec.Scope, "resolve", "resolve", func(c *ProtocolCommand) {
-		c.Resolution = &Resolution{
-			ReportHash: Hash(p.View().Report),
-			Outcome:    "accept",
-			ReasonHash: Hash("accepted"),
-		}
-	})
-	apply(workerID, "worker", spec.Scope, "return", "return", func(c *ProtocolCommand) {
-		v := p.View()
-		c.Return = &ReturnManifest{
-			ResolutionHash:  Hash(v.Resolution),
-			ReviewsHash:     Hash(v.Reviews),
-			Evidence:        []string{ref.Digest},
-			Uncertainty:     "bounded",
-			SafeAssumptions: []string{"verified"},
-			Artifacts:       []ReturnArtifact{{ID: "answer", Commitment: ref.Digest, ReuseRestrictions: "cite"}},
-			Disposition:     "continue",
-		}
-	})
-	return p.View(), p.Bundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 func TestSubLeaseV24BackwardCompatibility(t *testing.T) {
@@ -262,22 +198,18 @@ func TestSubLeaseV24BackwardCompatibility(t *testing.T) {
 	witnessID, witnessPub := newSubleaseActor(t)
 	task := w.addTask(t, "v24-compat", "compat/v24")
 	spec := w.buildSpec(task, workerPub, witnessPub, w.ownerPub, 1)
-	p, err := NewProtocol(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	req := ClaimRequest{
 		GoalID:             w.goalID,
 		TaskID:             task.ID(),
 		WorkerID:           workerPub.ID(),
 		RequestID:          "v24-req",
-		ProtocolID:         p.View().ID,
+		ProtocolID:         spec.ProtocolID,
 		ExpectedGeneration: 0,
 		LeaseUntilHeight:   41,
 	}
 
-	// Exact byte-for-byte JSON parity with legacy v2.4 ClaimRequest & TaskLease.
+	// Exact byte-for-byte JSON parity with ClaimRequest & TaskLease without sublease fields.
 	type legacyClaimRequest struct {
 		GoalID, TaskID, WorkerID, RequestID, ProtocolID string
 		ExpectedGeneration, LeaseUntilHeight            uint64
@@ -301,19 +233,19 @@ func TestSubLeaseV24BackwardCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(rawNew, rawLegacy) {
-		t.Fatalf("v2.4 ClaimRequest JSON drifted:\n new:    %s\n legacy: %s", rawNew, rawLegacy)
+		t.Fatalf("ClaimRequest JSON drifted:\n new:    %s\n legacy: %s", rawNew, rawLegacy)
 	}
 	if Hash(req) != Hash(legacyReq) {
-		t.Fatal("v2.4 ClaimRequest hash drifted")
+		t.Fatal("ClaimRequest hash drifted")
 	}
 
 	sig := Sign(w.owner, ClaimSignatureDomain, req)
 	lease, err := w.tasks.Claim(req, sig, spec, 1)
 	if err != nil {
-		t.Fatalf("v2.4 Claim: %v", err)
+		t.Fatalf("Claim: %v", err)
 	}
 	if lease.ParentLease != nil || lease.Envelope != nil {
-		t.Fatalf("v2.4 TaskLease unexpectedly populated sublease fields: %+v", lease)
+		t.Fatalf("TaskLease unexpectedly populated sublease fields: %+v", lease)
 	}
 	legacyLease := legacyTaskLease{
 		GoalID: lease.GoalID, TaskID: lease.TaskID, ProtocolID: lease.ProtocolID,
@@ -323,35 +255,36 @@ func TestSubLeaseV24BackwardCompatibility(t *testing.T) {
 	rawLeaseNew, _ := json.Marshal(lease)
 	rawLeaseLegacy, _ := json.Marshal(legacyLease)
 	if !bytes.Equal(rawLeaseNew, rawLeaseLegacy) {
-		t.Fatalf("v2.4 TaskLease JSON drifted:\n new:    %s\n legacy: %s", rawLeaseNew, rawLeaseLegacy)
+		t.Fatalf("TaskLease JSON drifted:\n new:    %s\n legacy: %s", rawLeaseNew, rawLeaseLegacy)
 	}
 	if Hash(lease) != Hash(legacyLease) {
-		t.Fatal("v2.4 TaskLease hash drifted")
+		t.Fatal("TaskLease hash drifted")
 	}
 
-	view, _ := w.completeAttempt(t, spec, workerID, witnessID, w.owner, "v2.4 deliverable")
-	res, err := w.tasks.Finalize(lease, view.Head, view.Height)
+	_, head := w.completeAttempt(t, task, spec, workerID, witnessID, 1, "v3 deliverable")
+	res, err := w.tasks.Finalize(lease, head, 10)
 	if err != nil {
-		t.Fatalf("v2.4 Finalize: %v", err)
+		t.Fatalf("Finalize: %v", err)
 	}
-	ho, err := w.tasks.ExportHandoff(req, sig)
+	claimV3 := w.makeTaskClaimV3(t, req, spec, 1)
+	ho, err := w.tasks.ExportHandoffV3(claimV3, head, TrustedSoDContextV3{})
 	if err != nil {
-		t.Fatalf("v2.4 ExportHandoff: %v", err)
+		t.Fatalf("ExportHandoffV3: %v", err)
 	}
 	wire, err := json.Marshal(ho)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(wire, []byte(`"parent_lease"`)) || bytes.Contains(wire, []byte(`"attenuated_envelope"`)) {
-		t.Fatalf("v2.4 TaskHandoff unexpectedly serialized sublease keys: %s", wire)
+		t.Fatalf("TaskHandoffV3 unexpectedly serialized sublease keys: %s", wire)
 	}
-	var decoded TaskHandoff
+	var decoded TaskHandoffV3
 	if err := json.Unmarshal(wire, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	verified, err := VerifyTaskHandoff(decoded, task.ID(), Hash(res))
+	verified, _, err := VerifyTaskHandoffV3(decoded, TaskHandoffV3Pins{ExpectedTaskID: task.ID(), ExpectedResultHash: Hash(res)})
 	if err != nil || !reflect.DeepEqual(verified, res) {
-		t.Fatalf("v2.4 VerifyTaskHandoff got %+v err=%v", verified, err)
+		t.Fatalf("VerifyTaskHandoffV3 got %+v err=%v", verified, err)
 	}
 }
 
@@ -362,15 +295,11 @@ func TestSubLeaseValidNarrowedLifecycleAndChain(t *testing.T) {
 	wL2, wL2Pub := newSubleaseActor(t)
 	wit1, wit1Pub := newSubleaseActor(t)
 	wit2, wit2Pub := newSubleaseActor(t)
-	decider, deciderPub := newSubleaseActor(t)
+	_, deciderPub := newSubleaseActor(t)
 
 	// Level 0 (root) lease with initial AttenuatedEnvelope.
 	rootTask := w.addTask(t, "root", "sublease/root")
 	rootSpec := w.buildSpec(rootTask, wRootPub, wit1Pub, deciderPub, 1)
-	rootProto, err := NewProtocol(rootSpec)
-	if err != nil {
-		t.Fatal(err)
-	}
 	rootEnv := &AttenuatedEnvelope{
 		PathPrefixes:   []string{"nex/", "internal"},
 		MaxBudgetUnits: 1000,
@@ -379,7 +308,7 @@ func TestSubLeaseValidNarrowedLifecycleAndChain(t *testing.T) {
 	}
 	rootReq := ClaimRequest{
 		GoalID: w.goalID, TaskID: rootTask.ID(), WorkerID: wRootPub.ID(),
-		RequestID: "claim-root", ProtocolID: rootProto.View().ID,
+		RequestID: "claim-root", ProtocolID: rootSpec.ProtocolID,
 		LeaseUntilHeight: 41, Envelope: rootEnv,
 	}
 	rootSig := Sign(w.owner, ClaimSignatureDomain, rootReq)
@@ -396,10 +325,6 @@ func TestSubLeaseValidNarrowedLifecycleAndChain(t *testing.T) {
 	// Level 1 sublease derived from root, narrowing paths/budget while reusing wit1 (inherit_verifiers=true).
 	l1Task := w.addTask(t, "child-l1", "sublease/l1")
 	l1Spec := w.buildSpec(l1Task, wL1Pub, wit1Pub, deciderPub, 1)
-	l1Proto, err := NewProtocol(l1Spec)
-	if err != nil {
-		t.Fatal(err)
-	}
 	l1ParentRef, err := DeriveParentLeaseRef(rootLease, []string{wit1Pub.ID()})
 	if err != nil {
 		t.Fatalf("DeriveParentLeaseRef(root): %v", err)
@@ -413,7 +338,7 @@ func TestSubLeaseValidNarrowedLifecycleAndChain(t *testing.T) {
 	}
 	l1Req := ClaimRequest{
 		GoalID: w.goalID, TaskID: l1Task.ID(), WorkerID: wL1Pub.ID(),
-		RequestID: "claim-l1", ProtocolID: l1Proto.View().ID,
+		RequestID: "claim-l1", ProtocolID: l1Spec.ProtocolID,
 		LeaseUntilHeight: 41, ParentLease: l1ParentRef, Envelope: l1Env,
 	}
 	l1Sig := Sign(w.owner, ClaimSignatureDomain, l1Req)
@@ -436,10 +361,6 @@ func TestSubLeaseValidNarrowedLifecycleAndChain(t *testing.T) {
 	// Level 2 grandchild sublease derived from L1, further narrowing MaxDepth 3->2 and adding wit2.
 	l2Task := w.addTask(t, "grandchild-l2", "sublease/l2")
 	l2Spec := w.buildSpec(l2Task, wL2Pub, wit2Pub, deciderPub, 1)
-	l2Proto, err := NewProtocol(l2Spec)
-	if err != nil {
-		t.Fatal(err)
-	}
 	l2ParentRef, err := DeriveParentLeaseRef(l1Lease, []string{wit1Pub.ID()})
 	if err != nil {
 		t.Fatalf("DeriveParentLeaseRef(l1): %v", err)
@@ -453,7 +374,7 @@ func TestSubLeaseValidNarrowedLifecycleAndChain(t *testing.T) {
 	}
 	l2Req := ClaimRequest{
 		GoalID: w.goalID, TaskID: l2Task.ID(), WorkerID: wL2Pub.ID(),
-		RequestID: "claim-l2", ProtocolID: l2Proto.View().ID,
+		RequestID: "claim-l2", ProtocolID: l2Spec.ProtocolID,
 		LeaseUntilHeight: 41, ParentLease: l2ParentRef, Envelope: l2Env,
 	}
 	l2Sig := Sign(w.owner, ClaimSignatureDomain, l2Req)
@@ -470,52 +391,55 @@ func TestSubLeaseValidNarrowedLifecycleAndChain(t *testing.T) {
 		t.Fatalf("expected ErrSubLease spawning past leaf max_depth, got %v", err)
 	}
 
-	// Complete, finalize (including idempotent retry), export, JSON round-trip, and VerifyTaskHandoff on L2.
-	l2View, _ := w.completeAttempt(t, l2Spec, wL2, wit2, decider, "l2 verified output")
-	l2Res, err := w.tasks.Finalize(l2Lease, l2View.Head, l2View.Height)
+	// Complete, finalize (including idempotent retry), export, JSON round-trip, and VerifyTaskHandoffV3 on L2.
+	_, l2Head := w.completeAttempt(t, l2Task, l2Spec, wL2, wit2, 1, "l2 verified output")
+	l2Res, err := w.tasks.Finalize(l2Lease, l2Head, 10)
 	if err != nil {
 		t.Fatalf("l2 Finalize: %v", err)
 	}
-	l2ResRetry, err := w.tasks.Finalize(cloneTaskLease(l2Lease), l2View.Head, l2View.Height)
+	l2ResRetry, err := w.tasks.Finalize(cloneTaskLease(l2Lease), l2Head, 10)
 	if err != nil || !reflect.DeepEqual(l2ResRetry, l2Res) {
 		t.Fatalf("l2 Finalize retry mismatch: %+v err=%v", l2ResRetry, err)
 	}
-	ho, err := w.tasks.ExportHandoff(l2Req, l2Sig)
+	l2ClaimV3 := w.makeTaskClaimV3(t, l2Req, l2Spec, 1)
+	ho, err := w.tasks.ExportHandoffV3(l2ClaimV3, l2Head, TrustedSoDContextV3{})
 	if err != nil {
-		t.Fatalf("l2 ExportHandoff: %v", err)
+		t.Fatalf("l2 ExportHandoffV3: %v", err)
 	}
 	wire, err := json.Marshal(ho)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decoded TaskHandoff
+	var decoded TaskHandoffV3
 	if err := json.Unmarshal(wire, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	verified, err := VerifyTaskHandoff(decoded, l2Task.ID(), Hash(l2Res))
+	verified, _, err := VerifyTaskHandoffV3(decoded, TaskHandoffV3Pins{ExpectedTaskID: l2Task.ID(), ExpectedResultHash: Hash(l2Res)})
 	if err != nil || !TaskLeasesEqual(verified.Lease, l2Lease) {
-		t.Fatalf("l2 VerifyTaskHandoff failed: %+v err=%v", verified, err)
+		t.Fatalf("l2 VerifyTaskHandoffV3 failed: %+v err=%v", verified, err)
 	}
 
-	// Tampering Result.Lease in TaskHandoff (stripping envelope or widening budget) fails closed even if re-pinned!
-	tampered := cloneTaskHandoff(decoded)
+	// Tampering Result.Lease in TaskHandoffV3 (stripping envelope or widening budget) fails closed even if re-pinned!
+	tampered := decoded
+	tampered.Result.Lease = cloneTaskLease(decoded.Result.Lease)
 	tampered.Result.Lease.Envelope.MaxBudgetUnits = 9999
-	if _, err := VerifyTaskHandoff(tampered, l2Task.ID(), Hash(tampered.Result)); !errors.Is(err, ErrTaskHandoff) {
-		t.Fatalf("VerifyTaskHandoff accepted tampered lease budget: %v", err)
+	if _, _, err := VerifyTaskHandoffV3(tampered, TaskHandoffV3Pins{ExpectedTaskID: l2Task.ID(), ExpectedResultHash: Hash(tampered.Result)}); !errors.Is(err, ErrTaskHandoffV3) {
+		t.Fatalf("VerifyTaskHandoffV3 accepted tampered lease budget: %v", err)
 	}
-	stripped := cloneTaskHandoff(decoded)
+	stripped := decoded
+	stripped.Result.Lease = cloneTaskLease(decoded.Result.Lease)
 	stripped.Result.Lease.Envelope = nil
-	if _, err := VerifyTaskHandoff(stripped, l2Task.ID(), Hash(stripped.Result)); !errors.Is(err, ErrTaskHandoff) {
-		t.Fatalf("VerifyTaskHandoff accepted stripped lease envelope: %v", err)
+	if _, _, err := VerifyTaskHandoffV3(stripped, TaskHandoffV3Pins{ExpectedTaskID: l2Task.ID(), ExpectedResultHash: Hash(stripped.Result)}); !errors.Is(err, ErrTaskHandoffV3) {
+		t.Fatalf("VerifyTaskHandoffV3 accepted stripped lease envelope: %v", err)
 	}
 
-	// Complete root & L1 as well so unused identities are exercised cleanly.
-	rView, _ := w.completeAttempt(t, rootSpec, wRoot, wit1, decider, "root output")
-	if _, err := w.tasks.Finalize(rootLease, rView.Head, rView.Height); err != nil {
+	// Complete root & L1 as well so all actors are exercised cleanly.
+	_, rHead := w.completeAttempt(t, rootTask, rootSpec, wRoot, wit1, 1, "root output")
+	if _, err := w.tasks.Finalize(rootLease, rHead, 10); err != nil {
 		t.Fatalf("root Finalize: %v", err)
 	}
-	l1View, _ := w.completeAttempt(t, l1Spec, wL1, wit1, decider, "l1 output")
-	if _, err := w.tasks.Finalize(l1Lease, l1View.Head, l1View.Height); err != nil {
+	_, l1Head := w.completeAttempt(t, l1Task, l1Spec, wL1, wit1, 1, "l1 output")
+	if _, err := w.tasks.Finalize(l1Lease, l1Head, 10); err != nil {
 		t.Fatalf("l1 Finalize: %v", err)
 	}
 
@@ -530,7 +454,7 @@ func TestSubLeasePathEscapeRejection(t *testing.T) {
 	_, parentWorkerPub := newSubleaseActor(t)
 	workerID, workerPub := newSubleaseActor(t)
 	witnessID, witnessPub := newSubleaseActor(t)
-	deciderID, deciderPub := newSubleaseActor(t)
+	_, deciderPub := newSubleaseActor(t)
 
 	parentRef := &ParentLeaseRef{
 		ParentGoalID:     Hash("parent-goal"),
@@ -572,17 +496,13 @@ func TestSubLeasePathEscapeRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			task := w.addTask(t, fmt.Sprintf("path-esc-%d", i), "sublease/path")
 			spec := w.buildSpec(task, workerPub, witnessPub, deciderPub, 1)
-			p, err := NewProtocol(spec)
-			if err != nil {
-				t.Fatal(err)
-			}
 			env := &AttenuatedEnvelope{
 				PathPrefixes:       tc.child,
 				ParentPathPrefixes: tc.parent,
 			}
 			req := ClaimRequest{
 				GoalID: w.goalID, TaskID: task.ID(), WorkerID: workerPub.ID(),
-				RequestID: fmt.Sprintf("req-path-%d", i), ProtocolID: p.View().ID,
+				RequestID: fmt.Sprintf("req-path-%d", i), ProtocolID: spec.ProtocolID,
 				LeaseUntilHeight: 41, ParentLease: parentRef, Envelope: env,
 			}
 			sig := Sign(w.owner, ClaimSignatureDomain, req)
@@ -591,21 +511,35 @@ func TestSubLeasePathEscapeRejection(t *testing.T) {
 				t.Fatalf("Claim expected ErrSubLease+ErrTaskResult, got %v", err)
 			}
 
-			// Verify offline VerifyTaskHandoff ALSO rejects the signed bad claim fail-closed.
-			if _, err := w.attempts.Create(spec); err != nil {
-				t.Fatal(err)
+			// Verify offline VerifyTaskHandoffV3 ALSO rejects the signed bad claim fail-closed.
+			bundle, head := w.completeAttempt(t, task, spec, workerID, witnessID, 1, "forged-path")
+			specDigest, _ := spec.Digest()
+			claimV3, err := SignTaskClaimV3(w.owner, TaskClaimV3{
+				GoalID: req.GoalID, TaskID: req.TaskID, AuthorityID: w.ownerPub.ID(),
+				WorkerID: req.WorkerID, RequestID: req.RequestID, ProtocolID: req.ProtocolID,
+				SpecDigest: specDigest, ExpectedGeneration: 0, Generation: 1,
+				LeaseUntilHeight: req.LeaseUntilHeight, ParentLease: parentRef, Envelope: env,
+			})
+			if err != nil {
+				// SignTaskClaimV3 itself rejected invalid UTF-8/NUL strings fail-closed.
+				if !errors.Is(err, ErrTaskHandoffV3) {
+					t.Fatalf("SignTaskClaimV3 unexpected err: %v", err)
+				}
+				return
 			}
-			view, bundle := w.completeAttempt(t, spec, workerID, witnessID, deciderID, "forged-path")
 			badLease := TaskLease{
 				GoalID: req.GoalID, TaskID: req.TaskID, ProtocolID: req.ProtocolID,
 				WorkerID: req.WorkerID, RequestID: req.RequestID,
 				Generation: 1, LeaseUntilHeight: req.LeaseUntilHeight,
 				ParentLease: parentRef, Envelope: env,
 			}
-			badRes := TaskResult{Lease: badLease, Head: view.Head, Outcome: TaskAccepted}
-			ho := TaskHandoff{Task: task, Claim: req, ClaimSignature: sig, Protocol: bundle, Result: badRes}
-			if _, err := VerifyTaskHandoff(ho, task.ID(), Hash(badRes)); !errors.Is(err, ErrTaskHandoff) || !errors.Is(err, ErrSubLease) {
-				t.Fatalf("VerifyTaskHandoff expected ErrTaskHandoff+ErrSubLease, got %v", err)
+			badRes := TaskResult{Lease: badLease, Head: head, Outcome: TaskAccepted, Artifacts: bundle.Terminal.Artifacts}
+			ho := TaskHandoffV3{
+				WireGeneration: WireGenerationV3, WireSchema: WireSchemaV3, WireKind: WireKindTaskHandoffV3,
+				Task: task, Claim: claimV3, Spec: bundle.Spec, Transcript: bundle.Transcript, Terminal: bundle.Terminal, Result: badRes,
+			}
+			if _, _, err := VerifyTaskHandoffV3(ho, TaskHandoffV3Pins{ExpectedTaskID: task.ID(), ExpectedResultHash: Hash(badRes)}); !errors.Is(err, ErrTaskHandoffV3) || !errors.Is(err, ErrSubLease) {
+				t.Fatalf("VerifyTaskHandoffV3 expected ErrTaskHandoffV3+ErrSubLease, got %v", err)
 			}
 		})
 	}
@@ -652,13 +586,9 @@ func TestSubLeaseBudgetEscalationRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			task := w.addTask(t, fmt.Sprintf("budget-%d", i), "sublease/budget")
 			spec := w.buildSpec(task, workerPub, witnessPub, deciderPub, 1)
-			p, err := NewProtocol(spec)
-			if err != nil {
-				t.Fatal(err)
-			}
 			req := ClaimRequest{
 				GoalID: w.goalID, TaskID: task.ID(), WorkerID: workerPub.ID(),
-				RequestID: fmt.Sprintf("req-budget-%d", i), ProtocolID: p.View().ID,
+				RequestID: fmt.Sprintf("req-budget-%d", i), ProtocolID: spec.ProtocolID,
 				LeaseUntilHeight: 41, ParentLease: tc.parent, Envelope: tc.env,
 			}
 			sig := Sign(w.owner, ClaimSignatureDomain, req)
@@ -735,13 +665,9 @@ func TestSubLeaseDepthOverflowRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			task := w.addTask(t, fmt.Sprintf("depth-%d", i), "sublease/depth")
 			spec := w.buildSpec(task, workerPub, witnessPub, deciderPub, 1)
-			p, err := NewProtocol(spec)
-			if err != nil {
-				t.Fatal(err)
-			}
 			req := ClaimRequest{
 				GoalID: w.goalID, TaskID: task.ID(), WorkerID: workerPub.ID(),
-				RequestID: fmt.Sprintf("req-depth-%d", i), ProtocolID: p.View().ID,
+				RequestID: fmt.Sprintf("req-depth-%d", i), ProtocolID: spec.ProtocolID,
 				LeaseUntilHeight: 41, ParentLease: tc.parent, Envelope: tc.env,
 			}
 			sig := Sign(w.owner, ClaimSignatureDomain, req)
@@ -758,7 +684,7 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 	_, parentWorkerPub := newSubleaseActor(t)
 	childWorkerID, childWorkerPub := newSubleaseActor(t)
 	witnessID, witnessPub := newSubleaseActor(t)
-	deciderID, deciderPub := newSubleaseActor(t)
+	_, deciderPub := newSubleaseActor(t)
 	_, ancWitnessPub := newSubleaseActor(t)
 
 	cases := []struct {
@@ -882,14 +808,10 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			task := w.addTask(t, fmt.Sprintf("sod-%d", i), "sublease/sod")
 			spec := w.buildSpec(task, tc.worker, tc.witness, tc.decider, 1)
-			p, err := NewProtocol(spec)
-			if err != nil {
-				t.Fatal(err)
-			}
-			pref := tc.parentRef(task, p.View().ID)
+			pref := tc.parentRef(task, spec.ProtocolID)
 			req := ClaimRequest{
 				GoalID: w.goalID, TaskID: task.ID(), WorkerID: tc.worker.ID(),
-				RequestID: fmt.Sprintf("req-sod-%d", i), ProtocolID: p.View().ID,
+				RequestID: fmt.Sprintf("req-sod-%d", i), ProtocolID: spec.ProtocolID,
 				LeaseUntilHeight: 41, ParentLease: pref,
 			}
 			sig := Sign(w.owner, ClaimSignatureDomain, req)
@@ -898,20 +820,21 @@ func TestSubLeaseLineageSoDRejection(t *testing.T) {
 			}
 
 			if tc.runHandoff {
-				if _, err := w.attempts.Create(spec); err != nil {
-					t.Fatal(err)
-				}
-				view, bundle := w.completeAttempt(t, spec, childWorkerID, witnessID, deciderID, "sod-breach")
+				bundle, head := w.completeAttempt(t, task, spec, childWorkerID, witnessID, 1, "sod-breach")
+				claimV3 := w.makeTaskClaimV3(t, req, spec, 1)
 				badLease := TaskLease{
 					GoalID: req.GoalID, TaskID: req.TaskID, ProtocolID: req.ProtocolID,
 					WorkerID: req.WorkerID, RequestID: req.RequestID,
 					Generation: 1, LeaseUntilHeight: req.LeaseUntilHeight,
 					ParentLease: pref,
 				}
-				badRes := TaskResult{Lease: badLease, Head: view.Head, Outcome: TaskAccepted}
-				ho := TaskHandoff{Task: task, Claim: req, ClaimSignature: sig, Protocol: bundle, Result: badRes}
-				if _, err := VerifyTaskHandoff(ho, task.ID(), Hash(badRes)); !errors.Is(err, ErrTaskHandoff) || !errors.Is(err, ErrSubLease) {
-					t.Fatalf("VerifyTaskHandoff expected ErrTaskHandoff+ErrSubLease, got %v", err)
+				badRes := TaskResult{Lease: badLease, Head: head, Outcome: TaskAccepted, Artifacts: bundle.Terminal.Artifacts}
+				ho := TaskHandoffV3{
+					WireGeneration: WireGenerationV3, WireSchema: WireSchemaV3, WireKind: WireKindTaskHandoffV3,
+					Task: task, Claim: claimV3, Spec: bundle.Spec, Transcript: bundle.Transcript, Terminal: bundle.Terminal, Result: badRes,
+				}
+				if _, _, err := VerifyTaskHandoffV3(ho, TaskHandoffV3Pins{ExpectedTaskID: task.ID(), ExpectedResultHash: Hash(badRes)}); !errors.Is(err, ErrTaskHandoffV3) || !errors.Is(err, ErrSubLease) {
+					t.Fatalf("VerifyTaskHandoffV3 expected ErrTaskHandoffV3+ErrSubLease, got %v", err)
 				}
 			}
 		})
@@ -986,17 +909,13 @@ func TestSubLeaseConcurrentRace(t *testing.T) {
 	w := newSubleaseWorld(t)
 	_, rootWorkerPub := newSubleaseActor(t)
 	witID, witPub := newSubleaseActor(t)
-	decID, decPub := newSubleaseActor(t)
+	_, decPub := newSubleaseActor(t)
 
 	rootTask := w.addTask(t, "race-root", "race/root")
 	rootSpec := w.buildSpec(rootTask, rootWorkerPub, witPub, decPub, 1)
-	rootP, err := NewProtocol(rootSpec)
-	if err != nil {
-		t.Fatal(err)
-	}
 	rootReq := ClaimRequest{
 		GoalID: w.goalID, TaskID: rootTask.ID(), WorkerID: rootWorkerPub.ID(),
-		RequestID: "race-root-claim", ProtocolID: rootP.View().ID, LeaseUntilHeight: 41,
+		RequestID: "race-root-claim", ProtocolID: rootSpec.ProtocolID, LeaseUntilHeight: 41,
 		Envelope: &AttenuatedEnvelope{PathPrefixes: []string{"nex"}, MaxBudgetUnits: 1000, MaxDepth: 2},
 	}
 	rootLease, err := w.tasks.Claim(rootReq, Sign(w.owner, ClaimSignatureDomain, rootReq), rootSpec, 1)
@@ -1018,11 +937,6 @@ func TestSubLeaseConcurrentRace(t *testing.T) {
 			defer wg.Done()
 			cwID, cwPub := newSubleaseActor(t)
 			spec := w.buildSpec(childTasks[idx], cwPub, witPub, decPub, 1)
-			p, err := NewProtocol(spec)
-			if err != nil {
-				errs <- err
-				return
-			}
 			pref, err := DeriveParentLeaseRef(rootLease, []string{witPub.ID()})
 			if err != nil {
 				errs <- err
@@ -1035,7 +949,7 @@ func TestSubLeaseConcurrentRace(t *testing.T) {
 			}
 			req := ClaimRequest{
 				GoalID: w.goalID, TaskID: childTasks[idx].ID(), WorkerID: cwPub.ID(),
-				RequestID: fmt.Sprintf("race-claim-%d", idx), ProtocolID: p.View().ID,
+				RequestID: fmt.Sprintf("race-claim-%d", idx), ProtocolID: spec.ProtocolID,
 				LeaseUntilHeight: 41, ParentLease: pref, Envelope: env,
 			}
 			sig := Sign(w.owner, ClaimSignatureDomain, req)
@@ -1048,18 +962,19 @@ func TestSubLeaseConcurrentRace(t *testing.T) {
 				errs <- err
 				return
 			}
-			view, _ := w.completeAttempt(t, spec, cwID, witID, decID, fmt.Sprintf("race-out-%d", idx))
-			res, err := w.tasks.Finalize(lease, view.Head, view.Height)
+			_, head := w.completeAttempt(t, childTasks[idx], spec, cwID, witID, 1, fmt.Sprintf("race-out-%d", idx))
+			res, err := w.tasks.Finalize(lease, head, 10)
 			if err != nil {
 				errs <- err
 				return
 			}
-			ho, err := w.tasks.ExportHandoff(req, sig)
+			claimV3 := w.makeTaskClaimV3(t, req, spec, 1)
+			ho, err := w.tasks.ExportHandoffV3(claimV3, head, TrustedSoDContextV3{})
 			if err != nil {
 				errs <- err
 				return
 			}
-			if _, err := VerifyTaskHandoff(ho, childTasks[idx].ID(), Hash(res)); err != nil {
+			if _, _, err := VerifyTaskHandoffV3(ho, TaskHandoffV3Pins{ExpectedTaskID: childTasks[idx].ID(), ExpectedResultHash: Hash(res)}); err != nil {
 				errs <- err
 				return
 			}

@@ -901,10 +901,10 @@ func TestNX6AllConstructorsFallbackAndSecurity(t *testing.T) {
 	// Nil-receiver and local filesystem SetReadDB are safe no-ops.
 	var (
 		nilStore  *Store
-		nilProto  *ProtocolStore
+		nilProto  *ProtocolV3Store
 		nilGoal   *GoalStore
 		nilCoord  *CoordinationStore
-		nilAccord *AccordStore
+		nilAccord *AccordV3Store
 	)
 	nilStore.SetReadDB(nil)
 	nilProto.SetReadDB(nil)
@@ -932,13 +932,13 @@ func TestNX6AllConstructorsFallbackAndSecurity(t *testing.T) {
 		if _, err := OpenSQLStoreWithReadDB(ctx, writeDB, readDB, SQLDialect("mysql"), "ns", key); err == nil {
 			t.Fatal("expected error for invalid dialect")
 		}
-		if _, err := OpenSQLProtocolStoreWithReadDB(ctx, writeDB, readDB, dialect, "bad/ns", key); err == nil {
+		if _, err := OpenSQLProtocolV3StoreWithReadDB(ctx, writeDB, readDB, dialect, "bad/ns", key); err == nil {
 			t.Fatal("expected error for invalid protocol namespace")
 		}
 		if _, err := OpenSQLGoalStoreWithReadDB(ctx, writeDB, readDB, dialect, "g", key[:16]); err == nil {
 			t.Fatal("expected error for short key")
 		}
-		if _, err := OpenSQLAccordStoreWithReadDB(ctx, nil, readDB, dialect, "a", key); err == nil {
+		if _, err := OpenSQLAccordV3StoreWithReadDB(ctx, nil, readDB, dialect, "a", key); err == nil {
 			t.Fatal("expected error for nil writeDB on accord store")
 		}
 
@@ -947,9 +947,9 @@ func TestNX6AllConstructorsFallbackAndSecurity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenSQLStoreWithReadDB: %v", err)
 		}
-		ps, err := OpenSQLProtocolStoreWithReadDB(ctx, writeDB, readDB, dialect, "nx6-p", key)
+		ps, err := OpenSQLProtocolV3StoreWithReadDB(ctx, writeDB, readDB, dialect, "nx6-p", key)
 		if err != nil {
-			t.Fatalf("OpenSQLProtocolStoreWithReadDB: %v", err)
+			t.Fatalf("OpenSQLProtocolV3StoreWithReadDB: %v", err)
 		}
 		gs, err := OpenSQLGoalStoreWithReadDB(ctx, writeDB, readDB, dialect, "nx6-g", key)
 		if err != nil {
@@ -965,9 +965,9 @@ func TestNX6AllConstructorsFallbackAndSecurity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenSQLCoordinationStoreWithReadDB: %v", err)
 		}
-		as, err := OpenSQLAccordStoreWithReadDB(ctx, writeDB, readDB, dialect, "nx6-a", key)
+		as, err := OpenSQLAccordV3StoreWithReadDB(ctx, writeDB, readDB, dialect, "nx6-a", key)
 		if err != nil {
-			t.Fatalf("OpenSQLAccordStoreWithReadDB: %v", err)
+			t.Fatalf("OpenSQLAccordV3StoreWithReadDB: %v", err)
 		}
 
 		// Exercise SetReadDB toggling on all 5 stores.

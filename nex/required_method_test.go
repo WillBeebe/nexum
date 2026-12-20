@@ -2,59 +2,69 @@ package nex
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func makeRequiredMethodHandoff(t *testing.T, acceptanceHash, methodHash, content string, accepted bool) TaskHandoff {
+func makeRequiredMethodHandoff(t *testing.T, acceptanceHash, methodHash, content string, accepted bool) TaskHandoffV3 {
 	t.Helper()
-	f := newProtocolFixture(t)
-	f.spec.Version = ProtocolVersionV2
-	f.spec.AcceptanceHash = acceptanceHash
+	w := newV3TestProtoWorld(t)
+	goalID := Hash("required-method goal")
 	task := TaskSpec{
-		GoalID: Hash("required-method goal"), Nonce: "method", Purpose: f.spec.Purpose, Scope: f.spec.Scope,
-		SpecificationHash: f.spec.SpecificationHash, AcceptanceHash: acceptanceHash,
-		FailurePolicyHash: f.spec.FailurePolicyHash, Authority: protocolPublic(f.owner),
-		Outputs: f.spec.Return.SuccessArtifacts, FailureOutputs: f.spec.Return.FailureArtifacts,
+		GoalID: goalID, Nonce: "method", Purpose: "Required method verification", Scope: "required-method/v3",
+		SpecificationHash: Hash("spec"), AcceptanceHash: acceptanceHash,
+		FailurePolicyHash: Hash("fail"), Authority: w.ownerPub,
+		Outputs: []string{"answer"}, FailureOutputs: []string{"failure"},
 	}
-	f.spec.TaskID = task.ID()
-	f.spec.Generation = 1
-	p := enterProtocol(t, f)
-	ref := testArtifactRef(content)
-	protocolApply(t, p, f.worker, "worker", "report", func(c *ProtocolCommand) {
-		c.Report = &WorkReport{
-			Outcome: WorkCompleted, Stage: "verification", ReasonHash: Hash("report"), Evidence: []string{ref.Digest},
-			Manifest: &EvidenceManifest{
-				MethodHash: methodHash,
-				Outputs:    []NamedArtifact{{Name: "answer", Ref: ref}, {Name: "scratch", Ref: ref}},
-			},
-		}
-	})
-	reviewProtocol(t, p, f, false)
-	resolution := "reject"
-	if accepted {
-		resolution = "accept"
-	}
-	resolveProtocol(t, p, f, resolution)
-	protocolApply(t, p, f.worker, "worker", "return", func(c *ProtocolCommand) {
-		m := manifestFor(p)
-		m.Artifacts[0].Commitment = ref.Digest
-		c.Return = &m
-	})
-	view := p.View()
-	claim := ClaimRequest{
-		GoalID: task.GoalID, TaskID: task.ID(), WorkerID: protocolPublic(f.worker).ID(),
-		RequestID: "required-method", ProtocolID: view.ID, LeaseUntilHeight: f.spec.ReturnByHeight + 1,
-	}
-	lease := TaskLease{
-		GoalID: claim.GoalID, TaskID: claim.TaskID, ProtocolID: claim.ProtocolID, WorkerID: claim.WorkerID,
-		RequestID: claim.RequestID, Generation: f.spec.Generation, LeaseUntilHeight: claim.LeaseUntilHeight,
-	}
-	result, err := taskResult(task, lease, view, nil)
+	spec := makeV3ProtocolSpec("req-method-"+Hash(acceptanceHash + methodHash + content)[:12], task.Purpose, w.ownerPub, w.workerPub, w.witnessPub)
+	specDigest, err := spec.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return TaskHandoff{task, claim, Sign(f.owner, ClaimSignatureDomain, claim), p.Bundle(), result}
+	attempts, err := OpenProtocolV3Store(filepath.Join(t.TempDir(), "attempts"), v31RandomKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := testArtifactRef(content)
+	outcome := TaskRejected
+	artifacts := []TaskArtifact{{Slot: "failure", Digest: ref.Digest}}
+	outputs := []NamedArtifact{{Name: "failure", Ref: ref}, {Name: "scratch", Ref: ref}}
+	if accepted {
+		outcome = TaskAccepted
+		artifacts = []TaskArtifact{{Slot: "answer", Digest: ref.Digest}}
+		outputs = []NamedArtifact{{Name: "answer", Ref: ref}, {Name: "scratch", Ref: ref}}
+	}
+	bundle, _ := finalizeV3ProtocolInStore(t, attempts, spec, w, v3FinalizeOpts{
+		GoalID:            goalID,
+		TaskID:            task.ID(),
+		Generation:        1,
+		FinalizedAtHeight: 10,
+		Outcome:           outcome,
+		MethodHash:        methodHash,
+		Outputs:           outputs,
+		Artifacts:         artifacts,
+	})
+	claim, err := SignTaskClaimV3(w.owner, TaskClaimV3{
+		GoalID:             task.GoalID,
+		TaskID:             task.ID(),
+		AuthorityID:        w.ownerPub.ID(),
+		WorkerID:           w.workerPub.ID(),
+		RequestID:          "required-method",
+		ProtocolID:         spec.ProtocolID,
+		SpecDigest:         specDigest,
+		ExpectedGeneration: 0,
+		Generation:         1,
+		LeaseUntilHeight:   50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff, err := BuildTaskHandoffV3(task, claim, bundle.Spec, bundle.Transcript, bundle.Terminal, nil, TrustedSoDContextV3{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handoff
 }
 
 func TestVerifyRequiredMethod(t *testing.T) {
@@ -70,7 +80,7 @@ func TestVerifyRequiredMethod(t *testing.T) {
 
 	for _, tt := range []struct {
 		name     string
-		handoff  TaskHandoff
+		handoff  TaskHandoffV3
 		criteria string
 		slot     string
 		bytes    string
@@ -86,16 +96,18 @@ func TestVerifyRequiredMethod(t *testing.T) {
 		{"task rejected", rejected, criteria, "answer", contents, ErrProtocolEvidence},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := VerifyTaskHandoff(tt.handoff, tt.handoff.Task.ID(), Hash(tt.handoff.Result)); err != nil {
+			pins := TaskHandoffV3Pins{ExpectedTaskID: tt.handoff.Task.ID(), ExpectedResultHash: Hash(tt.handoff.Result)}
+			if _, _, err := VerifyTaskHandoffV3(tt.handoff, pins); err != nil {
 				t.Fatalf("test requires a valid handoff: %v", err)
 			}
-			err := VerifyRequiredMethod(tt.handoff, tt.handoff.Task.ID(), Hash(tt.handoff.Result), tt.criteria, method, tt.slot, strings.NewReader(tt.bytes))
+			err := VerifyRequiredMethod(tt.handoff, pins, tt.criteria, method, tt.slot, strings.NewReader(tt.bytes))
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("required method verification got %v, want %v", err, tt.want)
 			}
 		})
 	}
-	if err := VerifyRequiredMethod(exact, exact.Task.ID(), Hash("different result"), criteria, method, "answer", strings.NewReader(contents)); !errors.Is(err, ErrTaskHandoff) {
+	foreignPins := TaskHandoffV3Pins{ExpectedTaskID: exact.Task.ID(), ExpectedResultHash: Hash("different result")}
+	if err := VerifyRequiredMethod(exact, foreignPins, criteria, method, "answer", strings.NewReader(contents)); !errors.Is(err, ErrTaskHandoffV3) {
 		t.Fatalf("foreign result pin returned %v", err)
 	}
 }

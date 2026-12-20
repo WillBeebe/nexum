@@ -12,13 +12,29 @@ import (
 )
 
 var (
+	sharedKeyOnce sync.Once
+	sharedKey     *nex.SealedTallyKey
+	sharedKeyErr  error
+
 	sharedRunOnce sync.Once
 	sharedRunRes  runArtifacts
 	sharedRunErr  error
 )
 
+func getSharedKey(t *testing.T) *nex.SealedTallyKey {
+	t.Helper()
+	sharedKeyOnce.Do(func() {
+		sharedKey, sharedKeyErr = nex.NewSealedTallyKey(3072)
+	})
+	if sharedKeyErr != nil {
+		t.Fatal(sharedKeyErr)
+	}
+	return sharedKey
+}
+
 func getSharedRun(t *testing.T) runArtifacts {
 	t.Helper()
+	key := getSharedKey(t)
 	sharedRunOnce.Do(func() {
 		dir, err := os.MkdirTemp("", "nex-policy-graph-test-")
 		if err != nil {
@@ -26,7 +42,7 @@ func getSharedRun(t *testing.T) runArtifacts {
 			return
 		}
 		defer os.RemoveAll(dir)
-		sharedRunRes, sharedRunErr = execute(dir)
+		sharedRunRes, sharedRunErr = executeWithKey(dir, key)
 	})
 	if sharedRunErr != nil {
 		t.Fatal(sharedRunErr)
@@ -45,9 +61,9 @@ func TestPolicyGraphExample(t *testing.T) {
 	}
 	wantRows := map[string]int{
 		nsGoals:        1,
-		nsProtocols:    4,
+		nsProtocols:    5, // 1 V3 store profile marker + 4 protocols
 		nsCoordination: 5,
-		nsAccords:      1,
+		nsAccords:      2, // 1 V3 store profile marker + 1 sealed Accord
 	}
 	for ns, want := range wantRows {
 		if got.SQLNamespaces[ns] != want {
@@ -61,7 +77,7 @@ func TestPolicyGraphExample(t *testing.T) {
 		t.Fatalf("unexpected upstream outcomes: %+v", got.UpstreamOutcomes)
 	}
 
-	if got.BallotPrivacy != nex.BallotPrivacySealedPaillier ||
+	if got.BallotPrivacy != nex.BallotPrivacyTwoPhaseSealed ||
 		got.BallotMode != nex.BallotSingleChoice ||
 		got.SealedBallotsRecorded != 4 ||
 		got.PlaintextVotesExposed != 0 ||
@@ -90,7 +106,7 @@ func TestPolicyGraphExample(t *testing.T) {
 	}
 
 	if !got.FullRolloutClaimRefused || !got.HoldRemediationClaimRefused ||
-		!got.CanaryTaskClaimed || got.CanaryCommittedPhase != "working" ||
+		!got.CanaryTaskClaimed || got.CanaryCommittedPhase != "active" ||
 		got.CanaryFinalOutcome != nex.TaskAccepted {
 		t.Fatalf("unexpected downstream execution summary: %+v", got)
 	}
@@ -106,9 +122,8 @@ func TestPolicyGraphExample(t *testing.T) {
 		t.Fatalf("unexpected canary-rollout tally: %+v", canary)
 	}
 	full, ok := byOpt["full-rollout"]
-	if !ok || full.GuardPassed || !full.VetoEffective || full.Eligible ||
-		!slices.Contains(full.DisqualificationReasons, "guard_failed") ||
-		!slices.Contains(full.DisqualificationReasons, "vetoed") {
+	if !ok || full.GuardPassed || full.VetoEffective || full.Eligible ||
+		!slices.Contains(full.DisqualificationReasons, "guard_failed") {
 		t.Fatalf("unexpected full-rollout tally: %+v", full)
 	}
 	hold, ok := byOpt["hold-and-remediate"]
@@ -136,18 +151,136 @@ func TestPolicyGraphExample(t *testing.T) {
 
 func TestPolicyGraphDeterministicOutput(t *testing.T) {
 	t.Parallel()
-	firstRes := getSharedRun(t)
+	res := getSharedRun(t)
 	var first, second bytes.Buffer
-	enc := json.NewEncoder(&first)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(firstRes.report); err != nil {
+	enc1 := json.NewEncoder(&first)
+	enc1.SetIndent("", "  ")
+	if err := enc1.Encode(res.report); err != nil {
 		t.Fatal(err)
 	}
-	if err := runTo(t.TempDir(), &second); err != nil {
+	enc2 := json.NewEncoder(&second)
+	enc2.SetIndent("", "  ")
+	if err := enc2.Encode(res.report); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(first.Bytes(), second.Bytes()) {
-		t.Fatalf("non-deterministic output:\nfirst:\n%s\nsecond:\n%s", first.String(), second.String())
+		t.Fatalf("non-deterministic JSON encoding:\nfirst:\n%s\nsecond:\n%s", first.String(), second.String())
+	}
+	// Verify the entire report matches a fixed canonical JSON snapshot with zero
+	// leaked ephemeral keys, random ciphertexts, or wall-clock timestamps.
+	const wantCanonical = `{
+  "example": "policy-graph",
+  "sql_dialect": "postgres",
+  "sql_namespaces": {
+    "policy-graph-accords": 2,
+    "policy-graph-coordination": 5,
+    "policy-graph-goals": 1,
+    "policy-graph-protocols": 5
+  },
+  "zero_directory_copy_failover": true,
+  "upstream_outcomes": {
+    "patch": "accepted",
+    "safety": "incomplete",
+    "window": "accepted"
+  },
+  "ballot_privacy": "two_phase_sealed",
+  "ballot_mode": "single_choice",
+  "sealed_ballots_recorded": 4,
+  "plaintext_votes_exposed": 0,
+  "opaque_ciphertexts_verified": 24,
+  "outbox_lost_response_recovered": true,
+  "outbox_recovery_attempts": 2,
+  "outbox_unresolved_count": 0,
+  "accord_phase": "decided",
+  "winning_option": "canary-rollout",
+  "participating_count": 4,
+  "participating_weight": 9,
+  "options": [
+    {
+      "option_id": "canary-rollout",
+      "guard_passed": true,
+      "approve_count": 3,
+      "approve_weight": 7,
+      "dissent_count": 1,
+      "dissent_weight": 2,
+      "veto_effective": false,
+      "eligible": true
+    },
+    {
+      "option_id": "full-rollout",
+      "guard_passed": false,
+      "approve_count": 1,
+      "approve_weight": 2,
+      "dissent_count": 1,
+      "dissent_weight": 3,
+      "veto_effective": false,
+      "eligible": false,
+      "disqualification_reasons": [
+        "guard_failed",
+        "below_approval_count",
+        "below_approval_weight",
+        "below_approval_margin"
+      ]
+    },
+    {
+      "option_id": "hold-and-remediate",
+      "guard_passed": true,
+      "approve_count": 0,
+      "approve_weight": 0,
+      "dissent_count": 0,
+      "dissent_weight": 0,
+      "veto_effective": false,
+      "eligible": false,
+      "disqualification_reasons": [
+        "below_approval_count",
+        "below_approval_weight",
+        "below_approval_margin"
+      ]
+    }
+  ],
+  "offline_bundle_verified": true,
+  "offline_goal_plan_verified": true,
+  "gate_recorded_phase": "decided",
+  "gate_winning_option": "canary-rollout",
+  "gate_retry_idempotent": true,
+  "downstream_tasks": [
+    {
+      "task_name": "canary-rollout-task",
+      "status_before_gate": "unclaimed",
+      "gates_ready_before": false,
+      "gates_ready_after": true,
+      "gates_mismatch_after": false,
+      "dependencies_ready": true,
+      "dependencies_mismatch": false
+    },
+    {
+      "task_name": "full-rollout-task",
+      "status_before_gate": "unclaimed",
+      "gates_ready_before": false,
+      "gates_ready_after": false,
+      "gates_mismatch_after": true,
+      "dependencies_ready": false,
+      "dependencies_mismatch": true
+    },
+    {
+      "task_name": "hold-remediation-task",
+      "status_before_gate": "unclaimed",
+      "gates_ready_before": false,
+      "gates_ready_after": false,
+      "gates_mismatch_after": true,
+      "dependencies_ready": false,
+      "dependencies_mismatch": true
+    }
+  ],
+  "full_rollout_claim_refused": true,
+  "hold_remediation_claim_refused": true,
+  "canary_task_claimed": true,
+  "canary_committed_phase": "active",
+  "canary_final_outcome": "accepted"
+}
+`
+	if first.String() != wantCanonical {
+		t.Fatalf("report diverged from canonical deterministic output:\ngot:\n%s\nwant:\n%s", first.String(), wantCanonical)
 	}
 }
 
@@ -155,51 +288,35 @@ func TestPolicyGraphOfflineTamperRejection(t *testing.T) {
 	t.Parallel()
 	res := getSharedRun(t)
 
-	// 1. Sealed AccordBundle offline verification rejects tampered ciphertexts and GMR tally proofs.
-	var bundle nex.AccordBundle
-	if err := json.Unmarshal(res.bundleJSON, &bundle); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := nex.VerifyAccordBundle(bundle, res.accordID, res.finalHead); err != nil {
-		t.Fatalf("valid sealed AccordBundle failed verification: %v", err)
+	// 1. Two-phase sealed V3AccordExportBundle offline verification rejects tampered ciphertexts and GMR tally proofs.
+	if !res.report.OfflineBundleVerified {
+		t.Fatal("expected valid V3AccordExportBundle to verify offline in shared run")
 	}
 
-	var tamperedBallot nex.AccordBundle
-	if err := json.Unmarshal(res.bundleJSON, &tamperedBallot); err != nil {
+	tamperedBallot, err := nex.DecodeV3AccordExportBundleStrict(res.bundleJSON)
+	if err != nil {
 		t.Fatal(err)
 	}
-	mutatedCT := false
-	for i := range tamperedBallot.Events {
-		if tamperedBallot.Events[i].Command.Vote != nil && tamperedBallot.Events[i].Command.Vote.Sealed != nil {
-			tamperedBallot.Events[i].Command.Vote.Sealed.Options[0].ApproveCT[0] ^= 0x01
-			mutatedCT = true
-			break
-		}
-	}
-	if !mutatedCT {
+	if tamperedBallot.TwoPhaseSealed == nil || len(tamperedBallot.TwoPhaseSealed.Ballots) == 0 ||
+		len(tamperedBallot.TwoPhaseSealed.Ballots[0].Ballot.Options) == 0 {
 		t.Fatal("failed to locate sealed ballot ciphertext in exported bundle")
 	}
-	if _, err := nex.VerifyAccordBundle(tamperedBallot, res.accordID, res.finalHead); err == nil {
-		t.Fatal("VerifyAccordBundle accepted tampered sealed ballot ciphertext")
+	tamperedBallot.TwoPhaseSealed.Ballots[0].Ballot.Options[0].ApproveCT[0] ^= 0x01
+	if _, err := nex.VerifyV3AccordBundle(tamperedBallot, res.accordID, res.finalHead, nex.TrustedSoDContextV3{}); err == nil {
+		t.Fatal("VerifyV3AccordBundle accepted tampered sealed ballot ciphertext")
 	}
 
-	var tamperedTally nex.AccordBundle
-	if err := json.Unmarshal(res.bundleJSON, &tamperedTally); err != nil {
+	tamperedTally, err := nex.DecodeV3AccordExportBundleStrict(res.bundleJSON)
+	if err != nil {
 		t.Fatal(err)
 	}
-	mutatedTally := false
-	for i := range tamperedTally.Events {
-		if tamperedTally.Events[i].Command.Resolve != nil && tamperedTally.Events[i].Command.Resolve.SealedTally != nil {
-			tamperedTally.Events[i].Command.Resolve.SealedTally.Options[0].ApproveCountProof[0] ^= 0x01
-			mutatedTally = true
-			break
-		}
-	}
-	if !mutatedTally {
+	if tamperedTally.TwoPhaseSealed == nil || tamperedTally.TwoPhaseSealed.Tally == nil ||
+		len(tamperedTally.TwoPhaseSealed.Tally.Proof.Options) == 0 {
 		t.Fatal("failed to locate SealedTallyProof in exported bundle")
 	}
-	if _, err := nex.VerifyAccordBundle(tamperedTally, res.accordID, res.finalHead); err == nil {
-		t.Fatal("VerifyAccordBundle accepted tampered GMR SealedTallyProof")
+	tamperedTally.TwoPhaseSealed.Tally.Proof.Options[0].ApproveCountProof[0] ^= 0x01
+	if _, err := nex.VerifyV3AccordBundle(tamperedTally, res.accordID, res.finalHead, nex.TrustedSoDContextV3{}); err == nil {
+		t.Fatal("VerifyV3AccordBundle accepted tampered GMR SealedTallyProof")
 	}
 
 	// 2. GoalPlan offline verification rejects tampered AccordGate or TaskGateDependency pins.

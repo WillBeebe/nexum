@@ -57,7 +57,7 @@ var (
 	govV3ThreshErr    error
 )
 
-func govV3SharedSealedKey(t *testing.T) *SealedTallyKey {
+func govV3SharedSealedKey(t testing.TB) *SealedTallyKey {
 	t.Helper()
 	govV3SealedKeyOnce.Do(func() {
 		govV3SealedKey, govV3SealedKeyErr = NewSealedTallyKey(he.DefaultPaillierBits)
@@ -930,10 +930,10 @@ func TestGovernanceBehavior_S1_PublicAccordAndPromotion(t *testing.T) {
 			t.Fatalf("tie outcome = (%q, %q, %v), want (deadlocked, tie, [opt-a opt-b])", outTie.Phase, outTie.DeadlockReason, outTie.TiedOptionIDs)
 		}
 
-		// Refusal: promote with retired BallotPrivacySealedPaillier fails closed.
+		// Refusal: promote with retired "sealed_paillier" fails closed.
 		if _, _, err := PreparePromotionFromPublicAccordV3(accTie.Bundle(), tieSpec.AccordID, outTie.Head, TrustedSoDContextV3{}, PromotePublicAccordV3Request{
 			TargetAccordID:    "s1-promo-retired",
-			TargetPrivacy:     BallotPrivacySealedPaillier,
+			TargetPrivacy:     BallotPrivacy("sealed_paillier"),
 			TopK:              2,
 			FreezeAuthority:   f.pub.ID(),
 			TallyAuthority:    ta.pub.ID(),
@@ -1105,17 +1105,17 @@ func TestGovernanceBehavior_S2_TwoPhaseSealedConsistency(t *testing.T) {
 		}
 	})
 
-	// 4. Fail-closed V2 refusals on V3 paths: V2 evidence rejected on AttestEvidenceV3;
-	// V2 BindingProtocolSpec rejected on VerifyV3AccordBundle.
+	// 4. Fail-closed V2 refusals on V3 paths: retired V2 evidence kind & retired
+	// V2 BindingKind("protocol_spec") fail closed at spec validation & wire decode.
 	t.Run("v2_refusals_on_v3_paths", func(t *testing.T) {
 		f := govV3NewActor(t)
 		ta := govV3NewActor(t)
 		v1 := govV3NewActor(t)
 
-		// V2 EvidenceProtocolBundle rejected by AttestEvidenceV3.
+		// Retired V2 EvidenceKind("protocol_bundle") rejected at spec validation.
 		specV2Ev := TwoPhaseSealedAccordSpec{
 			AccordID:            "s2-v2-ev-refusal",
-			Purpose:             "Refuse V2 evidence on AttestEvidenceV3",
+			Purpose:             "Refuse retired V2 evidence kind",
 			Scope:               "s2",
 			Participants:        []Public{f.pub, ta.pub, v1.pub},
 			AuthorizedProposers: []string{f.pub.ID()},
@@ -1123,42 +1123,19 @@ func TestGovernanceBehavior_S2_TwoPhaseSealedConsistency(t *testing.T) {
 			TallyAuthority:      ta.pub.ID(),
 			PaillierPublicKey:   key.PublicKey(),
 			Voters:              []TwoPhaseVoter{{Actor: v1.pub.ID(), Weight: 1}},
-			Evidence:            []EvidenceSlot{{ID: "ev-v2", Kind: EvidenceProtocolBundle, ProtocolID: Hash("p"), ExpectedAuthority: f.pub.ID(), ExpectedHead: Hash("h")}},
+			Evidence:            []EvidenceSlot{{ID: "ev-v2", Kind: EvidenceKind("protocol_bundle"), ProtocolID: Hash("p"), ExpectedAuthority: f.pub.ID(), ExpectedHead: Hash("h")}},
 			GenesisOptions:      []AccordOption{{ID: "opt-a", Title: "A", Priority: 1, Binding: OptionBinding{Kind: BindingDisposition, Disposition: DispositionContinue, ActionHash: Hash("a")}}},
 			MaxOptions:          1,
 			BallotMode:          BallotSingleChoice,
 		}
-		accV2Ev, err := NewTwoPhaseSealedAccord(specV2Ev)
-		if err != nil {
-			t.Fatalf("NewTwoPhaseSealedAccord: %v", err)
-		}
-		if _, err := accV2Ev.AttestEvidenceV3(f.id, AttestPayload{EvidenceID: "ev-v2", Protocol: &ProtocolBundle{}}, 10, TrustedSoDContextV3{}); !errors.Is(err, ErrAccordEvidence) {
-			t.Fatalf("AttestEvidenceV3 with V2 payload got %v, want ErrAccordEvidence", err)
+		if _, err := NewTwoPhaseSealedAccord(specV2Ev); !errors.Is(err, ErrAccordEvidence) {
+			t.Fatalf("NewTwoPhaseSealedAccord with retired protocol_bundle slot got %v, want ErrAccordEvidence", err)
 		}
 
-		// V2 BindingProtocolSpec rejected by VerifyV3AccordBundle.
-		legacySpec := ProtocolSpec{
-			Version:           ProtocolVersionV2,
-			Nonce:             "legacy-v2-nonce",
-			Purpose:           "Legacy V2 spec",
-			IntendedOutcome:   "Legacy outcome",
-			Scope:             "legacy",
-			SpecificationHash: Hash("legacy-spec"),
-			AcceptanceHash:    Hash("legacy-accept"),
-			FailurePolicyHash: Hash("legacy-fail"),
-			Initiator:         f.pub.ID(),
-			Participants:      []Public{f.pub, v1.pub},
-			Roles:             []RoleGrant{{ID: "w1", Actor: v1.pub.ID(), Label: "worker", Scope: "legacy", Permissions: []ProtocolPermission{PermitCommit, PermitWork, PermitReturn}, ExpiresAtHeight: 90, LimitsHash: Hash("lim"), EvidenceObligation: Hash("obs")}, {ID: "d1", Actor: f.pub.ID(), Label: "decider", Scope: "legacy", Permissions: []ProtocolPermission{PermitCommit, PermitReview, PermitDecide}, ExpiresAtHeight: 90, LimitsHash: Hash("lim2"), EvidenceObligation: Hash("obs2")}},
-			RequiredWitnesses: []string{f.pub.ID()},
-			DissentPolicy:     "block",
-			WorkByHeight:      50,
-			ReturnByHeight:    90,
-			Return:            ReturnRequirements{AllowedDisposition: []string{DispositionContinue}},
-			MaxEvents:         16,
-		}
+		// Retired V2 BindingKind("protocol_spec") rejected at spec validation.
 		specV2Bind := TwoPhaseSealedAccordSpec{
 			AccordID:            "s2-v2-bind-refusal",
-			Purpose:             "Refuse V2 BindingProtocolSpec on VerifyV3AccordBundle",
+			Purpose:             "Refuse retired V2 BindingKind(protocol_spec)",
 			Scope:               "s2",
 			Participants:        []Public{f.pub, ta.pub, v1.pub},
 			AuthorizedProposers: []string{f.pub.ID()},
@@ -1166,30 +1143,12 @@ func TestGovernanceBehavior_S2_TwoPhaseSealedConsistency(t *testing.T) {
 			TallyAuthority:      ta.pub.ID(),
 			PaillierPublicKey:   key.PublicKey(),
 			Voters:              []TwoPhaseVoter{{Actor: v1.pub.ID(), Weight: 1}},
-			GenesisOptions:      []AccordOption{{ID: "opt-v2", Title: "Legacy", Priority: 1, Binding: OptionBinding{Kind: BindingProtocolSpec, ProtocolSpec: &legacySpec}}},
+			GenesisOptions:      []AccordOption{{ID: "opt-v2", Title: "Legacy", Priority: 1, Binding: OptionBinding{Kind: BindingKind("protocol_spec")}}},
 			MaxOptions:          1,
 			BallotMode:          BallotSingleChoice,
 		}
-		accV2Bind, err := NewTwoPhaseSealedAccord(specV2Bind)
-		if err != nil {
-			t.Fatalf("NewTwoPhaseSealedAccord legacy bind: %v", err)
-		}
-		freeze, err := accV2Bind.FreezeProposals(f.id, 100)
-		if err != nil {
-			t.Fatalf("FreezeProposals: %v", err)
-		}
-		sb, err := EncryptTwoPhaseSealedBallot(specV2Bind, freeze, v1.id, map[string]BallotPosition{"opt-v2": BallotApprove}, Hash("v2-bind-rat"), 110)
-		if err != nil {
-			t.Fatalf("EncryptTwoPhaseSealedBallot legacy bind: %v", err)
-		}
-		_ = accV2Bind.CastSealedBallot(sb)
-		if _, err := accV2Bind.Tally(ta.id, key, 120); err != nil {
-			t.Fatalf("Tally: %v", err)
-		}
-		b := accV2Bind.Bundle()
-		head, _ := TwoPhaseSealedAccordHead(b)
-		if _, err := VerifyV3AccordBundle(NewV3TwoPhaseSealedAccordExportBundle(b), specV2Bind.AccordID, head, TrustedSoDContextV3{}); !errors.Is(err, ErrAccordBinding) {
-			t.Fatalf("VerifyV3AccordBundle with V2 BindingProtocolSpec got %v, want ErrAccordBinding", err)
+		if _, err := NewTwoPhaseSealedAccord(specV2Bind); !errors.Is(err, ErrAccordBinding) {
+			t.Fatalf("NewTwoPhaseSealedAccord with retired protocol_spec binding got %v, want ErrAccordBinding", err)
 		}
 	})
 }
@@ -1454,9 +1413,14 @@ func TestGovernanceBehavior_S4_TaskEvidenceSuccessorsAndAuth(t *testing.T) {
 			t.Fatalf("VerifyEvidenceAttestationV3 dissent: %v", err)
 		}
 
-		// Refusal: V2 payload nested inside V3 slot fails closed.
-		if _, _, err := VerifyEvidenceAttestationV3(slot, AttestPayload{EvidenceID: "ev-main", Handoff: &TaskHandoff{}}, fx.auth.pub.ID(), 99, scope, fx.sodCtx); !errors.Is(err, ErrAccordEvidence) {
-			t.Fatalf("V2 handoff in V3 slot got %v, want ErrAccordEvidence", err)
+		// Refusal: missing V3 payload (or mismatched payload) in V3 slot fails closed.
+		if _, _, err := VerifyEvidenceAttestationV3(slot, AttestPayload{EvidenceID: "ev-main"}, fx.auth.pub.ID(), 99, scope, fx.sodCtx); !errors.Is(err, ErrAccordEvidence) {
+			t.Fatalf("empty payload in V3 slot got %v, want ErrAccordEvidence", err)
+		}
+		// Refusal: strict wire decoder rejects legacy V2 "handoff" field on AttestPayload.
+		var decodedAttest AttestPayload
+		if err := DecodeStrictJSON([]byte(`{"evidence_id":"ev-main","handoff":{}}`), MaxWireBundleBytes, &decodedAttest); err == nil {
+			t.Fatalf("DecodeStrictJSON unexpectedly accepted retired V2 handoff field in AttestPayload")
 		}
 
 		// Refusal: forged GovernanceEvidenceFact (direct struct literal & JSON unmarshal).

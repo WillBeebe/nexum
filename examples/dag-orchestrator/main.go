@@ -462,7 +462,7 @@ func execute(dir string) (runArtifacts, error) {
 			recordErr(fmt.Errorf("canary-probe incomplete: %w", err))
 			return
 		}
-		done, err := ledger.FinalizeAndExport("canary-probe", attempt, head, attempt.Spec.ReturnByHeight, partial)
+		done, err := ledger.FinalizeAndExport("canary-probe", attempt, head, attempt.ReturnHeight, partial)
 		if err != nil {
 			recordErr(fmt.Errorf("canary-probe finalize: %w", err))
 			return
@@ -482,7 +482,7 @@ func execute(dir string) (runArtifacts, error) {
 	completed[compatTask.ID()] = w1r.compat.Result.Outcome
 	completed[probeTask.ID()] = w1r.probe.Result.Outcome
 
-	// Offline verification between Wave 1 and Wave 2: verify every TaskHandoff
+	// Offline verification between Wave 1 and Wave 2: verify every TaskHandoffV3
 	// and SHA-256 artifact digest with zero store lookups or private keys.
 	offlineVerified := 1 // buildGen1 already verified offline before Gen 2 claim
 	designInput, err := w1r.design.VerifyOffline("design-schema")
@@ -621,59 +621,30 @@ func execute(dir string) (runArtifacts, error) {
 		ParametersHash: nex.Hash(`{"mode":"hold"}`),
 	}
 
-	accordSpec := nex.AccordSpec{
-		Version:    nex.AccordVersion,
-		Nonce:      "release-consensus-v1",
-		Purpose:    "Select rollout branch gated by verified wave-1 and wave-2 task handoffs",
-		Scope:      accordScope,
-		PolicyHash: nex.Hash("Direct release requires accepted compat and probe; staged rollout requires verified packet and mandatory security approval"),
-		Participants: []nex.Public{
-			coordinator.Public, archReviewer.Public, secReviewer.Public, opsReviewer.Public,
-		},
-		Roles: []nex.AccordRoleGrant{
-			{
-				ID:              "coordinator",
-				Actor:           coordinator.Public.ID(),
-				Scope:           accordScope,
-				Permissions:     []nex.AccordPermission{nex.AccordPermitAttest, nex.AccordPermitResolve},
-				ExpiresAtHeight: accordResolveByHeight,
-				LimitsHash:      nex.Hash("independent handoff attester and deterministic resolver"),
-			},
-			{
-				ID:              "arch-reviewer",
-				Actor:           archReviewer.Public.ID(),
-				Scope:           accordScope,
-				DomainRoles:     []string{"architecture"},
-				Permissions:     []nex.AccordPermission{nex.AccordPermitVote},
-				Weight:          2,
-				ExpiresAtHeight: 15,
-				LimitsHash:      nex.Hash("architecture reviewer vote"),
-			},
-			{
-				ID:              "sec-reviewer",
-				Actor:           secReviewer.Public.ID(),
-				Scope:           accordScope,
-				DomainRoles:     []string{"security"},
-				Permissions:     []nex.AccordPermission{nex.AccordPermitVote, nex.AccordPermitVeto},
-				Weight:          3,
-				ExpiresAtHeight: 15,
-				LimitsHash:      nex.Hash("security reviewer vote and bounded evidence-cited veto"),
-			},
-			{
-				ID:              "ops-reviewer",
-				Actor:           opsReviewer.Public.ID(),
-				Scope:           accordScope,
-				DomainRoles:     []string{"operations"},
-				Permissions:     []nex.AccordPermission{nex.AccordPermitVote},
-				Weight:          2,
-				ExpiresAtHeight: 15,
-				LimitsHash:      nex.Hash("operations reviewer vote"),
-			},
+	releaseAccordID := nex.Hash("release-consensus-v1")
+	accordSpec := nex.PublicAccordV3Spec{
+		WireGeneration:      nex.WireGenerationV3,
+		WireSchema:          nex.WireSchemaV3,
+		WireKind:            nex.WireKindAccordPublicV3,
+		AccordID:            releaseAccordID,
+		Nonce:               releaseAccordID,
+		Purpose:             "Select rollout branch gated by verified wave-1 and wave-2 task handoffs",
+		Scope:               accordScope,
+		PolicyHash:          nex.Hash("Direct release requires accepted compat and probe; staged rollout requires verified packet and mandatory security approval"),
+		Privacy:             nex.BallotPrivacyPublic,
+		Participants:        []nex.Public{coordinator.Public, archReviewer.Public, secReviewer.Public, opsReviewer.Public},
+		AuthorizedAttesters: []string{coordinator.Public.ID()},
+		AuthorizedVetoers:   []string{secReviewer.Public.ID()},
+		ResolveAuthorities:  []string{coordinator.Public.ID()},
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: archReviewer.Public.ID(), Weight: 2, DomainRoles: []string{"architecture"}},
+			{Actor: secReviewer.Public.ID(), Weight: 3, DomainRoles: []string{"security"}},
+			{Actor: opsReviewer.Public.ID(), Weight: 2, DomainRoles: []string{"operations"}},
 		},
 		Evidence: []nex.EvidenceSlot{
 			{
 				ID:                 "packet",
-				Kind:               nex.EvidenceTaskHandoff,
+				Kind:               nex.EvidenceTaskHandoffV3,
 				GoalID:             ledger.GoalID(),
 				TaskID:             packetTask.ID(),
 				ExpectedAuthority:  coordinator.Public.ID(),
@@ -682,7 +653,7 @@ func execute(dir string) (runArtifacts, error) {
 			},
 			{
 				ID:                 "compat",
-				Kind:               nex.EvidenceTaskHandoff,
+				Kind:               nex.EvidenceTaskHandoffV3,
 				GoalID:             ledger.GoalID(),
 				TaskID:             compatTask.ID(),
 				ExpectedAuthority:  coordinator.Public.ID(),
@@ -691,7 +662,7 @@ func execute(dir string) (runArtifacts, error) {
 			},
 			{
 				ID:                "probe",
-				Kind:              nex.EvidenceTaskHandoff,
+				Kind:              nex.EvidenceTaskHandoffV3,
 				GoalID:            ledger.GoalID(),
 				TaskID:            probeTask.ID(),
 				ExpectedAuthority: coordinator.Public.ID(),
@@ -699,7 +670,7 @@ func execute(dir string) (runArtifacts, error) {
 				RequiredAttester:  coordinator.Public.ID(),
 			},
 		},
-		Options: []nex.AccordOption{
+		GenesisOptions: []nex.AccordOption{
 			{
 				ID:       "direct-release",
 				Title:    directReleaseAction,
@@ -740,28 +711,26 @@ func execute(dir string) (runArtifacts, error) {
 				Binding: abortBinding,
 			},
 		},
-		VoteByHeight:    accordVoteByHeight,
-		ResolveByHeight: accordResolveByHeight,
-		Rules: nex.DecisionRules{
-			BallotMode:              nex.BallotSingleChoice,
-			MinParticipationCount:   3,
-			MinParticipationWeight:  7,
-			MinApprovalCount:        2,
-			MinApprovalWeight:       5,
-			MinApprovalMarginWeight: 3,
-			MandatoryRoles: []nex.RoleRequirement{
-				{Role: "security", MinApprovals: 1, MinWeight: 3},
-			},
-			Veto: nex.VetoPolicy{
-				Mode:               nex.VetoBlocking,
-				MaxVetoesPerActor:  1,
-				RequireEvidence:    true,
-				AllowedDomainRoles: []string{"security"},
-			},
-			TieBreak:                   nex.TieBreakLowestPriority,
-			RequireIndependentResolver: true,
+		MaxOptions:              3,
+		VoteCloseAt:             int64(accordVoteByHeight),
+		ResolveByAt:             int64(accordResolveByHeight),
+		BallotMode:              nex.BallotSingleChoice,
+		MinParticipationCount:   3,
+		MinParticipationWeight:  7,
+		MinApprovalCount:        2,
+		MinApprovalWeight:       5,
+		MinApprovalMarginWeight: 3,
+		MandatoryRoles: []nex.RoleRequirement{
+			{Role: "security", MinApprovals: 1, MinWeight: 3},
 		},
-		MaxEvents: 64,
+		Veto: nex.VetoPolicy{
+			Mode:               nex.VetoBlocking,
+			MaxVetoesPerActor:  1,
+			RequireEvidence:    true,
+			AllowedDomainRoles: []string{"security"},
+		},
+		TieBreak:                   nex.TieBreakLowestPriority,
+		RequireIndependentResolver: true,
 	}
 	accordID, err := ledger.CreateAccord(accordSpec)
 	if err != nil {
@@ -841,7 +810,7 @@ func execute(dir string) (runArtifacts, error) {
 		return runArtifacts{}, fmt.Errorf("pre-gate claim got %v, want ErrTaskDependency", err)
 	}
 
-	// Attest all three wire-portable TaskHandoffs into the Accord.
+	// Attest all three wire-portable TaskHandoffV3 proofs into the Accord.
 	attestations := []struct {
 		slot string
 		wire []byte
@@ -851,9 +820,8 @@ func execute(dir string) (runArtifacts, error) {
 		{"probe", w1r.probe.HandoffJSON},
 	}
 	for i, att := range attestations {
-		if _, err := ledger.AttestHandoff(
-			accordID, accordScope, "coordinator",
-			"attest-"+att.slot, att.slot,
+		if err := ledger.AttestHandoff(
+			accordID, att.slot,
 			uint64(i+1), att.wire,
 		); err != nil {
 			return runArtifacts{}, fmt.Errorf("attest %s: %w", att.slot, err)
@@ -861,7 +829,7 @@ func execute(dir string) (runArtifacts, error) {
 	}
 
 	// Run parallel reviewer agents: each independently verifies the offline
-	// handoffs before signing and submitting votes / bounded veto.
+	// handoffs before signing and submitting ballots / bounded veto.
 	var (
 		revWG  sync.WaitGroup
 		revMu  sync.Mutex
@@ -886,18 +854,13 @@ func execute(dir string) (runArtifacts, error) {
 			recordRevErr(err)
 			return
 		}
-		if _, err := ledger.CastVote(
-			accordID, accordScope, archReviewer, "arch-reviewer",
-			"vote-arch-direct", "direct-release", nex.BallotApprove,
-			"Schema v2 and build checksum passed", accordReviewVoteHeight,
-		); err != nil {
-			recordRevErr(err)
-			return
-		}
-		if _, err := ledger.CastVote(
-			accordID, accordScope, archReviewer, "arch-reviewer",
-			"vote-arch-staged-dissent", "staged-rollout", nex.BallotDissent,
-			archDissentOnStaged, accordReviewVoteHeight,
+		if err := ledger.CastBallot(
+			accordID, archReviewer,
+			map[string]nex.BallotPosition{
+				"direct-release": nex.BallotApprove,
+				"staged-rollout": nex.BallotDissent,
+			},
+			archDissentOnStaged, int64(accordReviewVoteHeight),
 		); err != nil {
 			recordRevErr(err)
 		}
@@ -916,29 +879,23 @@ func execute(dir string) (runArtifacts, error) {
 			recordRevErr(err)
 			return
 		}
-		if _, err := ledger.CastVote(
-			accordID, accordScope, secReviewer, "sec-reviewer",
-			"vote-sec-direct-dissent", "direct-release", nex.BallotDissent,
-			"Breaking compatibility check and incomplete probe prohibit direct 100% rollout",
-			accordReviewVoteHeight,
-		); err != nil {
-			recordRevErr(err)
-			return
-		}
-		if _, err := ledger.CastVeto(
-			accordID, accordScope, secReviewer, "sec-reviewer",
-			"veto-sec-direct", "direct-release",
-			"Blocking direct release on verified compat rejection and incomplete staging probe",
-			[]string{"compat", "probe"}, accordReviewVoteHeight,
-		); err != nil {
-			recordRevErr(err)
-			return
-		}
-		if _, err := ledger.CastVote(
-			accordID, accordScope, secReviewer, "sec-reviewer",
-			"vote-sec-staged", "staged-rollout", nex.BallotApprove,
+		if err := ledger.CastBallot(
+			accordID, secReviewer,
+			map[string]nex.BallotPosition{
+				"direct-release": nex.BallotDissent,
+				"staged-rollout": nex.BallotApprove,
+			},
 			"Staged 10% rollout with compatibility shim bounds blast radius",
-			accordReviewVoteHeight,
+			int64(accordReviewVoteHeight),
+		); err != nil {
+			recordRevErr(err)
+			return
+		}
+		if err := ledger.CastVeto(
+			accordID, secReviewer,
+			"direct-release",
+			"Blocking direct release on verified compat rejection and incomplete staging probe",
+			[]string{"compat", "probe"}, int64(accordReviewVoteHeight),
 		); err != nil {
 			recordRevErr(err)
 		}
@@ -952,11 +909,11 @@ func execute(dir string) (runArtifacts, error) {
 			recordRevErr(err)
 			return
 		}
-		if _, err := ledger.CastVote(
-			accordID, accordScope, opsReviewer, "ops-reviewer",
-			"vote-ops-staged", "staged-rollout", nex.BallotApprove,
+		if err := ledger.CastBallot(
+			accordID, opsReviewer,
+			map[string]nex.BallotPosition{"staged-rollout": nex.BallotApprove},
 			"Operations can monitor 10% staged rollout while probe witness recovers",
-			accordReviewVoteHeight,
+			int64(accordReviewVoteHeight),
 		); err != nil {
 			recordRevErr(err)
 		}
@@ -968,9 +925,9 @@ func execute(dir string) (runArtifacts, error) {
 	}
 
 	accordHead, accordWireJSON, err := ledger.ResolveAccord(
-		accordID, accordScope, "coordinator", "resolve-release-gate",
+		accordID,
 		"Voting window reached; evaluate evidence guards, vetoes, and weighted tally",
-		accordVoteByHeight,
+		int64(accordVoteByHeight),
 	)
 	if err != nil {
 		return runArtifacts{}, err
@@ -1104,8 +1061,8 @@ func execute(dir string) (runArtifacts, error) {
 		})
 	}
 
-	optSummaries := make([]optionSummary, 0, len(verifiedAccord.Outcome.Tallies))
-	for _, t := range verifiedAccord.Outcome.Tallies {
+	optSummaries := make([]optionSummary, 0, len(verifiedAccord.Decision.Tallies))
+	for _, t := range verifiedAccord.Decision.Tallies {
 		var failed []string
 		for _, fp := range t.FailedPredicates {
 			failed = append(failed, fmt.Sprintf("%s:%s:%s", fp.EvidenceID, fp.Op, fp.Reason))
@@ -1125,8 +1082,8 @@ func execute(dir string) (runArtifacts, error) {
 		})
 	}
 	dissentHash := ""
-	if len(verifiedAccord.Outcome.WinningOptionDissents) > 0 {
-		dissentHash = verifiedAccord.Outcome.WinningOptionDissents[0].RationaleHash
+	if len(verifiedAccord.Decision.WinningOptionDissents) > 0 {
+		dissentHash = verifiedAccord.Decision.WinningOptionDissents[0].RationaleHash
 	}
 
 	rep := report{
@@ -1149,11 +1106,11 @@ func execute(dir string) (runArtifacts, error) {
 		Wave4ReadyBeforeGate:       wave4ReadyBeforeGate,
 		PreGateBranchClaimRefused:  true,
 		AccordPhase:                verifiedAccord.Phase,
-		AccordWinningOption:        verifiedAccord.Outcome.WinningOptionID,
-		AccordParticipatingCount:   verifiedAccord.Outcome.ParticipatingCount,
-		AccordParticipatingWeight:  verifiedAccord.Outcome.ParticipatingWeight,
+		AccordWinningOption:        verifiedAccord.Decision.WinningOptionID,
+		AccordParticipatingCount:   verifiedAccord.Decision.ParticipatingCount,
+		AccordParticipatingWeight:  verifiedAccord.Decision.ParticipatingWeight,
 		AccordOptions:              optSummaries,
-		AccordDissentsPreserved:    len(verifiedAccord.Outcome.WinningOptionDissents),
+		AccordDissentsPreserved:    len(verifiedAccord.Decision.WinningOptionDissents),
 		AccordDissentRationaleHash: dissentHash,
 		Wave4ReadyAfterGate:        wave4ReadyAfterGate,
 		StoreReadyIncludesWinner:   storeReadyIncludesWinner,

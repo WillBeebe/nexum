@@ -1,11 +1,14 @@
-// Local demonstration of exact-command reconcile, a failure return that stays
-// a failure, an unknown external effect, and a stopped-writer fenced handoff.
+// Local demonstration of exact-command reconcile over native V3 protocols,
+// a failure return that stays a failure, an unknown external effect, and a
+// stopped-writer fenced handoff.
 // Temporary keys and directories are discarded on exit; do not copy that
 // lifecycle into an application.
 package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,86 +96,166 @@ func runTo(out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	spec := protocolSpec(owner, worker, witness)
-	protocols, err := nex.OpenProtocolStore(filepath.Join(parent, "protocols"), key)
+	ownerPub, err := owner.Public()
 	if err != nil {
 		return err
 	}
-	id, err := protocols.Create(spec)
+	workerPub, err := worker.Public()
+	if err != nil {
+		return err
+	}
+	witnessPub, err := witness.Public()
+	if err != nil {
+		return err
+	}
+
+	spec := protocolSpecV3(ownerPub, workerPub, witnessPub)
+	specDigest, err := spec.Digest()
+	if err != nil {
+		return err
+	}
+	id := spec.ProtocolID
+	protocols, err := nex.OpenProtocolV3Store(filepath.Join(parent, "protocols"), key)
 	if err != nil {
 		return err
 	}
 	pAuth := &adapter.ProtocolAuthority{Tenant: "lab", Store: protocols}
-	submit := func(actor nex.Identity, grant, action, request string, height uint64, fill func(*nex.ProtocolCommand)) error {
-		cmd, err := protocols.Prepare(id, mustID(actor), grant, spec.Scope, action, request, height)
+	submit := func(signer nex.Identity, cmd adapter.ProtocolCommandV3) error {
+		sig, err := adapter.SignProtocolCommandV3(signer, cmd)
 		if err != nil {
 			return err
 		}
-		if action == "admit" {
-			cmd.GrantID = ""
-			cmd.Scope = ""
-		}
-		if fill != nil {
-			fill(&cmd)
-		}
-		raw, err := adapter.EncodeProtocol(cmd, nex.Sign(actor, "protocol", cmd))
+		rawCmd, err := adapter.EncodeProtocol(cmd, sig)
 		if err != nil {
 			return err
 		}
-		item := adapter.OutboundItem{Version: adapter.Version, Tenant: "lab", AgreementID: id, OperationID: request, Kind: adapter.KindProtocol, SignedObject: raw, Destination: "authority-1", CreatedAt: now}
+		item := adapter.OutboundItem{
+			Version:      adapter.Version,
+			Tenant:       "lab",
+			AgreementID:  id,
+			OperationID:  cmd.RequestID,
+			Kind:         adapter.KindProtocol,
+			SignedObject: rawCmd,
+			Destination:  "authority-1",
+			CreatedAt:    now,
+		}
 		if err = outbox.Enqueue(item); err != nil {
 			return err
 		}
-		resp, err := outbox.Reconcile("lab", request, pAuth)
+		resp, err := outbox.Reconcile("lab", cmd.RequestID, pAuth)
 		if err != nil {
 			return err
 		}
-		return outbox.RecordVerified("lab", request, resp, authPub, adapter.SignResponse(authority, resp))
+		return outbox.RecordVerified("lab", cmd.RequestID, resp, authPub, adapter.SignResponse(authority, resp))
 	}
-	if err = submit(owner, "", "admit", "admit-owner", 1, nil); err != nil {
-		return err
-	}
-	if err = submit(worker, "", "admit", "admit-worker", 2, nil); err != nil {
-		return err
-	}
-	if err = submit(witness, "", "admit", "admit-witness", 3, nil); err != nil {
-		return err
-	}
-	if err = submit(owner, "owner", "commit", "commit-1", 4, nil); err != nil {
-		return err
-	}
-	if err = submit(worker, "worker", "report", "report-1", 5, func(cmd *nex.ProtocolCommand) {
-		cmd.Report = &nex.WorkReport{Outcome: nex.WorkSpecDefect, Stage: "inputs", ReasonHash: nex.Hash("missing dataset"), Evidence: []string{nex.Hash("gap")}}
+
+	if err = submit(owner, adapter.ProtocolCommandV3{
+		ProtocolID: id,
+		RequestID:  "create-1",
+		Action:     adapter.ProtocolActionCreateV3,
+		Spec:       &spec,
 	}); err != nil {
 		return err
 	}
-	view, err := protocols.View(id)
+
+	failureBody := "missing dataset; no answer was verified"
+	failureSum := sha256.Sum256([]byte(failureBody))
+	failureArt := nex.NamedArtifact{
+		Name: "failure",
+		Ref: nex.ArtifactRef{
+			Digest:    hex.EncodeToString(failureSum[:]),
+			Size:      uint64(len(failureBody)),
+			MediaType: "text/plain",
+		},
+	}
+	stageReport, err := nex.SignStageReport(worker, nex.StageReport{
+		ProtocolID:  id,
+		SpecDigest:  specDigest,
+		StageID:     "execute",
+		WorkerID:    workerPub.ID(),
+		ModelFamily: "gemini",
+		Digest:      failureArt.Ref.Digest,
+		Summary:     failureBody,
+		SubmittedAt: 5,
+	})
 	if err != nil {
 		return err
 	}
-	if err = submit(witness, "witness", "review", "review-1", 6, func(cmd *nex.ProtocolCommand) {
-		cmd.Review = &nex.WitnessReview{ReportHash: nex.Hash(view.Report), AssessmentHash: nex.Hash("dissent"), Dissent: true}
-	}); err != nil {
-		return err
-	}
-	view, err = protocols.View(id)
+	challenge, err := nex.ComputeReviewChallengeDigestFromDigest(specDigest, "execute", stageReport.Digest)
 	if err != nil {
 		return err
 	}
-	if err = submit(owner, "owner", "resolve", "resolve-1", 7, func(cmd *nex.ProtocolCommand) {
-		cmd.Resolution = &nex.Resolution{ReportHash: nex.Hash(view.Report), Outcome: "reject", ReasonHash: nex.Hash("no answer")}
-	}); err != nil {
-		return err
-	}
-	view, err = protocols.View(id)
+	review, err := nex.SignGradedReview(witness, nex.GradedReview{
+		ProtocolID:      id,
+		StageID:         "execute",
+		TargetDigest:    stageReport.Digest,
+		ReviewerID:      witnessPub.ID(),
+		ModelFamily:     "anthropic",
+		Severity:        nex.SeverityCritical,
+		Approve:         false,
+		Score:           0.20,
+		Assessment:      "dissent: inputs were missing",
+		ChallengeDigest: challenge,
+	})
 	if err != nil {
 		return err
 	}
-	if err = submit(worker, "worker", "return", "return-1", 8, func(cmd *nex.ProtocolCommand) {
-		cmd.Return = &nex.ReturnManifest{ResolutionHash: nex.Hash(view.Resolution), ReviewsHash: nex.Hash(view.Reviews), Evidence: view.Report.Evidence, Uncertainty: "Inputs were missing", SafeAssumptions: []string{"No answer was verified"}, Artifacts: []nex.ReturnArtifact{{ID: "failure", Commitment: nex.Hash("failure-record"), ReuseRestrictions: "Preserve dissent"}}, Disposition: "retry"}
+	transcript := nex.ProtocolV3Transcript{
+		ProtocolID: id,
+		Stages: []nex.StageExecution{{
+			StageID: "execute",
+			Status:  nex.QuorumRejected,
+			Report:  &stageReport,
+			Reviews: []nex.GradedReview{review},
+		}},
+	}
+	if err = submit(worker, adapter.ProtocolCommandV3{
+		ProtocolID: id,
+		RequestID:  "transcript-1",
+		Action:     adapter.ProtocolActionTranscriptV3,
+		Transcript: &transcript,
 	}); err != nil {
 		return err
 	}
+
+	trDigest, err := nex.ComputeProtocolV3TranscriptDigest(spec, transcript)
+	if err != nil {
+		return err
+	}
+	terminal, err := nex.SignTaskTerminalBindingV3(owner, nex.TaskTerminalBindingV3{
+		AuthorityID:          ownerPub.ID(),
+		WorkerID:             workerPub.ID(),
+		ProtocolID:           id,
+		SpecDigest:           specDigest,
+		TranscriptDigest:     trDigest,
+		FinalizedAtHeight:    8,
+		SelectedStageID:      "execute",
+		SelectedReportDigest: stageReport.Digest,
+		WorkOutcome:          nex.WorkSpecDefect,
+		ResolutionOutcome:    "reject",
+		Outcome:              nex.TaskRejected,
+		ProtocolPhase:        "complete",
+		Disposition:          nex.DispositionRetry,
+		Manifest: &nex.EvidenceManifest{
+			Outputs:    []nex.NamedArtifact{failureArt},
+			MethodHash: nex.Hash("retain failure"),
+		},
+		Artifacts:  []nex.TaskArtifact{{Slot: failureArt.Name, Digest: failureArt.Ref.Digest}},
+		ReasonHash: nex.Hash("no answer"),
+	})
+	if err != nil {
+		return err
+	}
+	if err = submit(owner, adapter.ProtocolCommandV3{
+		ProtocolID: id,
+		RequestID:  "finalize-1",
+		Action:     adapter.ProtocolActionFinalizeV3,
+		Authority:  &ownerPub,
+		Terminal:   &terminal,
+	}); err != nil {
+		return err
+	}
+
 	final, err := protocols.View(id)
 	if err != nil {
 		return err
@@ -204,7 +287,7 @@ func runTo(out io.Writer) error {
 		return err
 	}
 	src := adapter.BindCoordinatorOwner(coord, "owner-a", srcFence, pAuth)
-	if err = coord.RecordCheckpoint(final.Head); err != nil {
+	if err = coord.RecordCheckpoint(final.TerminalHead); err != nil {
 		return err
 	}
 	if err = outbox.SealAdmission(srcFence.Generation); err != nil {
@@ -250,11 +333,11 @@ func runTo(out io.Writer) error {
 	if err = outboxB.Enqueue(item); !errors.Is(err, adapter.ErrAdmissionStopped) {
 		return fmt.Errorf("expected copied outbox to refuse admission before resume: %v", err)
 	}
-	dstStore, err := nex.OpenProtocolStore(dstDir, key)
+	dstStore, err := nex.OpenProtocolV3Store(dstDir, key)
 	if err != nil {
 		return err
 	}
-	dst, err := adapter.ActivateCoordinatorReplacement(reopenedCoord, src, "owner-b", final.Head, &adapter.ProtocolAuthority{Tenant: "lab", Store: dstStore})
+	dst, err := adapter.ActivateCoordinatorReplacement(reopenedCoord, src, "owner-b", final.TerminalHead, &adapter.ProtocolAuthority{Tenant: "lab", Store: dstStore})
 	if err != nil {
 		return err
 	}
@@ -281,9 +364,9 @@ func runTo(out io.Writer) error {
 		"example":              "reconcile-handoff",
 		"lock_status":          lock.Result.Status,
 		"same_retry_result":    lock.Result.Head == lock.ReceiptHead,
-		"protocol_phase":       final.Phase,
+		"protocol_phase":       final.ProtocolPhase,
 		"work_succeeded":       adapter.WorkSucceeded(final),
-		"dissent_preserved":    final.Reviews[0].Review.Dissent,
+		"dissent_preserved":    final.HasWitnessDissent,
 		"effect_unknown":       true,
 		"durable_coordinator":  true,
 		"old_owner_rejected":   errors.Is(oldErr, adapter.ErrFenced),
@@ -309,28 +392,33 @@ func identities() (nex.Identity, nex.Identity, nex.Identity, error) {
 	return a, b, c, nil
 }
 
-func mustID(i nex.Identity) string {
-	p, err := i.Public()
-	if err != nil {
-		panic(err)
+func protocolSpecV3(owner, worker, witness nex.Public) nex.ProtocolSpecV3 {
+	return nex.ProtocolSpecV3{
+		Version:      nex.ProtocolVersionV3,
+		ProtocolID:   "reconcile-handoff-example-v1",
+		Nonce:        "reconcile-handoff-example-v1",
+		Purpose:      "Return a useful failure after a lost transport response",
+		Participants: []nex.Public{owner, worker, witness},
+		Stages: []nex.StageSpec{{
+			ID:               "execute",
+			Name:             "research/reconcile",
+			Kind:             nex.StageKindWork,
+			Entry:            true,
+			Terminal:         true,
+			AllowedWorkers:   []string{worker.ID()},
+			AllowedWitnesses: []string{witness.ID()},
+			Quorum: &nex.WitnessQuorum{
+				RequiredM:        1,
+				TotalN:           1,
+				RequiredFamilies: 1,
+			},
+		}},
+		ReviewPolicy: nex.GradedReviewPolicy{
+			BlockOnCritical: true,
+			MaxAllowedMajor: 1,
+			MinAverageScore: 0.50,
+		},
 	}
-	return p.ID()
-}
-
-func protocolSpec(owner, worker, witness nex.Identity) nex.ProtocolSpec {
-	scope := "research/reconcile"
-	pub := func(i nex.Identity) nex.Public {
-		p, err := i.Public()
-		if err != nil {
-			panic(err)
-		}
-		return p
-	}
-	grant := func(id string, actor nex.Identity, label string, perms ...nex.ProtocolPermission) nex.RoleGrant {
-		return nex.RoleGrant{ID: id, Actor: pub(actor).ID(), Label: label, Scope: scope, Permissions: perms, ExpiresAtHeight: 40, LimitsHash: nex.Hash("only this"), EvidenceObligation: nex.Hash("cite")}
-	}
-	a, b, c := pub(owner), pub(worker), pub(witness)
-	return nex.ProtocolSpec{Version: nex.ProtocolVersion, Nonce: "reconcile-handoff-example-v1", Purpose: "Return a useful failure after a lost transport response", IntendedOutcome: "A documented failure, not a silent success", Scope: scope, SpecificationHash: nex.Hash("spec"), AcceptanceHash: nex.Hash("accept"), FailurePolicyHash: nex.Hash("retain failure"), Initiator: a.ID(), Participants: []nex.Public{a, b, c}, Roles: []nex.RoleGrant{grant("owner", owner, "proposer", nex.PermitCommit, nex.PermitDecide, nex.PermitReturn), grant("worker", worker, "worker", nex.PermitWork, nex.PermitReturn), grant("witness", witness, "witness", nex.PermitReview)}, WorkByHeight: 20, ReturnByHeight: 40, RequiredWitnesses: []string{c.ID()}, DissentPolicy: "record", Return: nex.ReturnRequirements{SuccessArtifacts: []string{"answer"}, FailureArtifacts: []string{"failure"}, AllowedDisposition: []string{"retry", "continue", "refuse"}, AllowSuccessors: true}, MaxEvents: 32}
 }
 
 func main() {

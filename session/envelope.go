@@ -10,22 +10,25 @@ import (
 )
 
 const (
-	magic         = "comlink-agreement-v1\n"
-	magicV2       = "comlink-agreement-v2\n"
-	magicV3       = "comlink-agreement-v3\n"
-	version       = 1
-	versionV2     = 2
-	versionV3     = 3
-	ackSignDomain = "comlink-agreement-ack/v1"
+	retiredMagicV1 = "comlink-agreement-v1\n"
+	retiredMagicV2 = "comlink-agreement-v2\n"
+	magicV3        = "comlink-agreement-v3\n"
+	versionV3      = 3
+	ackSignDomain  = "comlink-agreement-ack/v1"
 )
 
 const (
-	kindOpen                     = "open"
-	kindApply                    = "apply"
-	kindAck                      = "ack"
-	kindHandoff                  = "handoff"
-	kindAccordOpen               = "accord_open"
-	kindAccordApply              = "accord_apply"
+	kindOpen                     = "open_v3"
+	kindApply                    = "apply_v3"
+	kindAck                      = "ack_v3"
+	kindHandoff                  = "handoff_v3"
+	kindPublicAccordOpen         = "public_accord_open"
+	kindPublicAccordPropose      = "public_accord_propose"
+	kindPublicAccordAttest       = "public_accord_attest"
+	kindPublicAccordFreeze       = "public_accord_freeze"
+	kindPublicAccordBallot       = "public_accord_ballot"
+	kindPublicAccordVeto         = "public_accord_veto"
+	kindAccordExport             = "accord_export_v3"
 	kindTwoPhaseOpen             = "twophase_open"
 	kindTwoPhasePropose          = "twophase_propose"
 	kindTwoPhaseAttest           = "twophase_attest"
@@ -37,8 +40,9 @@ const (
 	kindStreamingReport          = "streaming_report"
 )
 
-// AckPayload is signed by the receiving endpoint after durably applying an open,
-// apply, accord, handoff, or v3 envelope to its local store. It contains zero speech.
+// AckPayload is signed by the receiving endpoint after durably applying a V3
+// protocol, handoff, public/sealed/threshold Accord, CausalSoD, or streaming
+// report envelope to its local store. It contains zero speech.
 type AckPayload struct {
 	ProtocolID  string `json:"protocol_id"`
 	CommandHash string `json:"command_hash"`
@@ -46,23 +50,26 @@ type AckPayload struct {
 	Phase       string `json:"phase"`
 }
 
-// Envelope is the versioned object carried inside an encrypted agree packet.
-// It binds an agreement/accord/task ID, command hash, and sender public key.
-// Speech never uses this prefix.
+// Envelope is the native V3 object carried inside an encrypted agree packet
+// under the comlink-agreement-v3 prefix. Retired V1/V2 wire prefixes and fields
+// are rejected fail-closed. Speech never uses this prefix.
 type Envelope struct {
 	Version                 int                                     `json:"version"`
 	Kind                    string                                  `json:"kind"`
 	ProtocolID              string                                  `json:"protocol_id"`
-	Spec                    *nex.ProtocolSpec                       `json:"spec,omitempty"`
+	SpecV3                  *nex.ProtocolSpecV3                     `json:"spec_v3,omitempty"`
 	Signed                  []byte                                  `json:"signed,omitempty"`
 	Ack                     *AckPayload                             `json:"ack,omitempty"`
 	AckSignature            []byte                                  `json:"ack_signature,omitempty"`
-	Handoff                 *nex.TaskHandoff                        `json:"handoff,omitempty"`
-	ExpectedTaskID          string                                  `json:"expected_task_id,omitempty"`
-	ExpectedResultHash      string                                  `json:"expected_result_hash,omitempty"`
-	AccordSpec              *nex.AccordSpec                         `json:"accord_spec,omitempty"`
-	AccordCmd               *nex.AccordCommand                      `json:"accord_cmd,omitempty"`
-	AccordSig               []byte                                  `json:"accord_sig,omitempty"`
+	HandoffV3               *nex.TaskHandoffV3                      `json:"handoff_v3,omitempty"`
+	HandoffPins             *nex.TaskHandoffV3Pins                  `json:"handoff_pins,omitempty"`
+	PublicAccordSpec        *nex.PublicAccordV3Spec                 `json:"public_accord_spec,omitempty"`
+	PublicAccordProposal    *nex.PublicAccordV3Proposal             `json:"public_accord_proposal,omitempty"`
+	PublicAccordAttest      *nex.PublicAccordV3Attest               `json:"public_accord_attest,omitempty"`
+	PublicAccordFreeze      *nex.PublicAccordV3Freeze               `json:"public_accord_freeze,omitempty"`
+	PublicAccordBallot      *nex.PublicAccordV3Ballot               `json:"public_accord_ballot,omitempty"`
+	PublicAccordVeto        *nex.PublicAccordV3Veto                 `json:"public_accord_veto,omitempty"`
+	AccordExport            *nex.V3AccordExportBundle               `json:"accord_export,omitempty"`
 	TwoPhaseSpec            *nex.TwoPhaseSealedAccordSpec           `json:"two_phase_spec,omitempty"`
 	TwoPhaseProposal        *nex.SignedOptionProposal               `json:"two_phase_proposal,omitempty"`
 	TwoPhaseAttest          *nex.TwoPhaseSignedAttest               `json:"two_phase_attest,omitempty"`
@@ -79,143 +86,183 @@ type Envelope struct {
 	CommandHash             string                                  `json:"command_hash"`
 }
 
+// IsEnvelope reports whether plain begins with the active V3 agreement wire prefix.
+// Retired V1/V2 prefixes return false here and are rejected fail-closed by decode.
 func IsEnvelope(plain []byte) bool {
-	return bytes.HasPrefix(plain, []byte(magic)) ||
-		bytes.HasPrefix(plain, []byte(magicV2)) ||
-		bytes.HasPrefix(plain, []byte(magicV3))
+	return bytes.HasPrefix(plain, []byte(magicV3))
 }
 
 func encode(env Envelope) ([]byte, error) {
-	prefix := magic
-	env.Version = version
-	switch env.Kind {
-	case kindHandoff, kindAccordOpen, kindAccordApply:
-		prefix = magicV2
-		env.Version = versionV2
-	case kindTwoPhaseOpen, kindTwoPhasePropose, kindTwoPhaseAttest, kindTwoPhaseFreeze,
-		kindTwoPhaseBallot, kindTwoPhaseTally, kindTwoPhaseThresholdPartial,
-		kindCausalSoD, kindStreamingReport:
-		prefix = magicV3
-		env.Version = versionV3
-	}
+	env.Version = versionV3
 	body, err := json.Marshal(env)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, len(prefix)+len(body))
-	out = append(out, prefix...)
+	out := make([]byte, 0, len(magicV3)+len(body))
+	out = append(out, magicV3...)
 	out = append(out, body...)
 	return out, nil
 }
 
-func (e Envelope) hasAnyV3Field() bool {
-	return e.TwoPhaseSpec != nil || e.TwoPhaseProposal != nil || e.TwoPhaseAttest != nil ||
-		e.TwoPhaseFreeze != nil || e.TwoPhaseBallot != nil || e.TwoPhaseBundle != nil ||
-		e.TwoPhaseThresholdBundle != nil || e.TwoPhaseSnap != nil || e.TwoPhasePartial != nil ||
-		e.CausalSoD != nil || e.StreamingReport != nil || e.WorkerPub != nil
-}
-
-func (e Envelope) hasAnyV1V2Field() bool {
-	return e.Spec != nil || len(e.Signed) != 0 || e.Ack != nil || len(e.AckSignature) != 0 ||
-		e.Handoff != nil || e.ExpectedTaskID != "" || e.ExpectedResultHash != "" ||
-		e.AccordSpec != nil || e.AccordCmd != nil || len(e.AccordSig) != 0
+func (e Envelope) populatedPayloadCount() int {
+	n := 0
+	if e.SpecV3 != nil {
+		n++
+	}
+	if len(e.Signed) != 0 {
+		n++
+	}
+	if e.Ack != nil || len(e.AckSignature) != 0 {
+		n++
+	}
+	if e.HandoffV3 != nil || e.HandoffPins != nil {
+		n++
+	}
+	if e.PublicAccordSpec != nil {
+		n++
+	}
+	if e.PublicAccordProposal != nil {
+		n++
+	}
+	if e.PublicAccordAttest != nil {
+		n++
+	}
+	if e.PublicAccordFreeze != nil {
+		n++
+	}
+	if e.PublicAccordBallot != nil {
+		n++
+	}
+	if e.PublicAccordVeto != nil {
+		n++
+	}
+	if e.AccordExport != nil {
+		n++
+	}
+	if e.TwoPhaseSpec != nil {
+		n++
+	}
+	if e.TwoPhaseProposal != nil {
+		n++
+	}
+	if e.TwoPhaseAttest != nil {
+		n++
+	}
+	if e.TwoPhaseFreeze != nil {
+		n++
+	}
+	if e.TwoPhaseBallot != nil {
+		n++
+	}
+	if e.TwoPhaseBundle != nil {
+		n++
+	}
+	if e.TwoPhaseThresholdBundle != nil {
+		n++
+	}
+	if e.TwoPhaseSnap != nil || e.TwoPhasePartial != nil {
+		n++
+	}
+	if e.CausalSoD != nil {
+		n++
+	}
+	if e.StreamingReport != nil || e.WorkerPub != nil {
+		n++
+	}
+	return n
 }
 
 func decode(plain []byte) (Envelope, error) {
-	var body []byte
-	var wantVersion int
-	switch {
-	case bytes.HasPrefix(plain, []byte(magic)):
-		body = plain[len(magic):]
-		wantVersion = version
-	case bytes.HasPrefix(plain, []byte(magicV2)):
-		body = plain[len(magicV2):]
-		wantVersion = versionV2
-	case bytes.HasPrefix(plain, []byte(magicV3)):
-		body = plain[len(magicV3):]
-		wantVersion = versionV3
-	default:
+	if bytes.HasPrefix(plain, []byte(retiredMagicV1)) || bytes.HasPrefix(plain, []byte(retiredMagicV2)) {
+		return Envelope{}, adapter.ErrForeign
+	}
+	if !bytes.HasPrefix(plain, []byte(magicV3)) {
 		return Envelope{}, errNotEnvelope
 	}
+	body := plain[len(magicV3):]
 	var env Envelope
-	if err := json.Unmarshal(body, &env); err != nil || env.Version != wantVersion {
+	if err := nex.DecodeStrictJSON(body, nex.MaxWireBundleBytes, &env); err != nil || env.Version != versionV3 {
 		return Envelope{}, adapter.ErrForeign
 	}
 	if env.Sender.Validate() != nil || env.ProtocolID == "" || env.CommandHash == "" {
 		return Envelope{}, adapter.ErrForeign
 	}
+	if env.populatedPayloadCount() != 1 {
+		return Envelope{}, adapter.ErrForeign
+	}
 	switch env.Kind {
 	case kindOpen:
-		if wantVersion != version || env.Spec == nil || len(env.Signed) != 0 || env.Ack != nil || env.Handoff != nil || env.AccordSpec != nil || env.AccordCmd != nil || env.hasAnyV3Field() {
+		if env.SpecV3 == nil || env.SpecV3.ProtocolID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindApply:
-		if wantVersion != version || env.Spec != nil || len(env.Signed) == 0 || env.Ack != nil || env.Handoff != nil || env.AccordSpec != nil || env.AccordCmd != nil || env.hasAnyV3Field() {
+		if len(env.Signed) == 0 {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindAck:
-		if wantVersion != version || env.Spec != nil || len(env.Signed) != 0 || env.Ack == nil || len(env.AckSignature) == 0 ||
-			env.Ack.ProtocolID != env.ProtocolID || env.Ack.CommandHash != env.CommandHash || env.Ack.ReceiptHead == "" || env.hasAnyV3Field() {
+		if env.Ack == nil || len(env.AckSignature) == 0 ||
+			env.Ack.ProtocolID != env.ProtocolID || env.Ack.CommandHash != env.CommandHash || env.Ack.ReceiptHead == "" {
 			return Envelope{}, adapter.ErrForeign
 		}
 		if err := nex.Verify(env.Sender, ackSignDomain, *env.Ack, env.AckSignature); err != nil {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindHandoff:
-		if wantVersion != versionV2 || env.Handoff == nil || env.ExpectedTaskID == "" || env.ExpectedResultHash == "" ||
-			env.Spec != nil || len(env.Signed) != 0 || env.Ack != nil || env.AccordSpec != nil || env.AccordCmd != nil || env.hasAnyV3Field() {
+		if env.HandoffV3 == nil || env.HandoffPins == nil ||
+			env.HandoffPins.ExpectedTaskID == "" || env.HandoffPins.ExpectedResultHash == "" ||
+			env.HandoffPins.ExpectedTaskID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
-	case kindAccordOpen:
-		if wantVersion != versionV2 || env.AccordSpec == nil ||
-			env.Spec != nil || len(env.Signed) != 0 || env.Ack != nil || env.Handoff != nil || env.AccordCmd != nil || env.hasAnyV3Field() {
+	case kindPublicAccordOpen:
+		if env.PublicAccordSpec == nil || env.PublicAccordSpec.AccordID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
-	case kindAccordApply:
-		if wantVersion != versionV2 || env.AccordCmd == nil || len(env.AccordSig) == 0 ||
-			env.Spec != nil || len(env.Signed) != 0 || env.Ack != nil || env.Handoff != nil || env.AccordSpec != nil || env.hasAnyV3Field() {
+	case kindPublicAccordPropose:
+		if env.PublicAccordProposal == nil || env.PublicAccordProposal.AccordID != env.ProtocolID {
+			return Envelope{}, adapter.ErrForeign
+		}
+	case kindPublicAccordAttest:
+		if env.PublicAccordAttest == nil || env.PublicAccordAttest.AccordID != env.ProtocolID {
+			return Envelope{}, adapter.ErrForeign
+		}
+	case kindPublicAccordFreeze:
+		if env.PublicAccordFreeze == nil || env.PublicAccordFreeze.AccordID != env.ProtocolID {
+			return Envelope{}, adapter.ErrForeign
+		}
+	case kindPublicAccordBallot:
+		if env.PublicAccordBallot == nil || env.PublicAccordBallot.AccordID != env.ProtocolID {
+			return Envelope{}, adapter.ErrForeign
+		}
+	case kindPublicAccordVeto:
+		if env.PublicAccordVeto == nil || env.PublicAccordVeto.AccordID != env.ProtocolID {
+			return Envelope{}, adapter.ErrForeign
+		}
+	case kindAccordExport:
+		if env.AccordExport == nil {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindTwoPhaseOpen:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.TwoPhaseSpec == nil || env.TwoPhaseSpec.AccordID != env.ProtocolID ||
-			env.TwoPhaseProposal != nil || env.TwoPhaseAttest != nil || env.TwoPhaseFreeze != nil || env.TwoPhaseBallot != nil ||
-			env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil || env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil ||
-			env.CausalSoD != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if env.TwoPhaseSpec == nil || env.TwoPhaseSpec.AccordID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindTwoPhasePropose:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.TwoPhaseProposal == nil || env.TwoPhaseProposal.AccordID != env.ProtocolID ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseAttest != nil || env.TwoPhaseFreeze != nil || env.TwoPhaseBallot != nil ||
-			env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil || env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil ||
-			env.CausalSoD != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if env.TwoPhaseProposal == nil || env.TwoPhaseProposal.AccordID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindTwoPhaseAttest:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.TwoPhaseAttest == nil || env.TwoPhaseAttest.AccordID != env.ProtocolID ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseProposal != nil || env.TwoPhaseFreeze != nil || env.TwoPhaseBallot != nil ||
-			env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil || env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil ||
-			env.CausalSoD != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if env.TwoPhaseAttest == nil || env.TwoPhaseAttest.AccordID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindTwoPhaseFreeze:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.TwoPhaseFreeze == nil || env.TwoPhaseFreeze.AccordID != env.ProtocolID ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseProposal != nil || env.TwoPhaseAttest != nil || env.TwoPhaseBallot != nil ||
-			env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil || env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil ||
-			env.CausalSoD != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if env.TwoPhaseFreeze == nil || env.TwoPhaseFreeze.AccordID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindTwoPhaseBallot:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.TwoPhaseBallot == nil || env.TwoPhaseBallot.AccordID != env.ProtocolID ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseProposal != nil || env.TwoPhaseAttest != nil || env.TwoPhaseFreeze != nil ||
-			env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil || env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil ||
-			env.CausalSoD != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if env.TwoPhaseBallot == nil || env.TwoPhaseBallot.AccordID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindTwoPhaseTally:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || (env.TwoPhaseBundle != nil) == (env.TwoPhaseThresholdBundle != nil) ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseProposal != nil || env.TwoPhaseAttest != nil || env.TwoPhaseFreeze != nil ||
-			env.TwoPhaseBallot != nil || env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil ||
-			env.CausalSoD != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if (env.TwoPhaseBundle != nil) == (env.TwoPhaseThresholdBundle != nil) {
 			return Envelope{}, adapter.ErrForeign
 		}
 		if env.TwoPhaseBundle != nil && env.TwoPhaseBundle.Spec.AccordID != env.ProtocolID {
@@ -225,28 +272,18 @@ func decode(plain []byte) (Envelope, error) {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindTwoPhaseThresholdPartial:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.TwoPhaseSnap == nil || env.TwoPhaseSnap.AccordID != env.ProtocolID ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseProposal != nil || env.TwoPhaseAttest != nil || env.TwoPhaseFreeze != nil ||
-			env.TwoPhaseBallot != nil || env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil ||
-			env.CausalSoD != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if env.TwoPhaseSnap == nil || env.TwoPhaseSnap.AccordID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 		if env.TwoPhasePartial != nil && (env.TwoPhasePartial.AccordID != env.ProtocolID || env.TwoPhasePartial.AggregateDigest != env.TwoPhaseSnap.AggregateDigest) {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindCausalSoD:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.CausalSoD == nil ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseProposal != nil || env.TwoPhaseAttest != nil || env.TwoPhaseFreeze != nil ||
-			env.TwoPhaseBallot != nil || env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil ||
-			env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil || env.StreamingReport != nil || env.WorkerPub != nil {
+		if env.CausalSoD == nil {
 			return Envelope{}, adapter.ErrForeign
 		}
 	case kindStreamingReport:
-		if wantVersion != versionV3 || env.hasAnyV1V2Field() || env.StreamingReport == nil || env.WorkerPub == nil ||
-			env.StreamingReport.TaskID != env.ProtocolID ||
-			env.TwoPhaseSpec != nil || env.TwoPhaseProposal != nil || env.TwoPhaseAttest != nil || env.TwoPhaseFreeze != nil ||
-			env.TwoPhaseBallot != nil || env.TwoPhaseBundle != nil || env.TwoPhaseThresholdBundle != nil ||
-			env.TwoPhaseSnap != nil || env.TwoPhasePartial != nil || env.CausalSoD != nil {
+		if env.StreamingReport == nil || env.WorkerPub == nil || env.StreamingReport.TaskID != env.ProtocolID {
 			return Envelope{}, adapter.ErrForeign
 		}
 	default:

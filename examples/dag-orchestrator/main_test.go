@@ -141,7 +141,7 @@ func TestDAGOrchestratorDeterministicOutput(t *testing.T) {
 func TestDAGOrchestratorDetectsTampering(t *testing.T) {
 	res := getSharedRun(t)
 
-	// 1. Valid TaskHandoff + artifact bytes pass offline verification.
+	// 1. Valid TaskHandoffV3 + artifact bytes pass offline verification.
 	if _, err := res.sampleTask.VerifyOffline("compat-diagnostic"); err != nil {
 		t.Fatalf("valid sample task failed offline verification: %v", err)
 	}
@@ -154,36 +154,34 @@ func TestDAGOrchestratorDetectsTampering(t *testing.T) {
 		t.Fatalf("corrupted artifact bytes got %v, want ErrProtocolEvidence", err)
 	}
 
-	// 3. Tampering a wire TaskHandoff outcome fails offline VerifyTaskHandoff.
-	var tamperedHandoff nex.TaskHandoff
+	// 3. Tampering a wire TaskHandoffV3 outcome fails offline VerifyTaskHandoffV3.
+	var tamperedHandoff nex.TaskHandoffV3
 	if err := json.Unmarshal(res.sampleTask.HandoffJSON, &tamperedHandoff); err != nil {
 		t.Fatal(err)
 	}
 	tamperedHandoff.Result.Outcome = nex.TaskAccepted
-	if _, err := nex.VerifyTaskHandoff(tamperedHandoff, res.sampleTask.Task.ID(), nex.Hash(res.sampleTask.Result)); !errors.Is(err, nex.ErrTaskHandoff) {
-		t.Fatalf("tampered handoff got %v, want ErrTaskHandoff", err)
+	if _, _, err := nex.VerifyTaskHandoffV3(tamperedHandoff, nex.TaskHandoffV3Pins{
+		ExpectedGoalID:     res.sampleTask.Task.GoalID,
+		ExpectedTaskID:     res.sampleTask.Task.ID(),
+		ExpectedAuthority:  res.sampleTask.AuthorityID,
+		ExpectedResultHash: nex.Hash(res.sampleTask.Result),
+	}); !errors.Is(err, nex.ErrTaskHandoffV3) {
+		t.Fatalf("tampered handoff got %v, want ErrTaskHandoffV3", err)
 	}
 
-	// 4. Tampering any recorded Accord vote fails offline VerifyAccordBundle.
-	var bundle nex.AccordBundle
-	if err := json.Unmarshal(res.accordWireJSON, &bundle); err != nil {
+	// 4. Tampering any recorded Accord ballot fails offline VerifyV3AccordBundle.
+	bundle, err := nex.DecodeV3AccordExportBundleStrict(res.accordWireJSON)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nex.VerifyAccordBundle(bundle, res.accordID, res.accordHead); err != nil {
-		t.Fatalf("valid AccordBundle failed offline verification: %v", err)
+	if _, err := nex.VerifyV3AccordBundle(bundle, res.accordID, res.accordHead, nex.TrustedSoDContextV3{}); err != nil {
+		t.Fatalf("valid V3AccordExportBundle failed offline verification: %v", err)
 	}
-	mutated := false
-	for i := range bundle.Events {
-		if bundle.Events[i].Command.Vote != nil {
-			bundle.Events[i].Command.Vote.RationaleHash = nex.Hash("tampered rationale")
-			mutated = true
-			break
-		}
+	if bundle.Public == nil || len(bundle.Public.Ballots) == 0 {
+		t.Fatal("expected at least one public ballot in V3AccordExportBundle")
 	}
-	if !mutated {
-		t.Fatal("expected at least one vote event in AccordBundle")
-	}
-	if _, err := nex.VerifyAccordBundle(bundle, res.accordID, res.accordHead); err == nil {
-		t.Fatal("expected tampered AccordBundle to be rejected")
+	bundle.Public.Ballots[0].RationaleHash = nex.Hash("tampered rationale")
+	if _, err := nex.VerifyV3AccordBundle(bundle, res.accordID, res.accordHead, nex.TrustedSoDContextV3{}); err == nil {
+		t.Fatal("expected tampered V3AccordExportBundle to be rejected")
 	}
 }

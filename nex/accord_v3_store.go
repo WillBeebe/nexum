@@ -37,6 +37,8 @@ type storedAccordV3Record struct {
 	Derived           *AccordV3DerivedIndex `json:"derived,omitempty"`
 }
 
+const maxCachedAccords = 512
+
 // AccordV3Store persists exact canonical signed public V3 Accord bundles
 // (public, two_phase_sealed, and threshold_paillier) separately from rebuildable
 // derived indexes, guarded by an AES-256-GCM authenticated StoreProfileMarker.
@@ -45,7 +47,7 @@ type AccordV3Store struct {
 	store *Store
 	dir   string
 	mu    sync.Mutex
-	cache map[string]cachedAccordV3
+	cache boundedCache[cachedAccordV3]
 }
 
 type cachedAccordV3 struct {
@@ -72,8 +74,38 @@ func OpenAccordV3Store(dir string, key []byte) (*AccordV3Store, error) {
 	return &AccordV3Store{
 		store: s,
 		dir:   dir,
-		cache: make(map[string]cachedAccordV3),
 	}, nil
+}
+
+// SetCacheLimits configures the accord checkpoint cache's entry and approximate-byte bounds.
+func (s *AccordV3Store) SetCacheLimits(maxEntries int, maxBytes int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cache.setLimits(maxEntries, maxBytes, maxCachedAccords)
+	s.mu.Unlock()
+}
+
+// Stats returns storage and cache statistics for s.
+func (s *AccordV3Store) Stats() StoreStats {
+	if s == nil || s.store == nil {
+		return StoreStats{}
+	}
+	st := s.store.Stats()
+	s.mu.Lock()
+	cs := s.cache.stats()
+	s.mu.Unlock()
+	st.CacheEntries = cs.entries
+	st.CacheBytes = cs.bytes
+	st.CacheEvictions = cs.evictions
+	return st
+}
+
+func (s *AccordV3Store) putCacheLocked(key string, entry cachedAccordV3, plainLen int) {
+	s.mu.Lock()
+	s.cache.put(key, entry, entry.meta, cacheEntryBytes(plainLen), maxCachedAccords)
+	s.mu.Unlock()
 }
 
 func deriveAccordV3Index(bundle V3AccordExportBundle, res V3AccordVerifiedResult) AccordV3DerivedIndex {
@@ -168,15 +200,14 @@ func (s *AccordV3Store) PutVerified(bundle V3AccordExportBundle, sodCtx TrustedS
 			SignedBytesSHA256: bytesDigest,
 			Derived:           &idx,
 		}
-		meta, plainDigest, _, err := s.store.writeWithMeta(tx, key, rec)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, key, rec)
 		if err != nil {
 			return err
 		}
 		out = idx
+		entry := cachedAccordV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredAccordV3(rec)}
 		tx.onCommit(func() {
-			s.mu.Lock()
-			s.cache[key] = cachedAccordV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredAccordV3(rec)}
-			s.mu.Unlock()
+			s.putCacheLocked(key, entry, plainLen)
 		})
 		return nil
 	})
@@ -269,14 +300,13 @@ func (s *AccordV3Store) RebuildIndex(accordID string, sodCtx TrustedSoDContextV3
 		}
 		rebuilt = deriveAccordV3Index(bundle, res)
 		rec.Derived = &rebuilt
-		meta, plainDigest, _, err := s.store.writeWithMeta(tx, key, rec)
+		meta, plainDigest, plainLen, err := s.store.writeWithMeta(tx, key, rec)
 		if err != nil {
 			return err
 		}
+		entry := cachedAccordV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredAccordV3(rec)}
 		tx.onCommit(func() {
-			s.mu.Lock()
-			s.cache[key] = cachedAccordV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredAccordV3(rec)}
-			s.mu.Unlock()
+			s.putCacheLocked(key, entry, plainLen)
 		})
 		return nil
 	})
@@ -290,11 +320,14 @@ func (s *AccordV3Store) loadLocked(tx checkpointTx, key string) (storedAccordV3R
 	}
 	plainDigest := sha256.Sum256(plain)
 	s.mu.Lock()
-	if entry, hit := s.cache[key]; hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
-		s.mu.Unlock()
+	entry, hit := s.cache.get(key)
+	s.mu.Unlock()
+	if hit && entry.meta.same(meta) && entry.plainDigest == plainDigest {
+		s.store.cacheHits.Add(1)
 		return cloneStoredAccordV3(entry.rec), nil
 	}
-	s.mu.Unlock()
+	s.store.cacheMisses.Add(1)
+	s.store.replayValidationOps.Add(1)
 
 	var rec storedAccordV3Record
 	if err := json.Unmarshal(plain, &rec); err != nil {
@@ -303,9 +336,7 @@ func (s *AccordV3Store) loadLocked(tx checkpointTx, key string) (storedAccordV3R
 	if rec.WireGeneration != WireGenerationV3 || rec.WireSchema != WireSchemaV3 || rec.StoreSchema != StoreSchemaV3 || len(rec.RawSignedBytes) == 0 {
 		return storedAccordV3Record{}, ErrStoreProfileMismatch
 	}
-	s.mu.Lock()
-	s.cache[key] = cachedAccordV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredAccordV3(rec)}
-	s.mu.Unlock()
+	s.putCacheLocked(key, cachedAccordV3{meta: meta, plainDigest: plainDigest, rec: cloneStoredAccordV3(rec)}, len(plain))
 	return rec, nil
 }
 

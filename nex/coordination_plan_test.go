@@ -427,8 +427,8 @@ func TestGoalStoreLoadRejectsDivergentHead(t *testing.T) {
 func TestGoalPlanReadyTasksWithGates(t *testing.T) {
 	t.Parallel()
 	_, _, goals, attempts, coord, accords := gateTestStores(t)
-	pf := newProtocolFixture(t)
-	owner := protocolPublic(pf.owner)
+	pf := newV3TestProtoWorld(t)
+	owner := pf.ownerPub
 
 	goalID, err := goals.Create(GoalSpec{
 		Nonce:                "ready-tasks-with-gates",
@@ -441,20 +441,9 @@ func TestGoalPlanReadyTasksWithGates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fx := newAccordFixture(t)
-	fx.spec.Evidence = nil
-	fx.spec.Roles[0].Permissions = []AccordPermission{AccordPermitVote, AccordPermitResolve}
-	fx.spec.Rules.Veto.RequireEvidence = false
-	for i := range fx.spec.Options {
-		fx.spec.Options[i].Guard = OptionGuard{}
-	}
-	accordID := fx.spec.ID()
-	var canaryCommitment string
-	for _, o := range fx.spec.Options {
-		if o.ID == "canary-rollout" {
-			canaryCommitment = o.Binding.Commitment()
-		}
-	}
+	fx := newV3GateAccordFx(t, "ready-tasks-accord", false)
+	accordID := fx.accordID
+	canaryCommitment := fx.optionCommit("canary-rollout")
 	if canaryCommitment == "" {
 		t.Fatal("missing canary-rollout commitment")
 	}
@@ -608,8 +597,8 @@ func TestGoalPlanReadyTasksWithGates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	accordHead, accordBundle := driveAccordInStore(t, accords, fx, "canary-rollout", nil, accordActor{})
-	recordedGate, err := coord.RecordAccord(goalID, "release-gate", accordBundle, accordHead)
+	accordHead, accordBundle := driveV3AccordInStore(t, accords, fx, "canary-rollout")
+	recordedGate, err := coord.RecordAccord(goalID, "release-gate", accordBundle, accordHead, TrustedSoDContextV3{})
 	if err != nil {
 		t.Fatalf("RecordAccord: %v", err)
 	}

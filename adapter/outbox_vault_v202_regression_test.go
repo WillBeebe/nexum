@@ -456,13 +456,18 @@ func TestV202OutboxValidatesPayloadKindMetadataAndDuplicateConflicts(t *testing.
 		}
 
 		// ProtocolAuthority must also reject item.Kind != KindProtocol.
-		cmd, err := pw.store.Prepare(pw.id, mustPublic(t, pw.owner).ID(), "", pw.spec.Scope, "admit", "proto-kind-mismatch", 1)
+		tr, _ := pw.buildTranscript(t, true)
+		cmd := ProtocolCommandV3{
+			ProtocolID: pw.id,
+			RequestID:  "proto-kind-mismatch",
+			Action:     ProtocolActionTranscriptV3,
+			Transcript: &tr,
+		}
+		sig, err := SignProtocolCommandV3(pw.owner, cmd)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd.GrantID = ""
-		cmd.Scope = ""
-		rawCmd, err := EncodeProtocol(cmd, nex.Sign(pw.owner, "protocol", cmd))
+		rawCmd, err := EncodeProtocol(cmd, sig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -619,7 +624,8 @@ func TestV202OutboxReconcileDueAtomicBackoffUnderConcurrency(t *testing.T) {
 func TestV202OutboxSameTerminalChecksPhaseWorkOutcomeAndDefinitive(t *testing.T) {
 	w := newProtocolWorld(t)
 	o := testOutbox(t)
-	item := w.enqueue(t, o, w.owner, "", "admit", "admit-term", 1, nil)
+	tr, _ := w.buildTranscript(t, true)
+	item := w.enqueueTranscript(t, o, "tr-term", tr)
 
 	respA := AuthenticatedResponse{
 		Version:     Version,

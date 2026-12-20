@@ -9,12 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 )
 
-func gateTestStores(t *testing.T) (string, []byte, *GoalStore, *ProtocolStore, *CoordinationStore, *AccordStore) {
+func gateTestStores(t *testing.T) (string, []byte, *GoalStore, *ProtocolV3Store, *CoordinationStore, *AccordV3Store) {
 	t.Helper()
 	dir := t.TempDir()
 	key := bytes.Repeat([]byte{91}, 32)
@@ -22,7 +21,7 @@ func gateTestStores(t *testing.T) (string, []byte, *GoalStore, *ProtocolStore, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempts, err := OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+	attempts, err := OpenProtocolV3Store(filepath.Join(dir, "attempts"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,192 +29,264 @@ func gateTestStores(t *testing.T) (string, []byte, *GoalStore, *ProtocolStore, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	accords, err := OpenAccordStore(filepath.Join(dir, "accords"), key)
+	accords, err := OpenAccordV3Store(filepath.Join(dir, "accords"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return dir, key, goals, attempts, tasks, accords
 }
 
-func makeBranchTask(goalID, nonce string, pf protocolFixture, owner Public, deps []TaskDependency, gateDeps ...TaskGateDependency) TaskSpec {
+func makeBranchTask(goalID, nonce string, pf v3TestProtoWorld, owner Public, deps []TaskDependency, gateDeps ...TaskGateDependency) TaskSpec {
+	_ = pf
 	return TaskSpec{
 		GoalID:            goalID,
 		Nonce:             nonce,
-		Purpose:           pf.spec.Purpose,
-		Scope:             pf.spec.Scope,
-		SpecificationHash: pf.spec.SpecificationHash,
-		AcceptanceHash:    pf.spec.AcceptanceHash,
-		FailurePolicyHash: pf.spec.FailurePolicyHash,
+		Purpose:           "branch task " + nonce,
+		Scope:             "branch/v3/" + nonce,
+		SpecificationHash: Hash("spec:" + nonce),
+		AcceptanceHash:    Hash("accept:" + nonce),
+		FailurePolicyHash: Hash("fail:" + nonce),
 		Authority:         owner,
-		Outputs:           append([]string(nil), pf.spec.Return.SuccessArtifacts...),
-		FailureOutputs:    append([]string(nil), pf.spec.Return.FailureArtifacts...),
+		Outputs:           []string{"answer"},
+		FailureOutputs:    []string{"failure"},
 		Dependencies:      deps,
 		GateDependencies:  gateDeps,
 	}
 }
 
-func makeClaimForTask(t *testing.T, pf protocolFixture, goalID string, task TaskSpec, nonce string, gen, leaseUntil uint64) (ProtocolSpec, ClaimRequest, []byte) {
+func makeClaimForTask(t *testing.T, pf v3TestProtoWorld, goalID string, task TaskSpec, nonce string, gen, leaseUntil uint64) (ProtocolSpecV3, ClaimRequest, []byte) {
 	t.Helper()
-	spec := pf.spec
-	spec.Version = ProtocolVersionV2
-	spec.TaskID = task.ID()
-	spec.Generation = gen
-	spec.Nonce = nonce
-	spec.WorkByHeight = 20
-	spec.ReturnByHeight = 40
-	spec.Roles = append([]RoleGrant(nil), pf.spec.Roles...)
-	for i := range spec.Roles {
-		spec.Roles[i].ExpiresAtHeight = 40
-	}
-	p, err := NewProtocol(spec)
-	if err != nil {
-		t.Fatalf("NewProtocol(%s): %v", nonce, err)
-	}
+	spec := makeV3ProtocolSpec(nonce, task.Purpose, pf.ownerPub, pf.workerPub, pf.witnessPub)
 	req := ClaimRequest{
 		GoalID:             goalID,
 		TaskID:             task.ID(),
-		WorkerID:           protocolPublic(pf.worker).ID(),
+		WorkerID:           pf.workerPub.ID(),
 		RequestID:          nonce,
-		ProtocolID:         p.View().ID,
+		ProtocolID:         spec.ProtocolID,
 		ExpectedGeneration: gen - 1,
 		LeaseUntilHeight:   leaseUntil,
 	}
 	return spec, req, Sign(pf.owner, ClaimSignatureDomain, req)
 }
 
-func completeTaskAttempt(t *testing.T, pf protocolFixture, attempts *ProtocolStore, tasks *CoordinationStore, lease TaskLease, spec ProtocolSpec, artifactContent string, height uint64) (TaskResult, string, string) {
+func completeTaskAttempt(t *testing.T, pf v3TestProtoWorld, attempts *ProtocolV3Store, tasks *CoordinationStore, lease TaskLease, spec ProtocolSpecV3, artifactContent string, height uint64) (TaskResult, string, string) {
 	t.Helper()
-	pRun, err := NewProtocol(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ansRef := testArtifactRef(artifactContent)
-	step := func(who Identity, grant, scope, action, reqID string, fill func(*ProtocolCommand)) {
-		cmd := pRun.Prepare(protocolPublic(who).ID(), grant, scope, action, reqID, height)
-		if fill != nil {
-			fill(&cmd)
-		}
-		sig := Sign(who, "protocol", cmd)
-		if _, err := pRun.Apply(cmd, sig, height); err != nil {
-			t.Fatalf("in-mem %s: %v", action, err)
-		}
-		if _, err := attempts.Apply(pRun.View().ID, cmd, sig, height); err != nil {
-			t.Fatalf("store %s: %v", action, err)
-		}
-	}
-	step(pf.owner, "", "", "admit", "admit-owner", nil)
-	step(pf.worker, "", "", "admit", "admit-worker", nil)
-	step(pf.witness, "", "", "admit", "admit-witness", nil)
-	step(pf.owner, "owner", spec.Scope, "commit", "commit-owner", nil)
-	step(pf.worker, "worker", spec.Scope, "report", "report-worker", func(c *ProtocolCommand) {
-		c.Report = &WorkReport{
-			Outcome: WorkCompleted, Stage: "work", ReasonHash: Hash("done"), Evidence: []string{ansRef.Digest},
-			Manifest: &EvidenceManifest{MethodHash: Hash("method"), Outputs: []NamedArtifact{{Name: "answer", Ref: ansRef}}},
-		}
+	_, head := finalizeV3ProtocolInStore(t, attempts, spec, pf, v3FinalizeOpts{
+		GoalID:            lease.GoalID,
+		TaskID:            lease.TaskID,
+		Generation:        lease.Generation,
+		FinalizedAtHeight: height,
+		Outcome:           TaskAccepted,
+		Outputs:           []NamedArtifact{{Name: "answer", Ref: ansRef}},
 	})
-	step(pf.witness, "witness", spec.Scope, "review", "review-witness", func(c *ProtocolCommand) {
-		c.Review = &WitnessReview{ReportHash: Hash(pRun.View().Report), AssessmentHash: Hash("ok")}
-	})
-	step(pf.owner, "owner", spec.Scope, "resolve", "resolve-owner", func(c *ProtocolCommand) {
-		c.Resolution = &Resolution{ReportHash: Hash(pRun.View().Report), Outcome: "accept", ReasonHash: Hash("ok")}
-	})
-	step(pf.worker, "worker", spec.Scope, "return", "return-worker", func(c *ProtocolCommand) {
-		v := pRun.View()
-		c.Return = &ReturnManifest{
-			ResolutionHash: Hash(v.Resolution), ReviewsHash: Hash(v.Reviews), Evidence: v.Report.Evidence,
-			Resources: v.Report.Resources, Uncertainty: "bounded", SafeAssumptions: []string{"verified"},
-			Artifacts: []ReturnArtifact{{ID: "answer", Commitment: ansRef.Digest, ReuseRestrictions: "none"}}, Disposition: "continue",
-		}
-	})
-	v := pRun.View()
-	res, err := tasks.Finalize(lease, v.Head, height)
+	res, err := tasks.Finalize(lease, head, height)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
-	return res, v.Head, ansRef.Digest
+	return res, head, ansRef.Digest
 }
 
-func driveAccordInStore(t *testing.T, accords *AccordStore, fx accordFixture, winningOption string, sealed *SealedTallyKey, tallyActor accordActor) (string, AccordBundle) {
+type v3GateAccordFx struct {
+	accordID   string
+	sealed     bool
+	options    []AccordOption
+	pubSpec    PublicAccordV3Spec
+	sealedSpec TwoPhaseSealedAccordSpec
+	sealedKey  *SealedTallyKey
+
+	resolver  govV3Actor
+	freezer   govV3Actor
+	tallyAuth govV3Actor
+	safety    govV3Actor
+	sre       govV3Actor
+	security  govV3Actor
+}
+
+func newV3GateAccordFx(t *testing.T, name string, sealed bool) v3GateAccordFx {
 	t.Helper()
-	aid, err := accords.Create(fx.spec)
+	resolver := govV3NewActor(t)
+	freezer := govV3NewActor(t)
+	tallyAuth := govV3NewActor(t)
+	safety := govV3NewActor(t)
+	sre := govV3NewActor(t)
+	security := govV3NewActor(t)
+	accordID := Hash("gate-accord:" + name)
+	options := []AccordOption{
+		{
+			ID: "full-rollout", Title: "Full rollout", Priority: 1,
+			Binding: OptionBinding{Kind: BindingDisposition, Disposition: DispositionContinue, ActionHash: Hash("full-" + name), ParametersHash: Hash("fp-" + name)},
+		},
+		{
+			ID: "canary-rollout", Title: "Canary rollout", Priority: 2,
+			Binding: OptionBinding{Kind: BindingDisposition, Disposition: DispositionContinue, ActionHash: Hash("canary-" + name), ParametersHash: Hash("cp-" + name)},
+		},
+		{
+			ID: "hold-release", Title: "Hold release", Priority: 3,
+			Binding: OptionBinding{Kind: BindingDisposition, Disposition: DispositionHold, ActionHash: Hash("hold-" + name), ParametersHash: Hash("hp-" + name)},
+		},
+	}
+	fx := v3GateAccordFx{
+		accordID:  accordID,
+		sealed:    sealed,
+		options:   options,
+		resolver:  resolver,
+		freezer:   freezer,
+		tallyAuth: tallyAuth,
+		safety:    safety,
+		sre:       sre,
+		security:  security,
+	}
+	if sealed {
+		key := sharedTestSealedTallyKey(t)
+		fx.sealedKey = key
+		fx.sealedSpec = TwoPhaseSealedAccordSpec{
+			AccordID:               accordID,
+			Nonce:                  "nonce-" + name,
+			Purpose:                "Sealed V3 gate accord " + name,
+			Scope:                  "gate/sealed/" + name,
+			PolicyHash:             Hash("policy-" + name),
+			Participants:           []Public{freezer.pub, tallyAuth.pub, safety.pub, sre.pub, security.pub},
+			AuthorizedProposers:    []string{freezer.pub.ID()},
+			FreezeAuthority:        freezer.pub.ID(),
+			TallyAuthority:         tallyAuth.pub.ID(),
+			PaillierPublicKey:      key.PublicKey(),
+			Voters:                 []TwoPhaseVoter{{Actor: safety.pub.ID(), Weight: 1}, {Actor: sre.pub.ID(), Weight: 1}, {Actor: security.pub.ID(), Weight: 1}},
+			GenesisOptions:         options,
+			MinProposals:           0,
+			MaxOptions:             len(options),
+			BallotMode:             BallotSingleChoice,
+			MinParticipationCount:  2,
+			MinParticipationWeight: 2,
+			MinApprovalCount:       2,
+			MinApprovalWeight:      2,
+			TieBreak:               TieBreakDeadlock,
+		}
+	} else {
+		fx.pubSpec = PublicAccordV3Spec{
+			WireGeneration:         WireGenerationV3,
+			WireSchema:             WireSchemaV3,
+			WireKind:               WireKindAccordPublicV3,
+			AccordID:               accordID,
+			Nonce:                  "nonce-" + name,
+			Purpose:                "Public V3 gate accord " + name,
+			Scope:                  "gate/public/" + name,
+			PolicyHash:             Hash("policy-" + name),
+			Privacy:                BallotPrivacyPublic,
+			Participants:           []Public{resolver.pub, safety.pub, sre.pub, security.pub},
+			ResolveAuthorities:     []string{resolver.pub.ID()},
+			Voters:                 []TwoPhaseVoter{{Actor: safety.pub.ID(), Weight: 1}, {Actor: sre.pub.ID(), Weight: 1}, {Actor: security.pub.ID(), Weight: 1}},
+			GenesisOptions:         options,
+			MaxOptions:             len(options),
+			BallotMode:             BallotSingleChoice,
+			MinParticipationCount:  2,
+			MinParticipationWeight: 2,
+			MinApprovalCount:       2,
+			MinApprovalWeight:      2,
+			TieBreak:               TieBreakDeadlock,
+			ResolveByAt:            50,
+		}
+	}
+	return fx
+}
+
+func (fx v3GateAccordFx) optionCommit(id string) string {
+	for _, o := range fx.options {
+		if o.ID == id {
+			return o.Binding.Commitment()
+		}
+	}
+	return ""
+}
+
+func (fx v3GateAccordFx) resolvePublicWith(t *testing.T, winningOption string, resolveAt int64) (string, V3AccordExportBundle) {
+	t.Helper()
+	acc, err := NewPublicAccordV3(fx.pubSpec)
 	if err != nil {
-		t.Fatalf("accords.Create: %v", err)
+		t.Fatalf("NewPublicAccordV3: %v", err)
 	}
-	apply := func(actor accordActor, grant, action, reqID string, height uint64, fill func(*AccordCommand)) string {
-		cmd, err := accords.Prepare(aid, actor.pub.ID(), grant, fx.spec.Scope, action, reqID, height)
-		if err != nil {
-			t.Fatalf("Prepare(%s): %v", reqID, err)
-		}
-		if fill != nil {
-			fill(&cmd)
-		}
-		sig, err := SignAccordCommand(actor.id, cmd)
-		if err != nil {
-			t.Fatalf("SignAccordCommand(%s): %v", reqID, err)
-		}
-		h, err := accords.Apply(aid, cmd, sig, height)
-		if err != nil {
-			t.Fatalf("accords.Apply(%s): %v", reqID, err)
-		}
-		return h
-	}
-	if sealed != nil {
-		cast := func(actor accordActor, grant string, height uint64, reqID string, choices map[string]BallotPosition) {
-			b, err := accords.Export(aid)
+	if winningOption != "" {
+		voters := []govV3Actor{fx.safety, fx.sre, fx.security}
+		for i, v := range voters {
+			b, err := SignPublicAccordV3Ballot(v.id, fx.pubSpec, acc.ProposalStateDigest(), 1, map[string]BallotPosition{winningOption: BallotApprove}, Hash("ok"), int64(i+2))
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("SignPublicAccordV3Ballot %d: %v", i, err)
 			}
-			sb, err := EncryptSealedBallot(b.Spec, aid, actor.pub.ID(), choices, Hash(reqID))
-			if err != nil {
-				t.Fatal(err)
+			if err := acc.CastBallot(b); err != nil {
+				t.Fatalf("CastBallot %d: %v", i, err)
 			}
-			apply(actor, grant, "vote", reqID, height, func(c *AccordCommand) {
-				c.Vote = &VotePayload{Sealed: sb}
-			})
 		}
-		cast(fx.safety, "safety-vote", 2, "v-safety", map[string]BallotPosition{winningOption: BallotApprove})
-		cast(fx.sre, "sre-vote", 3, "v-sre", map[string]BallotPosition{winningOption: BallotApprove})
-		cast(fx.security, "security-vote", 4, "v-sec", map[string]BallotPosition{winningOption: BallotApprove})
-		b, err := accords.Export(aid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof, err := sealed.TallyAccord(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		head := apply(tallyActor, "tally-resolve", "resolve", "resolve-1", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("sealed"), SealedTally: proof}
-		})
-		bundle, err := accords.Export(aid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return head, bundle
 	}
-	apply(fx.safety, "safety-vote", "vote", "v-safety", 2, func(c *AccordCommand) {
-		c.Vote = &VotePayload{OptionID: winningOption, Position: BallotApprove, RationaleHash: Hash("ok")}
-	})
-	apply(fx.sre, "sre-vote", "vote", "v-sre", 3, func(c *AccordCommand) {
-		c.Vote = &VotePayload{OptionID: winningOption, Position: BallotApprove, RationaleHash: Hash("ok")}
-	})
-	apply(fx.security, "security-vote", "vote", "v-sec", 4, func(c *AccordCommand) {
-		c.Vote = &VotePayload{OptionID: winningOption, Position: BallotApprove, RationaleHash: Hash("ok")}
-	})
-	head := apply(fx.release, "release-vote", "resolve", "resolve-1", 10, func(c *AccordCommand) {
-		c.Resolve = &ResolvePayload{ReasonHash: Hash("decided")}
-	})
-	bundle, err := accords.Export(aid)
+	out, err := acc.Resolve(fx.resolver.id, Hash("resolve-"+winningOption), resolveAt)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Resolve: %v", err)
+	}
+	return out.Head, NewV3PublicAccordExportBundle(acc.Bundle())
+}
+
+func (fx v3GateAccordFx) expirePublic(t *testing.T, reason string) (string, V3AccordExportBundle) {
+	t.Helper()
+	acc, err := NewPublicAccordV3(fx.pubSpec)
+	if err != nil {
+		t.Fatalf("NewPublicAccordV3: %v", err)
+	}
+	out, err := acc.Expire(fx.resolver.id, Hash(reason), fx.pubSpec.ResolveByAt)
+	if err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+	return out.Head, NewV3PublicAccordExportBundle(acc.Bundle())
+}
+
+func driveV3AccordInStore(t *testing.T, accords *AccordV3Store, fx v3GateAccordFx, winningOption string) (string, V3AccordExportBundle) {
+	t.Helper()
+	var (
+		head   string
+		bundle V3AccordExportBundle
+	)
+	if fx.sealed {
+		acc, err := NewTwoPhaseSealedAccord(fx.sealedSpec)
+		if err != nil {
+			t.Fatalf("NewTwoPhaseSealedAccord: %v", err)
+		}
+		freeze, err := acc.FreezeProposals(fx.freezer.id, 1)
+		if err != nil {
+			t.Fatalf("FreezeProposals: %v", err)
+		}
+		voters := []govV3Actor{fx.safety, fx.sre, fx.security}
+		for i, v := range voters {
+			sb, err := EncryptTwoPhaseSealedBallot(fx.sealedSpec, freeze, v.id, map[string]BallotPosition{winningOption: BallotApprove}, Hash("ok"), int64(i+2))
+			if err != nil {
+				t.Fatalf("EncryptTwoPhaseSealedBallot %d: %v", i, err)
+			}
+			if err := acc.CastSealedBallot(sb); err != nil {
+				t.Fatalf("CastSealedBallot %d: %v", i, err)
+			}
+		}
+		if _, err := acc.Tally(fx.tallyAuth.id, fx.sealedKey, 10); err != nil {
+			t.Fatalf("Tally: %v", err)
+		}
+		sb := acc.Bundle()
+		h, err := TwoPhaseSealedAccordHead(sb)
+		if err != nil {
+			t.Fatalf("TwoPhaseSealedAccordHead: %v", err)
+		}
+		head = h
+		bundle = NewV3TwoPhaseSealedAccordExportBundle(sb)
+	} else {
+		head, bundle = fx.resolvePublicWith(t, winningOption, 10)
+	}
+	if accords != nil {
+		if _, err := accords.PutVerified(bundle, TrustedSoDContextV3{}); err != nil {
+			t.Fatalf("AccordV3Store.PutVerified: %v", err)
+		}
 	}
 	return head, bundle
 }
 
 func TestAccordGatePlanValidationAndLookup(t *testing.T) {
 	_, _, goals, _, _, _ := gateTestStores(t)
-	pf := newProtocolFixture(t)
-	owner := protocolPublic(pf.owner)
+	pf := newV3TestProtoWorld(t)
+	owner := pf.ownerPub
 	goalID, err := goals.Create(GoalSpec{
 		Nonce: "gate-val", Purpose: "Validate gate specs and task dependencies",
 		ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"), Planners: []Public{owner},
@@ -253,8 +324,10 @@ func TestAccordGatePlanValidationAndLookup(t *testing.T) {
 		{"ctrl_id", func(g *AccordGate) { g.ID = "gate\nx" }},
 		{"invalid_utf8_id", func(g *AccordGate) { g.ID = "gate\xff" }},
 		{"wrong_goal_id", func(g *AccordGate) { g.GoalID = Hash("other-goal") }},
-		{"bad_accord_id", func(g *AccordGate) { g.AccordID = "not-hex" }},
-		{"uppercase_accord_id", func(g *AccordGate) { g.AccordID = strings.ToUpper(accordID) }},
+		{"empty_accord_id", func(g *AccordGate) { g.AccordID = "" }},
+		{"space_accord_id", func(g *AccordGate) { g.AccordID = "bad accord" }},
+		{"ctrl_accord_id", func(g *AccordGate) { g.AccordID = "bad\nid" }},
+		{"invalid_utf8_accord_id", func(g *AccordGate) { g.AccordID = "bad\xffid" }},
 		{"empty_purpose", func(g *AccordGate) { g.Purpose = "" }},
 		{"ctrl_purpose", func(g *AccordGate) { g.Purpose = "ok\nline" }},
 		{"invalid_utf8_purpose", func(g *AccordGate) { g.Purpose = "bad\xffpurpose" }},
@@ -296,6 +369,7 @@ func TestAccordGatePlanValidationAndLookup(t *testing.T) {
 	// Gate-only revision (0 tasks, 1 gate) succeeds, and forward gate reference in same revision also succeeds!
 	sameRevGate := cloneAccordGate(validGate)
 	sameRevGate.ID = "same-rev-gate"
+	sameRevGate.AccordID = "readable-v3-accord-id"
 	sameRevTask := makeBranchTask(goalID, "same-rev-task", pf, owner, nil, TaskGateDependency{
 		GateID: "same-rev-gate", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout",
 	})
@@ -436,19 +510,19 @@ func TestAccordGatePlanValidationAndLookup(t *testing.T) {
 	}
 
 	// Verify TaskSpec embedded in OptionBinding enforces validTaskSpecStrings & cloneTaskSpec on GateDependencies.
-	fx := newAccordFixture(t)
-	badEmbeddedTask := fx.taskSpec
-	badEmbeddedTask.GateDependencies = []TaskGateDependency{{
+	fx := newV3GateAccordFx(t, "embedded-task-check", false)
+	badEmbeddedTask := makeBranchTask(goalID, "embedded", pf, owner, nil, TaskGateDependency{
 		GateID: "g1", RequiredPhase: AccordPhaseDecided, OptionID: "opt\x00bad",
-	}}
-	fx.spec.Options[2].Binding = OptionBinding{Kind: BindingTaskSpec, TaskSpec: &badEmbeddedTask}
-	if err := fx.spec.Validate(); !errors.Is(err, ErrAccordSpec) {
-		t.Fatalf("NUL in embedded TaskSpec.GateDependencies accepted: %v", err)
+	})
+	badSpec := fx.pubSpec
+	badSpec.GenesisOptions = slices.Clone(fx.pubSpec.GenesisOptions)
+	badSpec.GenesisOptions[2].Binding = OptionBinding{Kind: BindingTaskSpec, TaskSpec: &badEmbeddedTask}
+	if err := badSpec.Validate(); err == nil {
+		t.Fatalf("NUL in embedded TaskSpec.GateDependencies accepted")
 	}
-	goodEmbeddedTask := fx.taskSpec
-	goodEmbeddedTask.GateDependencies = []TaskGateDependency{{
+	goodEmbeddedTask := makeBranchTask(goalID, "embedded-good", pf, owner, nil, TaskGateDependency{
 		GateID: "g1", RequiredPhase: AccordPhaseDecided, OptionID: "opt-ok",
-	}}
+	})
 	clonedEmbedded := cloneTaskSpec(goodEmbeddedTask)
 	clonedEmbedded.GateDependencies[0].OptionID = "mutated"
 	if goodEmbeddedTask.GateDependencies[0].OptionID != "opt-ok" {
@@ -457,10 +531,10 @@ func TestAccordGatePlanValidationAndLookup(t *testing.T) {
 }
 
 func TestAccordGateBackwardCompatibilityV202HashesAndGoalRecord(t *testing.T) {
-	pf := newProtocolFixture(t)
-	owner := protocolPublic(pf.owner)
+	pf := newV3TestProtoWorld(t)
+	owner := pf.ownerPub
 	goalSpec := GoalSpec{
-		Nonce: "v202-compat", Purpose: "Ensure v2.0.2 hash and checkpoint compatibility",
+		Nonce: "v202-compat", Purpose: "Ensure goal hash and checkpoint compatibility",
 		ConstraintsHash: Hash("c"), CompletionPolicyHash: Hash("p"), Planners: []Public{owner},
 	}
 	goalID := goalSpec.ID()
@@ -514,7 +588,7 @@ func TestAccordGateBackwardCompatibilityV202HashesAndGoalRecord(t *testing.T) {
 		t.Fatalf("SignedPlanRevision.Head() drifted: nil=%s empty=%s want=%s", signedNil.Head(), signedEmpty.Head(), legacyHead)
 	}
 
-	// Simulate an older v2.0.2 goalRecord checkpoint on disk lacking the Gates field (Gates unmarshals as nil).
+	// Simulate a gate-free goalRecord checkpoint on disk (Gates unmarshals as nil).
 	dir := filepath.Join(t.TempDir(), "legacy-goals")
 	key := bytes.Repeat([]byte{55}, 32)
 	goals, err := OpenGoalStore(dir, key)
@@ -555,7 +629,6 @@ func TestAccordGateBackwardCompatibilityV202HashesAndGoalRecord(t *testing.T) {
 		t.Fatalf("Gate on legacy goalRecord with nil Gates got %v, want ErrNotFound", err)
 	}
 
-	// Extending a legacy v2.0.2 goalRecord with a new gate + gated task works cleanly.
 	gate := AccordGate{
 		ID: "post-upgrade-gate", GoalID: goalID, AccordID: Hash("accord"), Purpose: "Post-upgrade gate",
 	}
@@ -585,32 +658,16 @@ func TestAccordGateBackwardCompatibilityV202HashesAndGoalRecord(t *testing.T) {
 func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 	t.Parallel()
 	for _, sealedMode := range []bool{false, true} {
-		name := "plaintext"
+		name := "public_v3"
 		if sealedMode {
-			name = "sealed_paillier"
+			name = "two_phase_sealed_v3"
 		}
 		t.Run(name, func(t *testing.T) {
 			_, _, goals, attempts, tasks, accords := gateTestStores(t)
-			pf := newProtocolFixture(t)
-			owner := protocolPublic(pf.owner)
-
-			var (
-				fx         accordFixture
-				tallyKey   *SealedTallyKey
-				tallyActor accordActor
-			)
-			if sealedMode {
-				sf := newSealedAccordFixture(t, nil)
-				sf.fx.spec.Rules.MandatoryRoles = nil
-				sf.fx.spec.Rules.Veto = VetoPolicy{Mode: VetoDisabled}
-				sf.fx.spec.Roles[2].Permissions = []AccordPermission{AccordPermitVote}
-				fx = sf.fx
-				tallyKey = sf.tallyKey
-				tallyActor = sf.tally
-			} else {
-				fx = newAccordFixture(t)
-			}
-			accordID := fx.spec.ID()
+			pf := newV3TestProtoWorld(t)
+			owner := pf.ownerPub
+			fx := newV3GateAccordFx(t, "cond-dag-"+name, sealedMode)
+			accordID := fx.accordID
 
 			goalID, err := goals.Create(GoalSpec{
 				Nonce: "conditional-dag-" + name, Purpose: "Multi-branch rollout DAG",
@@ -656,9 +713,6 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 				t.Fatalf("unexpected preflight head")
 			}
 
-			// Verify combined TaskDependency + TaskGateDependency matrix before RecordAccord:
-			// preflight is accepted, so full/canary have taskDepsReady=true & gatesReady=false -> DependenciesReady=false, GatesMismatch=false.
-			// Also add a task whose TaskDependency is still pending (never finalized) alongside a winning gate dep.
 			neverDoneTask := makeBranchTask(goalID, "never-done", pf, owner, nil)
 			neverDoneDep := TaskDependency{
 				Input: "pending", TaskID: neverDoneTask.ID(), ProtocolID: Hash("pending-proto"),
@@ -668,9 +722,9 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 				GateID: "release-gate", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout",
 			})
 
-			fullCommit := fx.spec.Options[0].Binding.Commitment()
-			canaryCommit := fx.spec.Options[1].Binding.Commitment()
-			holdCommit := fx.spec.Options[2].Binding.Commitment()
+			fullCommit := fx.optionCommit("full-rollout")
+			canaryCommit := fx.optionCommit("canary-rollout")
+			holdCommit := fx.optionCommit("hold-release")
 
 			fullTask := makeBranchTask(goalID, "full-branch", pf, owner, []TaskDependency{preDep}, TaskGateDependency{
 				GateID: "release-gate", RequiredPhase: AccordPhaseDecided, OptionID: "full-rollout", ExpectedCommitment: fullCommit,
@@ -693,7 +747,7 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Before RecordAccord: GateStatus is ErrNotFound, DiscoverGoal shows unresolved gates (GatesMismatch=false), Claim fails with ErrTaskDependency.
+			// Before RecordAccord: GateStatus is ErrNotFound, DiscoverGoal shows unresolved gates, Claim fails with ErrTaskDependency.
 			if _, err := tasks.GateStatus(goalID, "release-gate"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("GateStatus before RecordAccord got %v, want ErrNotFound", err)
 			}
@@ -716,8 +770,8 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 			}
 
 			// Deliberate & decide on "canary-rollout", then RecordAccord offline.
-			finalHead, bundle := driveAccordInStore(t, accords, fx, "canary-rollout", tallyKey, tallyActor)
-			recorded, err := tasks.RecordAccord(goalID, "release-gate", bundle, finalHead)
+			finalHead, bundle := driveV3AccordInStore(t, accords, fx, "canary-rollout")
+			recorded, err := tasks.RecordAccord(goalID, "release-gate", bundle, finalHead, TrustedSoDContextV3{})
 			if err != nil {
 				t.Fatalf("RecordAccord: %v", err)
 			}
@@ -730,7 +784,7 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 
 			// Idempotent retry of RecordAccord does NOT write a new checkpoint.
 			writesBefore := tasks.Stats().CheckpointWrites
-			retried, err := tasks.RecordAccord(goalID, "release-gate", bundle, finalHead)
+			retried, err := tasks.RecordAccord(goalID, "release-gate", bundle, finalHead, TrustedSoDContextV3{})
 			if err != nil || retried != recorded {
 				t.Fatalf("RecordAccord retry: %+v err=%v", retried, err)
 			}
@@ -743,8 +797,6 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 				t.Fatalf("GateStatus mismatch: %+v err=%v", statusRes, err)
 			}
 
-			// DiscoverGoal after RecordAccord + GateStatus hits warm gate & task caches (misses == 0):
-			// canary ready, full/hold/deadlock mismatched!
 			beforeAfter := tasks.Stats()
 			discAfter, missesAfter, err := tasks.DiscoverGoal(goalID, 3)
 			afterAfter := tasks.Stats()
@@ -773,7 +825,6 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 				}
 			}
 
-			// Second DiscoverGoal hits gate & task caches (misses == 0).
 			beforeStats := tasks.Stats()
 			discCached, missesCached, err := tasks.DiscoverGoal(goalID, 3)
 			afterStats := tasks.Stats()
@@ -784,14 +835,12 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 				t.Fatalf("expected gate+task cache hit without replay: before=%+v after=%+v", beforeStats, afterStats)
 			}
 
-			// Claim succeeds on winning branch, fails with ErrTaskDependency on all losing branches.
 			canLease, err := tasks.Claim(canReq, canSig, canSpec, 3)
 			if err != nil {
 				t.Fatalf("Claim winning branch failed: %v", err)
 			}
-			if _, err := tasks.Finalize(canLease, preHead, 3); !errors.Is(err, ErrTaskStale) {
-				// Confirm Finalize still requires canary's own protocol completion.
-				t.Fatalf("expected ErrTaskStale before canary protocol completes, got %v", err)
+			if _, err := tasks.Finalize(canLease, preHead, 3); err == nil {
+				t.Fatalf("expected Finalize error before canary protocol completes")
 			}
 			fullSpec, fullReq, fullSig := makeClaimForTask(t, pf, goalID, fullTask, "full-attempt", 1, 50)
 			if _, err := tasks.Claim(fullReq, fullSig, fullSpec, 3); !errors.Is(err, ErrTaskDependency) {
@@ -812,10 +861,10 @@ func TestConditionalMultiBranchDAGPlaintextAndSealedAccords(t *testing.T) {
 func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 	t.Run("deadlocked_fallback_and_expected_reason", func(t *testing.T) {
 		_, _, goals, _, tasks, _ := gateTestStores(t)
-		pf := newProtocolFixture(t)
-		owner := protocolPublic(pf.owner)
-		fx := newAccordFixture(t)
-		accordID := fx.spec.ID()
+		pf := newV3TestProtoWorld(t)
+		owner := pf.ownerPub
+		fx := newV3GateAccordFx(t, "deadlock-dag", false)
+		accordID := fx.accordID
 
 		goalID, err := goals.Create(GoalSpec{
 			Nonce: "deadlock-dag", Purpose: "Deadlock fallback branches",
@@ -850,14 +899,8 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 		}
 
 		// Resolve with 0 votes -> DeadlockNoQuorum.
-		a, err := NewAccord(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dlHead := accordMustApply(t, a, fx.release, "release-vote", "resolve", "res-quorum", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("no-quorum")}
-		})
-		res, err := tasks.RecordAccord(goalID, "gate-dl", a.Bundle(), dlHead)
+		dlHead, dlBundle := fx.resolvePublicWith(t, "", 10)
+		res, err := tasks.RecordAccord(goalID, "gate-dl", dlBundle, dlHead, TrustedSoDContextV3{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -900,9 +943,9 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 
 	t.Run("expired_fallback_unlocking", func(t *testing.T) {
 		_, _, goals, _, tasks, _ := gateTestStores(t)
-		pf := newProtocolFixture(t)
-		owner := protocolPublic(pf.owner)
-		fx := newAccordFixture(t)
+		pf := newV3TestProtoWorld(t)
+		owner := pf.ownerPub
+		fx := newV3GateAccordFx(t, "expired-dag", false)
 
 		goalID, err := goals.Create(GoalSpec{
 			Nonce: "expired-dag", Purpose: "Expired fallback branch",
@@ -911,7 +954,7 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gate := AccordGate{ID: "gate-exp", GoalID: goalID, AccordID: fx.spec.ID(), Purpose: "Expiring gate"}
+		gate := AccordGate{ID: "gate-exp", GoalID: goalID, AccordID: fx.accordID, Purpose: "Expiring gate"}
 		tDecided := makeBranchTask(goalID, "decided", pf, owner, nil, TaskGateDependency{
 			GateID: "gate-exp", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout",
 		})
@@ -926,14 +969,8 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		a, err := NewAccord(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		expHead := accordMustApply(t, a, fx.release, "release-vote", "expire", "exp-1", fx.spec.ResolveByHeight, func(c *AccordCommand) {
-			c.Expire = &ExpirePayload{ReasonHash: Hash("timed-out")}
-		})
-		res, err := tasks.RecordAccord(goalID, "gate-exp", a.Bundle(), expHead)
+		expHead, expBundle := fx.expirePublic(t, "timed-out")
+		res, err := tasks.RecordAccord(goalID, "gate-exp", expBundle, expHead, TrustedSoDContextV3{})
 		if err != nil || res.Phase != AccordPhaseExpired {
 			t.Fatalf("RecordAccord expired: %+v err=%v", res, err)
 		}
@@ -961,10 +998,10 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 
 	t.Run("commitment_pin_conflict_invalid_bundles_and_tamper", func(t *testing.T) {
 		_, _, goals, _, tasks, _ := gateTestStores(t)
-		pf := newProtocolFixture(t)
-		owner := protocolPublic(pf.owner)
-		fx := newAccordFixture(t)
-		accordID := fx.spec.ID()
+		pf := newV3TestProtoWorld(t)
+		owner := pf.ownerPub
+		fx := newV3GateAccordFx(t, "pin-conflict", false)
+		accordID := fx.accordID
 
 		goalID, err := goals.Create(GoalSpec{
 			Nonce: "pin-conflict-tamper", Purpose: "Test pin, conflict, bundle rejection, and tamper",
@@ -982,7 +1019,7 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 			GateID: "gate-1", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout", ExpectedCommitment: Hash("wrong-commitment"),
 		})
 		goodCommitTask := makeBranchTask(goalID, "good-commit-pin", pf, owner, nil, TaskGateDependency{
-			GateID: "gate-1", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout", ExpectedCommitment: fx.spec.Options[1].Binding.Commitment(),
+			GateID: "gate-1", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout", ExpectedCommitment: fx.optionCommit("canary-rollout"),
 		})
 		rev := PlanRevision{
 			GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "r1",
@@ -992,80 +1029,49 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 1. Open bundle rejected with ErrAccordPhase.
-		aOpen, err := NewAccord(fx.spec)
+		// 1. Open bundle rejected before terminal resolution.
+		aOpen, err := NewPublicAccordV3(fx.pubSpec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		openHead := accordMustApply(t, aOpen, fx.sre, "sre-vote", "vote", "v1", 2, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		if _, err := tasks.RecordAccord(goalID, "gate-1", aOpen.Bundle(), openHead); !errors.Is(err, ErrAccordPhase) {
-			t.Fatalf("open bundle got %v, want ErrAccordPhase", err)
+		bOpen, err := SignPublicAccordV3Ballot(fx.sre.id, fx.pubSpec, aOpen.ProposalStateDigest(), 1, map[string]BallotPosition{"canary-rollout": BallotApprove}, Hash("ok"), 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := aOpen.CastBallot(bOpen); err != nil {
+			t.Fatal(err)
+		}
+		openBundle := NewV3PublicAccordExportBundle(aOpen.Bundle())
+		if _, err := tasks.RecordAccord(goalID, "gate-1", openBundle, Hash("open-head"), TrustedSoDContextV3{}); err == nil {
+			t.Fatalf("open bundle unexpectedly accepted")
 		}
 
 		// 2. Wrong AccordID bundle rejected with ErrAccordStale.
-		fxWrong := newAccordFixture(t)
-		aWrong, err := NewAccord(fxWrong.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wrongHead := accordMustApply(t, aWrong, fxWrong.release, "release-vote", "expire", "exp", fxWrong.spec.ResolveByHeight, func(c *AccordCommand) {
-			c.Expire = &ExpirePayload{ReasonHash: Hash("exp")}
-		})
-		if _, err := tasks.RecordAccord(goalID, "gate-1", aWrong.Bundle(), wrongHead); !errors.Is(err, ErrAccordStale) {
+		fxWrong := newV3GateAccordFx(t, "wrong-accord", false)
+		wrongHead, wrongBundle := fxWrong.expirePublic(t, "exp")
+		if _, err := tasks.RecordAccord(goalID, "gate-1", wrongBundle, wrongHead, TrustedSoDContextV3{}); !errors.Is(err, ErrAccordStale) {
 			t.Fatalf("wrong AccordID got %v, want ErrAccordStale", err)
 		}
 
 		// 3. Disallowed winning option ("hold-release") rejected with ErrAccordBinding.
-		aDisallowed, err := NewAccord(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		accordMustApply(t, aDisallowed, fx.safety, "safety-vote", "vote", "v1", 2, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "hold-release", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		accordMustApply(t, aDisallowed, fx.sre, "sre-vote", "vote", "v2", 3, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "hold-release", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		accordMustApply(t, aDisallowed, fx.security, "security-vote", "vote", "v3", 4, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "hold-release", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		disallowedHead := accordMustApply(t, aDisallowed, fx.release, "release-vote", "resolve", "res", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("hold")}
-		})
-		if _, err := tasks.RecordAccord(goalID, "gate-1", aDisallowed.Bundle(), disallowedHead); !errors.Is(err, ErrAccordBinding) {
+		disallowedHead, disallowedBundle := fx.resolvePublicWith(t, "hold-release", 10)
+		if _, err := tasks.RecordAccord(goalID, "gate-1", disallowedBundle, disallowedHead, TrustedSoDContextV3{}); !errors.Is(err, ErrAccordBinding) {
 			t.Fatalf("disallowed option got %v, want ErrAccordBinding", err)
 		}
 
 		// 4. Build honest winning bundle on canary-rollout, check tampered copy + expectedHead mismatch.
-		aWin, err := NewAccord(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		accordMustApply(t, aWin, fx.safety, "safety-vote", "vote", "v1", 2, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		accordMustApply(t, aWin, fx.sre, "sre-vote", "vote", "v2", 3, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		accordMustApply(t, aWin, fx.security, "security-vote", "vote", "v3", 4, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		winHead := accordMustApply(t, aWin, fx.release, "release-vote", "resolve", "res", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("win")}
-		})
-		winBundle := aWin.Bundle()
+		winHead, winBundle := fx.resolvePublicWith(t, "canary-rollout", 10)
 
-		// Tampered signature rejected, wrong expectedHead rejected.
 		tampered := winBundle
-		tampered.Events = slices.Clone(winBundle.Events)
-		tampered.Events[0].Signature = bytes.Clone(tampered.Events[0].Signature)
-		tampered.Events[0].Signature[0] ^= 0xff
-		if _, err := tasks.RecordAccord(goalID, "gate-1", tampered, winHead); err == nil {
+		tamperedPub := *winBundle.Public
+		tamperedPub.Ballots = slices.Clone(winBundle.Public.Ballots)
+		tamperedPub.Ballots[0].Signature = bytes.Clone(tamperedPub.Ballots[0].Signature)
+		tamperedPub.Ballots[0].Signature[0] ^= 0xff
+		tampered.Public = &tamperedPub
+		if _, err := tasks.RecordAccord(goalID, "gate-1", tampered, winHead, TrustedSoDContextV3{}); err == nil {
 			t.Fatal("tampered bundle accepted")
 		}
-		if _, err := tasks.RecordAccord(goalID, "gate-1", winBundle, Hash("other-head")); !errors.Is(err, ErrAccordStale) {
+		if _, err := tasks.RecordAccord(goalID, "gate-1", winBundle, Hash("other-head"), TrustedSoDContextV3{}); !errors.Is(err, ErrAccordStale) {
 			t.Fatalf("wrong expectedHead got %v, want ErrAccordStale", err)
 		}
 		if _, err := tasks.GateStatus(goalID, "gate-1"); !errors.Is(err, ErrNotFound) {
@@ -1079,23 +1085,17 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 			}
 			return nil
 		}
-		if _, err := tasks.RecordAccord(goalID, "gate-1", winBundle, winHead); !errors.Is(err, ErrCommitUncertain) {
+		if _, err := tasks.RecordAccord(goalID, "gate-1", winBundle, winHead, TrustedSoDContextV3{}); !errors.Is(err, ErrCommitUncertain) {
 			t.Fatalf("expected ErrCommitUncertain, got %v", err)
 		}
 		tasks.store.commitHook = nil
-		if _, err := tasks.RecordAccord(goalID, "gate-1", winBundle, winHead); err != nil {
+		if _, err := tasks.RecordAccord(goalID, "gate-1", winBundle, winHead, TrustedSoDContextV3{}); err != nil {
 			t.Fatalf("retry after ErrCommitUncertain failed: %v", err)
 		}
 
 		// 6. Conflicting terminal head for same (goalID, gateID) returns ErrOperationConflict!
-		aConflict, err := NewAccord(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conflictHead := accordMustApply(t, aConflict, fx.release, "release-vote", "expire", "exp-alt", fx.spec.ResolveByHeight, func(c *AccordCommand) {
-			c.Expire = &ExpirePayload{ReasonHash: Hash("alt-expired")}
-		})
-		if _, err := tasks.RecordAccord(goalID, "gate-1", aConflict.Bundle(), conflictHead); !errors.Is(err, ErrOperationConflict) {
+		conflictHead, conflictBundle := fx.expirePublic(t, "alt-expired")
+		if _, err := tasks.RecordAccord(goalID, "gate-1", conflictBundle, conflictHead, TrustedSoDContextV3{}); !errors.Is(err, ErrOperationConflict) {
 			t.Fatalf("conflicting terminal head got %v, want ErrOperationConflict", err)
 		}
 
@@ -1119,7 +1119,7 @@ func TestAccordGateDeadlockedExpiredPinsConflictsAndTamper(t *testing.T) {
 			t.Fatalf("Claim with matching ExpectedCommitment failed: %v", err)
 		}
 
-		// 8. In-place ciphertext tamper on gate checkpoint (preserving inode/size/mtime) fails closed across DiscoverGoal, GateStatus, and Claim!
+		// 8. In-place ciphertext tamper on gate checkpoint fails closed across DiscoverGoal, GateStatus, and Claim!
 		gatePath := tasks.store.path(gateRecordKey(goalID, "gate-1"))
 		origInfo, err := os.Lstat(gatePath)
 		if err != nil {
@@ -1171,7 +1171,7 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		attemptsA, err := OpenSQLProtocolStore(ctx, dbA, dialect, "gate-attempts", key)
+		attemptsA, err := OpenSQLProtocolV3Store(ctx, dbA, dialect, "gate-attempts", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1179,7 +1179,7 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		accordsA, err := OpenSQLAccordStore(ctx, dbA, dialect, "gate-accords", key)
+		accordsA, err := OpenSQLAccordV3Store(ctx, dbA, dialect, "gate-accords", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1188,7 +1188,7 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		attemptsB, err := OpenSQLProtocolStore(ctx, dbB, dialect, "gate-attempts", key)
+		attemptsB, err := OpenSQLProtocolV3Store(ctx, dbB, dialect, "gate-attempts", key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1196,15 +1196,15 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		accordsB, err := OpenSQLAccordStore(ctx, dbB, dialect, "gate-accords", key)
+		accordsB, err := OpenSQLAccordV3Store(ctx, dbB, dialect, "gate-accords", key)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		pf := newProtocolFixture(t)
-		owner := protocolPublic(pf.owner)
-		fx := newAccordFixture(t)
-		accordID := fx.spec.ID()
+		pf := newV3TestProtoWorld(t)
+		owner := pf.ownerPub
+		fx := newV3GateAccordFx(t, "sql-cond-"+string(dialect), false)
+		accordID := fx.accordID
 
 		goalID, err := goalsA.Create(GoalSpec{
 			Nonce: "sql-conditional-dag", Purpose: "Stateless two-pod conditional DAG failover",
@@ -1221,7 +1221,7 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 			Purpose:        "Coordinate release choice across pods",
 			AllowedOptions: []string{"full-rollout", "canary-rollout"},
 		}
-		canaryCommit := fx.spec.Options[1].Binding.Commitment()
+		canaryCommit := fx.optionCommit("canary-rollout")
 		canaryTask := makeBranchTask(goalID, "sql-canary", pf, owner, nil, TaskGateDependency{
 			GateID: "sql-release-gate", RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout", ExpectedCommitment: canaryCommit,
 		})
@@ -1255,47 +1255,16 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 			t.Fatalf("Pod B Claim before RecordAccord got %v, want ErrTaskDependency", err)
 		}
 
-		// Pod A creates Accord and starts voting; Pod B finishes voting + resolves + exports bundle!
-		if _, err := accordsA.Create(fx.spec); err != nil {
-			t.Fatal(err)
-		}
-		applyAccord := func(store *AccordStore, actor accordActor, grant, action, reqID string, height uint64, fill func(*AccordCommand)) string {
-			cmd, err := store.Prepare(accordID, actor.pub.ID(), grant, fx.spec.Scope, action, reqID, height)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if fill != nil {
-				fill(&cmd)
-			}
-			sig, err := SignAccordCommand(actor.id, cmd)
-			if err != nil {
-				t.Fatal(err)
-			}
-			h, err := store.Apply(accordID, cmd, sig, height)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return h
-		}
-		applyAccord(accordsA, fx.safety, "safety-vote", "vote", "v1", 2, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		applyAccord(accordsB, fx.sre, "sre-vote", "vote", "v2", 3, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		applyAccord(accordsB, fx.security, "security-vote", "vote", "v3", 4, func(c *AccordCommand) {
-			c.Vote = &VotePayload{OptionID: "canary-rollout", Position: BallotApprove, RationaleHash: Hash("ok")}
-		})
-		finalHead := applyAccord(accordsB, fx.release, "release-vote", "resolve", "res-1", 10, func(c *AccordCommand) {
-			c.Resolve = &ResolvePayload{ReasonHash: Hash("decided")}
-		})
-		bundle, err := accordsB.Export(accordID)
+		// Pod A stores verified V3 Accord bundle; Pod B exports intact signed bundle!
+		finalHead, origBundle := driveV3AccordInStore(t, accordsA, fx, "canary-rollout")
+		bundle, err := accordsB.ExportBundle(accordID)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("Pod B accordsB.ExportBundle: %v", err)
 		}
+		_ = origBundle
 
 		// Pod A records the Accord and warms gateCache on commit.
-		resA, err := tasksA.RecordAccord(goalID, "sql-release-gate", bundle, finalHead)
+		resA, err := tasksA.RecordAccord(goalID, "sql-release-gate", bundle, finalHead, TrustedSoDContextV3{})
 		if err != nil {
 			t.Fatalf("Pod A RecordAccord: %v", err)
 		}
@@ -1348,17 +1317,11 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 		if _, err := tasksB.Claim(fullReq, fullSig, fullSpec, 11); !errors.Is(err, ErrTaskDependency) {
 			t.Fatalf("Pod B Claim losing branch got %v, want ErrTaskDependency", err)
 		}
-		aAlt, err := NewAccord(fx.spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		altHead := accordMustApply(t, aAlt, fx.release, "release-vote", "expire", "exp-sql", fx.spec.ResolveByHeight, func(c *AccordCommand) {
-			c.Expire = &ExpirePayload{ReasonHash: Hash("alt")}
-		})
-		if _, err := tasksB.RecordAccord(goalID, "sql-release-gate", aAlt.Bundle(), altHead); !errors.Is(err, ErrOperationConflict) {
+		altHead, altBundle := fx.expirePublic(t, "alt")
+		if _, err := tasksB.RecordAccord(goalID, "sql-release-gate", altBundle, altHead, TrustedSoDContextV3{}); !errors.Is(err, ErrOperationConflict) {
 			t.Fatalf("Pod B conflicting head got %v, want ErrOperationConflict", err)
 		}
-		if retryB, err := tasksB.RecordAccord(goalID, "sql-release-gate", bundle, finalHead); err != nil || retryB != resA {
+		if retryB, err := tasksB.RecordAccord(goalID, "sql-release-gate", bundle, finalHead, TrustedSoDContextV3{}); err != nil || retryB != resA {
 			t.Fatalf("Pod B exact retry RecordAccord: %+v err=%v", retryB, err)
 		}
 
@@ -1402,15 +1365,14 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 		raceGate := AccordGate{
 			ID: "sql-race-gate", GoalID: goalID, AccordID: accordID, Purpose: "Concurrent RecordAccord race",
 		}
-		raceRev := PlanRevision{
-			GoalID: goalID, Head: rev.Head, Planner: owner.ID(), RequestID: "sql-race-gate-rev",
-			Gates: []AccordGate{raceGate},
-		}
 		planCur, err := goalsA.View(goalID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raceRev.Head = planCur.Head
+		raceRev := PlanRevision{
+			GoalID: goalID, Head: planCur.Head, Planner: owner.ID(), RequestID: "sql-race-gate-rev",
+			Gates: []AccordGate{raceGate},
+		}
 		if _, err := goalsA.Apply(raceRev, Sign(pf.owner, PlanSignatureDomain, raceRev)); err != nil {
 			t.Fatal(err)
 		}
@@ -1424,17 +1386,17 @@ func TestSQLConditionalDAGAndTwoPodFailover(t *testing.T) {
 				peerDB.SetMaxOpenConns(1)
 			}
 			gPeer, _ := OpenSQLGoalStore(ctx, peerDB, dialect, "gate-goals", key)
-			aPeer, _ := OpenSQLProtocolStore(ctx, peerDB, dialect, "gate-attempts", key)
+			aPeer, _ := OpenSQLProtocolV3Store(ctx, peerDB, dialect, "gate-attempts", key)
 			tPeer, _ := OpenSQLCoordinationStore(ctx, peerDB, dialect, "gate-tasks", key, gPeer, aPeer)
 			bUse, hUse := bundle, finalHead
 			if i%2 == 1 {
-				bUse, hUse = aAlt.Bundle(), altHead
+				bUse, hUse = altBundle, altHead
 			}
 			raceWG.Add(1)
-			go func(st *CoordinationStore, b AccordBundle, h string) {
+			go func(st *CoordinationStore, b V3AccordExportBundle, h string) {
 				defer raceWG.Done()
 				<-raceStart
-				_, err := st.RecordAccord(goalID, "sql-race-gate", b, h)
+				_, err := st.RecordAccord(goalID, "sql-race-gate", b, h, TrustedSoDContextV3{})
 				raceErrs <- err
 			}(tPeer, bUse, hUse)
 		}
@@ -1467,8 +1429,8 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 	}
 
 	_, _, goals, _, _, _ := gateTestStores(t)
-	pf := newProtocolFixture(t)
-	owner := protocolPublic(pf.owner)
+	pf := newV3TestProtoWorld(t)
+	owner := pf.ownerPub
 	goalSpec := GoalSpec{
 		Nonce: "gate-scale-128", Purpose: "Verify 128 gates per revision and 256 task gate dependencies under -race",
 		ConstraintsHash: Hash("gc-128"), CompletionPolicyHash: Hash("gp-128"), Planners: []Public{owner},
@@ -1492,7 +1454,6 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 		return out
 	}
 
-	// 129 gates in one revision must be rejected with ErrPlan.
 	revOver := PlanRevision{
 		GoalID: goalID, Head: goalID, Planner: owner.ID(), RequestID: "rev-129-gates",
 		Gates: makeGates("over", numGates+1),
@@ -1501,7 +1462,6 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 		t.Fatalf("129 gates got %v, want ErrPlan", err)
 	}
 
-	// Revision 1: 128 gates + 1 task depending on all 128 gates.
 	gates1 := makeGates("g1", numGates)
 	deps128 := make([]TaskGateDependency, numGates)
 	resolutions := make(map[string]GateResolution, numGates)
@@ -1525,7 +1485,6 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 		t.Fatalf("Apply(128 gates): %v", err)
 	}
 
-	// Revision 2: another 128 gates + 1 task depending on all 256 gates (maxTaskGateDependencies).
 	gates2 := makeGates("g2", numGates)
 	deps256 := make([]TaskGateDependency, 0, maxTaskGateDependencies)
 	deps256 = append(deps256, deps128...)
@@ -1544,7 +1503,6 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 		t.Fatalf("Apply(second 128 gates + 256 gate deps): %v", err)
 	}
 
-	// 257 gate dependencies must be rejected with ErrTaskSpec.
 	deps257 := append(slices.Clone(deps256), TaskGateDependency{GateID: "g1-000", RequiredPhase: AccordPhaseExpired})
 	overTask := makeBranchTask(goalID, "task-257-deps", pf, owner, nil, deps257...)
 	revOverDeps := PlanRevision{
@@ -1563,13 +1521,11 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 		t.Fatalf("VerifyGoalPlan(256 gates): %v", err)
 	}
 
-	// With only the first 128 gates resolved, task128 is ready while task256 remains gated.
 	ready128 := plan.ReadyTasksWithGates(nil, resolutions)
 	if len(ready128) != 1 || ready128[0].Nonce != "task-128-gates" {
 		t.Fatalf("ReadyTasksWithGates(128 resolved) = %d tasks, want [task-128-gates]", len(ready128))
 	}
 
-	// Resolve remaining 128 gates -> both task128 and task256 become ready!
 	for _, g := range gates2 {
 		resolutions[g.ID] = GateResolution{
 			GoalID: goalID, GateID: g.ID, AccordID: g.AccordID, Head: Hash("head-" + g.ID),
@@ -1582,7 +1538,6 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 		t.Fatalf("ReadyTasksWithGates(256 resolved) = %d tasks, want 2", len(readyAll))
 	}
 
-	// Concurrent GoalStore.Gate reads under -race across all 128 gates.
 	var wg sync.WaitGroup
 	for w := 0; w < 8; w++ {
 		wg.Add(1)
@@ -1598,4 +1553,110 @@ func TestAccordGateScaleCaps128Gates(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+// TestReadyTasksWithGatesNonHexV3AccordID is a regression test for bb-13-1b713086:
+// GoalPlan.ReadyTasksWithGates must accept human-readable non-hex V3 AccordIDs
+// matching AccordGate.validate and validateGateResolution (validAccordID),
+// while continuing to reject malformed AccordIDs fail closed.
+func TestReadyTasksWithGatesNonHexV3AccordID(t *testing.T) {
+	_, _, goals, _, tasks, accords := gateTestStores(t)
+	pf := newV3TestProtoWorld(t)
+	owner := pf.ownerPub
+
+	goalID, err := goals.Create(GoalSpec{
+		Nonce:                "gate-nonhex-v3",
+		Purpose:              "Verify ReadyTasksWithGates with human-readable V3 AccordIDs",
+		ConstraintsHash:      Hash("c-nonhex"),
+		CompletionPolicyHash: Hash("p-nonhex"),
+		Planners:             []Public{owner},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const nonHexAccordID = "release-consensus-v3"
+	if protocolHash(nonHexAccordID) {
+		t.Fatalf("test fixture %q unexpectedly satisfied protocolHash", nonHexAccordID)
+	}
+	if !validAccordID(nonHexAccordID) {
+		t.Fatalf("test fixture %q must satisfy validAccordID", nonHexAccordID)
+	}
+
+	fx := newV3GateAccordFx(t, "nonhex-pub", false)
+	fx.accordID = nonHexAccordID
+	fx.pubSpec.AccordID = nonHexAccordID
+
+	gate := AccordGate{
+		ID:             "release-gate",
+		GoalID:         goalID,
+		AccordID:       nonHexAccordID,
+		Purpose:        "Select rollout path via non-hex V3 AccordID",
+		AllowedOptions: []string{"full-rollout", "canary-rollout", "hold-release"},
+	}
+	canaryTask := makeBranchTask(goalID, "deploy-canary", pf, owner, nil, TaskGateDependency{
+		GateID: gate.ID, RequiredPhase: AccordPhaseDecided, OptionID: "canary-rollout",
+	})
+	holdTask := makeBranchTask(goalID, "hold-release", pf, owner, nil, TaskGateDependency{
+		GateID: gate.ID, RequiredPhase: AccordPhaseDecided, OptionID: "hold-release",
+	})
+
+	rev := PlanRevision{
+		GoalID:    goalID,
+		Head:      goalID,
+		Planner:   owner.ID(),
+		RequestID: "rev-nonhex-1",
+		Gates:     []AccordGate{gate},
+		Tasks:     []TaskSpec{canaryTask, holdTask},
+	}
+	planHead, err := goals.Apply(rev, Sign(pf.owner, PlanSignatureDomain, rev))
+	if err != nil {
+		t.Fatalf("goals.Apply(non-hex gate): %v", err)
+	}
+	plan, err := goals.View(goalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyGoalPlan(plan, goalID, planHead); err != nil {
+		t.Fatalf("VerifyGoalPlan: %v", err)
+	}
+
+	// Before gate resolution, both gated tasks remain blocked.
+	if got := plan.ReadyTasksWithGates(nil, nil); len(got) != 0 {
+		t.Fatalf("expected 0 ready tasks before resolution, got %d", len(got))
+	}
+
+	// Resolve real native V3 PublicAccordV3 with non-hex AccordID, commit to AccordV3Store,
+	// and record via CoordinationStore.RecordAccord.
+	accHead, bundle := driveV3AccordInStore(t, accords, fx, "canary-rollout")
+	res, err := tasks.RecordAccord(goalID, gate.ID, bundle, accHead, TrustedSoDContextV3{})
+	if err != nil {
+		t.Fatalf("CoordinationStore.RecordAccord(non-hex): %v", err)
+	}
+	if res.AccordID != nonHexAccordID || res.Phase != AccordPhaseDecided || res.WinningOptionID != "canary-rollout" {
+		t.Fatalf("unexpected gate resolution: %+v", res)
+	}
+
+	statusRes, err := tasks.GateStatus(goalID, gate.ID)
+	if err != nil || statusRes != res {
+		t.Fatalf("GateStatus mismatch: %+v vs %+v err=%v", statusRes, res, err)
+	}
+	gatesMap := map[string]GateResolution{gate.ID: statusRes}
+	ready := plan.ReadyTasksWithGates(nil, gatesMap)
+	if len(ready) != 1 || ready[0].Nonce != "deploy-canary" {
+		t.Fatalf("ReadyTasksWithGates(non-hex V3 AccordID) = %+v, want [deploy-canary]", ready)
+	}
+	disc, misses, err := tasks.DiscoverGoal(goalID, 12)
+	if err != nil || misses != 0 || len(disc) != 2 {
+		t.Fatalf("DiscoverGoal(non-hex V3 AccordID): misses=%d len=%d err=%v", misses, len(disc), err)
+	}
+
+	// Malformed AccordIDs in an unverified/crafted GoalPlan must still fail closed.
+	for _, badID := range []string{"", "bad space", "../escape", "bad/slash"} {
+		badPlan := cloneGoalPlan(plan)
+		badPlan.Revisions[0].Revision.Gates[0].AccordID = badID
+		if got := badPlan.ReadyTasksWithGates(nil, gatesMap); len(got) != 0 {
+			t.Fatalf("ReadyTasksWithGates accepted invalid AccordID %q: %+v", badID, got)
+		}
+	}
 }

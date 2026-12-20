@@ -256,8 +256,8 @@ func (s TwoPhaseSealedAccordSpec) validatePostPublic() error {
 		if _, dup := evidenceByID[slot.ID]; dup {
 			return ErrTwoPhaseSpec
 		}
-		if err := validateEvidenceSlot(slot, attesterSet); err != nil {
-			return ErrTwoPhaseSpec
+		if err := validateEvidenceSlotV3Only(slot, attesterSet); err != nil {
+			return fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
 		}
 		evidenceByID[slot.ID] = slot
 	}
@@ -267,8 +267,8 @@ func (s TwoPhaseSealedAccordSpec) validatePostPublic() error {
 		if seenGenesis[opt.ID] {
 			return ErrTwoPhaseOptionDuplicate
 		}
-		if err := validateAccordOption(opt, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
-			return ErrTwoPhaseSpec
+		if err := validateAccordOptionV3Only(opt, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
+			return fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
 		}
 		seenGenesis[opt.ID] = true
 	}
@@ -951,8 +951,8 @@ func (a *TwoPhaseSealedAccord) ProposeOption(proposer Identity, opt AccordOption
 	if len(a.options) >= a.spec.MaxOptions {
 		return SignedOptionProposal{}, ErrTwoPhaseProposalWindow
 	}
-	if err := validateAccordOption(opt, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight); err != nil {
-		return SignedOptionProposal{}, fmt.Errorf("%w: %v", ErrTwoPhaseSpec, err)
+	if err := validateAccordOptionV3Only(opt, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight); err != nil {
+		return SignedOptionProposal{}, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
 	}
 	if a.optionIDs[opt.ID] {
 		return SignedOptionProposal{}, ErrTwoPhaseOptionDuplicate
@@ -992,8 +992,8 @@ func (a *TwoPhaseSealedAccord) RecordSignedProposal(prop SignedOptionProposal) e
 	if len(a.options) >= a.spec.MaxOptions {
 		return ErrTwoPhaseProposalWindow
 	}
-	if err := validateAccordOption(prop.Option, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight); err != nil {
-		return fmt.Errorf("%w: %v", ErrTwoPhaseSpec, err)
+	if err := validateAccordOptionV3Only(prop.Option, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight); err != nil {
+		return fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
 	}
 	if a.optionIDs[prop.Option.ID] {
 		return ErrTwoPhaseOptionDuplicate
@@ -1045,19 +1045,7 @@ func (a *TwoPhaseSealedAccord) AttestEvidence(attester Identity, payload AttestP
 		return VerifiedEvidenceFact{}, ErrTwoPhaseAuthority
 	}
 	scope := a.spec.evidenceScope()
-	var (
-		fact    VerifiedEvidenceFact
-		govFact GovernanceEvidenceFact
-	)
-	if slot.Kind == EvidenceTaskHandoffV3 || slot.Kind == EvidenceProtocolV3 {
-		govFact, fact, err = VerifyEvidenceAttestationV3(slot, payload, pub.ID(), height, scope, a.sodCtx)
-	} else {
-		// RETIRE-IN-T2: remove legacy V2 EvidenceTaskHandoff/EvidenceProtocolBundle branch once session/ migrates.
-		fact, err = verifyAttestEvidence(slot, payload, pub.ID(), height)
-		if err == nil {
-			govFact = mintGovernanceEvidenceFact(scope, fact)
-		}
-	}
+	govFact, fact, err := VerifyEvidenceAttestationV3(slot, payload, pub.ID(), height, scope, a.sodCtx)
 	if err != nil {
 		return VerifiedEvidenceFact{}, err
 	}
@@ -1086,11 +1074,8 @@ func (a *TwoPhaseSealedAccord) AttestEvidence(attester Identity, payload AttestP
 }
 
 // AttestEvidenceV3 strictly requires native V3 evidence (task_handoff_v3 or
-// protocol_v3_bundle) and explicit TrustedSoDContextV3, rejecting V2 payloads.
+// protocol_v3_bundle) and explicit TrustedSoDContextV3.
 func (a *TwoPhaseSealedAccord) AttestEvidenceV3(attester Identity, payload AttestPayload, height uint64, sodCtx TrustedSoDContextV3) (VerifiedEvidenceFact, error) {
-	if payload.Handoff != nil || payload.Protocol != nil {
-		return VerifiedEvidenceFact{}, fmt.Errorf("%w: V2 evidence payload rejected on V3", ErrAccordEvidence)
-	}
 	a.mu.Lock()
 	prev := a.sodCtx
 	a.sodCtx = sodCtx
@@ -1707,9 +1692,10 @@ func (a *TwoPhaseSealedAccord) Tally(authority Identity, tallyKey *SealedTallyKe
 	if !ok || !bytes.Equal(reg.Signing, pub.Signing) || pub.ID() != a.spec.TallyAuthority {
 		return TwoPhaseTallyResult{}, ErrTwoPhaseAuthority
 	}
-	if !bytes.Equal(tallyKey.PublicKey(), a.spec.PaillierPublicKey) {
+	if !bytes.Equal(tallyKey.publicKeyBytes(), a.spec.PaillierPublicKey) {
 		return TwoPhaseTallyResult{}, ErrTwoPhaseAuthority
 	}
+	tallyKey.MarkExposed()
 
 	aggs, partCount, partWeight, err := computeTwoPhaseAggregates(a.spec, a.freeze.Options, a.voters, a.ballots, a.pubKey)
 	if err != nil {
@@ -1976,8 +1962,8 @@ func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodC
 		if !ok {
 			return nil, nil, ErrTwoPhaseAuthority
 		}
-		if err := validateAccordOption(prop.Option, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
-			return nil, nil, ErrTwoPhaseSpec
+		if err := validateAccordOptionV3Only(prop.Option, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
 		}
 		if seenOptIDs[prop.Option.ID] {
 			return nil, nil, ErrTwoPhaseOptionDuplicate
@@ -2034,19 +2020,7 @@ func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodC
 		if slot.RequiredAttester != "" && at.AttesterID != slot.RequiredAttester {
 			return nil, nil, ErrTwoPhaseAuthority
 		}
-		var (
-			fact    VerifiedEvidenceFact
-			govFact GovernanceEvidenceFact
-		)
-		if slot.Kind == EvidenceTaskHandoffV3 || slot.Kind == EvidenceProtocolV3 {
-			govFact, fact, err = VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
-		} else {
-			// RETIRE-IN-T2: remove legacy V2 evidence branch once session/ migrates.
-			fact, err = verifyAttestEvidence(slot, at.Payload, at.AttesterID, at.Height)
-			if err == nil {
-				govFact = mintGovernanceEvidenceFact(scope, fact)
-			}
-		}
+		govFact, fact, err := VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
 		if err != nil {
 			return nil, nil, err
 		}

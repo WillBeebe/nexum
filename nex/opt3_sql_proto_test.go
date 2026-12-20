@@ -70,174 +70,6 @@ func TestOpt3ZeroAllocHexValidation(t *testing.T) {
 	}
 }
 
-func TestOpt3TypedProtocolClonersDeepCopy(t *testing.T) {
-	idA, err := NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	idB, err := NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubA, _ := idA.Public()
-	pubB, _ := idB.Public()
-
-	origSpec := ProtocolSpec{
-		Version:           ProtocolVersionV2,
-		Nonce:             "opt3-clone",
-		Purpose:           "deep clone test",
-		IntendedOutcome:   "isolated copies",
-		Scope:             "opt3/scope",
-		SpecificationHash: Hash("spec"),
-		AcceptanceHash:    Hash("acc"),
-		FailurePolicyHash: Hash("fail"),
-		Initiator:         pubA.ID(),
-		Participants:      []Public{pubA, pubB},
-		Roles: []RoleGrant{{
-			ID:                 "r1",
-			Actor:              pubA.ID(),
-			Label:              "owner",
-			Scope:              "opt3/scope",
-			Permissions:        []ProtocolPermission{PermitCommit, PermitDecide, PermitReturn},
-			ExpiresAtHeight:    50,
-			LimitsHash:         Hash("lim"),
-			EvidenceObligation: Hash("ev"),
-		}},
-		Resources:         []ResourceLimit{{Resource: "cpu", Maximum: 10}},
-		WorkByHeight:      20,
-		ReturnByHeight:    50,
-		RequiredWitnesses: []string{pubB.ID()},
-		DissentPolicy:     "block_fast",
-		Return: ReturnRequirements{
-			SuccessArtifacts:   []string{"out"},
-			FailureArtifacts:   []string{},
-			AllowedDisposition: []string{"continue"},
-			AllowSuccessors:    true,
-		},
-		MaxEvents: 32,
-	}
-
-	clonedSpec := cloneProtocol(origSpec)
-	if clonedSpec.Return.FailureArtifacts == nil || len(clonedSpec.Return.FailureArtifacts) != 0 {
-		t.Fatalf("empty non-nil slice not preserved: %#v", clonedSpec.Return.FailureArtifacts)
-	}
-	clonedSpec.Participants[0].Signing[0] ^= 0xff
-	clonedSpec.Roles[0].Permissions[0] = PermitWork
-	clonedSpec.Resources[0].Maximum = 999
-	clonedSpec.RequiredWitnesses[0] = "tampered"
-	clonedSpec.Return.SuccessArtifacts[0] = "tampered"
-	if bytes.Equal(origSpec.Participants[0].Signing, clonedSpec.Participants[0].Signing) {
-		t.Fatal("cloneProtocolSpec aliased Participant.Signing")
-	}
-	if origSpec.Roles[0].Permissions[0] != PermitCommit || origSpec.Resources[0].Maximum != 10 ||
-		origSpec.RequiredWitnesses[0] != pubB.ID() || origSpec.Return.SuccessArtifacts[0] != "out" {
-		t.Fatal("cloneProtocolSpec aliased slice field")
-	}
-
-	origView := ProtocolView{
-		ID:       Hash("id"),
-		Head:     Hash("head"),
-		Phase:    "complete",
-		Height:   12,
-		Admitted: []string{pubA.ID(), pubB.ID()},
-		Report: &WorkReport{
-			Outcome:      WorkCompleted,
-			Stage:        "done",
-			ReasonHash:   Hash("reason"),
-			Evidence:     []string{Hash("e1")},
-			Resources:    []ResourceUse{{Resource: "cpu", Used: 3}},
-			BreachClaims: []BreachClaim{{Actor: pubB.ID(), EvidenceHash: Hash("b")}},
-			Manifest: &EvidenceManifest{
-				Inputs:     []NamedArtifact{{Name: "in", Ref: ArtifactRef{Digest: Hash("in"), Size: 4, MediaType: "text/plain"}}},
-				Outputs:    []NamedArtifact{{Name: "out", Ref: ArtifactRef{Digest: Hash("out"), Size: 5, MediaType: "text/plain"}}},
-				MethodHash: Hash("m"),
-				Claims:     []string{Hash("c1")},
-			},
-			Attestation: &ExecutionAttestation{ProviderFamily: "fam-a", ModelID: "m1", CostTier: "standard", EscalationRung: 1, MetadataHash: Hash("meta")},
-		},
-		Reviews: []RecordedReview{{
-			Actor: pubB.ID(),
-			Review: WitnessReview{
-				ReportHash:     Hash("rep"),
-				AssessmentHash: Hash("ass"),
-				Dissent:        false,
-				Attestation:    &ExecutionAttestation{ProviderFamily: "fam-b", ModelID: "m2"},
-			},
-		}},
-		Resolution: &Resolution{ReportHash: Hash("rep"), Outcome: "accept", ReasonHash: Hash("ok")},
-		Return: &ReturnManifest{
-			ResolutionHash:  Hash("res"),
-			ReviewsHash:     Hash("revs"),
-			Evidence:        []string{Hash("e1")},
-			Resources:       []ResourceUse{{Resource: "cpu", Used: 3}},
-			Uncertainty:     "low",
-			SafeAssumptions: []string{"a1"},
-			Artifacts:       []ReturnArtifact{{ID: "out", Commitment: Hash("out"), ReuseRestrictions: "none"}},
-			Disposition:     "continue",
-			SuccessorSpecs:  []string{Hash("succ")},
-		},
-		Incomplete: &IncompleteState{
-			IncompleteReturn: IncompleteReturn{
-				ReasonHash: Hash("inc"),
-				Evidence:   []string{Hash("ie")},
-				Artifacts:  []NamedArtifact{{Name: "p", Ref: ArtifactRef{Digest: Hash("p"), Size: 1, MediaType: "text/plain"}}},
-			},
-			MissingAdmissions:  []string{"m1"},
-			MissingWitnesses:   []string{"w1"},
-			MissingObligations: []string{"return"},
-		},
-	}
-	origJSON, _ := json.Marshal(origView)
-
-	clonedView := cloneProtocolView(origView)
-	clonedView.Admitted[0] = "mut"
-	clonedView.Report.Evidence[0] = "mut"
-	clonedView.Report.Resources[0].Used = 99
-	clonedView.Report.BreachClaims[0].Actor = "mut"
-	clonedView.Report.Manifest.Inputs[0].Name = "mut"
-	clonedView.Report.Manifest.Outputs[0].Name = "mut"
-	clonedView.Report.Manifest.Claims[0] = "mut"
-	clonedView.Report.Attestation.ModelID = "mut"
-	clonedView.Reviews[0].Review.Attestation.ModelID = "mut"
-	clonedView.Resolution.Outcome = "reject"
-	clonedView.Return.Evidence[0] = "mut"
-	clonedView.Return.Resources[0].Used = 99
-	clonedView.Return.SafeAssumptions[0] = "mut"
-	clonedView.Return.Artifacts[0].ID = "mut"
-	clonedView.Return.SuccessorSpecs[0] = "mut"
-	clonedView.Incomplete.Evidence[0] = "mut"
-	clonedView.Incomplete.Artifacts[0].Name = "mut"
-	clonedView.Incomplete.MissingAdmissions[0] = "mut"
-	clonedView.Incomplete.MissingWitnesses[0] = "mut"
-	clonedView.Incomplete.MissingObligations[0] = "mut"
-
-	afterJSON, _ := json.Marshal(origView)
-	if !bytes.Equal(origJSON, afterJSON) {
-		t.Fatalf("cloneProtocolView mutated original:\nbefore=%s\nafter=%s", origJSON, afterJSON)
-	}
-
-	origEvents := []ProtocolEvent{{
-		Command: ProtocolCommand{
-			RequestID:  "req-1",
-			ProtocolID: origView.ID,
-			Head:       origView.Head,
-			Actor:      pubA.ID(),
-			Action:     "report",
-			Height:     2,
-			Report:     origView.Report,
-		},
-		Signature:   []byte{1, 2, 3, 4},
-		ReceiptHash: Hash("rcpt"),
-	}}
-	clonedEvents := cloneProtocolEvents(origEvents)
-	clonedEvents[0].Signature[0] ^= 0xff
-	clonedEvents[0].Command.Report.Stage = "mut"
-	clonedEvents[0].Command.Report.Attestation.ModelID = "mut"
-	if origEvents[0].Signature[0] != 1 || origEvents[0].Command.Report.Stage != "done" || origEvents[0].Command.Report.Attestation.ModelID != "m1" {
-		t.Fatal("cloneProtocolEvents aliased Signature or nested Report")
-	}
-}
-
 func TestOpt3GCMScratchPoolCapAndPoisonOnRelease(t *testing.T) {
 	// Subtest 1: production zeroization + poison-on-release direct verification.
 	key := bytes.Repeat([]byte{0x42}, 32)
@@ -333,7 +165,7 @@ func TestOpt3GCMScratchPoolCapAndPoisonOnRelease(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			attempts, err := OpenSQLProtocolStoreWithReadDB(ctx, attemptsW, pRead, dialect, "opt3-p", key)
+			attempts, err := OpenSQLProtocolV3StoreWithReadDB(ctx, attemptsW, pRead, dialect, "opt3-p", key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -378,13 +210,13 @@ func TestOpt3GCMScratchPoolCapAndPoisonOnRelease(t *testing.T) {
 							return
 						}
 						pv, err := attempts.View(protoID)
-						if err != nil || pv.ID != protoID {
-							errCh <- fmt.Errorf("ProtocolStore.View: err=%v id=%s", err, pv.ID)
+						if err != nil || pv.ProtocolID != protoID {
+							errCh <- fmt.Errorf("ProtocolV3Store.View: err=%v id=%s", err, pv.ProtocolID)
 							return
 						}
-						pb, err := attempts.Export(protoID)
-						if err != nil || len(pb.Events) == 0 {
-							errCh <- fmt.Errorf("ProtocolStore.Export: err=%v events=%d", err, len(pb.Events))
+						pb, err := attempts.ExportBundle(protoID)
+						if err != nil || len(pb.Transcript.Stages) == 0 {
+							errCh <- fmt.Errorf("ProtocolV3Store.ExportBundle: err=%v stages=%d", err, len(pb.Transcript.Stages))
 							return
 						}
 						disc, _, err := tasks.DiscoverGoal(goalID, 4)

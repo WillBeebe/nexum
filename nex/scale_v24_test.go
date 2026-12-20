@@ -17,15 +17,13 @@ func TestPublicValidateLowOrderAndCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// First call warms cache; repeated calls must succeed cleanly.
 	for i := 0; i < 64; i++ {
 		if err := pub.Validate(); err != nil {
 			t.Fatalf("valid key failed on iteration %d: %v", i, err)
 		}
 	}
-	// RFC 7748 low-order points (canonical + non-canonical with high bit set) must ALWAYS fail.
 	lowOrder := [][]byte{
-		make([]byte, 32), // 0
+		make([]byte, 32),
 		func() []byte { b := make([]byte, 32); b[0] = 1; return b }(),
 		func() []byte {
 			b := make([]byte, 32)
@@ -63,8 +61,8 @@ func TestPublicValidateLowOrderAndCache(t *testing.T) {
 			b[31] = 0x00
 			return b
 		}(),
-		func() []byte { b := make([]byte, 32); b[31] = 0x80; return b }(),                            // 0 with top bit set
-		func() []byte { b := bytes.Repeat([]byte{0xff}, 32); b[0] = 0xed; b[31] = 0x7f; return b }(), // p = 2^255-19
+		func() []byte { b := make([]byte, 32); b[31] = 0x80; return b }(),
+		func() []byte { b := bytes.Repeat([]byte{0xff}, 32); b[0] = 0xed; b[31] = 0x7f; return b }(),
 	}
 	for i, badEnc := range lowOrder {
 		bad := Public{Signing: pub.Signing, Encryption: badEnc}
@@ -74,158 +72,27 @@ func TestPublicValidateLowOrderAndCache(t *testing.T) {
 	}
 }
 
-func TestBlockFastDissentAndExecutionAttestation(t *testing.T) {
-	coord, _ := NewIdentity()
-	worker, _ := NewIdentity()
-	wit1, _ := NewIdentity()
-	wit2, _ := NewIdentity()
-	cPub, _ := coord.Public()
-	wPub, _ := worker.Public()
-	w1Pub, _ := wit1.Public()
-	w2Pub, _ := wit2.Public()
-
-	spec := ProtocolSpec{
-		Version:           ProtocolVersionV2,
-		Nonce:             "block-fast-test",
-		Purpose:           "verify block_fast early reject",
-		IntendedOutcome:   "artifact produced",
-		Scope:             "swarm/test",
-		SpecificationHash: Hash("spec"),
-		AcceptanceHash:    Hash("accept"),
-		FailurePolicyHash: Hash("fail"),
-		Initiator:         cPub.ID(),
-		Participants:      []Public{cPub, wPub, w1Pub, w2Pub},
-		Roles: []RoleGrant{
-			{ID: "coord", Actor: cPub.ID(), Label: "coord", Scope: "swarm/test", Permissions: []ProtocolPermission{PermitCommit, PermitDecide, PermitReturn}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
-			{ID: "worker", Actor: wPub.ID(), Label: "worker", Scope: "swarm/test", Permissions: []ProtocolPermission{PermitWork}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
-			{ID: "wit1", Actor: w1Pub.ID(), Label: "wit1", Scope: "swarm/test", Permissions: []ProtocolPermission{PermitReview}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
-			{ID: "wit2", Actor: w2Pub.ID(), Label: "wit2", Scope: "swarm/test", Permissions: []ProtocolPermission{PermitReview}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
-		},
-		WorkByHeight:      10,
-		ReturnByHeight:    20,
-		RequiredWitnesses: []string{w1Pub.ID(), w2Pub.ID()},
-		DissentPolicy:     "block_fast",
-		Return: ReturnRequirements{
-			SuccessArtifacts:   []string{"out"},
-			FailureArtifacts:   []string{"partial"},
-			AllowedDisposition: []string{"continue", "retry"},
-		},
-		MaxEvents: 32,
+func TestBlockOnCriticalDissentAndExecutionAttestation(t *testing.T) {
+	// Verify native V3 ProtocolSpecV3 critical dissent blocking and ExecutionAttestation validation.
+	fx := govV3BuildNativeTaskFixture(t, "v3-block-critical", TaskRejected, true, false)
+	if _, err := VerifyProtocolV3EvidenceBundle(fx.protoBundle, ProtocolV3EvidencePins{
+		ExpectedProtocolID: fx.specV3.ProtocolID,
+		ExpectedAuthority:  fx.auth.pub.ID(),
+		ExpectedHead:       fx.terminalHead,
+	}); err != nil {
+		t.Fatalf("VerifyProtocolV3EvidenceBundle(rejected): %v", err)
 	}
-
-	p, err := NewProtocol(spec)
-	if err != nil {
-		t.Fatalf("NewProtocol(block_fast): %v", err)
+	if err := validateExecutionAttestation(&ExecutionAttestation{
+		ProviderFamily: "google", ModelID: "flash-lite", CostTier: "flash-lite", MetadataHash: Hash("meta"),
+	}); err != nil {
+		t.Fatalf("valid ExecutionAttestation rejected: %v", err)
 	}
-	apply := func(id Identity, cmd ProtocolCommand, h uint64) string {
-		t.Helper()
-		cmd.ProtocolID = p.View().ID
-		cmd.Head = p.View().Head
-		cmd.Height = h
-		rec, err := p.Apply(cmd, Sign(id, "protocol", cmd), h)
-		if err != nil {
-			t.Fatalf("Apply(%s): %v", cmd.Action, err)
-		}
-		return rec
-	}
-
-	apply(coord, ProtocolCommand{RequestID: "a0", Actor: cPub.ID(), Action: "admit"}, 1)
-	apply(worker, ProtocolCommand{RequestID: "a1", Actor: wPub.ID(), Action: "admit"}, 1)
-	apply(wit1, ProtocolCommand{RequestID: "a2", Actor: w1Pub.ID(), Action: "admit"}, 1)
-	apply(wit2, ProtocolCommand{RequestID: "a3", Actor: w2Pub.ID(), Action: "admit"}, 1)
-	apply(coord, ProtocolCommand{RequestID: "c1", Actor: cPub.ID(), GrantID: "coord", Scope: "swarm/test", Action: "commit"}, 2)
-
-	outDigest := Hash("payload-v1")
-	apply(worker, ProtocolCommand{
-		RequestID: "rep1", Actor: wPub.ID(), GrantID: "worker", Scope: "swarm/test", Action: "report",
-		Report: &WorkReport{
-			Outcome:    WorkCompleted,
-			Stage:      "done",
-			ReasonHash: Hash("finished"),
-			Evidence:   []string{outDigest},
-			Manifest: &EvidenceManifest{
-				Outputs:    []NamedArtifact{{Name: "out", Ref: ArtifactRef{Digest: outDigest, Size: 10, MediaType: "text/plain"}}},
-				MethodHash: Hash("m"),
-			},
-			Attestation: &ExecutionAttestation{
-				ProviderFamily: "google",
-				ModelID:        "flash-lite",
-				CostTier:       "flash-lite",
-				EscalationRung: 0,
-				MetadataHash:   Hash("meta-worker"),
-			},
-		},
-	}, 3)
-
-	reportHash := Hash(p.View().Report)
-
-	// Witness 1 submits blocking dissent with Anthropic attestation.
-	apply(wit1, ProtocolCommand{
-		RequestID: "rev1", Actor: w1Pub.ID(), GrantID: "wit1", Scope: "swarm/test", Action: "review",
-		Review: &WitnessReview{
-			ReportHash:     reportHash,
-			AssessmentHash: Hash("defect found"),
-			Dissent:        true,
-			Attestation: &ExecutionAttestation{
-				ProviderFamily: "anthropic",
-				ModelID:        "claude-opus",
-				CostTier:       "pro-next",
-			},
-		},
-	}, 4)
-
-	// Under block_fast, accept MUST STILL FAIL (dissent + missing wit2).
-	badAccept := ProtocolCommand{
-		RequestID: "res-bad", ProtocolID: p.View().ID, Head: p.View().Head, Height: 5,
-		Actor: cPub.ID(), GrantID: "coord", Scope: "swarm/test", Action: "resolve",
-		Resolution: &Resolution{ReportHash: reportHash, Outcome: "accept", ReasonHash: Hash("try accept")},
-	}
-	if _, err := p.Apply(badAccept, Sign(coord, "protocol", badAccept), 5); !errors.Is(err, ErrProtocolEvidence) {
-		t.Fatalf("expected accept to fail on blocking dissent under block_fast, got %v", err)
-	}
-
-	// Under block_fast, reject MUST SUCCEED IMMEDIATELY without waiting for wit2!
-	apply(coord, ProtocolCommand{
-		RequestID: "res-rej", Actor: cPub.ID(), GrantID: "coord", Scope: "swarm/test", Action: "resolve",
-		Resolution: &Resolution{ReportHash: reportHash, Outcome: "reject", ReasonHash: Hash("early reject")},
-	}, 5)
-
-	apply(coord, ProtocolCommand{
-		RequestID: "ret1", Actor: cPub.ID(), GrantID: "coord", Scope: "swarm/test", Action: "return",
-		Return: &ReturnManifest{
-			ResolutionHash:  Hash(p.View().Resolution),
-			ReviewsHash:     Hash(p.View().Reviews),
-			Evidence:        []string{outDigest},
-			Uncertainty:     "rejected on first witness defect",
-			SafeAssumptions: []string{"rework required"},
-			Artifacts:       []ReturnArtifact{{ID: "partial", Commitment: outDigest, ReuseRestrictions: "rework-only"}},
-			Disposition:     "retry",
-		},
-	}, 6)
-
-	// Verify offline replay preserves attestations and terminal state.
-	bundle := p.Bundle()
-	verified, err := VerifyProtocolBundle(bundle, p.View().ID, p.View().Head)
-	if err != nil {
-		t.Fatalf("VerifyProtocolBundle(block_fast): %v", err)
-	}
-	if verified.Report == nil || verified.Report.Attestation == nil || verified.Report.Attestation.ProviderFamily != "google" {
-		t.Fatalf("lost worker ExecutionAttestation on offline verify: %+v", verified.Report)
-	}
-	if len(verified.Reviews) != 1 || verified.Reviews[0].Review.Attestation == nil || verified.Reviews[0].Review.Attestation.ProviderFamily != "anthropic" {
-		t.Fatalf("lost witness ExecutionAttestation on offline verify: %+v", verified.Reviews)
-	}
-
-	// Verify invalid attestation (control char or non-hex MetadataHash) is rejected.
-	p2, _ := NewProtocol(spec)
-	badAtt := &ExecutionAttestation{ProviderFamily: "google\x00bad"}
-	if err := validateExecutionAttestation(badAtt); err == nil {
+	if err := validateExecutionAttestation(&ExecutionAttestation{ProviderFamily: "google\x00bad"}); err == nil {
 		t.Fatal("expected control character in attestation to fail")
 	}
 	if err := validateExecutionAttestation(&ExecutionAttestation{MetadataHash: "not-a-hash"}); err == nil {
 		t.Fatal("expected invalid MetadataHash in attestation to fail")
 	}
-	_ = p2
 }
 
 func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
@@ -235,7 +102,7 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempts, err := OpenProtocolStore(filepath.Join(dir, "attempts"), key)
+	attempts, err := OpenProtocolV3Store(filepath.Join(dir, "attempts"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,16 +111,13 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	coord, _ := NewIdentity()
-	worker, _ := NewIdentity()
-	wit, _ := NewIdentity()
-	cPub, _ := coord.Public()
-	wPub, _ := worker.Public()
-	witPub, _ := wit.Public()
+	w := newV3TestProtoWorld(t)
+	cPub := w.ownerPub
+	wPub := w.workerPub
 
 	goalID, err := goals.Create(GoalSpec{
 		Nonce:                "dag-256",
-		Purpose:              "single revision 200-task planned DAG",
+		Purpose:              "single revision 128-task planned DAG",
 		ConstraintsHash:      Hash("c"),
 		CompletionPolicyHash: Hash("p"),
 		Planners:             []Public{cPub},
@@ -262,7 +126,6 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build 128 tasks in ONE PlanRevision: 64 layer-0 roots + 64 layer-1 tasks referencing layer-0 via PlannedDependencies!
 	const width = 64
 	specs := make([]TaskSpec, 0, width*2)
 	rootIDs := make([]string, width)
@@ -302,11 +165,10 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 	}
 
 	rev := PlanRevision{GoalID: goalID, Head: goalID, Planner: cPub.ID(), RequestID: "rev-all", Tasks: specs}
-	if _, err := goals.Apply(rev, Sign(coord, PlanSignatureDomain, rev)); err != nil {
+	if _, err := goals.Apply(rev, Sign(w.owner, PlanSignatureDomain, rev)); err != nil {
 		t.Fatalf("Apply(128-task single revision): %v", err)
 	}
 
-	// Before any task runs, only the 64 root tasks are ready.
 	ready0, err := tasks.ReadyTasks(goalID, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +177,6 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 		t.Fatalf("expected %d ready roots, got %d", width, len(ready0))
 	}
 
-	// Warm-cache reads must incur 0 extra DirSyncOps!
 	goalSyncBefore := goals.Stats().DirSyncOps
 	if _, err := goals.View(goalID); err != nil {
 		t.Fatal(err)
@@ -327,127 +188,56 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 		t.Fatalf("expected 0 extra DirSyncOps on warm GoalStore reads, before=%d after=%d", goalSyncBefore, goals.Stats().DirSyncOps)
 	}
 
-	// Attempting to claim layer-1 task 0 before root 0 finishes (or without ResolvedDependencies) MUST fail!
+	// Claiming layer-1 task 0 before root 0 finishes MUST fail!
 	l1Spec := specs[width]
-	l1ID := l1Spec.ID()
-	makeProto := func(ts TaskSpec, nonce string) ProtocolSpec {
-		return ProtocolSpec{
-			Version: ProtocolVersionV2, TaskID: ts.ID(), Generation: 1, Nonce: nonce,
-			Purpose: ts.Purpose, IntendedOutcome: "done", Scope: ts.Scope,
-			SpecificationHash: ts.SpecificationHash, AcceptanceHash: ts.AcceptanceHash, FailurePolicyHash: ts.FailurePolicyHash,
-			Initiator: cPub.ID(), Participants: []Public{cPub, wPub, witPub},
-			Roles: []RoleGrant{
-				{ID: "c", Actor: cPub.ID(), Label: "c", Scope: ts.Scope, Permissions: []ProtocolPermission{PermitCommit, PermitDecide, PermitReturn}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
-				{ID: "w", Actor: wPub.ID(), Label: "w", Scope: ts.Scope, Permissions: []ProtocolPermission{PermitWork}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
-				{ID: "v", Actor: witPub.ID(), Label: "v", Scope: ts.Scope, Permissions: []ProtocolPermission{PermitReview}, ExpiresAtHeight: 20, LimitsHash: Hash("l"), EvidenceObligation: Hash("e")},
-			},
-			WorkByHeight: 10, ReturnByHeight: 20, RequiredWitnesses: []string{witPub.ID()}, DissentPolicy: "block_fast",
-			Return:    ReturnRequirements{SuccessArtifacts: ts.Outputs, FailureArtifacts: ts.FailureOutputs, AllowedDisposition: []string{"continue"}},
-			MaxEvents: 32,
-		}
-	}
-	badP := makeProto(l1Spec, "l1-early")
-	badPP, _ := NewProtocol(badP)
-	badClaim := ClaimRequest{GoalID: goalID, TaskID: l1ID, WorkerID: wPub.ID(), RequestID: "c-early", ProtocolID: badPP.View().ID, ExpectedGeneration: 0, LeaseUntilHeight: 25}
-	if _, err := tasks.Claim(badClaim, Sign(coord, ClaimSignatureDomain, badClaim), badP, 1); !errors.Is(err, ErrTaskDependency) {
+	badP := makeV3ProtocolSpec(Hash("l1-early"), l1Spec.Purpose, w.ownerPub, w.workerPub, w.witnessPub)
+	badClaim := ClaimRequest{GoalID: goalID, TaskID: l1Spec.ID(), WorkerID: wPub.ID(), RequestID: "c-early", ProtocolID: badP.ProtocolID, ExpectedGeneration: 0, LeaseUntilHeight: 25}
+	if _, err := tasks.Claim(badClaim, Sign(w.owner, ClaimSignatureDomain, badClaim), badP, 1); !errors.Is(err, ErrTaskDependency) {
 		t.Fatalf("expected ErrTaskDependency claiming planned downstream before upstream ready, got %v", err)
 	}
 
-	// Execute & finalize the first 8 roots and their 8 downstream planned-dependency children, then batch-verify all 16 handoffs in parallel!
-	var handoffs []TaskHandoff
-	var taskPins, resultPins []string
+	var handoffs []TaskHandoffV3
+	var pins []TaskHandoffV3Pins
 	runTask := func(ts TaskSpec, nonce string, inputs []NamedArtifact, resolved []TaskDependency) TaskResult {
 		t.Helper()
-		ps := makeProto(ts, nonce)
-		pp, err := NewProtocol(ps)
-		if err != nil {
-			t.Fatal(err)
-		}
+		ps := makeV3ProtocolSpec(Hash("proto-"+nonce), ts.Purpose, w.ownerPub, w.workerPub, w.witnessPub)
 		claim := ClaimRequest{
 			GoalID: goalID, TaskID: ts.ID(), WorkerID: wPub.ID(), RequestID: "claim-" + nonce,
-			ProtocolID: pp.View().ID, ExpectedGeneration: 0, LeaseUntilHeight: 25,
+			ProtocolID: ps.ProtocolID, ExpectedGeneration: 0, LeaseUntilHeight: 25,
 			ResolvedDependencies: resolved,
 		}
-		claimSig := Sign(coord, ClaimSignatureDomain, claim)
+		claimSig := Sign(w.owner, ClaimSignatureDomain, claim)
 		lease, err := tasks.Claim(claim, claimSig, ps, 1)
 		if err != nil {
 			t.Fatalf("Claim(%s): %v", nonce, err)
 		}
-		outDigest := Hash("artifact-" + nonce)
-		var finalHead string
-		v, err := attempts.Transact(lease.ProtocolID, 2,
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{RequestID: "a0", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: cPub.ID(), Action: "admit"}
-				return c, Sign(coord, "protocol", c), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{RequestID: "a1", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: wPub.ID(), Action: "admit"}
-				return c, Sign(worker, "protocol", c), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{RequestID: "a2", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: witPub.ID(), Action: "admit"}
-				return c, Sign(wit, "protocol", c), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{RequestID: "cm", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: cPub.ID(), GrantID: "c", Scope: ts.Scope, Action: "commit"}
-				return c, Sign(coord, "protocol", c), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{
-					RequestID: "rp", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: wPub.ID(), GrantID: "w", Scope: ts.Scope, Action: "report",
-					Report: &WorkReport{
-						Outcome: WorkCompleted, Stage: "done", ReasonHash: Hash("ok"), Evidence: []string{outDigest},
-						Manifest: &EvidenceManifest{
-							Inputs:     inputs,
-							Outputs:    []NamedArtifact{{Name: "out", Ref: ArtifactRef{Digest: outDigest, Size: 8, MediaType: "text/plain"}}},
-							MethodHash: Hash("m"),
-						},
-					},
-				}
-				return c, Sign(worker, "protocol", c), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{
-					RequestID: "rv", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: witPub.ID(), GrantID: "v", Scope: ts.Scope, Action: "review",
-					Review: &WitnessReview{ReportHash: Hash(v.Report), AssessmentHash: Hash("good")},
-				}
-				return c, Sign(wit, "protocol", c), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{
-					RequestID: "rs", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: cPub.ID(), GrantID: "c", Scope: ts.Scope, Action: "resolve",
-					Resolution: &Resolution{ReportHash: Hash(v.Report), Outcome: "accept", ReasonHash: Hash("ok")},
-				}
-				return c, Sign(coord, "protocol", c), true, nil
-			},
-			func(v ProtocolView) (ProtocolCommand, []byte, bool, error) {
-				c := ProtocolCommand{
-					RequestID: "rt", ProtocolID: v.ID, Head: v.Head, Height: 2, Actor: cPub.ID(), GrantID: "c", Scope: ts.Scope, Action: "return",
-					Return: &ReturnManifest{
-						ResolutionHash: Hash(v.Resolution), ReviewsHash: Hash(v.Reviews), Evidence: []string{outDigest},
-						Uncertainty: "none", SafeAssumptions: []string{"verified"},
-						Artifacts:   []ReturnArtifact{{ID: "out", Commitment: outDigest, ReuseRestrictions: "none"}},
-						Disposition: "continue",
-					},
-				}
-				return c, Sign(coord, "protocol", c), true, nil
-			},
-		)
-		if err != nil {
-			t.Fatalf("Transact(%s): %v", nonce, err)
-		}
-		finalHead = v.Head
+		outRef := testArtifactRef("artifact-" + nonce)
+		_, finalHead := finalizeV3ProtocolInStore(t, attempts, ps, w, v3FinalizeOpts{
+			GoalID: goalID, TaskID: ts.ID(), Generation: 1, FinalizedAtHeight: 2,
+			Outcome: TaskAccepted,
+			Inputs:  inputs,
+			Outputs: []NamedArtifact{{Name: "out", Ref: outRef}},
+		})
 		res, err := tasks.Finalize(lease, finalHead, 3)
 		if err != nil {
 			t.Fatalf("Finalize(%s): %v", nonce, err)
 		}
-		ho, err := tasks.ExportHandoffRaw(claim, claimSig)
+		sd, _ := ps.Digest()
+		claimV3, err := SignTaskClaimV3(w.owner, TaskClaimV3{
+			GoalID: goalID, TaskID: ts.ID(), AuthorityID: cPub.ID(),
+			WorkerID: wPub.ID(), RequestID: claim.RequestID, ProtocolID: claim.ProtocolID,
+			SpecDigest: sd, ExpectedGeneration: 0, Generation: 1, LeaseUntilHeight: claim.LeaseUntilHeight,
+			ResolvedDependencies: resolved,
+		})
 		if err != nil {
-			t.Fatalf("ExportHandoffRaw(%s): %v", nonce, err)
+			t.Fatal(err)
+		}
+		ho, err := tasks.ExportHandoffV3(claimV3, finalHead, TrustedSoDContextV3{})
+		if err != nil {
+			t.Fatalf("ExportHandoffV3(%s): %v", nonce, err)
 		}
 		handoffs = append(handoffs, ho)
-		taskPins = append(taskPins, ts.ID())
-		resultPins = append(resultPins, Hash(res))
+		pins = append(pins, TaskHandoffV3Pins{ExpectedTaskID: ts.ID(), ExpectedResultHash: Hash(res)})
 		return res
 	}
 
@@ -461,19 +251,19 @@ func TestPlannedDependencies256TasksAndParallelHandoffVerify(t *testing.T) {
 		runTask(specs[width+i], fmt.Sprintf("child-%d", i), inArt, []TaskDependency{dep})
 	}
 
-	verified, err := VerifyTaskHandoffs(handoffs, taskPins, resultPins, 4)
+	verified, err := VerifyTaskHandoffsV3(handoffs, pins, 4)
 	if err != nil {
-		t.Fatalf("VerifyTaskHandoffs(16): %v", err)
+		t.Fatalf("VerifyTaskHandoffsV3(16): %v", err)
 	}
 	if len(verified) != 16 {
 		t.Fatalf("expected 16 verified results, got %d", len(verified))
 	}
 
-	// Tampering with child's ResolvedDependencies must fail offline VerifyTaskHandoff.
-	tampered := cloneTaskHandoff(handoffs[1])
+	// Tampering with child's ResolvedDependencies must fail offline VerifyTaskHandoffV3.
+	tampered := handoffs[1]
 	tampered.Claim.ResolvedDependencies = nil
-	if _, err := VerifyTaskHandoff(tampered, taskPins[1], resultPins[1]); !errors.Is(err, ErrTaskHandoff) {
-		t.Fatalf("expected ErrTaskHandoff on stripped ResolvedDependencies, got %v", err)
+	if _, _, err := VerifyTaskHandoffV3(tampered, pins[1]); !errors.Is(err, ErrTaskHandoffV3) {
+		t.Fatalf("expected ErrTaskHandoffV3 on stripped ResolvedDependencies, got %v", err)
 	}
 }
 

@@ -41,52 +41,392 @@ func TestLostResponseExactRetryStore(t *testing.T) {
 func TestLostResponseExactRetryProtocol(t *testing.T) {
 	w := newProtocolWorld(t)
 	o := testOutbox(t)
-	w.enqueue(t, o, w.owner, "", "admit", "owner-admit", 1, nil)
+	tr, _ := w.buildTranscript(t, true)
+	w.enqueueTranscript(t, o, "proto-transcript-1", tr)
 	w.inner.DropNext = true
-	_, err := o.Reconcile(tenant, "owner-admit", w.inner)
+	_, err := o.Reconcile(tenant, "proto-transcript-1", w.inner)
 	if !errors.Is(err, ErrLostResponse) {
 		t.Fatal(err)
 	}
-	resp, err := o.Reconcile(tenant, "owner-admit", w.inner)
+	resp, err := o.Reconcile(tenant, "proto-transcript-1", w.inner)
 	if err != nil || resp.ReceiptHead == "" {
 		t.Fatal(resp, err)
 	}
-	retry, err := o.Reconcile(tenant, "owner-admit", w.inner)
+	retry, err := o.Reconcile(tenant, "proto-transcript-1", w.inner)
 	if err != nil || retry.ReceiptHead != resp.ReceiptHead {
 		t.Fatal(retry, err)
 	}
 	v, err := w.store.View(w.id)
-	if err != nil || len(v.Admitted) != 1 {
+	if err != nil || v.TranscriptDigest != resp.ReceiptHead || v.ExecutedStages != 1 {
 		t.Fatal(v, err)
 	}
 }
 
-func TestProtocolV2AuthorityUsesReceiverHeight(t *testing.T) {
+func TestProtocolV3AuthorityRejectsV2AndFinalizesWork(t *testing.T) {
 	w := newProtocolWorld(t)
-	w.spec.Version = nex.ProtocolVersionV2
-	var err error
-	w.id, err = w.store.Create(w.spec)
-	if err != nil {
-		t.Fatal(err)
+	o := testOutbox(t)
+
+	// Legacy V2 wire_generation / command / height payloads must fail closed.
+	legacyPayloads := [][]byte{
+		[]byte(`{"version":1,"kind":"protocol","command":{"protocol_id":"p1","request_id":"r1"},"signature":"AQ==","height":1}`),
+		[]byte(`{"version":1,"kind":"protocol","protocol":{"wire_generation":2,"wire_schema":"nexum.wire/v3","wire_kind":"protocol_transcript_v3","protocol_id":"` + w.id + `","request_id":"r-v2","action":"transcript","transcript":{"protocol_id":"` + w.id + `","stages":[]}},"signature":"AQ=="}`),
 	}
-	item := w.enqueue(t, testOutbox(t), w.owner, "", "admit", "owner-admit", 1, nil)
-	if _, err := w.inner.Apply(item); !errors.Is(err, nex.ErrProtocolAuthority) {
-		t.Fatalf("accepted v2 with no receiver height: %v", err)
+	for i, raw := range legacyPayloads {
+		if _, err := DecodePayload(raw); !errors.Is(err, ErrItem) {
+			t.Fatalf("case %d: DecodePayload accepted V2 payload: %v", i, err)
+		}
+		badItem := OutboundItem{
+			Version: Version, Tenant: tenant, AgreementID: w.id, OperationID: "r-v2",
+			Kind: KindProtocol, SignedObject: raw, Destination: "authority-1",
+		}
+		if err := o.Enqueue(badItem); !errors.Is(err, ErrItem) {
+			t.Fatalf("case %d: Outbox.Enqueue accepted V2 payload: %v", i, err)
+		}
+		if resp, err := w.inner.Apply(badItem); !errors.Is(err, ErrItem) || resp.Kind != ResultRefused || !resp.Definitive {
+			t.Fatalf("case %d: ProtocolAuthority.Apply accepted V2 payload: %+v %v", i, resp, err)
+		}
 	}
-	height := w.spec.WorkByHeight
-	w.inner.Height = func() uint64 { return height }
-	if _, err := w.inner.Apply(item); !errors.Is(err, nex.ErrProtocolStale) {
-		t.Fatalf("accepted sender's earlier height: %v", err)
+
+	// Execute valid native V3 transcript + finalize flow and verify WorkSucceeded.
+	tr, repDigest := w.buildTranscript(t, true)
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "v3-tr-1",
+		Action:     ProtocolActionTranscriptV3,
+		Transcript: &tr,
+	})
+	term := w.buildTerminal(t, tr, repDigest, true, 12)
+	auth := w.ownerPub
+	finResp := w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "v3-fin-1",
+		Action:     ProtocolActionFinalizeV3,
+		Authority:  &auth,
+		Terminal:   &term,
+	})
+	v := mustView(t, w)
+	if v.TerminalHead != finResp.ReceiptHead || !WorkSucceeded(v) {
+		t.Fatalf("expected WorkSucceeded(v), got view=%+v resp=%+v", v, finResp)
 	}
-	height = 1
-	first, err := w.inner.Apply(item)
-	if err != nil || first.ReceiptHead == "" {
-		t.Fatal(first, err)
-	}
-	height = w.spec.ReturnByHeight
-	if retry, err := w.inner.Apply(item); err != nil || retry.ReceiptHead != first.ReceiptHead {
-		t.Fatal(retry, err)
-	}
+}
+
+func TestProtocolV3AuthorityGen2SecurityAndOutOfOrderRecovery(t *testing.T) {
+	t.Run("RejectsGarbageAndOutsiderSignatures", func(t *testing.T) {
+		w := newProtocolWorld(t)
+		outsider, err := nex.NewIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		makeRawItem := func(cmd ProtocolCommandV3, sig []byte) OutboundItem {
+			raw, err := EncodeProtocol(cmd, sig)
+			if err != nil {
+				t.Fatalf("EncodeProtocol %s: %v", cmd.RequestID, err)
+			}
+			return OutboundItem{
+				Version:      Version,
+				Tenant:       tenant,
+				AgreementID:  cmd.ProtocolID,
+				OperationID:  cmd.RequestID,
+				Kind:         KindProtocol,
+				SignedObject: raw,
+				Destination:  "authority-1",
+				CreatedAt:    time.Now().UTC(),
+			}
+		}
+		signOutsider := func(cmd ProtocolCommandV3) []byte {
+			sig, err := SignProtocolCommandV3(outsider, cmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sig
+		}
+		assertRejected := func(name string, item OutboundItem) {
+			t.Helper()
+			resp, err := w.inner.Apply(item)
+			if !errors.Is(err, nex.ErrProtocolV3Signature) || resp.Kind != ResultRefused || !resp.Definitive {
+				t.Fatalf("%s: expected definitive ErrProtocolV3Signature, got resp=%+v err=%v", name, resp, err)
+			}
+		}
+
+		// CreateV3 on a fresh protocol ID: neither garbage nor non-participant sig commits spec.
+		newSpec := w.spec
+		newSpec.ProtocolID = "forged-create-v3"
+		createGarbage := ProtocolCommandV3{
+			ProtocolID: newSpec.ProtocolID,
+			RequestID:  "bad-create-garbage",
+			Action:     ProtocolActionCreateV3,
+			Spec:       &newSpec,
+		}
+		createOutsider := createGarbage
+		createOutsider.RequestID = "bad-create-outsider"
+		assertRejected("CreateGarbageSig", makeRawItem(createGarbage, []byte{0x01, 0x02, 0x03}))
+		assertRejected("CreateOutsiderSig", makeRawItem(createOutsider, signOutsider(createOutsider)))
+		if _, err := w.store.View(newSpec.ProtocolID); !errors.Is(err, nex.ErrNotFound) {
+			t.Fatalf("expected uncreated protocol %q after forged CreateV3, got err=%v", newSpec.ProtocolID, err)
+		}
+
+		// TranscriptV3 & FinalizeV3 on existing protocol ID: both rejected definitively without state change.
+		tr, repDigest := w.buildTranscript(t, true)
+		trGarbage := ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "bad-tr-garbage",
+			Action:     ProtocolActionTranscriptV3,
+			Transcript: &tr,
+		}
+		trOutsider := trGarbage
+		trOutsider.RequestID = "bad-tr-outsider"
+		assertRejected("TranscriptGarbageSig", makeRawItem(trGarbage, []byte{0x01}))
+		assertRejected("TranscriptOutsiderSig", makeRawItem(trOutsider, signOutsider(trOutsider)))
+		if _, rawTr, _, _, expErr := w.store.ExportSignedBytes(w.id); expErr != nil || len(rawTr) != 0 {
+			t.Fatalf("expected empty stored transcript after forged TranscriptV3, got len=%d err=%v", len(rawTr), expErr)
+		}
+
+		term := w.buildTerminal(t, tr, repDigest, true, 12)
+		auth := w.ownerPub
+		finGarbage := ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "bad-fin-garbage",
+			Action:     ProtocolActionFinalizeV3,
+			Authority:  &auth,
+			Terminal:   &term,
+		}
+		finOutsider := finGarbage
+		finOutsider.RequestID = "bad-fin-outsider"
+		assertRejected("FinalizeGarbageSig", makeRawItem(finGarbage, []byte{0x01}))
+		assertRejected("FinalizeOutsiderSig", makeRawItem(finOutsider, signOutsider(finOutsider)))
+		if v := mustView(t, w); WorkSucceeded(v) || v.TerminalHead != "" {
+			t.Fatalf("expected unfinalized protocol after forged FinalizeV3, got %+v", v)
+		}
+	})
+
+	t.Run("OutOfOrderFinalizeRecoversAfterTranscript", func(t *testing.T) {
+		w := newProtocolWorld(t)
+		o, err := OpenOutbox(filepath.Join(t.TempDir(), "outbox"), w.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, repDigest := w.buildTranscript(t, true)
+		term := w.buildTerminal(t, tr, repDigest, true, 12)
+
+		// Queue finalize first and attempt reconcile before transcript commits.
+		finItem := w.enqueueFinalize(t, o, "ooo-fin-1", term)
+		resp, err := o.Reconcile(tenant, finItem.OperationID, w.inner)
+		if err == nil || resp.Kind != ResultRefused || resp.Definitive {
+			t.Fatalf("expected non-definitive refusal for out-of-order finalize, got resp=%+v err=%v", resp, err)
+		}
+		rec, gerr := o.Get(tenant, finItem.OperationID)
+		if gerr != nil || rec.Status != StatusUnknown {
+			t.Fatalf("expected outbox StatusUnknown (retryable), got rec=%+v err=%v", rec, gerr)
+		}
+
+		// Commit transcript, then retry the same outbox finalize item.
+		w.applyCmd(t, o, ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "ooo-tr-1",
+			Action:     ProtocolActionTranscriptV3,
+			Transcript: &tr,
+		})
+		finResp, err := o.Reconcile(tenant, finItem.OperationID, w.inner)
+		if err != nil || finResp.Kind != ResultAgreement {
+			t.Fatalf("expected finalize recovery after transcript commit, got resp=%+v err=%v", finResp, err)
+		}
+		if err := o.RecordVerified(tenant, finItem.OperationID, finResp, w.authPub, SignResponse(w.authority, finResp)); err != nil {
+			t.Fatalf("RecordVerified after finalize recovery: %v", err)
+		}
+		rec, gerr = o.Get(tenant, finItem.OperationID)
+		if gerr != nil || rec.Status != StatusResolved {
+			t.Fatalf("expected StatusResolved after finalize recovery, got rec=%+v err=%v", rec, gerr)
+		}
+		if v := mustView(t, w); !WorkSucceeded(v) || v.TerminalHead != finResp.ReceiptHead {
+			t.Fatalf("expected WorkSucceeded(v), got view=%+v resp=%+v", v, finResp)
+		}
+	})
+
+	t.Run("CreateDropNextAndPostFinalizeExactRetryReceiptMatches", func(t *testing.T) {
+		base := newProtocolWorld(t)
+		emptyStore, err := nex.OpenProtocolV3Store(filepath.Join(t.TempDir(), "empty-protos"), base.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := base
+		w.store = emptyStore
+		w.inner = &ProtocolAuthority{Tenant: tenant, Store: emptyStore}
+
+		o, err := OpenOutbox(filepath.Join(t.TempDir(), "outbox"), w.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Reference first-apply response on a parallel clean store for exact sameTerminal parity.
+		refStore, err := nex.OpenProtocolV3Store(filepath.Join(t.TempDir(), "ref-protos"), w.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refAuth := &ProtocolAuthority{Tenant: tenant, Store: refStore}
+		createCmd := ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "create-1",
+			Action:     ProtocolActionCreateV3,
+			Spec:       &w.spec,
+		}
+		createItem := w.enqueueCmd(t, o, createCmd)
+		refResp, err := refAuth.Apply(createItem)
+		if err != nil {
+			t.Fatalf("reference CreateV3 Apply: %v", err)
+		}
+
+		// Drop response on first CreateV3 reconcile (create commits inside emptyStore).
+		w.inner.DropNext = true
+		if _, err := o.Reconcile(tenant, createItem.OperationID, w.inner); !errors.Is(err, ErrLostResponse) {
+			t.Fatalf("expected ErrLostResponse on DropNext CreateV3, got %v", err)
+		}
+
+		// Advance the protocol all the way to terminal before retrying CreateV3.
+		tr, repDigest := w.buildTranscript(t, true)
+		w.applyCmd(t, o, ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "create-tr-1",
+			Action:     ProtocolActionTranscriptV3,
+			Transcript: &tr,
+		})
+		term := w.buildTerminal(t, tr, repDigest, true, 12)
+		auth := w.ownerPub
+		w.applyCmd(t, o, ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "create-fin-1",
+			Action:     ProtocolActionFinalizeV3,
+			Authority:  &auth,
+			Terminal:   &term,
+		})
+
+		// Exact retry of CreateV3 must return identical open receipt and pass RecordVerified.
+		retryResp, err := o.Reconcile(tenant, createItem.OperationID, w.inner)
+		if err != nil {
+			t.Fatalf("exact CreateV3 retry after Finalize failed: %v", err)
+		}
+		if err := o.RecordVerified(tenant, createItem.OperationID, retryResp, w.authPub, SignResponse(w.authority, retryResp)); err != nil {
+			t.Fatalf("RecordVerified on CreateV3 retry: %v", err)
+		}
+		if retryResp.ReceiptHead != refResp.ReceiptHead || retryResp.Phase != "open" || retryResp.WorkOutcome != "" {
+			t.Fatalf("create retry receipt mismatch: retry=%+v ref=%+v", retryResp, refResp)
+		}
+		if retryResp.Phase != refResp.Phase || retryResp.WorkOutcome != refResp.WorkOutcome {
+			t.Fatalf("first-apply vs retry receipt diverged: first=%+v retry=%+v", refResp, retryResp)
+		}
+		// Verify RecordVerified sameTerminal accepts retryResp after refResp was already recorded.
+		o2, err := OpenOutbox(filepath.Join(t.TempDir(), "outbox2"), w.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := o2.Enqueue(createItem); err != nil {
+			t.Fatal(err)
+		}
+		if err := o2.RecordVerified(tenant, createItem.OperationID, refResp, w.authPub, SignResponse(w.authority, refResp)); err != nil {
+			t.Fatalf("o2 initial RecordVerified: %v", err)
+		}
+		if err := o2.RecordVerified(tenant, createItem.OperationID, retryResp, w.authPub, SignResponse(w.authority, retryResp)); err != nil {
+			t.Fatalf("o2 post-finalize RecordVerified hit conflict: %v", err)
+		}
+	})
+
+	t.Run("SubmittersAnchorCreateAndTranscriptDropNextPostFinalizeParity", func(t *testing.T) {
+		base := newProtocolWorld(t)
+		deployer, err := nex.NewIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		deployerPub := mustPublic(t, deployer)
+
+		emptyStore, err := nex.OpenProtocolV3Store(filepath.Join(t.TempDir(), "sub-protos"), base.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := base
+		w.store = emptyStore
+		w.inner = &ProtocolAuthority{
+			Tenant:     tenant,
+			Store:      emptyStore,
+			Submitters: []nex.Public{deployerPub},
+		}
+
+		o, err := OpenOutbox(filepath.Join(t.TempDir(), "outbox"), w.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Unanchored CreateV3 signed by owner (not in Submitters) must fail closed.
+		createCmd := ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "sub-create-unanchored",
+			Action:     ProtocolActionCreateV3,
+			Spec:       &w.spec,
+		}
+		unanchoredItem := w.enqueueCmd(t, o, createCmd)
+		if resp, err := w.inner.Apply(unanchoredItem); !errors.Is(err, nex.ErrProtocolV3Signature) || resp.Kind != ResultRefused || !resp.Definitive {
+			t.Fatalf("expected definitive ErrProtocolV3Signature for unanchored CreateV3, got resp=%+v err=%v", resp, err)
+		}
+		if _, err := w.store.View(w.id); !errors.Is(err, nex.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound before anchored deployer CreateV3, got %v", err)
+		}
+
+		// Anchored deployer CreateV3 succeeds.
+		anchoredCmd := ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "sub-create-anchored",
+			Action:     ProtocolActionCreateV3,
+			Spec:       &w.spec,
+		}
+		sig, err := SignProtocolCommandV3(deployer, anchoredCmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := EncodeProtocol(anchoredCmd, sig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		anchoredItem := OutboundItem{
+			Version:      Version,
+			Tenant:       tenant,
+			AgreementID:  w.id,
+			OperationID:  anchoredCmd.RequestID,
+			Kind:         KindProtocol,
+			SignedObject: raw,
+			Destination:  "authority-1",
+			CreatedAt:    time.Now().UTC(),
+		}
+		if err := o.Enqueue(anchoredItem); err != nil {
+			t.Fatal(err)
+		}
+		createResp, err := o.Reconcile(tenant, anchoredItem.OperationID, w.inner)
+		if err != nil || createResp.Kind != ResultAgreement || createResp.Phase != "open" {
+			t.Fatalf("anchored deployer CreateV3 failed: resp=%+v err=%v", createResp, err)
+		}
+
+		// TranscriptV3 DropNext + FinalizeV3 + exact TranscriptV3 retry returns identical active/"" receipt.
+		tr, repDigest := w.buildTranscript(t, true)
+		trItem := w.enqueueTranscript(t, o, "sub-tr-1", tr)
+		w.inner.DropNext = true
+		if _, err := o.Reconcile(tenant, trItem.OperationID, w.inner); !errors.Is(err, ErrLostResponse) {
+			t.Fatalf("expected ErrLostResponse on TranscriptV3 DropNext, got %v", err)
+		}
+		term := w.buildTerminal(t, tr, repDigest, true, 12)
+		auth := w.ownerPub
+		w.applyCmd(t, o, ProtocolCommandV3{
+			ProtocolID: w.id,
+			RequestID:  "sub-fin-1",
+			Action:     ProtocolActionFinalizeV3,
+			Authority:  &auth,
+			Terminal:   &term,
+		})
+		retryTrResp, err := o.Reconcile(tenant, trItem.OperationID, w.inner)
+		if err != nil || retryTrResp.Kind != ResultAgreement || retryTrResp.Phase != "active" || retryTrResp.WorkOutcome != "" {
+			t.Fatalf("exact TranscriptV3 retry after FinalizeV3 failed: resp=%+v err=%v", retryTrResp, err)
+		}
+		if err := o.RecordVerified(tenant, trItem.OperationID, retryTrResp, w.authPub, SignResponse(w.authority, retryTrResp)); err != nil {
+			t.Fatalf("RecordVerified TranscriptV3 retry: %v", err)
+		}
+	})
 }
 
 func TestCrashBeforeSubmitAndAfterResult(t *testing.T) {
@@ -191,25 +531,24 @@ func TestRefuseForeignTenantCommandAgreement(t *testing.T) {
 func TestFailureReturnIsNotWorkSuccess(t *testing.T) {
 	w := newProtocolWorld(t)
 	o := testOutbox(t)
-	w.apply(t, o, w.owner, "", "admit", "admit-owner", 1, nil)
-	w.apply(t, o, w.worker, "", "admit", "admit-worker", 2, nil)
-	w.apply(t, o, w.witness, "", "admit", "admit-witness", 3, nil)
-	w.apply(t, o, w.owner, "owner", "commit", "commit-1", 4, nil)
-	w.apply(t, o, w.worker, "worker", "report", "report-1", 5, func(c *nex.ProtocolCommand) {
-		c.Report = &nex.WorkReport{Outcome: nex.WorkSpecDefect, Stage: "inputs", ReasonHash: nex.Hash("missing dataset"), Evidence: []string{nex.Hash("gap")}}
+	tr, repDigest := w.buildTranscript(t, false)
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "fail-tr-1",
+		Action:     ProtocolActionTranscriptV3,
+		Transcript: &tr,
 	})
-	w.apply(t, o, w.witness, "witness", "review", "review-1", 6, func(c *nex.ProtocolCommand) {
-		c.Review = &nex.WitnessReview{ReportHash: nex.Hash(mustView(t, w).Report), AssessmentHash: nex.Hash("dissent"), Dissent: true}
-	})
-	w.apply(t, o, w.owner, "owner", "resolve", "resolve-1", 7, func(c *nex.ProtocolCommand) {
-		c.Resolution = &nex.Resolution{ReportHash: nex.Hash(mustView(t, w).Report), Outcome: "reject", ReasonHash: nex.Hash("no answer")}
-	})
-	w.apply(t, o, w.worker, "worker", "return", "return-1", 8, func(c *nex.ProtocolCommand) {
-		m := failManifest(mustView(t, w))
-		c.Return = &m
+	term := w.buildTerminal(t, tr, repDigest, false, 8)
+	auth := w.ownerPub
+	w.applyCmd(t, o, ProtocolCommandV3{
+		ProtocolID: w.id,
+		RequestID:  "fail-fin-1",
+		Action:     ProtocolActionFinalizeV3,
+		Authority:  &auth,
+		Terminal:   &term,
 	})
 	v := mustView(t, w)
-	if v.Phase != "complete" || !v.Reviews[0].Review.Dissent {
+	if v.ProtocolPhase != "complete" || !v.HasWitnessDissent || v.Outcome != nex.TaskRejected {
 		t.Fatalf("%+v", v)
 	}
 	if WorkSucceeded(v) {
@@ -479,7 +818,7 @@ func TestOutboxRejectsMismatchedPayloadKind(t *testing.T) {
 	}
 }
 
-func mustView(t *testing.T, w protocolWorld) nex.ProtocolView {
+func mustView(t *testing.T, w protocolWorld) nex.ProtocolV3DerivedIndex {
 	t.Helper()
 	v, err := w.store.View(w.id)
 	if err != nil {

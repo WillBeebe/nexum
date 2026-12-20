@@ -120,13 +120,13 @@ type AuthenticatedResponse struct {
 	Definitive bool
 }
 
-// WorkSucceeded reports whether declared work was accepted. Protocol completion
-// alone is not success: a failure return can complete its obligations.
-// WorkSucceeded is a convenience predicate over an already validated view.
-// It is not authentication of caller-built JSON. Success needs a complete
-// phase, an accepted resolution, a return, and no incomplete record.
-func WorkSucceeded(v nex.ProtocolView) bool {
-	return v.Phase == "complete" && v.Resolution != nil && v.Resolution.Outcome == "accept" && v.Return != nil && v.Incomplete == nil
+// WorkSucceeded reports whether declared work was accepted in a finalized V3
+// protocol record. Protocol completion alone is not success: a rejected or
+// incomplete return can finalize the protocol without succeeding.
+// WorkSucceeded is a convenience predicate over an already validated index.
+// It is not authentication of caller-built JSON.
+func WorkSucceeded(v nex.ProtocolV3DerivedIndex) bool {
+	return v.Outcome == nex.TaskAccepted && v.ProtocolPhase == "complete" && v.TerminalHead != ""
 }
 
 type ViewSnapshot struct {
