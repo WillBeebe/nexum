@@ -120,11 +120,11 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rm -rf site/dist' EXIT
-          python3 site/build.py
-          python3 -B -m unittest discover -s site
+          go run ./site
+          go test ./site ./scripts/check_public_site
           node --check site/dist/site.js
           node --check site/dist/ecosystem.js
-          python3 scripts/check_public_site.py site/dist
+          go run ./scripts/check_public_site site/dist
           for asset in index.html engineering.html tokens.css blueprint.css shell.css ecosystem.js style.css site.js agents.md favicon.png favicon.ico vercel.json; do
             test -s "site/dist/$asset"
           done

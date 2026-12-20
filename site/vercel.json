@@ -1,20 +1,47 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "python3 build.py",
+  "buildCommand": "GOTOOLCHAIN=auto go run .",
   "installCommand": "",
   "outputDirectory": "dist",
   "redirects": [
-    {"source": "/nectere", "destination": "https://nectere.fyi/", "permanent": true},
-    {"source": "/nectere/:path*", "destination": "https://nectere.fyi/:path*", "permanent": true},
-    {"source": "/roadmap", "destination": "https://catena.fyi/#collection/roadmap", "permanent": true}
+    {
+      "source": "/nectere",
+      "destination": "https://nectere.fyi/",
+      "permanent": true
+    },
+    {
+      "source": "/nectere/:path*",
+      "destination": "https://nectere.fyi/:path*",
+      "permanent": true
+    },
+    {
+      "source": "/roadmap",
+      "destination": "https://catena.fyi/#collection/roadmap",
+      "permanent": true
+    }
   ],
   "headers": [
-    {"source": "/(.*)", "headers": [
-      {"key": "X-Content-Type-Options", "value": "nosniff"},
-      {"key": "Referrer-Policy", "value": "strict-origin-when-cross-origin"},
-      {"key": "Cache-Control", "value": "public, max-age=0, must-revalidate"},
-      {"key": "CDN-Cache-Control", "value": "public, s-maxage=300, stale-while-revalidate=600"}
-    ]}
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        },
+        {
+          "key": "CDN-Cache-Control",
+          "value": "public, s-maxage=300, stale-while-revalidate=600"
+        }
+      ]
+    }
   ]
 }

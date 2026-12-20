@@ -1,7 +1,7 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "05cf06e87e3757188aacbc18492a0a2691564841ddeed6c8e29239c952a90b61"
+    "sha256": "8a1f6bfe8517cbe97dfae817c3f1a13959206f34dcd2f2be75d705a8809c1cb8"
   },
   {
     "path": "CHANGELOG.md",
@@ -1361,7 +1361,7 @@
   },
   {
     "path": "site/vercel.json",
-    "sha256": "949d0de314ce193f7c322ede7767374e81cdfc1de7c6d4febc75931f0ccd5714"
+    "sha256": "0f2e54d9eaf844f788a15847cfc8cdcfd44322e20ba50616140930583177c672"
   },
   {
     "path": "third_party/golang.org/x/sys@v0.47.0/LICENSE",
@@ -1370,5 +1370,9 @@
   {
     "path": "third_party/golang.org/x/sys@v0.47.0/PATENTS",
     "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
+  },
+  {
+    "path": "vercel.json",
+    "sha256": "839a106d101f076b1c489a8bc34b8553e4b09879c740e5663cfce68e9ba4f5cb"
   }
 ]
