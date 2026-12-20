@@ -184,6 +184,14 @@
     "sha256": "66f0d2fa75d353a244b82e9d2eabf8a2de4faf09ee9bd65f4ff6801be73ac1ad"
   },
   {
+    "path": "cmd/portus/main.go",
+    "sha256": "99ee8b281efec845ad84741cd264f6ffd7799299d9639e3b72f87a1cf149f7a3"
+  },
+  {
+    "path": "cmd/portus/main_test.go",
+    "sha256": "dfd707e6bba8145b60823d77a055fc06252bfec0d5010407278f7283660cdebf"
+  },
+  {
     "path": "consequence/README.md",
     "sha256": "d0a82fa0aa2fe4ea6a79faf2dd9037e3194af387f97e401d67a307bdf97af047"
   },
@@ -1182,6 +1190,22 @@
   {
     "path": "packetmux/mux_test.go",
     "sha256": "0df6953050b66b8597234a162f37fb3c432a41bd29d5f8c1e78d121571b6b3d0"
+  },
+  {
+    "path": "portus/partial_other.go",
+    "sha256": "985e1cd729db33a9c6bc72d7e16b77e81885169c0ca5b4c247f6265adf0efdc5"
+  },
+  {
+    "path": "portus/partial_unix.go",
+    "sha256": "80f0a1705c58313aca05db599828fbdacff339de9dc866b5b509c243b4fa2a67"
+  },
+  {
+    "path": "portus/transfer.go",
+    "sha256": "7860e8a2055a77a87e62116ab38b70fa830167de069cf43fb2089c1273dbad71"
+  },
+  {
+    "path": "portus/transfer_test.go",
+    "sha256": "8a0ceeba7c65426fc4bd4cdf22ad61a5b068a747710bc98d86e7e9331505f428"
   },
   {
     "path": "scripts/check_public_site/main.go",
