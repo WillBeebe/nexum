@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "sh -eu -c 'export PATH=\"$PATH:/usr/local/go/bin\"; if ! command -v go >/dev/null 2>&1; then arch=$(uname -m); [ \"$arch\" = aarch64 ] && arch=arm64 || arch=amd64; curl -fsSL \"https://go.dev/dl/go1.26.0.linux-${arch}.tar.gz\" | tar -C /tmp -xz; export PATH=\"/tmp/go/bin:$PATH\"; fi; GOTOOLCHAIN=auto go run ./site'",
+  "buildCommand": "sh site/vercel-build.sh",
   "installCommand": "",
   "outputDirectory": "site/dist",
   "redirects": [
