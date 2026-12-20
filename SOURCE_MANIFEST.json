@@ -1361,7 +1361,7 @@
   },
   {
     "path": "site/vercel.json",
-    "sha256": "0f2e54d9eaf844f788a15847cfc8cdcfd44322e20ba50616140930583177c672"
+    "sha256": "fbf29f84ff91adf1e1e26c5de90c39a8383cc55954af9c1557bf9c6163aac4aa"
   },
   {
     "path": "third_party/golang.org/x/sys@v0.47.0/LICENSE",
@@ -1373,6 +1373,6 @@
   },
   {
     "path": "vercel.json",
-    "sha256": "839a106d101f076b1c489a8bc34b8553e4b09879c740e5663cfce68e9ba4f5cb"
+    "sha256": "3e9c6946a1527f8f3bdcc55494a1f140403e9bacf78ed5df4d39a5250819bbf4"
   }
 ]
