@@ -1,9 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "",
+  "buildCommand": "python3 build.py",
   "installCommand": "",
-  "outputDirectory": ".",
+  "outputDirectory": "dist",
   "redirects": [
     {"source": "/nectere", "destination": "https://nectere.fyi/", "permanent": true},
     {"source": "/nectere/:path*", "destination": "https://nectere.fyi/:path*", "permanent": true},
