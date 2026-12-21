@@ -9,6 +9,12 @@ import (
 	"testing"
 )
 
+const adapterLog = `{"Action":"start","Package":"app"}
+{"Action":"run","Package":"app","Test":"TestCall"}
+{"Action":"pass","Package":"app","Test":"TestCall"}
+{"Action":"pass","Package":"app"}
+`
+
 func setupCollectFixture(t *testing.T) (baseDir, nexumSrc string, writeEv func(suffix, text string)) {
 	t.Helper()
 	baseDir = t.TempDir()
@@ -33,14 +39,14 @@ func setupCollectFixture(t *testing.T) (baseDir, nexumSrc string, writeEv func(s
 		}
 	}
 	for suffix, text := range map[string]string{
-		"log":         "ok  app  2.05s\n?  app/docs  [no test files]\n",
-		"started":     "start",
-		"ended":       "end",
-		"vet.exit":    "0",
-		"test.exit":   "0",
-		"vet":         "",
-		"python.exit": "0",
-		"python":      "Ran 3 tests in 1.000s\n\nOK\n",
+		"log":          "ok  app  2.05s\n?  app/docs  [no test files]\n",
+		"started":      "start",
+		"ended":        "end",
+		"vet.exit":     "0",
+		"test.exit":    "0",
+		"vet":          "",
+		"adapter.exit": "0",
+		"adapter":      adapterLog,
 	} {
 		writeEv(suffix, text)
 	}
@@ -55,6 +61,9 @@ func makeCollectRunner(t *testing.T, depDir *string, expectModfile bool) GoRunne
 		}
 		if slices.Contains(args, "-m") {
 			return *depDir, nil
+		}
+		if slices.Equal(args, []string{"list", "-race", "./adapter/..."}) {
+			return "app", nil
 		}
 		want := []string{"list", "-race", "./..."}
 		if expectModfile {
@@ -81,8 +90,8 @@ func TestCollectPackageCountsAndPins(t *testing.T) {
 	if res["packages_without_tests"] != 1 {
 		t.Fatalf("packages_without_tests=%v, want 1", res["packages_without_tests"])
 	}
-	if res["python_tests"] != 3 {
-		t.Fatalf("python_tests=%v, want 3", res["python_tests"])
+	if res["adapter_tests"] != 1 || res["adapter_log_sha256"] != SHA256Bytes([]byte(adapterLog)) {
+		t.Fatalf("unexpected adapter test evidence: %v", res)
 	}
 	if res["source_revision"] != strings.Repeat("2", 40) {
 		t.Fatalf("source_revision=%v", res["source_revision"])
@@ -114,12 +123,18 @@ func TestCollectFailedIncompleteAndCachedRuns(t *testing.T) {
 	}{
 		{"test_exit_1", "test.exit", "1"},
 		{"vet_exit_1", "vet.exit", "1"},
-		{"python_exit_1", "python.exit", "1"},
+		{"adapter_exit_1", "adapter.exit", "1"},
 		{"missing_pkg", "log", "ok  app  2.05s\n"},
 		{"cached_pkg", "log", "ok  app  (cached)\n?  app/docs  [no test files]\n"},
 		{"data_race", "log", "ok  app  1.0s\n?  app/docs  [no test files]\nWARNING: DATA RACE\n"},
-		{"python_skipped", "python", "Ran 3 tests in 0.1s\n\nOK (skipped=2)\n"},
-		{"python_resource_warning", "python", "ResourceWarning: unclosed\nRan 3 tests in 0.1s\n\nOK\n"},
+		{"adapter_skipped", "adapter", strings.Replace(adapterLog, "pass", "skip", 1)},
+		{"adapter_failed", "adapter", strings.Replace(adapterLog, "pass", "fail", 1)},
+		{"adapter_missing", "adapter", strings.ReplaceAll(adapterLog, "app", "other")},
+		{"adapter_cached", "adapter", adapterLog + `{"Action":"output","Output":"ok app (cached)"}`},
+		{"adapter_incomplete", "adapter", strings.Split(adapterLog, `{"Action":"pass"`)[0]},
+		{"adapter_malformed", "adapter", adapterLog + "{"},
+		{"adapter_duplicate", "adapter", adapterLog + adapterLog},
+		{"adapter_empty", "adapter", ""},
 	}
 
 	for _, tc := range cases {
@@ -141,15 +156,22 @@ func TestCollectFailedIncompleteAndCachedRuns(t *testing.T) {
 }
 
 func TestCollectNectereModfile(t *testing.T) {
+	const handoff = `--- PASS: TestNexumRequiredMethods (0.12s)
+    --- PASS: TestNexumRequiredMethods/reproduction (0.04s)
+    --- PASS: TestNexumRequiredMethods/aggregation (0.04s)
+    --- PASS: TestNexumRequiredMethods/counterexample (0.04s)
+`
 	baseDir, nexumSrc, _ := setupCollectFixture(t)
 	evidenceDir := filepath.Join(baseDir, "evidence")
 	for suffix, text := range map[string]string{
-		"log":       "ok  app  2.05s\n?  app/docs  [no test files]\n",
-		"started":   "start",
-		"ended":     "end",
-		"vet.exit":  "0",
-		"test.exit": "0",
-		"vet":       "",
+		"log":          "ok  app  2.05s\n?  app/docs  [no test files]\n",
+		"started":      "start",
+		"ended":        "end",
+		"vet.exit":     "0",
+		"test.exit":    "0",
+		"vet":          "",
+		"handoff":      handoff,
+		"handoff.exit": "0",
 	} {
 		if err := os.WriteFile(filepath.Join(evidenceDir, "nectere."+suffix), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
@@ -163,5 +185,25 @@ func TestCollectNectereModfile(t *testing.T) {
 	res := rep["result"].(map[string]any)
 	if res["module_file"] != "../nectere.mod" {
 		t.Fatalf("module_file=%v, want ../nectere.mod", res["module_file"])
+	}
+	if res["handoff_log_sha256"] != SHA256Bytes([]byte(handoff)) {
+		t.Fatal("missing tagged handoff digest")
+	}
+	for name, altered := range map[string]string{
+		"missing":   "",
+		"skipped":   strings.Replace(handoff, "PASS", "SKIP", 1),
+		"partial":   strings.Replace(handoff, "aggregation", "other", 1),
+		"cached":    handoff + "(cached)",
+		"failed":    handoff + "FAIL",
+		"duplicate": handoff + handoff,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(evidenceDir, "nectere.handoff"), []byte(altered), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := CollectReport(baseDir, "nectere", makeCollectRunner(t, &dep, true)); err == nil {
+				t.Fatal("accepted invalid handoff")
+			}
+		})
 	}
 }

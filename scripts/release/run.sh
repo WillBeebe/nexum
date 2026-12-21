@@ -13,13 +13,12 @@ tools=$(cd "$2" && pwd -P)
 for tool in fabrica speculum vestigium legatus; do
   [[ -x "$tools/$tool" ]] || { echo "Missing executable: $tool" >&2; exit 1; }
 done
-python3 -B -c 'import sys, importlib.metadata as m; sys.exit(0 if sys.version_info >= (3,11) and m.version("github-copilot-sdk") else 1)'
 mkdir -- "$3"
 cd "$3"
 base=$(pwd -P)
 mkdir builds check evidence scratch scratch/bin
 export GOWORK=off GOPROXY=off GOENV=off GOTOOLCHAIN=local GOMAXPROCS=2
-export GOFLAGS="-mod=readonly -p=2" PYTHONDONTWRITEBYTECODE=1
+export GOFLAGS="-mod=readonly -p=2 -buildvcs=false"
 
 for helper in collect compare_builds release_claims; do
   (cd "$nexum_root" && go build -o "$base/scratch/bin/$helper" "./scripts/release/cmd/$helper")
@@ -107,6 +106,9 @@ build_pair_member() (
 )
 
 run_tests() (
+  # This directory and its ancestors are private. Test fixtures request
+  # exact permissions (including deliberately non-private modes).
+  umask 022
   for project_name in "$@"; do
     cd "$base/check/$project_name"
     prefix="$base/evidence/$project_name"
@@ -116,8 +118,12 @@ run_tests() (
     go vet -modfile="$modfile" ./... > "$prefix.vet" 2>&1
     echo 0 > "$prefix.vet.exit"
     if [[ "$project_name" == comlink ]]; then
-      PYTHONPATH=python python3 -W error::ResourceWarning -m unittest discover -s tests > "$prefix.python" 2>&1
-      echo 0 > "$prefix.python.exit"
+      go test -modfile="$modfile" -race -timeout 10m -count=1 -json ./adapter/... > "$prefix.adapter"
+      echo 0 > "$prefix.adapter.exit"
+    elif [[ "$project_name" == nectere ]]; then
+      go test -modfile="$modfile" -race -tags=nexum_integration -count=1 -v \
+        -run '^TestNexumRequiredMethods$' ./internal/swarm > "$prefix.handoff" 2>&1
+      echo 0 > "$prefix.handoff.exit"
     fi
     go test -modfile="$modfile" -race -timeout 90m -count=1 ./... > "$prefix.log" 2>&1
     echo 0 > "$prefix.test.exit"

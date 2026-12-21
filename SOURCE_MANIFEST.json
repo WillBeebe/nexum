@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "bd1a842b9f234e6e68b7a585a7ceaa94456390da13b6b72f21ec77153d9f0a9d"
+    "sha256": "266544cf66dcd888a496b9122fc2050b0ea132703b54f5906b13e046f5d4cd81"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -144,16 +144,24 @@
     "sha256": "81ecde45fbcd8810e1335e7bf693e9f926d99dcf98f2160338697de92eec7248"
   },
   {
+    "path": "assets/device-dark.svg",
+    "sha256": "a2e402c8b4953239a68a4bd10a3f4a0603cd8f7d1b9eb30e33f822a510bee397"
+  },
+  {
+    "path": "assets/device-light.svg",
+    "sha256": "e75cf4691c76871dbaea134390ba1320c685d74a593b544519426f1d95ac139a"
+  },
+  {
     "path": "assets/logo.svg",
-    "sha256": "0bf0d12956fa4e231e7bafb36dd594541d4fa2a127fd88714dd0ca27318b79f8"
+    "sha256": "54f41b27038c7f566cd0defe5458709c1b0a9fa3be14c8491d6bf3e61bd92af2"
   },
   {
     "path": "assets/stack-dark.svg",
-    "sha256": "18972038372c94700d469969aa3fa35ab0c996abf3fa4585f2b99bfa77c10cf7"
+    "sha256": "6da0b003f7b286ac4732fc165beba2fa7a61827553eb2205120557b359933076"
   },
   {
     "path": "assets/stack-light.svg",
-    "sha256": "f61bdd442432be69b3cc6bdba0d9f564b6cc0620b3137c783cf7ab1284c799c4"
+    "sha256": "4547420abdb815bc30b7453b9cd6702a4a568f0ff1dc0247c484c6a9731aa940"
   },
   {
     "path": "chargeledger/ledger_test.go",
@@ -653,7 +661,7 @@
   },
   {
     "path": "examples/return-handoff/main.go",
-    "sha256": "fd618e808721c74eae25a259f8901eac5bf20d80b796f34dff66351e7109027f"
+    "sha256": "8b816b6f5c9f61a2050a99eaa38104d1bbe944a3be83938f78491bef842c4e08"
   },
   {
     "path": "examples/return-handoff/main_test.go",
@@ -1237,7 +1245,7 @@
   },
   {
     "path": "nex/review_slots_test.go",
-    "sha256": "5c97588cc47d6c17569251601a628518cbe42d97edf6eaf7fae5d8c8ccb2b75f"
+    "sha256": "59404a023b89ec6bd852938aecf1b58702918112ce438c101e6e41c77f995bc3"
   },
   {
     "path": "nex/scale_bench_test.go",
@@ -1441,7 +1449,7 @@
   },
   {
     "path": "scripts/release/README.md",
-    "sha256": "c8b1ae9d9b1cf2b9dbc4ba88b677f8a4c76167e923c7a2965af7e41c1cfd9b83"
+    "sha256": "931eea204d64c62cdeb0debcc37783545aa9756bee94528be9f1bce2936575de"
   },
   {
     "path": "scripts/release/cmd/collect/main.go",
@@ -1457,11 +1465,11 @@
   },
   {
     "path": "scripts/release/collect.go",
-    "sha256": "d6d2e0434b8a4b3d59a76727e3b93cde72f9663e51497498e0c29ca1d18812ea"
+    "sha256": "ebffb041226c1dae087916e01f21bd2167f289c12f6ee36610ffdb8d6c102eb0"
   },
   {
     "path": "scripts/release/collect_test.go",
-    "sha256": "42efe3ad5312d1b27fb9fc67b90d25c33c5941c5047d3d1ad40f95a4a6ec8a40"
+    "sha256": "c4995684189eb187ac36550c32f069c501e08547f6ea82c8c4a37a0448245781"
   },
   {
     "path": "scripts/release/compare_builds.go",
@@ -1473,27 +1481,27 @@
   },
   {
     "path": "scripts/release/policy.fari",
-    "sha256": "601c0101f0c85b4503b4b2ad5686f15d12f4846ec4d7bd53d5ddcd46ecc30dca"
+    "sha256": "f291fee86a2363e66a7a2a06dac27fb3626283d675d5a44b0b5ad60d927ee5b0"
   },
   {
     "path": "scripts/release/policy_fari_gen.go",
-    "sha256": "3827e8cdcb852ddeb41c08db10e2708898cb6868ce793a5ce5ca6ef17ec1e584"
+    "sha256": "1bce8e85b1bf2289c1590bf62e670ad1576ae364196097f5257571cfc30d53a9"
   },
   {
     "path": "scripts/release/policy_test.go",
-    "sha256": "802979327792273139b62d4578ddc440f2511e4cfd02972b15d5ee8018a5a3be"
+    "sha256": "eb6d708de0485b38b3299982ce2f9b273e3634aeef0635469da555fed804467a"
   },
   {
     "path": "scripts/release/release_claims.go",
-    "sha256": "50385a1015241dadb9d8e1b242232c85dbae1a5f3a08545c1279003eb7f90852"
+    "sha256": "70c7afe66159b7929ffa35c980c8437ea2fb4fd91472c4bd8b9fdac454e6021a"
   },
   {
     "path": "scripts/release/release_claims_test.go",
-    "sha256": "03f3f68106b5ec33480ff22d271064ac13380bf7b9b4972dea72bfbe1e15e986"
+    "sha256": "f3a8647ec6585ef874a9cbf00a74b15c8cca905393d7f6234038298b9ba9d988"
   },
   {
     "path": "scripts/release/run.sh",
-    "sha256": "e746f9cd039d14f667b6ac9ea2fc582d5ab3b8842944ccd2cfacae6848cb924a"
+    "sha256": "cb1159cadd9d61ebf7a4b3134d28f7db81bce44ae4c4c78469f1820d515483af"
   },
   {
     "path": "session/accord_handoff.go",
@@ -1560,32 +1568,52 @@
     "sha256": "ee4c8acf5d50c2d0e2db482230abfe977fdfbf0a3fe47becbe00a11368595afd"
   },
   {
+    "path": "site/device-dark.svg",
+    "sha256": "a2e402c8b4953239a68a4bd10a3f4a0603cd8f7d1b9eb30e33f822a510bee397"
+  },
+  {
+    "path": "site/device-light.svg",
+    "sha256": "e75cf4691c76871dbaea134390ba1320c685d74a593b544519426f1d95ac139a"
+  },
+  {
     "path": "site/ecosystem.js",
     "sha256": "fd13526b21f5ccaab9c558562d3045ffb7c1a361ba20dec53ca9a08b0da45869"
   },
   {
     "path": "site/engineering.html",
-    "sha256": "5e34b2647ac23ae902ecd0b897b1afc72f16fe1bebde889057b430780ca5b7fd"
+    "sha256": "41b854014f30fffd6814c990bfafa5df485f59b0cc402c33aa00f533090653aa"
   },
   {
     "path": "site/favicon.ico",
-    "sha256": "b4f7b08b251d41ad577db8ae3b3ab8bed54f663bd2a7b2d5d1f3165c65dbe5f4"
+    "sha256": "297b7f4b79794e17549955e34875696c6c4273e50cb421047113627106546fae"
   },
   {
     "path": "site/favicon.png",
-    "sha256": "5f27411c5050d9301cb0307e0c210ffac8986a216ec58329a2303d874a357db6"
+    "sha256": "3cddc3bf51df281ee491a1d91e3c409389f5c346ce75e1da05008f5c65fbc25c"
+  },
+  {
+    "path": "site/favicon.svg",
+    "sha256": "712e485482846543b6e5fac251b4222cf2f955276625c890d44e54404363133e"
+  },
+  {
+    "path": "site/identity.css",
+    "sha256": "18bfa5f680f3c0ec3d2deac03f970703fea39221d3f9d92e12b3021ef773ef89"
+  },
+  {
+    "path": "site/identity.js",
+    "sha256": "99104d2b81cad6901c39c137e53de3ceeb9e68d9201607c1da49409bdb5ce6bb"
   },
   {
     "path": "site/index.html",
-    "sha256": "8e96144436e2fd7023b9006aa1ab09f8b40309b3a68677318db83d4478ed6d08"
+    "sha256": "51348f9656f4bb274736c7ac328379295df2390e3f384c64e5b75c8d22c0103b"
   },
   {
     "path": "site/main.go",
-    "sha256": "9dfe96b875540d7239844b96990297c66a7c62c58a7e629a1f0c1f19b5c0174b"
+    "sha256": "ec978272dd2cade92cec4c191e41e829655da40bf116c71aa3cbdac08a1bd332"
   },
   {
     "path": "site/main_test.go",
-    "sha256": "fb27be3f4c8cc43ab4316b55e6498fcffb7367346a39067927fa403fcce96e91"
+    "sha256": "206457518c1f24760947af39f68004fb98d4e3292304f909067cdc2a768ad9bb"
   },
   {
     "path": "site/shell.css",

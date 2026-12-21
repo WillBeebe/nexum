@@ -423,15 +423,15 @@ func TestReviewSlots_ReplaceDeadReviewerPreservesSiblingApproval(t *testing.T) {
 		t.Fatalf("decodedSettlement.Digest: %v", err)
 	}
 	pins := ReviewSlotSettlementPins{
-		ExpectedProfile:       ReviewSlotProfile,
-		ExpectedAuthority:     w.authPub.ID(),
-		ExpectedTaskID:        w.task.ID(),
-		ExpectedGoalID:        w.goalID,
-		ExpectedProtocolID:    w.spec.ProtocolID,
+		ExpectedProfile:        ReviewSlotProfile,
+		ExpectedAuthority:      w.authPub.ID(),
+		ExpectedTaskID:         w.task.ID(),
+		ExpectedGoalID:         w.goalID,
+		ExpectedProtocolID:     w.spec.ProtocolID,
 		ExpectedWorkGeneration: 1,
-		ExpectedReportDigest:  w.report.Digest,
-		ExpectedHead:          head,
-		ExpectedResultHash:    Hash(decodedSettlement.TerminalResult),
+		ExpectedReportDigest:   w.report.Digest,
+		ExpectedHead:           head,
+		ExpectedResultHash:     Hash(decodedSettlement.TerminalResult),
 	}
 	coldRes, err := VerifyReviewSlotSettlement(decodedSettlement, pins)
 	if err != nil {

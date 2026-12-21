@@ -1,6 +1,6 @@
 # Pure release-claim and build-comparison verdict policies for nexum/scripts/release.
 # Compiled to Go via:
-#   /home/wbeebe/Catena/fari/bin/faric go -package release -o policy_fari_gen.go policy.fari
+#   faric go -package release -o policy_fari_gen.go policy.fari
 fari 2
 
 set source_projects "nexum comlink nectere"
@@ -146,8 +146,9 @@ decision check_source_report
     input tested_packages   0
     input race_enabled      false
     input test_digest_valid false
-    input python_ok         false
-    input python_tests      0
+    input adapter_ok        false
+    input adapter_tests     0
+    input handoff_ok        false
 
     if not project in source_projects
         deny "unknown_project" because "unsupported source project"
@@ -173,13 +174,17 @@ decision check_source_report
                                 if test_digest_valid == false
                                     deny "missing_test_digest" because "missing test digest"
                                 else
-                                    if project == "comlink" and python_ok == false
-                                        deny "python_tests_failed" because "Python tests failed"
+                                    if project == "comlink" and adapter_ok == false
+                                        deny "adapter_tests_failed" because "adapter tests failed"
                                     else
-                                        if project == "comlink" and python_tests == 0
-                                            deny "no_python_tests" because "no Python tests"
+                                        if project == "comlink" and adapter_tests == 0
+                                            deny "no_adapter_tests" because "no adapter tests"
                                         else
-                                            grant "ok" because "source project test report verified"
+                                            if project == "nectere" and handoff_ok == false
+                                                deny "handoff_failed" because "missing or failed Nexum handoff"
+                                            else
+                                                grant "ok" because "source project test report verified"
+                                            end
                                         end
                                     end
                                 end

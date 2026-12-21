@@ -56,15 +56,18 @@ func populateValidEvidence(t *testing.T, evidenceDir string) {
 		rep := makeSampleReport(project, "ok", ReportSchema, "", nil)
 		if sha, isSrc := sampleSHAs[project]; isSrc {
 			rep["result"] = map[string]any{
-				"source_revision": sha,
-				"nexum_revision":  sampleSHAs["nexum"],
-				"test_exit":       0,
-				"vet_exit":        0,
-				"race":            true,
-				"tested_packages": 1,
-				"test_log_sha256": strings.Repeat("a", 64),
-				"python_exit":     0,
-				"python_tests":    1,
+				"source_revision":    sha,
+				"nexum_revision":     sampleSHAs["nexum"],
+				"test_exit":          0,
+				"vet_exit":           0,
+				"race":               true,
+				"tested_packages":    1,
+				"test_log_sha256":    strings.Repeat("a", 64),
+				"adapter_exit":       0,
+				"adapter_tests":      1,
+				"adapter_log_sha256": strings.Repeat("b", 64),
+				"handoff_exit":       0,
+				"handoff_log_sha256": strings.Repeat("c", 64),
 			}
 		} else if project == "fabrica" {
 			rep["result"] = map[string]any{
@@ -189,7 +192,10 @@ func TestMismatchedOrIncompleteSuccessIsRefused(t *testing.T) {
 	}{
 		{"nectere", []string{"nexum_revision"}, strings.Repeat("f", 40)},
 		{"nexum", []string{"source_revision"}, strings.Repeat("b", 40)},
-		{"comlink", []string{"python_exit"}, 1},
+		{"comlink", []string{"adapter_exit"}, 1},
+		{"nectere", []string{"handoff_exit"}, 1},
+		{"nectere", []string{"handoff_log_sha256"}, "bad"},
+		{"comlink", []string{"adapter_log_sha256"}, "bad"},
 		{"comlink", []string{"test_exit"}, false},
 		{"fabrica", []string{"metrics", "granted"}, 3},
 		{"speculum", []string{"binaries", "dag-ctl", "nexum_revision"}, strings.Repeat("0", 40)},

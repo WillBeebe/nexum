@@ -2,6 +2,7 @@ package release
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +11,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -18,8 +18,67 @@ var (
 	testedPkgRe   = regexp.MustCompile(`(?m)^ok[ \t]+(\S+)[ \t]+[0-9.]+s[ \t]*$`)
 	emptyPkgRe    = regexp.MustCompile(`(?m)^\?[ \t]+(\S+)[ \t]+\[no test files\][ \t]*$`)
 	testFailureRe = regexp.MustCompile(`(?m)^(?:FAIL\b|panic:|WARNING: DATA RACE|--- FAIL:)`)
-	pythonSuiteRe = regexp.MustCompile(`(?m)^Ran ([0-9]+) tests? in .+?\n\s*OK\s*\z`)
 )
+
+// Go test -json interleaves packages. Require a fresh, complete run of each
+// adapter package and count top-level tests once, independently of subtests.
+func countAdapterTests(log []byte, packages []string) (int, error) {
+	pending := make(map[string]bool)
+	for _, name := range packages {
+		pending[name] = true
+	}
+	running := make(map[string]map[string]bool)
+	dec := json.NewDecoder(bytes.NewReader(log))
+	count := 0
+	for {
+		var e struct{ Action, Package, Test, Output string }
+		if err := dec.Decode(&e); err == io.EOF {
+			break
+		} else if err != nil {
+			return 0, gateErrorf("invalid adapter test log: %v", err)
+		}
+		tests := running[e.Package]
+		switch e.Action {
+		case "start":
+			if !pending[e.Package] || tests != nil {
+				return 0, gateErrorf("unexpected adapter package %q", e.Package)
+			}
+			running[e.Package] = make(map[string]bool)
+		case "run":
+			if tests == nil || e.Test == "" || tests[e.Test] {
+				return 0, gateErrorf("unexpected adapter test %q", e.Test)
+			}
+			tests[e.Test] = true
+		case "pass":
+			if e.Test == "" {
+				if tests == nil || len(tests) != 0 {
+					return 0, gateErrorf("incomplete adapter package %q", e.Package)
+				}
+				delete(running, e.Package)
+				delete(pending, e.Package)
+			} else {
+				if !tests[e.Test] {
+					return 0, gateErrorf("unexpected adapter result %q", e.Test)
+				}
+				delete(tests, e.Test)
+				if !strings.Contains(e.Test, "/") {
+					count++
+				}
+			}
+		case "output":
+			if strings.Contains(e.Output, "(cached)") {
+				return 0, gateErrorf("cached adapter test output")
+			}
+		case "pause", "cont", "build-output":
+		default:
+			return 0, gateErrorf("unexpected adapter test event %q", e.Action)
+		}
+	}
+	if len(pending) != 0 || count == 0 {
+		return 0, gateErrorf("incomplete or empty adapter test suite")
+	}
+	return count, nil
+}
 
 // GoRunner executes a `go <args...>` command inside checkoutDir.
 type GoRunner func(checkoutDir string, args []string) (string, error)
@@ -31,7 +90,7 @@ func defaultGoRunner(checkoutDir string, args []string) (string, error) {
 		"GOWORK=off",
 		"GOPROXY=off",
 		"GOTOOLCHAIN=local",
-		"GOFLAGS=-mod=readonly",
+		"GOFLAGS=-mod=readonly -buildvcs=false",
 	)
 	out, err := cmd.Output()
 	if err != nil {
@@ -178,26 +237,49 @@ func CollectReport(baseDir, name string, runner GoRunner) (map[string]any, error
 	}
 
 	if name == "comlink" {
-		pyOut, err := readEvidence("python")
+		adapterOut, err := readEvidence("adapter")
 		if err != nil {
 			return nil, err
 		}
-		m := pythonSuiteRe.FindSubmatch(pyOut)
-		if m == nil || bytes.Contains(pyOut, []byte("ResourceWarning")) {
-			return nil, gateErrorf("Comlink requires the complete Python suite with no skips or resource warnings")
-		}
-		n, err := strconv.Atoi(string(m[1]))
-		if err != nil {
-			return nil, gateErrorf("invalid Python test count: %v", err)
-		}
-		pyExit, err := passed("python")
+		adapterPkgs, err := runGo("list", "-race", "./adapter/...")
 		if err != nil {
 			return nil, err
 		}
-		result["python_exit"] = pyExit
-		result["python_tests"] = n
-		result["python_log_sha256"] = SHA256Bytes(pyOut)
-		summary += fmt.Sprintf(" All %d Python tests passed.", n)
+		n, err := countAdapterTests(adapterOut, strings.Fields(adapterPkgs))
+		if err != nil {
+			return nil, err
+		}
+		adapterExit, err := passed("adapter")
+		if err != nil {
+			return nil, err
+		}
+		result["adapter_exit"] = adapterExit
+		result["adapter_tests"] = n
+		result["adapter_log_sha256"] = SHA256Bytes(adapterOut)
+		summary += fmt.Sprintf(" All %d adapter tests passed.", n)
+	}
+
+	if name == "nectere" {
+		handoff, err := readEvidence("handoff")
+		if err != nil {
+			return nil, err
+		}
+		exit, err := passed("handoff")
+		if err != nil {
+			return nil, err
+		}
+		if testFailureRe.Match(handoff) || bytes.Contains(handoff, []byte("(cached)")) || bytes.Contains(handoff, []byte("--- SKIP:")) {
+			return nil, gateErrorf("failed, cached or skipped Nexum handoff")
+		}
+		for _, suffix := range []string{"", "/reproduction", "/aggregation", "/counterexample"} {
+			want := "--- PASS: TestNexumRequiredMethods" + suffix + " ("
+			if bytes.Count(handoff, []byte(want)) != 1 {
+				return nil, gateErrorf("expected one passing TestNexumRequiredMethods%s", suffix)
+			}
+		}
+		result["handoff_exit"] = exit
+		result["handoff_log_sha256"] = SHA256Bytes(handoff)
+		summary += " Verified all three Nexum handoff methods."
 	}
 
 	if err := CheckResults(name, result, pins); err != nil {

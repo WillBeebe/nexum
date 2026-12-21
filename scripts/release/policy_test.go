@@ -128,14 +128,14 @@ func TestClaimPolicies(t *testing.T) {
 	src.TestedPackages = 2
 	src.RaceEnabled = true
 	src.TestDigestValid = true
-	src.PythonOk = true
-	src.PythonTests = 3
+	src.AdapterOk = true
+	src.AdapterTests = 3
 	if res, err := CheckSourceReport(src); err != nil || res.Ruling != "grant" {
 		t.Fatalf("expected grant, got %+v err=%v", res, err)
 	}
-	src.PythonTests = 0
-	if res, err := CheckSourceReport(src); err != nil || res.Ruling != "deny" || res.Value != "no_python_tests" {
-		t.Fatalf("expected deny no_python_tests, got %+v err=%v", res, err)
+	src.AdapterTests = 0
+	if res, err := CheckSourceReport(src); err != nil || res.Ruling != "deny" || res.Value != "no_adapter_tests" {
+		t.Fatalf("expected deny no_adapter_tests, got %+v err=%v", res, err)
 	}
 
 	// Fabrica report

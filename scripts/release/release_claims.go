@@ -390,10 +390,10 @@ func CheckResults(project string, result map[string]any, pins map[string]string)
 		raceVal, raceOK := asBool(result["race"])
 		testDigest, digestStrOK := asString(result["test_log_sha256"])
 
-		pyTests, pyTestsOK := asInt64(result["python_tests"])
-		var pyTestsUint uint64
-		if pyTestsOK && pyTests > 0 {
-			pyTestsUint = uint64(pyTests)
+		adapterTests, adapterTestsOK := asInt64(result["adapter_tests"])
+		var adapterTestsUint uint64
+		if adapterTestsOK && adapterTests > 0 {
+			adapterTestsUint = uint64(adapterTests)
 		}
 
 		in := DefaultCheckSourceReportInput()
@@ -405,8 +405,11 @@ func CheckResults(project string, result map[string]any, pins map[string]string)
 		in.TestedPackages = testedUint
 		in.RaceEnabled = raceOK && raceVal
 		in.TestDigestValid = digestStrOK && sha256Re.MatchString(testDigest)
-		in.PythonOk = eqInt(result["python_exit"], 0)
-		in.PythonTests = pyTestsUint
+		adapterDigest, _ := asString(result["adapter_log_sha256"])
+		in.AdapterOk = eqInt(result["adapter_exit"], 0) && sha256Re.MatchString(adapterDigest)
+		in.AdapterTests = adapterTestsUint
+		handoffDigest, _ := asString(result["handoff_log_sha256"])
+		in.HandoffOk = eqInt(result["handoff_exit"], 0) && sha256Re.MatchString(handoffDigest)
 
 		ruling, err := CheckSourceReport(in)
 		if err != nil {

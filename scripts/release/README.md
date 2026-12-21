@@ -10,10 +10,10 @@ scan can verify the original `go.mod`. No repository checkout is edited.
 
 ## Prepare a trusted machine
 
-Use Bash, Git, tar, Go 1.26 or newer with race support, and Python 3.11 or
-newer. Use a Python environment with Comlink’s optional Copilot SDK installed
-so the complete adapter suite can run. The test runner executes code from all
-three revisions. Review them first and use a host that permits test loopback
+Use Bash, Git, tar and Go 1.26 or newer with race support. Select Comlink
+with the native Go adapter and Nectere with its tagged Nexum handoff test.
+The test runner executes code from all three revisions.
+Review them first and use a host that permits test loopback
 connections. Go downloads are disabled during the run.
 
 Place these projects in sibling directories under `$repos` and use the
@@ -51,10 +51,15 @@ replacement removed.
 - **Fabrica** models the four jobs against an example budget of six CPU cores
   and 8 GiB of RAM. A denied reservation stops the run. Go limits parallelism
   per process. The model supplies no operating system resource isolation.
-- **Go and Python** reports in `evidence/` include revision pins, counts and
+- **Go** reports in `evidence/` include revision pins, counts and
   log digests. Each Go package has a 90-minute timeout to accommodate
   cryptographic tests under the race detector on slower machines. The collector checks package coverage against `go list -race`
-  and rejects failed, cached or incomplete test output and skipped Python tests.
+  and rejects failed, cached or incomplete test output. Comlink’s adapter suite
+  must pass without skips. The tagged Nectere handoff must pass the
+  reproduction, aggregation and counterexample cases exactly once. Each
+  report records the digest of its additional test log. The runner keeps
+  the output directory private and uses a 022 mask in the test subshells
+  so deliberately permissive file fixtures retain the requested modes.
 - **Speculum** checks both files and attestations against the revision,
   recipe and public keys for each command. Two builds use separate source
   trees, caches and ephemeral signing keys on one host. This tests local

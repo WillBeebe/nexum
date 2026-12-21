@@ -19,18 +19,18 @@ const (
 )
 
 type outputSummary struct {
-	Purpose          string               `json:"purpose"`
-	ProtocolID       string               `json:"protocol_id"`
-	Phase            string               `json:"phase"`
-	WorkOutcome      nex.WorkOutcome      `json:"work_outcome"`
-	Resolution       string               `json:"resolution"`
-	Outcome          nex.TaskOutcome      `json:"outcome"`
-	Disposition      string               `json:"disposition"`
-	DissentPreserved bool                 `json:"dissent_preserved"`
-	Artifacts        []nex.NamedArtifact  `json:"artifacts"`
-	SuccessorDigests []string             `json:"successor_spec_digests"`
-	Verified         bool                 `json:"verified"`
-	Head             string               `json:"head"`
+	Purpose          string              `json:"purpose"`
+	ProtocolID       string              `json:"protocol_id"`
+	Phase            string              `json:"phase"`
+	WorkOutcome      nex.WorkOutcome     `json:"work_outcome"`
+	Resolution       string              `json:"resolution"`
+	Outcome          nex.TaskOutcome     `json:"outcome"`
+	Disposition      string              `json:"disposition"`
+	DissentPreserved bool                `json:"dissent_preserved"`
+	Artifacts        []nex.NamedArtifact `json:"artifacts"`
+	SuccessorDigests []string            `json:"successor_spec_digests"`
+	Verified         bool                `json:"verified"`
+	Head             string              `json:"head"`
 }
 
 type runArtifacts struct {
