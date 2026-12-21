@@ -263,6 +263,9 @@ header {
 .eco-dot-nectere {
   background: var(--nc);
 }
+.eco-dot-cogitamus {
+  background: #ff8e55;
+}
 .top-actions {
   gap: 8px;
   flex-shrink: 0;

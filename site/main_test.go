@@ -201,7 +201,7 @@ func TestHomepageEcosystemNavAndViews(t *testing.T) {
 	for _, m := range ecoLinkRE.FindAllStringSubmatch(railMatch[1], -1) {
 		railLabels = append(railLabels, m[1])
 	}
-	if want := []string{"Catena", "Comlink", "Nexum", "Fari", "Nectere"}; !slices.Equal(railLabels, want) {
+	if want := []string{"Catena", "Comlink", "Nexum", "Fari", "Nectere", "Cogitamus"}; !slices.Equal(railLabels, want) {
 		t.Errorf("ecosystem rail = %v, want %v", railLabels, want)
 	}
 	for _, needle := range []string{"./engineering.html", `id="theme-toggle"`} {
