@@ -178,6 +178,9 @@ func TestCollectNectereModfile(t *testing.T) {
 		}
 	}
 	dep := nexumSrc
+	if err := os.WriteFile(filepath.Join(baseDir, "check", "nectere.mod"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	rep, err := CollectReport(baseDir, "nectere", makeCollectRunner(t, &dep, true))
 	if err != nil {
 		t.Fatalf("CollectReport nectere failed: %v", err)
@@ -189,6 +192,42 @@ func TestCollectNectereModfile(t *testing.T) {
 	if res["handoff_log_sha256"] != SHA256Bytes([]byte(handoff)) {
 		t.Fatal("missing tagged handoff digest")
 	}
+	t.Run("published module", func(t *testing.T) {
+		mod := filepath.Join(baseDir, "check", "nectere.mod")
+		if err := os.Remove(mod); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := os.WriteFile(mod, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		dir := t.TempDir()
+		version := "v3.7.0\th1:fixture\t" + dir
+		run := func(checkoutDir string, args []string) (string, error) {
+			if slices.Equal(args, []string{"mod", "verify"}) {
+				return "all modules verified", nil
+			}
+			if slices.Contains(args, "-m") {
+				return version, nil
+			}
+			return makeCollectRunner(t, &dep, false)(checkoutDir, args)
+		}
+		report, err := CollectReport(baseDir, "nectere", run)
+		if err != nil || report["result"].(map[string]any)["published_nexum"] != "v3.7.0 h1:fixture" {
+			t.Fatalf("published report %v: %v", report, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "extra.go"), []byte("package changed"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CollectReport(baseDir, "nectere", run); err == nil {
+			t.Fatal("accepted changed dependency")
+		}
+		version = ""
+		if _, err := CollectReport(baseDir, "nectere", run); err == nil {
+			t.Fatal("accepted replaced dependency")
+		}
+	})
 	for name, altered := range map[string]string{
 		"missing":   "",
 		"skipped":   strings.Replace(handoff, "PASS", "SKIP", 1),

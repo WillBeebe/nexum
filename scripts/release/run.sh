@@ -46,12 +46,25 @@ resolve_revision nexum "$4"
 resolve_revision comlink "$5"
 resolve_revision nectere "$6"
 
+# A local Go replacement reports "(devel)" to Nectere's signed extension
+# checks. For a tagged release, require the selected module to be byte-for-byte
+# equal to the exported kernel and keep its published version intact.
+case "${NEXUM_NECTERE_MODULE:-candidate}" in
+  candidate|published) ;;
+  *) echo 'NEXUM_NECTERE_MODULE must be candidate or published' >&2; exit 2 ;;
+esac
 prepare_sources() {
   local dir=$1 mod
   for mod in nexum comlink nectere; do
     mkdir -p "$dir/$mod"
     git -C "$repos/$mod" archive "$(cat "$base/evidence/$mod.sha")" | tar -xf - -C "$dir/$mod"
-    if [[ "$mod" != nexum ]]; then
+    if [[ "$mod" == nectere && ${NEXUM_NECTERE_MODULE:-candidate} == published ]]; then
+      (cd "$dir/$mod"
+       go mod verify
+       resolved=$(go list -m -f '{{if not .Replace}}{{.Dir}}{{end}}' github.com/WillBeebe/nexum/v3)
+       test -n "$resolved"
+       diff -qr "$dir/nexum" "$resolved")
+    elif [[ "$mod" != nexum ]]; then
       (cd "$dir/$mod"
        modfile=go.mod
        # The Nectere test suite scans the entire source tree for local replacements.
@@ -81,7 +94,11 @@ for name in nex comlink dag-ctl; do
   cp "evidence/$mod.sha" "builds/$name/revision.txt"
   {
     printf 'toolchain=%s\nmodule=%s\nrevision=%s\nnexum=%s\n' "$(go version)" "$mod" "$(cat "evidence/$mod.sha")" "$(cat evidence/nexum.sha)"
-    if [[ "$mod" != nexum ]]; then echo 'go mod edit -replace=github.com/WillBeebe/nexum/v3=../nexum'; fi
+    if [[ "$mod" == nectere && ${NEXUM_NECTERE_MODULE:-candidate} == published ]]; then
+      (cd check/nectere && go list -m -f 'published={{.Path}}@{{.Version}} {{.Sum}}' github.com/WillBeebe/nexum/v3)
+    elif [[ "$mod" != nexum ]]; then
+      echo 'go mod edit -replace=github.com/WillBeebe/nexum/v3=../nexum'
+    fi
     echo "CGO_ENABLED=0 GOWORK=off GOENV=off GOPROXY=off GOTOOLCHAIN=local GOMAXPROCS=1 go build -mod=readonly -p=1 -trimpath -buildvcs=false -ldflags=-buildid= ./cmd/$name"
   } > "builds/$name/recipe.txt"
 done
@@ -114,7 +131,7 @@ run_tests() (
     prefix="$base/evidence/$project_name"
     date -u > "$prefix.started"
     modfile=go.mod
-    if [[ "$project_name" == nectere ]]; then modfile=../nectere.mod; fi
+    if [[ "$project_name" == nectere && ${NEXUM_NECTERE_MODULE:-candidate} == candidate ]]; then modfile=../nectere.mod; fi
     go vet -modfile="$modfile" ./... > "$prefix.vet" 2>&1
     echo 0 > "$prefix.vet.exit"
     if [[ "$project_name" == comlink ]]; then

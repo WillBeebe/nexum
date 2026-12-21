@@ -1449,7 +1449,7 @@
   },
   {
     "path": "scripts/release/README.md",
-    "sha256": "931eea204d64c62cdeb0debcc37783545aa9756bee94528be9f1bce2936575de"
+    "sha256": "b6fb1341e7efd59d497c61d4e9828a534d0d0764dbfbd75177ad68e1865f0b84"
   },
   {
     "path": "scripts/release/cmd/collect/main.go",
@@ -1465,11 +1465,11 @@
   },
   {
     "path": "scripts/release/collect.go",
-    "sha256": "ebffb041226c1dae087916e01f21bd2167f289c12f6ee36610ffdb8d6c102eb0"
+    "sha256": "ffe23304a81125aa15f31c843128762a649bb3143c598e00b98eb48952bd2c78"
   },
   {
     "path": "scripts/release/collect_test.go",
-    "sha256": "c4995684189eb187ac36550c32f069c501e08547f6ea82c8c4a37a0448245781"
+    "sha256": "78f7c61f86e3da19794b98d0ad16bd70ad3135b3af9a0cb4b5a96c84ac021e46"
   },
   {
     "path": "scripts/release/compare_builds.go",
@@ -1501,7 +1501,7 @@
   },
   {
     "path": "scripts/release/run.sh",
-    "sha256": "cb1159cadd9d61ebf7a4b3134d28f7db81bce44ae4c4c78469f1820d515483af"
+    "sha256": "c253a889582f024a41176bc79f0dfebd795c0e2dab8f500d42fe4a7493a66b22"
   },
   {
     "path": "session/accord_handoff.go",

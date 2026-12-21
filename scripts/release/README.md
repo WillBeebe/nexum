@@ -3,7 +3,7 @@
 Run one candidate against Comlink and Nectere before tagging it. The runner
 creates a new local directory, resolves the three Git revisions to commits
 and uses `git archive` to export each tree. Changes in the working directories
-stay out of the run. Both consumers resolve
+stay out of the run. By default both consumers resolve
 Nexum through a temporary `replace` directive. For Nectere tests this lives
 in an alternate module file outside the exported source tree so the repository
 scan can verify the original `go.mod`. No repository checkout is edited.
@@ -40,6 +40,24 @@ commit IDs in place of `HEAD` to select specific revisions.
 out=$(mktemp -d)/release
 bash scripts/release/run.sh "$repos" "$tools" "$out" HEAD HEAD HEAD
 ```
+
+### Test a published Nexum dependency
+
+The local replacement used in a candidate rehearsal appears to Go as
+`(devel)`. Signed Nectere extensions require a released Nexum version.
+When Nectere already pins the exact kernel release, run with
+`NEXUM_NECTERE_MODULE=published` and an installed `diff` utility.
+
+```sh
+NEXUM_NECTERE_MODULE=published bash scripts/release/run.sh "$repos" "$tools" "$out" v3.7.0 v1.6.0 "$nectere_rev"
+```
+
+This mode uses the checked-in Nectere module files for tests and both builds.
+It rejects a replaced Nexum dependency. Each lane runs `go mod verify` and
+compares the resolved module tree with the Git export before continuing.
+The collector repeats the comparison and records the selected version and
+module checksum. This requires identical file inventories, including docs.
+Comlink keeps its temporary replacement.
 
 ## Read the result
 

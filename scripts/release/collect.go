@@ -132,14 +132,39 @@ func CollectReport(baseDir, name string, runner GoRunner) (map[string]any, error
 		}
 		return 0, nil
 	}
+	modFile := "go.mod"
+	if name == "nectere" {
+		if _, err := os.Stat(filepath.Join(baseDir, "check", "nectere.mod")); err == nil {
+			modFile = "../nectere.mod"
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
 	runGo := func(args ...string) (string, error) {
-		if name == "nectere" && len(args) > 0 && args[0] == "list" {
+		if modFile != "go.mod" && len(args) > 0 && args[0] == "list" {
 			args = append([]string{"list", "-modfile=../nectere.mod"}, args[1:]...)
 		}
 		return runner(checkoutDir, args)
 	}
 
-	if name != "nexum" {
+	var published string
+	if name == "nectere" && modFile == "go.mod" {
+		if _, err := runGo("mod", "verify"); err != nil {
+			return nil, err
+		}
+		mod, err := runGo("list", "-m", "-f", "{{if not .Replace}}{{.Version}}\t{{.Sum}}\t{{.Dir}}{{end}}", "github.com/WillBeebe/nexum/v3")
+		if err != nil {
+			return nil, err
+		}
+		fields := strings.SplitN(mod, "\t", 3)
+		if len(fields) != 3 || !strings.HasPrefix(fields[0], "v3.") || !strings.HasPrefix(fields[1], "h1:") || !filepath.IsAbs(fields[2]) {
+			return nil, gateErrorf("missing published Nexum dependency")
+		}
+		if err := exec.Command("diff", "-qr", filepath.Join(baseDir, "check", "nexum"), fields[2]).Run(); err != nil {
+			return nil, gateErrorf("published Nexum differs from selected revision: %v", err)
+		}
+		published = fields[0] + " " + fields[1]
+	} else if name != "nexum" {
 		dep, err := runGo("list", "-m", "-f", "{{.Dir}}", "github.com/WillBeebe/nexum/v3")
 		if err != nil {
 			return nil, err
@@ -210,11 +235,6 @@ func CollectReport(baseDir, name string, runner GoRunner) (map[string]any, error
 		return nil, err
 	}
 
-	modFile := "go.mod"
-	if name == "nectere" {
-		modFile = "../nectere.mod"
-	}
-
 	result := map[string]any{
 		"source_revision":        pins[name],
 		"nexum_revision":         pins["nexum"],
@@ -234,6 +254,10 @@ func CollectReport(baseDir, name string, runner GoRunner) (map[string]any, error
 	summary := fmt.Sprintf("Go vet passed. Race tests passed in %d packages at %s.", len(testedMatches), pins[name][:8])
 	if name != "nexum" {
 		summary += fmt.Sprintf(" Tested against Nexum %s.", pins["nexum"][:8])
+	}
+
+	if published != "" {
+		result["published_nexum"] = published
 	}
 
 	if name == "comlink" {
