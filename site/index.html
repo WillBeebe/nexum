@@ -4,23 +4,26 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>Nexum — Verifiable agreements for agents</title>
-<meta name="description" content="Explore a signed release decision, inspect SHA-256 evidence, open the interactive engineering blueprints, and run your first Nexum agreement in Go.">
+<title>Nexum — The witness seal · Verifiable agreements for agents</title>
+<meta name="description" content="Two witnesses required. One has signed. One has gone quiet. Replace a witness, explore a signed release decision, inspect SHA-256 evidence, and open the Nexum engineering blueprints.">
 <link rel="canonical" href="https://nexum.fyi/">
 <link rel="stylesheet" href="./style.css?v=4">
-<link rel="icon" href="./favicon.ico?v=3" sizes="any">
-<link rel="icon" type="image/png" href="./favicon.png?v=3" sizes="128x128">
+<link rel="stylesheet" href="./identity.css?v=1">
+<link rel="icon" href="./favicon.svg?v=4" type="image/svg+xml">
+<link rel="icon" href="./favicon.ico?v=4" sizes="any">
+<link rel="icon" type="image/png" href="./favicon.png?v=4" sizes="128x128">
 <script src="./site.js?v=4" defer></script>
+<script src="./identity.js?v=1" defer></script>
 </head>
 <body>
 <a href="#main" class="skip">Skip to content</a>
 <header>
   <div class="wrap top">
     <a class="brand" href="#agreement" aria-label="Nexum home">
-      <svg aria-hidden="true" width="28" height="28" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"><path d="m21 15-9-9L1 18l11 12 6-6m-3-3 9 9 11-12L24 6 12 18l3 3"/></svg>
+      <svg aria-hidden="true" width="28" height="28" viewBox="0 0 64 64" fill="none"><rect x="2.2" y="2.2" width="59.6" height="59.6" rx="14" fill="#f4ebcc" stroke="#184d41" stroke-width="2.6"/><rect x="5.5" y="5.5" width="53" height="53" rx="10.5" stroke="#184d41" stroke-width="1"/><circle cx="23.5" cy="32" r="11.5" stroke="#184d41" stroke-width="2.2"/><circle cx="40.5" cy="32" r="11.5" stroke="#a63e30" stroke-width="2.2"/><circle cx="23.5" cy="32" r="7.5" fill="#f4ebcc" stroke="#184d41" stroke-width="1.5"/><circle cx="40.5" cy="32" r="7.5" fill="#f4ebcc" stroke="#a63e30" stroke-width="1.5"/><path d="M23.5 28v8M21.4 28h4.2M21.4 36h4.2" stroke="#184d41" stroke-width="1.8" stroke-linecap="round"/><path d="M38.8 28v8M42.2 28v8M37.2 28h6.6M37.2 36h6.6" stroke="#a63e30" stroke-width="1.7" stroke-linecap="round"/><path d="M29 29l6 6M29 35l6-6" stroke="#184d41" stroke-width="2" stroke-linecap="round"/></svg>
       <span class="layer-num" aria-hidden="true">02</span>
       <span>nexum</span>
-      <span class="brand-ver">v3.5.0</span>
+      <span class="brand-ver">v3.7.0</span>
     </a>
     <nav class="network" aria-label="Catena ecosystem">
       <a href="https://catena.fyi/"><span class="eco-dot eco-dot-catena" aria-hidden="true"></span>Catena</a>
@@ -47,20 +50,50 @@
     </div>
   </div>
 </header>
+<div class="cid-world" data-world="nexum">
 <div class="wrap shell">
 <div role="status" id="copy-status"></div>
 <textarea id="agent-instructions" hidden readonly aria-label="Setup brief">{{AGENT_INSTRUCTIONS}}</textarea>
 <noscript><p class="noscript-note">Read the walkthrough below, <a href="./engineering.html">open the engineering blueprints</a>, or <a href="./agents.md">open the setup brief</a>. Interactive checks require JavaScript.</p></noscript>
 <main id="main" tabindex="-1">
 <section class="view" id="agreement" aria-labelledby="intro-title">
-  <div class="hero-card">
-    <div class="eyebrow lead">Layer 02 &nbsp;/&nbsp; Go library v3.5.0 &nbsp;/&nbsp; 1 external dep</div>
-    <h1 id="intro-title" tabindex="-1">Make agent agreements verifiable.</h1>
-    <p class="deck">Nexum lets agents sign a plan, review each other’s work and verify the result. Follow a release decision from the first claim to the final recommendation.</p>
-    <div class="hero-actions">
-      <a class="btn-eng" href="./engineering.html">Open Engineering Blueprints &rarr;</a>
-      <a class="btn-ghost" href="#inspector">Inspect evidence</a>
-      <a class="btn-ghost" href="#guide">Run locally (v3.5.0)</a>
+  <div class="cid-hero">
+    <div class="cid-hero-in">
+      <div class="cid-hero-copy">
+        <div class="cid-eyebrow">
+          <span class="cid-pill">02 · ne·xum (bond)</span>
+          <span>Catena 1.0 · Core · v3.7.0 · 1 external dep</span>
+        </div>
+        <h1 id="intro-title" class="cid-title" tabindex="-1">The witness seal</h1>
+        <p class="cid-headline">Two witnesses required. One has signed. One has gone quiet.</p>
+        <div class="cid-lead">
+          <p>Replace the missing witness. Keep the first signature. The replacement owes you a review of their own.</p>
+          <p>Nexum binds the work, the terms, and each independent review into signed records you can check offline.</p>
+        </div>
+        <p class="cid-turn"><strong>The chair changes hands; the obligation stays put.</strong> Typed review slots verified offline with one external dependency (<code>golang.org/x/sys</code>).</p>
+        <div class="hero-actions">
+          <a class="cid-btn cid-btn-strong" href="./engineering.html">Open Engineering Blueprints &rarr;</a>
+          <a class="cid-btn" href="#inspector">Inspect evidence</a>
+          <a class="cid-btn" href="#guide">Run locally</a>
+        </div>
+        <div class="cid-device-row">
+          <span class="cid-device-mark" data-cid-device="nexum" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 56" width="68" height="40"><path d="M8 27L29 6 50 27 29 48Z M46 27L67 6 88 27 67 48Z M24 27H72M29 21V33M67 21V33" fill="none" stroke="currentColor" stroke-width="3.1" stroke-linejoin="round" stroke-linecap="round"/></svg>
+          </span>
+          <div class="cid-device-meta">
+            <strong>Joined seals</strong> · Receipt emboss or approval stamp · <a href="./device-light.svg">Light SVG</a> · <a href="./device-dark.svg">Dark SVG</a>
+          </div>
+        </div>
+      </div>
+      <div class="cid-stage-card">
+        <div class="cid-stage-head">
+          <h2>Replace a witness</h2>
+          <span class="cid-eyebrow cid-stage-eyebrow">Plate 02 · Intaglio certificate</span>
+        </div>
+        <p class="cid-stage-help">Vacate the right seal, then seat a replacement. The left seal stays printed throughout.</p>
+        <div id="cid-nexum-mount" data-cid-mount="nexum"></div>
+        <noscript><div class="cid-noscript"><strong>Nexum — The witness seal:</strong> Replace a witness. Vacate the right seal, then seat a replacement. The left seal stays printed throughout. The chair changes hands; the obligation stays put. Typed review slots verified offline with one external dependency.</div></noscript>
+      </div>
     </div>
   </div>
   <div class="panel">
@@ -231,8 +264,9 @@ cd nexum-demo</code></pre><button class="small interactive" type="button" data-c
     <a href="https://github.com/WillBeebe/nexum">GitHub &nearr;</a>
     <a href="./agents.md">agents.md</a>
   </nav>
-  <span>Experimental · v3.5.0 · Unaudited cryptography</span>
+  <span>Experimental · v3.7.0 · Unaudited cryptography</span>
 </footer>
+</div>
 </div>
 <script>window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments)}</script>
 <script defer src="/_vercel/insights/script.js"></script>

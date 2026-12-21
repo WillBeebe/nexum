@@ -23,10 +23,15 @@ import (
 var expectedFiles = []string{
 	"agents.md",
 	"blueprint.css",
+	"device-dark.svg",
+	"device-light.svg",
 	"ecosystem.js",
 	"engineering.html",
 	"favicon.ico",
 	"favicon.png",
+	"favicon.svg",
+	"identity.css",
+	"identity.js",
 	"index.html",
 	"shell.css",
 	"site.js",
@@ -68,7 +73,7 @@ func buildTestSite(t *testing.T) (outDir, page, eng string) {
 	if err := run([]string{"-site", siteDir, "-out", outDir}, &stdout); err != nil {
 		t.Fatalf("build failed: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "(12 assets)") {
+	if !strings.Contains(stdout.String(), "(17 assets)") {
 		t.Fatalf("unexpected build output: %q", stdout.String())
 	}
 	pageBytes, err := os.ReadFile(filepath.Join(outDir, "index.html"))
@@ -88,7 +93,7 @@ func TestSiteCheckRealSite(t *testing.T) {
 	if err := run([]string{"-check", "-site", siteDir}, &out); err != nil {
 		t.Fatalf("nexum-site -check failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "OK (12 assets verified)") {
+	if !strings.Contains(out.String(), "OK (17 assets verified)") {
 		t.Fatalf("unexpected check output: %q", out.String())
 	}
 }
@@ -354,6 +359,68 @@ func TestFariCompiledStylesheetsPresentAndCopied(t *testing.T) {
 		}
 		if !bytes.Equal(srcCSS, distCSS) {
 			t.Errorf("dist/%s.css differs from site/%s.css", stem, stem)
+		}
+	}
+}
+
+func TestIdentityWorldAssetsAndContracts(t *testing.T) {
+	outDir, page, eng := buildTestSite(t)
+
+	styleIdx := strings.Index(page, "./style.css")
+	idCSSIdx := strings.Index(page, "./identity.css")
+	if styleIdx < 0 || idCSSIdx < 0 || idCSSIdx <= styleIdx {
+		t.Fatalf("identity.css must be layered after style.css (style=%d, identity=%d)", styleIdx, idCSSIdx)
+	}
+	for _, needle := range []string{
+		`href="./favicon.svg`,
+		`src="./identity.js`,
+		`data-world="nexum"`,
+		`id="cid-nexum-mount"`,
+		`data-cid-mount="nexum"`,
+		`data-cid-device="nexum"`,
+		`Two witnesses required.`,
+		`<noscript><div class="cid-noscript">`,
+	} {
+		if !strings.Contains(page, needle) {
+			t.Errorf("index.html missing identity contract %q", needle)
+		}
+	}
+	if !strings.Contains(eng, `href="./favicon.svg`) {
+		t.Error("engineering.html missing ./favicon.svg link")
+	}
+
+	idCSSBytes, err := os.ReadFile(filepath.Join(outDir, "identity.css"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idCSS := strings.ToLower(string(idCSSBytes))
+	for _, forbidden := range []string{"@import", "url("} {
+		if strings.Contains(idCSS, forbidden) {
+			t.Errorf("identity.css must not contain %q", forbidden)
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		viewBox string
+	}{
+		{"favicon.svg", `viewBox="0 0 64 64"`},
+		{"device-dark.svg", `viewBox="0 0 96 56"`},
+		{"device-light.svg", `viewBox="0 0 96 56"`},
+	} {
+		raw, err := os.ReadFile(filepath.Join(outDir, tc.name))
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.name, err)
+		}
+		text := string(raw)
+		if !strings.Contains(text, tc.viewBox) {
+			t.Errorf("%s missing %s", tc.name, tc.viewBox)
+		}
+		lower := strings.ToLower(text)
+		for _, bad := range []string{"<script", "<foreignobject", "onclick=", "onload="} {
+			if strings.Contains(lower, bad) {
+				t.Errorf("%s contains disallowed %q", tc.name, bad)
+			}
 		}
 	}
 }
