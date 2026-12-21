@@ -68,6 +68,10 @@ const (
 	WireKindThresholdPartialV3     WireKind = "threshold_partial_v3"
 	WireKindAccordPromotionV3      WireKind = "accord_promotion_v3"
 	WireKindStoreProfileMarker     WireKind = "store_profile_marker_v3"
+	WireKindReviewSubject          WireKind = "review_subject_v3"
+	WireKindAssignmentTransition   WireKind = "assignment_transition_v3"
+	WireKindReviewSlotVerdict      WireKind = "review_slot_verdict_v3"
+	WireKindReviewSlotSettlement   WireKind = "review_slot_settlement_v3"
 )
 
 // WireStoreKind identifies the namespace type guarded by StoreProfileMarker.
