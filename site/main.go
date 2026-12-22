@@ -18,7 +18,7 @@ import (
 	"unicode/utf8"
 )
 
-const sourceURL = "https://github.com/WillBeebe/nexum/tree/v3.5.0"
+const sourceURL = "https://github.com/WillBeebe/nexum/tree/v3.7.0"
 
 // Fixed public fixtures from examples/coordination, never runtime observations.
 const (
@@ -29,6 +29,15 @@ const (
 )
 
 var assets = []string{
+	"fonts.css",
+	"fonts/cinzel.woff2",
+	"fonts/cinzel-OFL.txt",
+	"fonts/instrument-sans.woff2",
+	"fonts/instrument-sans-OFL.txt",
+	"fonts/ibm-plex-mono-400.woff2",
+	"fonts/ibm-plex-mono-500.woff2",
+	"fonts/ibm-plex-mono-600.woff2",
+	"fonts/ibm-plex-mono-OFL.txt",
 	"style.css",
 	"identity.css",
 	"site.js",
@@ -50,6 +59,10 @@ var assets = []string{
 var textAssets = []string{
 	"index.html",
 	"engineering.html",
+	"fonts.css",
+	"fonts/cinzel-OFL.txt",
+	"fonts/instrument-sans-OFL.txt",
+	"fonts/ibm-plex-mono-OFL.txt",
 	"style.css",
 	"identity.css",
 	"site.js",
@@ -69,6 +82,7 @@ var fariStylesheets = []string{
 	"tokens",
 	"shell",
 	"blueprint",
+	"identity",
 	"style",
 }
 
@@ -87,7 +101,7 @@ var forbiddenPublicTerms = []string{
 var (
 	placeholderRE = regexp.MustCompile(`\{\{[A-Z_]+\}\}|v2-kit\.`)
 	htmlIDRE      = regexp.MustCompile(`\bid="([^"]+)"`)
-	ecoNavRE      = regexp.MustCompile(`(?s)<nav class="network" aria-label="Catena ecosystem">(.*?)</nav>`)
+	ecoNavRE      = regexp.MustCompile(`(?s)<nav class="top" aria-label="Catena ecosystem">(.*?)</nav>`)
 	ecoLinkRE     = regexp.MustCompile(`>([^<]+)</a>`)
 	engBodyRE     = regexp.MustCompile(`<body\b[^>]*data-root="\."[^>]*data-project="nexum"[^>]*data-page="engineering"`)
 	dkgNegatedRE  = regexp.MustCompile(`(?i)(?:not|rather than)\s+interactive multi-party DKG`)
@@ -119,50 +133,50 @@ var steps = []step{
 		key:     "plan",
 		label:   "Release plan",
 		state:   "Signed",
-		title:   "One goal, three tasks",
-		summary: "Check the patch, find a shared window and verify that staging can roll back.",
-		detail:  "The planner signs a goal and adds three independent tasks. Each task names its required output and acceptance criteria. A worker must hold the current lease to finalize its result.",
-		api:     "GoalSpec · TaskSpec",
-		field:   "Required checks",
-		value:   "Patch, window, rollback",
+		title:   "One goal, three jobs",
+		summary: "Check the retry setting, find a time that suits both teams, and make sure the release can be undone.",
+		detail:  "The planner signs the goal and lists three separate jobs. Each one says what it has to produce and how it will be judged.",
+		api:     "GoalSpec, TaskSpec",
+		field:   "Checks it asks for",
+		value:   "Retry setting, time, rollback",
 	},
 	{
 		key:      "patch",
-		label:    "Retry policy",
+		label:    "Retry setting",
 		state:    "Accepted",
-		title:    "The replacement worker passes review",
-		summary:  "The first worker lost its lease. Only the new attempt can supply the reviewed retry policy.",
-		detail:   "The first worker tries to finalize after losing the lease. Finalize rejects that stale claim. A witness checks the replacement’s configuration against the allowed range of one to three attempts.",
+		title:    "The replacement worker passes",
+		summary:  "The first worker ran out of time and lost the job. Only its replacement’s answer counts.",
+		detail:   "The first worker tries to hand in its result after losing the job, and Nexum turns it away. A witness then checks the replacement’s setting against the allowed range, one to three attempts.",
 		api:      "CoordinationStore.Finalize",
-		field:    "Stale claim",
-		value:    "ErrTaskStale",
-		slot:     "config",
+		field:    "The late result",
+		value:    "Refused",
+		slot:     "The setting it handed in",
 		artifact: fixturePatch,
 	},
 	{
 		key:      "window",
-		label:    "Release window",
+		label:    "Release time",
 		state:    "Accepted",
-		title:    "Both teams can release on Monday",
-		summary:  "The two schedules overlap at 16:00 UTC. A witness checks the proposed window against both.",
-		detail:   "The worker tries three candidate times. The witness checks the returned bytes and confirms that both schedules include Monday at 16:00 UTC. The team can use this time in its recommendation.",
-		api:      "WitnessReview",
-		field:    "Matches",
-		value:    "2 of 2 schedules",
-		slot:     "window",
+		title:    "Both teams are free on Monday",
+		summary:  "Their schedules overlap at 16:00 UTC, and a witness checked both.",
+		detail:   "The worker tries three possible times. The witness checks its answer and confirms that both schedules include Monday at 16:00 UTC.",
+		api:      "GradedReview",
+		field:    "Schedules that agree",
+		value:    "2 of 2",
+		slot:     "The time it handed in",
 		artifact: fixtureWindow,
 	},
 	{
 		key:      "safety",
 		label:    "Rollback check",
 		state:    "Incomplete",
-		title:    "Rollback readiness is still unknown",
-		summary:  "The review deadline passed. The observation survives, but it cannot authorize deployment.",
-		detail:   "Staging references no rollback snapshot. The required witness is unavailable at the return deadline. The planner closes the attempt as incomplete. A task requiring accepted safety evidence cannot start.",
-		api:      "IncompleteReturn",
-		field:    "Deployment dependency",
+		title:    "Nobody knows if it can be undone",
+		summary:  "The deadline passed without a witness. What was found is kept, but it can’t clear the release.",
+		detail:   "The test system has no saved copy to go back to, and the witness who should review that isn’t available before the deadline. The job closes as incomplete, so nothing that needs it to pass can start.",
+		api:      "TaskIncomplete",
+		field:    "The release",
 		value:    "Blocked",
-		slot:     "observation",
+		slot:     "What it found",
 		artifact: fixtureSafety,
 	},
 	{
@@ -170,12 +184,12 @@ var steps = []step{
 		label:    "Decision",
 		state:    "Hold",
 		title:    "Hold the release",
-		summary:  "Two checks passed. Rollback readiness still needs an independent review.",
-		detail:   "A separate task explicitly accepts the incomplete observation as input. It verifies all three handoffs and recommends holding the release. The witness approves that recommendation. No deployment runs.",
-		api:      "VerifyTaskHandoff",
-		field:    "Accepted output",
-		value:    "Recommendation · 3 verified handoffs",
-		slot:     "recommendation",
+		summary:  "Two checks passed. Nobody has confirmed the rollback, so the release waits.",
+		detail:   "A separate job reads all three results, including the unfinished one, and advises waiting. Its witness agrees. Nothing is deployed.",
+		api:      "VerifyTaskHandoffV3",
+		field:    "Handoffs it checked",
+		value:    "3",
+		slot:     "The advice",
 		artifact: fixtureDecision,
 	},
 }
@@ -342,7 +356,7 @@ func checkVercelJSON(root string) error {
 
 func renderRecords() string {
 	var b strings.Builder
-	for i, s := range steps {
+	for _, s := range steps {
 		artifact := ""
 		if s.artifact != "" {
 			data := []byte(s.artifact)
@@ -354,13 +368,13 @@ func renderRecords() string {
 			}
 			artifact = fmt.Sprintf(`
               <div class="artifact" data-size="%d" data-digest="%s">
-                <label for="bytes-%s">Output · %s</label>
+                <label for="bytes-%s">%s</label>
                 <textarea id="bytes-%s" rows="%d" spellcheck="false"
                   maxlength="2048" aria-describedby="byte-help">%s</textarea>
-                <div class="hash">SHA-256 · %d bytes <code>%s</code></div>
+                <div class="hash">Its fingerprint (SHA-256, from %d bytes) <code>%s</code></div>
                 <div class="check actions interactive">
-                  <button class="small" type="button" data-check>Check bytes</button>
-                  <button class="plain" type="button" data-reset>Reset</button>
+                  <button class="small" type="button" data-check>Check it</button>
+                  <button class="plain" type="button" data-reset>Put it back</button>
                   <span role="status"></span>
                 </div>
               </div>`,
@@ -372,17 +386,16 @@ func renderRecords() string {
 		}
 		fmt.Fprintf(&b, `
           <article id="record-%s" data-record="%s">
-            <div class="between"><span class="eyebrow">Record 0%d / 05</span>
-              <span class="status %s">%s</span></div>
-            <h2>%s</h2><p>%s</p>
-            <dl><dt>Go API</dt><dd>%s</dd><dt>%s</dt><dd>%s</dd></dl>
+            <h3>%s</h3>
+            <p>%s</p>
+            <dl><dt>How it ended</dt><dd class="status %s">%s</dd><dt>%s</dt><dd>%s</dd><dt>In the code</dt><dd><code>%s</code></dd></dl>
             %s
           </article>`,
 			s.key, s.key,
-			i+1,
-			s.key, s.state,
 			s.title, s.detail,
-			s.api, s.field, s.value,
+			s.key, s.state,
+			s.field, s.value,
+			s.api,
 			artifact,
 		)
 	}
@@ -390,16 +403,16 @@ func renderRecords() string {
 }
 
 func renderWires() string {
-	// The three bundles share two endpoints. Their centers align with the
-	// task buttons for every panel width through the SVG coordinate system.
+	// Three bundles of thread run from the plan seal to the check seals, then
+	// from the checks to the decision seal. The SVG stretches with the panel.
 	type branch struct {
 		y    int
 		name string
 	}
 	branches := []branch{
-		{58, "patch"},
+		{53, "patch"},
 		{160, "window"},
-		{262, "safety"},
+		{267, "safety"},
 	}
 	var b strings.Builder
 	for _, br := range branches {
@@ -411,7 +424,7 @@ func renderWires() string {
 				opacity = ".82"
 			}
 			fmt.Fprintf(&b,
-				`<path d="M 0 160 C 156 %d 185 %d 378 %d M 622 %d C 815 %d 844 %d 1000 160" opacity="%s"/>`,
+				`<path d="M 190 160 C 235 %d 245 %d 288 %d M 640 %d C 715 %d 740 %d 810 160" opacity="%s"/>`,
 				160+spread, br.y-spread, br.y,
 				br.y, br.y+spread, 160-spread,
 				opacity,
@@ -450,7 +463,7 @@ func renderEngraving() string {
 func renderTimeline() string {
 	var b strings.Builder
 	for _, s := range steps {
-		fmt.Fprintf(&b, `<a href="#inspector/%s" data-step="%s"><i></i><span>%s<small>%s</small></span></a>`,
+		fmt.Fprintf(&b, `<a href="#inspector/%s" data-step="%s"><b>%s</b><small>%s</small></a>`,
 			s.key, s.key, s.label, s.state)
 	}
 	return b.String()
@@ -553,21 +566,24 @@ func checkSurfaces(root, renderedIndex string) error {
 	for _, m := range ecoLinkRE.FindAllStringSubmatch(railMatch[1], -1) {
 		railLabels = append(railLabels, m[1])
 	}
-	wantRail := []string{"Catena", "Nectere", "Cogitamus", "Fari", "Comlink", "Nexum", "Memoria", "Eventum"}
+	wantRail := []string{"Nexum", "Catena", "Nectere", "Cogitamus", "Fari", "Comlink", "Memoria", "Eventum", "Overview", "Engineering", "README"}
 	if strings.Join(railLabels, ",") != strings.Join(wantRail, ",") {
 		return fmt.Errorf("index.html ecosystem rail labels %v != %v", railLabels, wantRail)
 	}
 
 	for _, required := range []string{
+		`./fonts.css`,
 		`./tokens.css`,
 		`./shell.css`,
 		`./blueprint.css`,
+		`./identity.css`,
 		`./ecosystem.js`,
 		`href="./index.html"`,
 		`data-bp-id="cat-nex-001"`,
 		`data-bp-id="cat-nex-002"`,
 		`data-bp-id="cat-nex-003"`,
 		`data-bp-id="cat-nex-004"`,
+		`id="loop"`,
 	} {
 		if !strings.Contains(eng, required) {
 			return fmt.Errorf("engineering.html missing required contract: %s", required)
@@ -600,10 +616,16 @@ func writeDist(root, outDir, page string) error {
 		return err
 	}
 
-	allowed := make(map[string]struct{}, len(assets)+1)
+	allowed := make(map[string]struct{}, len(assets)+2)
 	allowed["index.html"] = struct{}{}
+	allowedFonts := make(map[string]struct{})
 	for _, name := range assets {
-		allowed[name] = struct{}{}
+		if strings.HasPrefix(name, "fonts/") {
+			allowed["fonts"] = struct{}{}
+			allowedFonts[strings.TrimPrefix(name, "fonts/")] = struct{}{}
+		} else {
+			allowed[name] = struct{}{}
+		}
 	}
 
 	entries, err := os.ReadDir(outDir)
@@ -614,6 +636,20 @@ func writeDist(root, outDir, page string) error {
 		if _, ok := allowed[entry.Name()]; !ok || entry.Type()&os.ModeSymlink != 0 {
 			return errors.New("use a clean output directory for the static site")
 		}
+		if entry.Name() == "fonts" {
+			if !entry.IsDir() {
+				return errors.New("use a clean output directory for the static site")
+			}
+			fontEntries, err := os.ReadDir(filepath.Join(outDir, "fonts"))
+			if err != nil {
+				return err
+			}
+			for _, fe := range fontEntries {
+				if _, ok := allowedFonts[fe.Name()]; !ok || fe.Type()&os.ModeSymlink != 0 || fe.IsDir() {
+					return errors.New("use a clean output directory for the static site")
+				}
+			}
+		}
 	}
 
 	if err := os.WriteFile(filepath.Join(outDir, "index.html"), []byte(page), 0o644); err != nil {
@@ -621,7 +657,11 @@ func writeDist(root, outDir, page string) error {
 	}
 	for _, name := range assets {
 		rel := filepath.FromSlash(name)
-		if err := copyFile(filepath.Join(root, rel), filepath.Join(outDir, rel)); err != nil {
+		dst := filepath.Join(outDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := copyFile(filepath.Join(root, rel), dst); err != nil {
 			return err
 		}
 	}

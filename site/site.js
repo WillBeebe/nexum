@@ -1,76 +1,131 @@
-// The example is local. Only the published Go program verifies the signed handoffs.
+// Nexum homepage interactions: TurnLoop lease authority demo, release review graph,
+// SHA-256 evidence inspector, quick start chapters, and deep-link hash routing.
 (() => {
   "use strict";
-  const SITE_THEME_KEY = "catena.siteTheme.v1";
-  const one = (selector) => document.querySelector(selector);
-  const all = (selector) => Array.from(document.querySelectorAll(selector));
-  const views = all(".view");
+  const one = (s) => document.querySelector(s);
+  const all = (s) => Array.from(document.querySelectorAll(s));
+
   const nodes = all("[data-node]");
   const records = all("[data-record]");
   const steps = records.map((r) => r.dataset.record);
   const chapters = all("[data-chapter]");
   const pages = chapters.map((r) => r.dataset.chapter);
-  const defaults = { agreement: "decision", inspector: "patch", guide: "start" };
-  const titles = {
-    agreement: "Verifiable agreements for agents",
-    inspector: "Evidence inspector",
-    guide: "First agreement",
-  };
-  const legacy = {
-    "what-is-nexum": "agreement",
-    examples: "guide",
-    "scale-proof": "inspector",
-    architecture: "inspector",
-    "v2-protocol": "inspector",
-    deployments: "inspector",
-  };
-  const field = one("#agent-instructions"),
-    status = one("#copy-status"),
-    themeToggle = one("#theme-toggle");
-  let previous, timer, returnFocus;
 
-  function applyTheme(theme) {
-    const next = theme === "light" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    try {
-      window.localStorage.setItem(SITE_THEME_KEY, next);
-    } catch {
-      /* Ignore storage blocks under private browsing or file:// */
-    }
-    if (themeToggle) {
-      themeToggle.setAttribute("aria-pressed", String(next === "light"));
-      themeToggle.textContent = next === "light" ? "Dark mode" : "Light mode";
-    }
+  function setCurrent(el, active, type = "step") {
+    if (active) el.setAttribute("aria-current", type);
+    else el.removeAttribute("aria-current");
   }
 
-  function initTheme() {
-    let saved = document.documentElement.getAttribute("data-theme") || "dark";
-    try {
-      const stored = window.localStorage.getItem(SITE_THEME_KEY);
-      if (stored === "light" || stored === "dark") saved = stored;
-    } catch {
-      /* Fail open to default dark editorial theme */
+  // ---------- 1. Thinking Loop: Lease Authority & Fence Demo ----------
+  // Exact rule from Nectere v2.0.0:
+  //   internal/turnloop/contract/policy.fari (decision action_authority)
+  //   internal/turnloop/commons/lifecycle.go (owner epoch / fence check)
+  //   internal/turnloop/runtime/dispatch.go (authorizeActionLocked & isActionRewritingActiveLease)
+  const VALID_ACTIONS = new Set([
+    "expand", "contract", "consolidate", "yield",
+    "split_task", "merge_tasks", "reorder_tasks",
+    "assign_member", "wake_member", "retire_member",
+    "taper_model", "escalate_model", "invoke_helper",
+    "start_verification", "request_reproduction", "route_discrepancy",
+    "propose_settlement", "emit_proposal"
+  ]);
+
+  // Each answer names the line in policy.fari (or the lifecycle check) that gives it.
+  function evaluateLoop(action, role, rewriteLease, epochCurrent, inScope, inBudget) {
+    const say = (verdict, stamp, file, line, hit, text) => ({ verdict, stamp, file, line, hit, text });
+    const POLICY = "contract/policy.fari", LIFE = "commons/lifecycle.go";
+    if (!epochCurrent) {
+      return say("refuse", "No", LIFE, 58, "epoch",
+        "Something changed after the move was picked, so it’s out of date. The loop has to look again.");
     }
-    applyTheme(saved);
-    if (themeToggle) {
-      themeToggle.addEventListener("click", () => {
-        const cur = document.documentElement.getAttribute("data-theme") || "dark";
-        applyTheme(cur === "light" ? "dark" : "light");
+    if (rewriteLease) {
+      return say("refuse", "No", POLICY, 105, "lease",
+        "Someone is working on that job right now. The move has to wait until they finish, hand it over or run out of time.");
+    }
+    if (!VALID_ACTIONS.has(action)) {
+      return say("refuse", "No", POLICY, 112, "action",
+        "That isn’t one of the 18 moves the loop is allowed to make.");
+    }
+    if (action === "propose_settlement") {
+      if (role === "coordinator" && inScope) {
+        return say("propose_only", "Ask first", POLICY, 106, "action",
+          "The loop can suggest closing the goal. It can’t close it.");
+      }
+      return say("refuse", "No", POLICY, 107, role === "coordinator" ? "scope" : "role",
+        role === "coordinator"
+          ? "You can’t propose closing a goal that isn’t yours."
+          : "Only the coordinator can propose closing the goal.");
+    }
+    if (action === "emit_proposal") {
+      return say("propose_only", "Ask first", POLICY, 108, "action",
+        "Asking for approval is always fine. Nothing changes until someone with the authority says yes.");
+    }
+    if (role !== "coordinator") {
+      return say("propose_only", "Ask first", POLICY, 111, "role",
+        "Advice can’t approve itself. This becomes a suggestion for the coordinator.");
+    }
+    if (!inScope || !inBudget) {
+      return say("propose_only", "Ask first", POLICY, 110, inScope ? "budget" : "scope",
+        inScope
+          ? "The budget is used up, so this turns into a request."
+          : "This is outside the group’s goal, so it turns into a request.");
+    }
+    return say("apply", "Go ahead", POLICY, 109, "",
+      "The coordinator may do this on its own: it’s in scope, there’s budget, and nobody’s job is disturbed.");
+  }
+
+  function initLoopDemo() {
+    const actionEl = one("#loop-action");
+    const roleEl = one("#loop-role");
+    const rewriteEl = one("#loop-rewrite");
+    const epochEl = one("#loop-epoch");
+    const scopeEl = one("#loop-scope");
+    const budgetEl = one("#loop-budget");
+    const verdictBox = one("#loop-verdict");
+    if (!actionEl || !verdictBox) return;
+
+    function update() {
+      const action = actionEl.value;
+      const role = roleEl.value;
+      const rewrite = rewriteEl.checked;
+      const epoch = epochEl.checked;
+      const scope = scopeEl.checked;
+      const budget = budgetEl.checked;
+      const res = evaluateLoop(action, role, rewrite, epoch, scope, budget);
+
+      verdictBox.dataset.verdict = res.verdict;
+      one("#loop-stamp").textContent = res.stamp;
+      one("#loop-why").textContent = res.text;
+      const src = one("#loop-meta");
+      src.textContent = res.file.split("/").pop() + ", line " + res.line;
+      src.href = "https://github.com/WillBeebe/nectere/blob/v2.0.0/internal/turnloop/" + res.file + "#L" + res.line;
+
+      const gates = {
+        epoch: epoch ? "Yes" : "No",
+        lease: rewrite ? "No" : "Yes",
+        action: VALID_ACTIONS.has(action) ? "Yes" : "No",
+        role: role === "coordinator" ? "Yes" : "No",
+        scope: scope ? "Yes" : "No",
+        budget: budget ? "Yes" : "No"
+      };
+      all("#loop-gates li").forEach((li) => {
+        const key = li.dataset.gate;
+        const g = gates[key];
+        if (!g) return;
+        const no = g === "No";
+        li.className = (no ? "g-fail" : "g-pass") + (res.hit === key ? " g-hit" : "");
+        const b = li.querySelector("b");
+        if (b) b.textContent = res.hit === key ? g + ", and that decides it" : g;
       });
     }
+
+    [actionEl, roleEl, rewriteEl, epochEl, scopeEl, budgetEl].forEach((el) => {
+      el.addEventListener("change", update);
+    });
+    update();
   }
 
-  function select(link, active, type = "step") {
-    if (active) link.setAttribute("aria-current", type);
-    else link.removeAttribute("aria-current");
-  }
-
-  function clearFeedback() {
-    clearTimeout(timer);
-    status.textContent = "";
-    field.hidden = true;
-  }
-
+  // ---------- 2. Pure-JS SHA-256 fallback ----------
   function sha256Fallback(bytes) {
     const K = [
       0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -80,13 +135,10 @@
       0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
       0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
       0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
     ];
-    const H = [
-      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    const len = bytes.length;
-    const bitLen = len * 8;
+    const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const len = bytes.length, bitLen = len * 8;
     const total = ((len + 9 + 63) >> 6) << 6;
     const buf = new Uint8Array(total);
     buf.set(bytes);
@@ -110,23 +162,10 @@
         const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
         const maj = (a & b) ^ (a & c) ^ (b & c);
         const t2 = (S0 + maj) >>> 0;
-        h = g;
-        g = f;
-        f = e;
-        e = (d + t1) >>> 0;
-        d = c;
-        c = b;
-        b = a;
-        a = (t1 + t2) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
       }
-      H[0] = (H[0] + a) >>> 0;
-      H[1] = (H[1] + b) >>> 0;
-      H[2] = (H[2] + c) >>> 0;
-      H[3] = (H[3] + d) >>> 0;
-      H[4] = (H[4] + e) >>> 0;
-      H[5] = (H[5] + f) >>> 0;
-      H[6] = (H[6] + g) >>> 0;
-      H[7] = (H[7] + h) >>> 0;
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
     }
     return H.map((v) => v.toString(16).padStart(8, "0")).join("");
   }
@@ -139,72 +178,132 @@
     return sha256Fallback(bytes);
   }
 
-  function render(initial = false) {
-    const [hash, key] = location.hash.slice(1).split("/");
-    const view =
-      views.find((v) => v.id === hash) || views.find((v) => v.id === legacy[hash]) || one("#agreement");
-    const name = view.id;
-    const changed = previous !== name;
-    views.forEach((v) => (v.hidden = v !== view));
-    document.body.dataset.page = name;
-    document.title = "Nexum — " + titles[name];
-    all('.primary a[href^="#"]').forEach((a) => select(a, a.hash === "#" + name, "page"));
-    if (name === "guide") {
-      const chapter = pages.includes(key) ? key : defaults.guide;
-      chapters.forEach((el) => (el.hidden = el.dataset.chapter !== chapter));
-      all(".chapters a").forEach((a) => select(a, a.hash === "#guide/" + chapter));
-      one("#folio").textContent = "Step 0" + (pages.indexOf(chapter) + 1) + " of 03";
-    } else {
-      const step = steps.includes(key) ? key : defaults[name];
-      nodes.forEach((el) => select(el, el.dataset.node === step));
-      all("[data-caption]").forEach((p) => (p.hidden = p.dataset.caption !== step));
-      one(".map").dataset.active = step;
-      one("#inspect-link").href = "#inspector/" + step;
-      one("#see-node").href = "#agreement/" + step;
-      all("[data-step]").forEach((el) => select(el, el.dataset.step === step));
-      records.forEach((el) => (el.hidden = el.dataset.record !== step));
-      one("#byte-help").hidden = step === "plan";
-      const next = steps[steps.indexOf(step) + 1];
-      one("#next").textContent = next ? "Next record →" : "Run it locally →";
-      one("#next").href = next ? "#inspector/" + next : "#guide";
-    }
-    clearFeedback();
-    const section = document.getElementById(hash);
-    if (section?.matches("details")) {
-      section.open = true;
-      section.scrollIntoView({ block: "start" });
-      if (!initial) section.querySelector("summary").focus({ preventScroll: true });
-    } else if (changed) {
-      if (!initial) view.querySelector("h1").focus({ preventScroll: true });
-      window.scrollTo(0, 0);
-    } else if (name === "inspector" && document.activeElement === one("#next")) {
-      const record = one("[data-record]:not([hidden])");
-      record.tabIndex = -1;
-      record.focus({ preventScroll: true });
-      one("#inspector .panel").scrollIntoView({ block: "start" });
-    } else if (name === "guide" && document.activeElement === document.body && !initial) {
-      one(".chapters [aria-current]").focus({ preventScroll: true });
-    }
-    previous = name;
+  // ---------- 3. Agreement Graph, Evidence Inspector & Quick Start Guide ----------
+  function selectAgreement(step) {
+    const s = steps.includes(step) ? step : "decision";
+    nodes.forEach((el) => setCurrent(el, el.dataset.node === s));
+    all("[data-caption]").forEach((p) => (p.hidden = p.dataset.caption !== s));
+    const map = one(".map");
+    if (map) map.dataset.active = s;
+    const il = one("#inspect-link");
+    if (il) il.href = "#inspector/" + s;
   }
 
-  // Anchors preserve deep links, back/forward and native open-in-new-tab.
-  all('a[href^="#"]').forEach((a) =>
-    a.addEventListener("click", (e) => {
-      if (e.ctrlKey || e.shiftKey || e.metaKey || e.altKey) return;
-      if (a.classList.contains("skip")) {
-        e.preventDefault();
-        one("main").focus();
-      } else if (a.hash === location.hash && a.closest("header")) {
-        window.scrollTo(0, 0);
-      }
-    }),
-  );
-  window.addEventListener("hashchange", () => render());
+  function selectInspector(step) {
+    const s = steps.includes(step) ? step : "patch";
+    all("[data-step]").forEach((el) => setCurrent(el, el.dataset.step === s));
+    records.forEach((el) => (el.hidden = el.dataset.record !== s));
+    const help = one("#byte-help");
+    if (help) help.hidden = s === "plan";
+    const see = one("#see-node");
+    if (see) see.href = "#agreement/" + s;
+    const next = steps[steps.indexOf(s) + 1];
+    const nextBtn = one("#next");
+    if (nextBtn) {
+      nextBtn.textContent = next ? "Next record" : "Run it yourself";
+      nextBtn.href = next ? "#inspector/" + next : "#guide";
+    }
+  }
 
+  function selectGuide(chapter) {
+    const ch = pages.includes(chapter) ? chapter : "start";
+    chapters.forEach((el) => (el.hidden = el.dataset.chapter !== ch));
+    all(".chapters a").forEach((a) => setCurrent(a, a.hash === "#guide/" + ch));
+    const folio = one("#folio");
+    if (folio) folio.textContent = "Step " + (pages.indexOf(ch) + 1) + " of 3";
+  }
+
+  function syncFromHash(scroll) {
+    const raw = location.hash.slice(1);
+    if (!raw) {
+      selectAgreement("decision");
+      selectInspector("patch");
+      selectGuide("start");
+      return;
+    }
+    const [section, key] = raw.split("/");
+    if (section === "agreement") {
+      selectAgreement(key || "decision");
+      if (scroll && one("#agreement")) one("#agreement").scrollIntoView({ block: "start" });
+    } else if (section === "inspector") {
+      selectInspector(key || "patch");
+      if (scroll && one("#inspector")) one("#inspector").scrollIntoView({ block: "start" });
+    } else if (section === "guide") {
+      selectGuide(key || "start");
+      if (scroll && one("#guide")) one("#guide").scrollIntoView({ block: "start" });
+    } else {
+      const target = document.getElementById(section);
+      if (target && target.matches("details")) {
+        target.open = true;
+        if (scroll) target.scrollIntoView({ block: "start" });
+      }
+    }
+  }
+
+  // Click handlers on interactive links so switching tabs/steps updates in place without jarring jumps
+  nodes.forEach((a) => a.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const s = a.dataset.node;
+    selectAgreement(s);
+    history.replaceState(null, "", "#agreement/" + s);
+  }));
+  all("[data-step]").forEach((a) => a.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const s = a.dataset.step;
+    selectInspector(s);
+    history.replaceState(null, "", "#inspector/" + s);
+  }));
+  all(".chapters a").forEach((a) => a.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const ch = a.hash.split("/")[1] || "start";
+    selectGuide(ch);
+    history.replaceState(null, "", "#guide/" + ch);
+  }));
+  all(".chapters-body a.more[href^='#guide/']").forEach((a) => a.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const ch = a.hash.split("/")[1] || "start";
+    selectGuide(ch);
+    history.replaceState(null, "", "#guide/" + ch);
+  }));
+  const nextBtn = one("#next");
+  if (nextBtn) {
+    nextBtn.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const href = nextBtn.getAttribute("href") || "";
+      if (href.startsWith("#inspector/")) {
+        e.preventDefault();
+        const s = href.split("/")[1];
+        selectInspector(s);
+        history.replaceState(null, "", "#inspector/" + s);
+      }
+    });
+  }
+  const inspectLink = one("#inspect-link");
+  if (inspectLink) {
+    inspectLink.addEventListener("click", () => {
+      const s = (inspectLink.getAttribute("href") || "").split("/")[1] || "decision";
+      selectInspector(s);
+    });
+  }
+  const seeNode = one("#see-node");
+  if (seeNode) {
+    seeNode.addEventListener("click", () => {
+      const s = (seeNode.getAttribute("href") || "").split("/")[1] || "patch";
+      selectAgreement(s);
+    });
+  }
+
+  window.addEventListener("hashchange", () => syncFromHash(true));
+
+  // ---------- 4. Artifact Byte Verifiers ----------
   all(".artifact").forEach((box) => {
-    const input = box.querySelector("textarea"),
-      result = box.querySelector('[role="status"]');
+    const input = box.querySelector("textarea");
+    const result = box.querySelector('[role="status"]');
+    if (!input || !result) return;
     let check = 0;
     function clearResult() {
       check++;
@@ -223,54 +322,46 @@
         const bytes = new TextEncoder().encode(input.value);
         const hex = await digestHex(bytes);
         if (check !== id) return;
-        const size = bytes.length === Number(box.dataset.size);
-        const exact = size && hex === box.dataset.digest;
+        const sizeOk = bytes.length === Number(box.dataset.size);
+        const exact = sizeOk && hex === box.dataset.digest;
         box.dataset.result = exact ? "match" : "changed";
         result.textContent = exact
-          ? "Size and digest match"
-          : size
-            ? "Digest mismatch"
-            : "Size mismatch · " + bytes.length + " bytes";
+          ? "It matches. Nothing has changed."
+          : sizeOk
+            ? "It doesn’t match. The text has changed."
+            : "It doesn’t match. The text is now " + bytes.length + " bytes long.";
       } catch {
-        if (check === id) result.textContent = "Digest check unavailable in this browser.";
+        if (check === id) result.textContent = "This browser can’t work out the fingerprint.";
       }
     });
   });
 
-  all("[data-brief],[data-copy]").forEach((button) =>
-    button.addEventListener("click", async (e) => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-      e.preventDefault();
-      clearFeedback();
-      const isBrief = button.hasAttribute("data-brief");
-      const text = isBrief
-        ? field.defaultValue
-        : button.closest(".commands").querySelector("code").textContent;
-      try {
-        await navigator.clipboard.writeText(text);
-        status.textContent = isBrief
-          ? "Setup brief copied. Paste it into your agent."
-          : "Copied to clipboard.";
-        timer = setTimeout(clearFeedback, 3500);
-      } catch {
-        returnFocus = button;
-        field.value = text;
-        field.setAttribute("aria-label", isBrief ? "Setup brief" : "Commands");
-        field.hidden = false;
-        field.focus();
-        field.select();
-        field.scrollIntoView({ block: "center" });
-        status.textContent = "Text selected. Use Copy, then press Escape to return.";
+  // ---------- 5. Copy Brief & Command Copy Fallback ----------
+  const statusEl = one("#copy-status");
+  let timer;
+  all("[data-brief]").forEach((btn) => btn.addEventListener("click", async (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const field = one("#agent-instructions");
+    if (!field) return;
+    clearTimeout(timer);
+    try {
+      await navigator.clipboard.writeText(field.defaultValue);
+      if (statusEl) {
+        statusEl.textContent = "Copied. Paste it into your agent.";
+        timer = setTimeout(() => { statusEl.textContent = ""; }, 3500);
       }
-    }),
-  );
-  field.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      clearFeedback();
-      returnFocus?.focus();
+    } catch {
+      field.focus();
+      field.select();
+      if (statusEl) statusEl.textContent = "The brief is selected. Copy it into your agent.";
     }
-  });
-  initTheme();
-  render(true);
+  }));
+
+  initLoopDemo();
+  selectAgreement("decision");
+  selectInspector("patch");
+  selectGuide("start");
+  syncFromHash(false);
   document.body.classList.add("ready");
 })();

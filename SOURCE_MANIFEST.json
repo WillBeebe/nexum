@@ -1,7 +1,7 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "f49134efeede9f4cb50b11818a0bb39e55cb5b5c5b0f0b55439fbd529a084ad4"
+    "sha256": "48ece0d6c0e953f75a3db0b8533f2754d1f3c5e9ef83fadfc15955f4cf68fe89"
   },
   {
     "path": "CHANGELOG.md",
@@ -25,7 +25,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "266544cf66dcd888a496b9122fc2050b0ea132703b54f5906b13e046f5d4cd81"
+    "sha256": "3d230d2a3c2bf4edcc9aa754dceb725acb97526ca7a27d9104248db21c4dbad9"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -161,11 +161,11 @@
   },
   {
     "path": "assets/stack-dark.svg",
-    "sha256": "6da0b003f7b286ac4732fc165beba2fa7a61827553eb2205120557b359933076"
+    "sha256": "2257445d435614ae9ef898d1a4008cc683bee7dc25ebab60fca853d6cb101a86"
   },
   {
     "path": "assets/stack-light.svg",
-    "sha256": "4547420abdb815bc30b7453b9cd6702a4a568f0ff1dc0247c484c6a9731aa940"
+    "sha256": "3f093c2aa23ed28700dad0e9b4c5725499d5f7de9b23c59fa063b29ba3348b68"
   },
   {
     "path": "chargeledger/ledger_test.go",
@@ -1573,15 +1573,15 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "a56a32335fc05e5903dc90943e31c1f0e4cc5443e4cb048f9b6ab2c4d950370f"
+    "sha256": "706a81e816ca5d9e3ad971b83f5c4970aa861455873a3c1a2f0fe15647ee3825"
   },
   {
     "path": "site/blueprint.css",
-    "sha256": "c8580c73b7188338cfee693b0ffe3b56bc453378cafdc957725075629d38a017"
+    "sha256": "ff2a5ad0688286bbddc0ef54862d7b8106e8114e6cb9e00e48317a94af6cdb20"
   },
   {
     "path": "site/blueprint.fari",
-    "sha256": "ee4c8acf5d50c2d0e2db482230abfe977fdfbf0a3fe47becbe00a11368595afd"
+    "sha256": "26c8cecefc2a12fffe197ee736d4e445f6b760a5ae688caadda49d3053cdc981"
   },
   {
     "path": "site/device-dark.svg",
@@ -1593,11 +1593,11 @@
   },
   {
     "path": "site/ecosystem.js",
-    "sha256": "c1ccdf6b4e43dfed1fdefb39e4aba655bc41932f62a088fe1428dc3678a2783d"
+    "sha256": "cb1b5a3deb71ef6cef714ed25e93fa8bbbb73efb79c0dfbd67cfb519ad582d4c"
   },
   {
     "path": "site/engineering.html",
-    "sha256": "41b854014f30fffd6814c990bfafa5df485f59b0cc402c33aa00f533090653aa"
+    "sha256": "38c48f52ced5262640aa26b996a504087dcafeb658b9e68b1ec5ae877707b0e7"
   },
   {
     "path": "site/favicon.ico",
@@ -1612,52 +1612,92 @@
     "sha256": "712e485482846543b6e5fac251b4222cf2f955276625c890d44e54404363133e"
   },
   {
+    "path": "site/fonts.css",
+    "sha256": "f6618262c89dd6772dc3d5e34762e1ad540a03b64b67cd4916b09ea91f763d89"
+  },
+  {
+    "path": "site/fonts/cinzel-OFL.txt",
+    "sha256": "f2b3029aba64c378bf0963b62945eee15e564fe4330b934c8f2eb058282b5e83"
+  },
+  {
+    "path": "site/fonts/cinzel.woff2",
+    "sha256": "ef95296c778719c3d658a8284d65078100450948851b9114485ada01d9d3d3f8"
+  },
+  {
+    "path": "site/fonts/ibm-plex-mono-400.woff2",
+    "sha256": "52de70091213c9eab340e2a7ac59e7b6b2b94e089bf69ef38479b22cfde4274c"
+  },
+  {
+    "path": "site/fonts/ibm-plex-mono-500.woff2",
+    "sha256": "f17f51948d10b67d907393ccbac551912f2c2bd2c5af19be3aabe2f456f8fe54"
+  },
+  {
+    "path": "site/fonts/ibm-plex-mono-600.woff2",
+    "sha256": "5b7716398b823c97f0553b4d0d45bdba9b8a6efe73c429d3fc1cbceadd64adb0"
+  },
+  {
+    "path": "site/fonts/ibm-plex-mono-OFL.txt",
+    "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+  },
+  {
+    "path": "site/fonts/instrument-sans-OFL.txt",
+    "sha256": "9e27a72ed30eb49a08678f6a5d6ed98ec7ba5368f541637ee0683ec9134ef966"
+  },
+  {
+    "path": "site/fonts/instrument-sans.woff2",
+    "sha256": "6219bc4bfdfc5d9b2201dcdf046218b122a758f932e25ed5f168f929b7ca2311"
+  },
+  {
     "path": "site/identity.css",
-    "sha256": "18bfa5f680f3c0ec3d2deac03f970703fea39221d3f9d92e12b3021ef773ef89"
+    "sha256": "39c2d6b9702902675f877a42243d3d93944dd104b0c663e3ddf21fc4513eb73e"
+  },
+  {
+    "path": "site/identity.fari",
+    "sha256": "6f9dd950890d03cb5ad3fecc376b40ccfe6727f876326cfe84ca41794ef6ee15"
   },
   {
     "path": "site/identity.js",
-    "sha256": "b6692effa495c5c4bcc423606580711f236384d190b328bd6f420843025981a1"
+    "sha256": "e256faf17b69a8f3843fb831fc63165aab56111478a3d81f631c1d2cdf05ba49"
   },
   {
     "path": "site/index.html",
-    "sha256": "54448f48ff37f3dcbd801932e0f0d421e1a55b72d7cc85a3a3a89f015f149f5d"
+    "sha256": "6ab46a1250545d3f72314d20a9633f8029416c39508c9e1cbe2fa4d4e2b2a949"
   },
   {
     "path": "site/main.go",
-    "sha256": "150916c707a5d0629ae102436e2f3754919901f069e387b447c796c774526ac9"
+    "sha256": "8aec384db7dc5c82afa0e8eb98c132ab3c25b1ac9ec8b0aceb6a3df00bb67dec"
   },
   {
     "path": "site/main_test.go",
-    "sha256": "0e8ae0ea548f23f55bebf873bf4e6bf4299d2cad74cac07487d2b1709ca6d122"
+    "sha256": "73ca1a4195c1ce4a2e1c163acf5535de87d42b1b432771fdb01eec7f0c4267f8"
   },
   {
     "path": "site/shell.css",
-    "sha256": "20571c1e6acbefe134eda3165b8018e6885d6014865e6b5b0982ce4dccea2e29"
+    "sha256": "53ac2a1aaf725ae4c0f4761bb1c38ea2f499f5307959204e1c6140e7c7a2a7b1"
   },
   {
     "path": "site/shell.fari",
-    "sha256": "78a4761a862eb88e0f049eae77e7c4edd5caa351622fdf64abfa7764629c73dd"
+    "sha256": "c8aad6cad0975d8d903ffe5d2b5d687babe5ebae835f3f29920313e8c9f5af24"
   },
   {
     "path": "site/site.js",
-    "sha256": "f55f203b8fa7bc8161a9bd469a1488c6286b2cd75bb55d3baf79023429cb450c"
+    "sha256": "7a77fb4d194f4427f642d96f090a3f90020423d275cb70404b4495b3ee258198"
   },
   {
     "path": "site/style.css",
-    "sha256": "d2ec647ad8617214f20d429e851fbb93b77fe1561ee41bc3a2f6df4b43ffc9cc"
+    "sha256": "7b59b6e293a53361210baa81553d920ddd7f1b6effb62a9556847ef6a1f03d59"
   },
   {
     "path": "site/style.fari",
-    "sha256": "a2818df6ebe7a0fe694d4b937e036eae116d5750d3bb513ab6d8e10fa19a92c3"
+    "sha256": "478a8f2a61ad4281a0ec54092f1629954c00659760c59935c1b0fb95116b9aa2"
   },
   {
     "path": "site/tokens.css",
-    "sha256": "dcd3e996b71746058383792b52075293edc25164fc434b3f282813b2c37c4919"
+    "sha256": "7c81a2e169e17734ac99fc6f29566294b851d803526fd7da0e11f7b2eb0f3f6b"
   },
   {
     "path": "site/tokens.fari",
-    "sha256": "1862735d06c5302043274958e3fdb315d0514794fd4d929a0e46009c9c451c10"
+    "sha256": "f0c86987e134c4515f351f0e41c3eb2c4bc6637d6d7b5c54369677d7149a7951"
   },
   {
     "path": "site/vercel-build.sh",

@@ -417,9 +417,10 @@ jobs:
           go run -mod=readonly ./site
           go test -mod=readonly -count=1 ./site ./scripts/check_public_site
           node --check site/dist/site.js
+          node --check site/dist/identity.js
           node --check site/dist/ecosystem.js
           go run -mod=readonly ./scripts/check_public_site site/dist
-          for asset in index.html engineering.html tokens.css blueprint.css shell.css ecosystem.js style.css site.js agents.md favicon.png favicon.ico vercel.json; do
+          for asset in index.html engineering.html fonts.css tokens.css blueprint.css shell.css identity.css style.css ecosystem.js identity.js site.js agents.md favicon.png favicon.ico vercel.json fonts/cinzel.woff2 fonts/cinzel-OFL.txt fonts/instrument-sans.woff2 fonts/instrument-sans-OFL.txt fonts/ibm-plex-mono-400.woff2 fonts/ibm-plex-mono-500.woff2 fonts/ibm-plex-mono-600.woff2 fonts/ibm-plex-mono-OFL.txt; do
             test -s "site/dist/$asset"
           done
 
