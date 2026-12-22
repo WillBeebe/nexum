@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -120,12 +121,25 @@ func validateProtocolCommandV3(cmd ProtocolCommandV3) error {
 		if cmd.Transcript.ProtocolID != cmd.ProtocolID {
 			return ErrForeign
 		}
+		for _, se := range cmd.Transcript.Stages {
+			if se.Report != nil && se.Report.WorkOutcome != "" {
+				if err := nex.ValidateWorkOutcome(se.Report.WorkOutcome); err != nil {
+					return fmt.Errorf("%w: %w", nex.ErrProtocolV3Transcript, err)
+				}
+			}
+		}
 	case ProtocolActionFinalizeV3:
 		if cmd.Authority == nil || cmd.Terminal == nil || cmd.Spec != nil || cmd.Transcript != nil {
 			return ErrItem
 		}
 		if cmd.Terminal.ProtocolID != cmd.ProtocolID {
 			return ErrForeign
+		}
+		if err := nex.ValidateTerminalOutcome(cmd.Terminal.Outcome, cmd.Terminal.WorkOutcome); err != nil {
+			if !errors.Is(err, nex.ErrTerminalBindingMismatch) {
+				return fmt.Errorf("%w: %w", nex.ErrTerminalBindingMismatch, err)
+			}
+			return err
 		}
 	}
 	return nil

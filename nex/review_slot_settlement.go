@@ -229,6 +229,12 @@ type ReviewSlotSettlementParams struct {
 // from the session's immutable ReviewSubject, ordered transition history,
 // counted verdicts, late audit verdicts, and deterministic quorum evaluation.
 func (s *ReviewSlotSession) BuildSettlement(authority Identity, params ReviewSlotSettlementParams) (ReviewSlotSettlement, error) {
+	if params.Outcome != "" && !ValidTaskOutcome(params.Outcome) {
+		return ReviewSlotSettlement{}, newValidationError(ErrReviewSlotSettlement, "outcome", fmt.Sprintf("invalid outcome %q", params.Outcome), "use accepted, rejected, or incomplete")
+	}
+	if params.WorkOutcome != "" && !ValidWorkOutcome(params.WorkOutcome) {
+		return ReviewSlotSettlement{}, newValidationError(ErrReviewSlotSettlement, "work_outcome", fmt.Sprintf("invalid work_outcome %q", params.WorkOutcome), "provide a valid canonical WorkOutcome")
+	}
 	s.mu.Lock()
 	subject := cloneReviewSubject(s.subject)
 	subjectDigest := s.subjectDigest
@@ -604,7 +610,18 @@ func validateReviewSlotSettlementShape(s ReviewSlotSettlement) error {
 			return err
 		}
 	}
-	return validateReviewSlotTerminalResultShape(s.TerminalResult)
+	if err := validateReviewSlotTerminalResultShape(s.TerminalResult); err != nil {
+		return err
+	}
+	if s.Report != nil && s.TerminalResult.Outcome == TaskAccepted && !acceptedReportWorkOutcomeOK(s.Report.WorkOutcome) {
+		return newValidationError(
+			ErrReviewSlotDecisionMismatch,
+			"report.work_outcome",
+			fmt.Sprintf("accepted settlement conflicts with stage report work_outcome %q", s.Report.WorkOutcome),
+			"do not settle non-completed report as accepted",
+		)
+	}
+	return nil
 }
 
 func validateQuorumEvalFields(q QuorumEvaluation) error {
@@ -662,7 +679,7 @@ func validateReviewSlotTerminalResultShape(tr ReviewSlotTerminalResult) error {
 	if tr.FinalizedAtHeight == 0 || tr.FinalizedAtHeight > MaxSafeJSONUint {
 		return newBoundValidationError(ErrReviewSlotSettlement, "terminal_result.finalized_at_height", int64(tr.FinalizedAtHeight), int64(MaxSafeJSONUint), "finalized_at_height must be in [1, 2^53-1]", "set finalized_at_height >= 1")
 	}
-	if !validWorkOutcomeV3(tr.WorkOutcome) || tr.WorkOutcome == "" {
+	if !ValidWorkOutcome(tr.WorkOutcome) {
 		return newValidationError(ErrReviewSlotSettlement, "terminal_result.work_outcome", fmt.Sprintf("invalid work_outcome %q", tr.WorkOutcome), "provide a valid WorkOutcome")
 	}
 	if len(tr.Artifacts) > 64 {
@@ -982,6 +999,9 @@ func checkSettlementSpecAndReport(s ReviewSlotSettlement) error {
 		}
 		if err := VerifyStageReport(workerPub, rep); err != nil {
 			return err
+		}
+		if s.TerminalResult.Outcome == TaskAccepted && !acceptedReportWorkOutcomeOK(rep.WorkOutcome) {
+			return newValidationError(ErrReviewSlotDecisionMismatch, "report.work_outcome", fmt.Sprintf("accepted settlement conflicts with stage report work_outcome %q", rep.WorkOutcome), "do not settle non-completed report as accepted")
 		}
 	}
 	return nil

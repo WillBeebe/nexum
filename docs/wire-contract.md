@@ -22,6 +22,19 @@ Five identifiers are strictly separated and MUST NEVER be conflated:
 
 ---
 
+### Stage reports and mixed-version deployments
+
+`StageReport.work_outcome` is an optional **signed** field. When the caller leaves it unset, the report and its signing payload omit the key. This preserves the original v3.7.0 report bytes, including the order of the remaining fields. An omitted value makes no assertion about the worker's outcome; it is not a substitute for a completed terminal result or for the required witness decision.
+
+When present, `work_outcome` follows `summary` and precedes `submitted_at` in canonical field order. Use a canonical nonempty `WorkOutcome` value. Only `completed` is consistent with acceptance when the report supplies an outcome. It does not itself authorize acceptance. Stage transitions, quorum review and terminal settlement still apply independently.
+
+| Report sent | v3.7.0 strict reader | Updated reader |
+|---|---|---|
+| Key omitted | Original format | Original format |
+| Key present with a valid outcome | Rejects unknown field | Checks the signed outcome and its consistency |
+
+This is a wire extension **within** `nexum.wire/v3`, not automatic feature negotiation. Upgrade every reader of reports, transcripts, handoffs and stored bundles before enabling emission. In a mixed deployment, leave the stage report field unset; if the application requires an explicit signed outcome, defer that operation until all readers support it. Do not remove a field from a signed report or retry verification with a different payload. Retain updated readers for records already written with the field.
+
 ## 2. Canonical JSON Byte Profile
 
 All V3 signed JSON payloads MUST conform to the following canonical encoding rules (enforced by `EncodeCanonicalJSON` and `DecodeStrictJSON` in `nex/wire_v3.go`):

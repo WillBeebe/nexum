@@ -67,6 +67,35 @@ const (
 	TaskIncomplete TaskOutcome = "incomplete"
 )
 
+// ValidTaskOutcome reports whether o is one of the canonical TaskOutcome values.
+func ValidTaskOutcome(o TaskOutcome) bool {
+	switch o {
+	case TaskAccepted, TaskRejected, TaskIncomplete:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateTaskOutcome verifies that o is a canonical TaskOutcome, failing closed
+// on empty or malformed strings before signing or submission.
+func ValidateTaskOutcome(o TaskOutcome) error {
+	if ValidTaskOutcome(o) {
+		return nil
+	}
+	return newValidationError(
+		ErrTaskResult,
+		"outcome",
+		fmt.Sprintf("invalid task_outcome %q", o),
+		"use accepted, rejected, or incomplete",
+	)
+}
+
+// Validate checks that o is a valid canonical TaskOutcome.
+func (o TaskOutcome) Validate() error {
+	return ValidateTaskOutcome(o)
+}
+
 // TaskDependency binds one named input to an exact returned artifact. Outcome
 // is mandatory, including when consuming a rejected or incomplete attempt.
 type TaskDependency struct {

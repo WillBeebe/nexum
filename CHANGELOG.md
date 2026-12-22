@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Stage reports can include a signed `work_outcome`. Existing reports without it retain their encoding. **Upgrade readers before enabling it:** strict v3.7.0 readers reject the new field, including inside transcripts and handoffs. See the [mixed-version deployment rules](docs/wire-contract.md#stage-reports-and-mixed-version-deployments).
+- Validate work outcomes before signing and reject inconsistent acceptance decisions, including acceptance before a required witness quorum has approved the report.
+
 - Added `obligation` for signed responsibility, consent to transfer, independent assessment, lost capacity and verified repair. A durable local store supports Linux and macOS.
 - Added `obligation.ReplayAccount` for authenticated personal journals with independent personal and helper turns.
 - Added `initiative` for private questions, one-use opportunities and owner-approved release into a shared ledger.
