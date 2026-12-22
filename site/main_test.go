@@ -30,6 +30,15 @@ var expectedFiles = []string{
 	"favicon.ico",
 	"favicon.png",
 	"favicon.svg",
+	"fonts.css",
+	"fonts/cinzel-OFL.txt",
+	"fonts/cinzel.woff2",
+	"fonts/ibm-plex-mono-400.woff2",
+	"fonts/ibm-plex-mono-500.woff2",
+	"fonts/ibm-plex-mono-600.woff2",
+	"fonts/ibm-plex-mono-OFL.txt",
+	"fonts/instrument-sans-OFL.txt",
+	"fonts/instrument-sans.woff2",
 	"identity.css",
 	"identity.js",
 	"index.html",
@@ -58,7 +67,11 @@ func cloneSiteDir(t *testing.T, srcRoot string) string {
 	}
 	for _, name := range files {
 		rel := filepath.FromSlash(name)
-		if err := copyFile(filepath.Join(srcRoot, rel), filepath.Join(dstRoot, rel)); err != nil {
+		dst := filepath.Join(dstRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		if err := copyFile(filepath.Join(srcRoot, rel), dst); err != nil {
 			t.Fatalf("copy %s: %v", name, err)
 		}
 	}
@@ -73,7 +86,7 @@ func buildTestSite(t *testing.T) (outDir, page, eng string) {
 	if err := run([]string{"-site", siteDir, "-out", outDir}, &stdout); err != nil {
 		t.Fatalf("build failed: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "(17 assets)") {
+	if !strings.Contains(stdout.String(), "(26 assets)") {
 		t.Fatalf("unexpected build output: %q", stdout.String())
 	}
 	pageBytes, err := os.ReadFile(filepath.Join(outDir, "index.html"))
@@ -93,7 +106,7 @@ func TestSiteCheckRealSite(t *testing.T) {
 	if err := run([]string{"-check", "-site", siteDir}, &out); err != nil {
 		t.Fatalf("nexum-site -check failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "OK (17 assets verified)") {
+	if !strings.Contains(out.String(), "OK (26 assets verified)") {
 		t.Fatalf("unexpected check output: %q", out.String())
 	}
 }
@@ -101,13 +114,22 @@ func TestSiteCheckRealSite(t *testing.T) {
 func TestPublicFilesAndBrief(t *testing.T) {
 	outDir, page, _ := buildTestSite(t)
 
-	entries, err := os.ReadDir(outDir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var gotFiles []string
-	for _, e := range entries {
-		gotFiles = append(gotFiles, e.Name())
+	if err := filepath.WalkDir(outDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(outDir, p)
+		if err != nil {
+			return err
+		}
+		gotFiles = append(gotFiles, filepath.ToSlash(rel))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	slices.Sort(gotFiles)
 	if !slices.Equal(gotFiles, expectedFiles) {
@@ -127,7 +149,7 @@ func TestPublicFilesAndBrief(t *testing.T) {
 	if !bytes.Equal([]byte(html.UnescapeString(brief)), agentsBytes) {
 		t.Fatal("#agent-instructions textarea does not match agents.md bytes")
 	}
-	for _, needle := range []string{"v3.5.0", "engineering.html", "GenerateThresholdKey"} {
+	for _, needle := range []string{"v3.7.0", "engineering.html", "GenerateThresholdKey"} {
 		if !strings.Contains(brief, needle) {
 			t.Errorf("agent brief missing %q", needle)
 		}
@@ -201,20 +223,23 @@ func TestHomepageEcosystemNavAndViews(t *testing.T) {
 	for _, m := range ecoLinkRE.FindAllStringSubmatch(railMatch[1], -1) {
 		railLabels = append(railLabels, m[1])
 	}
-	if want := []string{"Catena", "Nectere", "Cogitamus", "Fari", "Comlink", "Nexum", "Memoria", "Eventum"}; !slices.Equal(railLabels, want) {
+	if want := []string{"Nexum", "Catena", "Nectere", "Cogitamus", "Fari", "Comlink", "Memoria", "Eventum", "Overview", "Engineering", "README"}; !slices.Equal(railLabels, want) {
 		t.Errorf("ecosystem rail = %v, want %v", railLabels, want)
 	}
-	for _, needle := range []string{"./engineering.html", `id="theme-toggle"`} {
+	for _, needle := range []string{"./engineering.html", `id="loop"`} {
 		if !strings.Contains(page, needle) {
 			t.Errorf("index.html missing %q", needle)
 		}
+	}
+	if strings.Contains(page, `id="theme-toggle"`) {
+		t.Error("index.html must not contain removed theme-toggle")
 	}
 }
 
 func TestEngineeringPageContractAndPlates(t *testing.T) {
 	_, _, eng := buildTestSite(t)
 
-	for _, asset := range []string{"./tokens.css", "./shell.css", "./blueprint.css", "./ecosystem.js", `href="./index.html"`} {
+	for _, asset := range []string{"./fonts.css", "./tokens.css", "./shell.css", "./blueprint.css", "./identity.css", "./ecosystem.js", `href="./index.html"`, `id="loop"`} {
 		if !strings.Contains(eng, asset) {
 			t.Errorf("engineering.html missing %q", asset)
 		}
@@ -240,11 +265,14 @@ func TestEngineeringPageContractAndPlates(t *testing.T) {
 			t.Errorf("engineering.html missing plate %q", plate)
 		}
 	}
-	for _, pat := range []string{`data-bp-theme-controls\b`, `class="bp-callout-panel"`, `class="bp-title-block"`} {
-		re := regexp.MustCompile(pat)
-		if got := len(re.FindAllStringIndex(eng, -1)); got != 4 {
-			t.Errorf("pattern %q matched %d times in engineering.html, want 4", pat, got)
+	for i := 1; i <= 21; i++ {
+		idAttr := `id="c` + strconv.Itoa(i) + `"`
+		if !strings.Contains(eng, idAttr) {
+			t.Errorf("engineering.html missing numbered note %s", idAttr)
 		}
+	}
+	if strings.Contains(eng, "<style>") {
+		t.Error("engineering.html must not contain inline <style> block")
 	}
 }
 
@@ -366,10 +394,13 @@ func TestFariCompiledStylesheetsPresentAndCopied(t *testing.T) {
 func TestIdentityWorldAssetsAndContracts(t *testing.T) {
 	outDir, page, eng := buildTestSite(t)
 
-	styleIdx := strings.Index(page, "./style.css")
+	fontsIdx := strings.Index(page, "./fonts.css")
+	tokensIdx := strings.Index(page, "./tokens.css")
+	shellIdx := strings.Index(page, "./shell.css")
 	idCSSIdx := strings.Index(page, "./identity.css")
-	if styleIdx < 0 || idCSSIdx < 0 || idCSSIdx <= styleIdx {
-		t.Fatalf("identity.css must be layered after style.css (style=%d, identity=%d)", styleIdx, idCSSIdx)
+	styleIdx := strings.Index(page, "./style.css")
+	if !(fontsIdx >= 0 && fontsIdx < tokensIdx && tokensIdx < shellIdx && shellIdx < idCSSIdx && idCSSIdx < styleIdx) {
+		t.Fatalf("unexpected stylesheet order (fonts=%d, tokens=%d, shell=%d, identity=%d, style=%d)", fontsIdx, tokensIdx, shellIdx, idCSSIdx, styleIdx)
 	}
 	for _, needle := range []string{
 		`href="./favicon.svg`,

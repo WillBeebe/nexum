@@ -1,0 +1,395 @@
+fari 4
+export stylesheet nexum_site_identity
+  rule ".top"
+    background = "var(--bg)"
+  end
+  rule ".band"
+    token mut = "#d3f3dc"
+    token hair = "#2a8a6c"
+    token cite = "#b9f5d2"
+    token cta_c = "#ffffff"
+    token cta_bg = "#f4fdf4"
+    token cta_ink = "#053d2e"
+  end
+  rule ".band .code"
+    background = "#03261d"
+    color = "#f4fdf4"
+  end
+  rule ".foot"
+    background = "var(--deep)"
+    color = "#d3f3dc"
+    token mut = "#a9dccb"
+    token hair = "#185a46"
+  end
+  rule ".foot-me"
+    color = "#ffffff"
+    letter_spacing = ".04em"
+  end
+  rule ".foot a"
+    color = "#f4fdf4"
+  end
+  rule ".sec h3+p, .sec h3+.lede"
+    margin_top = "12px"
+  end
+  rule ".vh"
+    position = "absolute"
+    width = "1px"
+    height = "1px"
+    overflow = "hidden"
+    clip_path = "inset(50%)"
+    white_space = "nowrap"
+  end
+  rule ".big"
+    font_family = "var(--display)"
+    font_weight = "500"
+    font_size = "clamp(30px, 3.2vw, 54px)"
+    line_height = "1.1"
+    text_wrap = "balance"
+  end
+  rule ".good"
+    color = "#00694a"
+  end
+  rule ".warn"
+    color = "#8a5d00"
+  end
+  rule ".bad"
+    color = "#d42a14"
+  end
+  rule ".band .good"
+    color = "#b9f5d2"
+  end
+  rule ".picks"
+    display = "flex"
+    flex_wrap = "wrap"
+    gap = "10px"
+    margin_top = "22px"
+  end
+  rule ".tap, .chip"
+    display = "inline-flex"
+    align_items = "center"
+    justify_content = "center"
+    min_height = "46px"
+    padding = "0 20px"
+    border = "2px solid var(--acc)"
+    border_radius = "3px"
+    background = "transparent"
+    color = "var(--ink)"
+    font_weight = "600"
+    font_size = ".94rem"
+    line_height = "1.2"
+    text_decoration = "none"
+  end
+  rule ".tap:hover, .chip:hover"
+    background = "#e5f8ea"
+    text_decoration = "underline 2px"
+    text_underline_offset = "5px"
+  end
+  rule ".tap.on, .chip[aria-pressed=\"true\"]"
+    background = "var(--acc)"
+    border_color = "var(--acc)"
+    color = "#ffffff"
+  end
+  rule ".tap:disabled"
+    opacity = ".45"
+    cursor = "default"
+    text_decoration = "none"
+  end
+  rule "[data-page=\"engineering\"] .eh"
+    display = "block"
+    text_align = "center"
+    padding_top = "clamp(30px, 3.2vw, 56px)"
+    padding_bottom = "clamp(28px, 3vw, 52px)"
+  end
+  rule "[data-page=\"engineering\"] .eh .lede"
+    margin = "18px auto 0"
+    max_width = "60ch"
+    color = "var(--ink)"
+  end
+  rule "[data-page=\"engineering\"] .jump"
+    justify_content = "center"
+    margin_top = "24px"
+  end
+  rule ".small-art"
+    display = "none"
+  end
+  rule ".ix"
+    padding = "clamp(44px, 4vw, 76px) var(--pad) 0"
+  end
+  rule ".ix:last-of-type"
+    padding_bottom = "clamp(56px, 5vw, 92px)"
+  end
+  rule ".ix h3"
+    font_size = "clamp(22px, 1.95vw, 32px)"
+    padding = "20px 0 18px"
+    border_top = "3px double var(--acc)"
+    margin_bottom = "24px"
+    color = "var(--ink)"
+  end
+  rule ".ix ol"
+    grid_template_columns = "repeat(2, minmax(0, 1fr))"
+    gap = "34px 60px"
+  end
+  rule ".ix li"
+    display = "grid"
+    grid_template_columns = "54px minmax(0, 1fr)"
+    align_content = "start"
+  end
+  rule ".ix li>*"
+    grid_column = "2"
+  end
+  rule ".ix li b"
+    position = "relative"
+    font_size = "1.02rem"
+    color = "var(--ink)"
+  end
+  rule ".ix li i"
+    position = "absolute"
+    left = "-54px"
+    top = "-4px"
+    width = "38px"
+    height = "38px"
+    border_radius = "50%"
+    background = "var(--hot)"
+    color = "#ffffff"
+    display = "grid"
+    place_items = "center"
+    font_family = "var(--sans)"
+    font_weight = "700"
+    font_size = ".9rem"
+    line_height = "1"
+  end
+  rule ".ix li p"
+    margin = "8px 0 6px"
+    color = "var(--mut)"
+    font_size = ".92rem"
+  end
+  rule ".ix li code"
+    color = "var(--acc)"
+    font_size = ".78rem"
+  end
+  rule ".pop"
+    background = "#053d2e"
+    color = "#f4fdf4"
+  end
+  rule ".pop i"
+    display = "inline-grid"
+    place_items = "center"
+    width = "24px"
+    height = "24px"
+    border_radius = "50%"
+    background = "#d42a14"
+    color = "#ffffff"
+    font_size = ".78rem"
+    font_weight = "700"
+    margin_right = "8px"
+  end
+  rule ".pop code"
+    color = "#9ae6c0"
+  end
+  rule ".data tbody th code"
+    font_weight = "600"
+  end
+  rule ".data td:last-child"
+    white_space = "nowrap"
+  end
+  rule ".sec-sub"
+    margin_top = "clamp(36px, 3.6vw, 64px)"
+  end
+  rule ".sec-sub h3"
+    margin_bottom = "16px"
+  end
+  rule ".nx-stepper-head"
+    display = "flex"
+    flex_wrap = "wrap"
+    justify_content = "space-between"
+    align_items = "flex-end"
+    gap = "20px var(--gap)"
+  end
+  rule ".nx-stepper-acts"
+    display = "flex"
+    flex_wrap = "wrap"
+    gap = "10px"
+  end
+  rule ".nx-stepper-grid"
+    display = "grid"
+    grid_template_columns = "minmax(0, 290px) minmax(0, 1fr)"
+    gap = "28px var(--gap)"
+    margin_top = "30px"
+    align_items = "start"
+  end
+  rule ".nx-timeline-nav"
+    display = "grid"
+    gap = "4px"
+  end
+  rule ".nx-tl-btn"
+    display = "block"
+    width = "100%"
+    min_height = "54px"
+    padding = "8px 0"
+    border = "0"
+    background = "transparent"
+    text_align = "left"
+    color = "var(--ink)"
+  end
+  rule ".nx-tl-name"
+    display = "block"
+  end
+  rule ".nx-tl-name strong"
+    display = "inline"
+    font_size = "1.06rem"
+    font_weight = "500"
+    padding_bottom = "3px"
+    border_bottom = "3px solid transparent"
+  end
+  rule ".nx-tl-name small"
+    display = "block"
+    margin_top = "7px"
+    font_family = "var(--mono)"
+    font_size = ".82rem"
+    color = "var(--mut)"
+  end
+  rule ".nx-tl-btn:hover strong"
+    border_bottom_color = "var(--hair)"
+  end
+  rule ".nx-tl-btn[aria-selected=\"true\"] strong"
+    font_weight = "600"
+    border_bottom_color = "var(--acc)"
+  end
+  rule ".nx-tl-btn[data-handoff-idx=\"3\"] small"
+    color = "var(--hot)"
+  end
+  rule ".nx-tl-btn[data-handoff-idx=\"3\"][aria-selected=\"true\"] strong"
+    border_bottom_color = "var(--hot)"
+  end
+  rule ".nx-rec-top"
+    display = "flex"
+    flex_wrap = "wrap"
+    justify_content = "space-between"
+    align_items = "flex-start"
+    gap = "12px 28px"
+  end
+  rule ".nx-rec-title"
+    font_family = "var(--display)"
+    font_weight = "600"
+    font_size = "clamp(20px, 1.7vw, 28px)"
+    line_height = "1.2"
+  end
+  rule ".nx-rec-meta"
+    display = "block"
+    margin_top = "4px"
+    font_family = "var(--mono)"
+    font_size = ".82rem"
+    color = "var(--mut)"
+  end
+  rule ".nx-rec-desc"
+    margin = "16px 0 18px"
+    font_size = "1rem"
+    line_height = "1.6"
+  end
+  rule ".nx-tamper-lbl"
+    display = "block"
+    font_weight = "600"
+    margin_bottom = "8px"
+  end
+  rule ".nx-tamper-box"
+    display = "block"
+    width = "100%"
+    min_height = "92px"
+    padding = "14px 16px"
+    border = "2px solid var(--acc)"
+    border_radius = "3px"
+    background = "#053d2e"
+    color = "#f4fdf4"
+    font_family = "var(--mono)"
+    font_size = ".9rem"
+    line_height = "1.55"
+    resize = "vertical"
+  end
+  rule ".nx-hash-row"
+    display = "flex"
+    flex_wrap = "wrap"
+    align_items = "center"
+    justify_content = "space-between"
+    gap = "12px 28px"
+    font_family = "var(--mono)"
+    font_size = ".86rem"
+    margin_top = "16px"
+  end
+  rule ".nx-hash-lines"
+    display = "grid"
+    gap = "4px"
+    min_width = "0"
+    flex = "1 1 320px"
+  end
+  rule ".nx-hash-lines div"
+    overflow_wrap = "anywhere"
+  end
+  rule ".nx-hash-k"
+    color = "var(--mut)"
+  end
+  rule ".nx-hash-v"
+    color = "var(--ink)"
+    font_weight = "600"
+  end
+  rule ".nx-hash-obs"
+    color = "var(--acc)"
+    font_weight = "600"
+  end
+  rule ".badge"
+    font_weight = "600"
+    color = "var(--acc)"
+    white_space = "nowrap"
+  end
+  rule ".badge-nx"
+    color = "var(--ink)"
+  end
+  rule ".badge-partial, .badge-roadmap"
+    color = "var(--hot)"
+  end
+  rule ".notice"
+    margin_top = "20px"
+    font_size = "1rem"
+    line_height = "1.6"
+    max_width = "72ch"
+  end
+  rule ".notice-warn strong"
+    color = "var(--hot)"
+  end
+  media "(max-width: 900px)"
+    rule ".wide-art"
+      display = "none"
+    end
+    rule ".small-art"
+      display = "block"
+    end
+    rule ".small-art .art"
+      max_width = "640px"
+      margin = "0 auto"
+    end
+    rule ".data td:last-child"
+      white_space = "normal"
+    end
+    rule ".nx-stepper-grid"
+      grid_template_columns = "minmax(0, 1fr)"
+    end
+  end
+  media "(max-width: 760px)"
+    rule ".ix ol"
+      grid_template_columns = "minmax(0, 1fr)"
+      gap = "28px"
+    end
+    rule ".ix li"
+      grid_template_columns = "46px minmax(0, 1fr)"
+    end
+    rule ".ix li i"
+      left = "-46px"
+      width = "34px"
+      height = "34px"
+      font_size = ".84rem"
+    end
+    rule ".tap, .chip"
+      min_height = "44px"
+      padding = "0 16px"
+    end
+  end
+end
