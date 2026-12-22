@@ -553,7 +553,7 @@ func checkSurfaces(root, renderedIndex string) error {
 	for _, m := range ecoLinkRE.FindAllStringSubmatch(railMatch[1], -1) {
 		railLabels = append(railLabels, m[1])
 	}
-	wantRail := []string{"Catena", "Comlink", "Nexum", "Fari", "Nectere", "Cogitamus"}
+	wantRail := []string{"Catena", "Nectere", "Cogitamus", "Fari", "Comlink", "Nexum", "Memoria", "Eventum"}
 	if strings.Join(railLabels, ",") != strings.Join(wantRail, ",") {
 		return fmt.Errorf("index.html ecosystem rail labels %v != %v", railLabels, wantRail)
 	}

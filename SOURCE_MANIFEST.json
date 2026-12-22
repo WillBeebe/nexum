@@ -1577,7 +1577,7 @@
   },
   {
     "path": "site/ecosystem.js",
-    "sha256": "9fa84b9fcacedc4c621dd028b68a3ea518d92115e51a5b623e3fccfe23aa8133"
+    "sha256": "c1ccdf6b4e43dfed1fdefb39e4aba655bc41932f62a088fe1428dc3678a2783d"
   },
   {
     "path": "site/engineering.html",
@@ -1605,15 +1605,15 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "6168d2c408e47b50991848346a3e40c83d6d296d25c06b0872276952b605d798"
+    "sha256": "46e71c6b5e1d5548c994aaa1db3248476c8ba802a1791b5cf531827bd3136447"
   },
   {
     "path": "site/main.go",
-    "sha256": "2b02f3edee0a3e67573de7d810bb6cdc9de171cacbd5e65c8e396e7b37d59662"
+    "sha256": "150916c707a5d0629ae102436e2f3754919901f069e387b447c796c774526ac9"
   },
   {
     "path": "site/main_test.go",
-    "sha256": "e39907cc34319fdefe13274022cb6949afa4da5e6bdd948178f58eebd6b64e05"
+    "sha256": "0e8ae0ea548f23f55bebf873bf4e6bf4299d2cad74cac07487d2b1709ca6d122"
   },
   {
     "path": "site/shell.css",
@@ -1629,11 +1629,11 @@
   },
   {
     "path": "site/style.css",
-    "sha256": "d53afd7de5b003277bf782584ac8ebfdaf7e6dc895dfb4f7e63c1db7ff88e5c6"
+    "sha256": "d2ec647ad8617214f20d429e851fbb93b77fe1561ee41bc3a2f6df4b43ffc9cc"
   },
   {
     "path": "site/style.fari",
-    "sha256": "02d06377692db287bb358a894ac38c05a8502a9e6456f824e9db80cdf5efb979"
+    "sha256": "a2818df6ebe7a0fe694d4b937e036eae116d5750d3bb513ab6d8e10fa19a92c3"
   },
   {
     "path": "site/tokens.css",

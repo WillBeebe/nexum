@@ -22,6 +22,7 @@ export stylesheet nexum_style
     token cl = "#4f8cff"
     token nx = "#b6a4ff"
     token fr = "#f29a68"
+    token fr_voice = "#59d4be"
     token nc = "#59d7b3"
     token accent = "#b6a4ff"
     token accent_soft = "rgba(182, 164, 255, 0.14)"
@@ -52,6 +53,7 @@ export stylesheet nexum_style
     token cl = "#2b63cc"
     token nx = "#5842b8"
     token fr = "#b8511e"
+    token fr_voice = "#0b7365"
     token nc = "#0a7e6b"
     token accent = "#5842b8"
     token accent_soft = "rgba(88, 66, 184, 0.10)"
@@ -267,6 +269,12 @@ export stylesheet nexum_style
   end
   rule ".eco-dot-cogitamus"
     background = "#ff8e55"
+  end
+  rule ".eco-dot-memoria"
+    background = "var(--fr-voice)"
+  end
+  rule ".eco-dot-eventum"
+    background = "var(--nc)"
   end
   rule ".top-actions"
     gap = "8px"

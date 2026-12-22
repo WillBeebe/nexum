@@ -20,6 +20,7 @@
   --cl: #4f8cff;
   --nx: #b6a4ff;
   --fr: #f29a68;
+  --fr-voice: #59d4be;
   --nc: #59d7b3;
   --accent: #b6a4ff;
   --accent-soft: rgba(182, 164, 255, 0.14);
@@ -50,6 +51,7 @@
   --cl: #2b63cc;
   --nx: #5842b8;
   --fr: #b8511e;
+  --fr-voice: #0b7365;
   --nc: #0a7e6b;
   --accent: #5842b8;
   --accent-soft: rgba(88, 66, 184, 0.10);
@@ -265,6 +267,12 @@ header {
 }
 .eco-dot-cogitamus {
   background: #ff8e55;
+}
+.eco-dot-memoria {
+  background: var(--fr-voice);
+}
+.eco-dot-eventum {
+  background: var(--nc);
 }
 .top-actions {
   gap: 8px;
