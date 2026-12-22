@@ -6,71 +6,185 @@ on:
       - main
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOWORK: "off"
 
 jobs:
   race:
     name: Race tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: nex
-            timeout: 40m
+          - shard: nex-0
+            timeout: 30m
             packages: ./nex
+            shard_index: "0"
+            shard_total: "4"
+          - shard: nex-1
+            timeout: 30m
+            packages: ./nex
+            shard_index: "1"
+            shard_total: "4"
+          - shard: nex-2
+            timeout: 30m
+            packages: ./nex
+            shard_index: "2"
+            shard_total: "4"
+          - shard: nex-3
+            timeout: 30m
+            packages: ./nex
+            shard_index: "3"
+            shard_total: "4"
           - shard: internal-he
             timeout: 35m
             packages: ./internal/he
+            shard_index: "0"
+            shard_total: "1"
           - shard: adapter
             timeout: 35m
             packages: ./adapter
+            shard_index: "0"
+            shard_total: "1"
           - shard: other
             timeout: 30m
             packages: other
+            shard_index: "0"
+            shard_total: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.26'
           cache: true
 
       - name: Run tests with race detector
+        shell: bash
+        env:
+          MATRIX_SHARD: ${{ matrix.shard }}
+          MATRIX_TIMEOUT: ${{ matrix.timeout }}
+          MATRIX_PACKAGES: ${{ matrix.packages }}
+          SHARD_INDEX: ${{ matrix.shard_index }}
+          SHARD_TOTAL: ${{ matrix.shard_total }}
         run: |
           set -euo pipefail
-          if [ "${{ matrix.packages }}" = "other" ]; then
-            mapfile -t pkgs < <(go list ./... | grep -Ev '^github\.com/WillBeebe/nexum/v3/(nex|internal/he|adapter)$')
+          if [ "$MATRIX_PACKAGES" = "other" ]; then
+            pkg_file="$(mktemp)"
+            other_file="$(mktemp)"
+            trap 'rm -f "$pkg_file" "$other_file"' EXIT
+            go list -race -mod=readonly ./... > "$pkg_file"
+            LC_ALL=C sort -u "$pkg_file" -o "$pkg_file"
+            for dedicated in "github.com/WillBeebe/nexum/v3/nex" "github.com/WillBeebe/nexum/v3/internal/he" "github.com/WillBeebe/nexum/v3/adapter"; do
+              if ! grep -Fxq "$dedicated" "$pkg_file"; then
+                echo "Expected dedicated race package missing from go list: $dedicated" >&2
+                exit 1
+              fi
+            done
+            grep -Ev '^github\.com/WillBeebe/nexum/v3/(nex|internal/he|adapter)$' "$pkg_file" > "$other_file"
+            mapfile -t pkgs < "$other_file"
             test "${#pkgs[@]}" -gt 0
-            go test -race -count=1 -timeout="${{ matrix.timeout }}" "${pkgs[@]}"
+            echo "Running shard $MATRIX_SHARD across ${#pkgs[@]} packages"
+            go test -mod=readonly -race -count=1 -timeout="$MATRIX_TIMEOUT" "${pkgs[@]}"
+          elif [ "$SHARD_TOTAL" -gt 1 ]; then
+            test_regex="$(python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          pkg = os.environ["MATRIX_PACKAGES"]
+          shard_idx = int(os.environ["SHARD_INDEX"])
+          shard_total = int(os.environ["SHARD_TOTAL"])
+          if shard_total < 2 or not (0 <= shard_idx < shard_total):
+              sys.exit(f"invalid shard parameters: index={shard_idx} total={shard_total}")
+
+          out = subprocess.check_output(
+              ["go", "test", "-mod=readonly", "-race", "-list", ".", pkg],
+              text=True,
+          )
+          runnable = []
+          for raw in out.splitlines():
+              line = raw.strip()
+              if not line or line.startswith("ok\t") or line.startswith("ok ") or line.startswith("? "):
+                  continue
+              if line.startswith(("Test", "Fuzz", "Example")):
+                  runnable.append(line)
+              elif line.startswith("Benchmark"):
+                  continue
+              else:
+                  sys.exit(f"unexpected -list output line in {pkg}: {line!r}")
+
+          tests = sorted(set(runnable))
+          if len(tests) < shard_total:
+              sys.exit(f"expected at least {shard_total} runnable tests in {pkg}, got {len(tests)}")
+
+          valid_name = re.compile(r"^(Test|Fuzz|Example)[A-Za-z0-9_]+$")
+          invalid = [t for t in tests if not valid_name.match(t)]
+          if invalid:
+              sys.exit(f"unexpected characters in test names: {invalid[:5]}")
+
+          shards = [[] for _ in range(shard_total)]
+          for idx, name in enumerate(tests):
+              shards[idx % shard_total].append(name)
+
+          if any(not s for s in shards):
+              sys.exit("empty shard detected in partition")
+          if sum(len(s) for s in shards) != len(tests):
+              sys.exit("shard count mismatch")
+          union = set().union(*shards)
+          if union != set(tests):
+              sys.exit("shard union completeness check failed")
+
+          chosen = shards[shard_idx]
+          print(
+              f"Shard {shard_idx}/{shard_total} of {pkg}: {len(chosen)}/{len(tests)} runnable targets (Test/Fuzz/Example)",
+              file=sys.stderr,
+          )
+          print("^(" + "|".join(chosen) + ")$")
+          PY
+          )"
+            go test -mod=readonly -race -count=1 -timeout="$MATRIX_TIMEOUT" -run="$test_regex" "$MATRIX_PACKAGES"
           else
-            go test -race -count=1 -timeout="${{ matrix.timeout }}" "${{ matrix.packages }}"
+            go test -mod=readonly -race -count=1 -timeout="$MATRIX_TIMEOUT" "$MATRIX_PACKAGES"
           fi
 
-  checks:
-    name: Lint, fuzz, examples, site, and manifest (Go 1.26)
+  static:
+    name: Static checks, vet, and release scripts (Go 1.26)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    permissions:
+      contents: read
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.26'
           cache: true
 
       - name: Check gofmt formatting
+        shell: bash
         run: |
+          set -euo pipefail
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
             echo "The following Go files are not formatted with gofmt:"
@@ -78,59 +192,241 @@ jobs:
             exit 1
           fi
 
-      - name: Run go vet
-        run: go vet ./...
+      - name: Verify Go module graph and run go vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+          go vet -mod=readonly ./...
 
       - name: Test release evidence checks
+        shell: bash
         run: |
+          set -euo pipefail
           bash -n scripts/release/run.sh
-          python3 -B -m unittest discover -s scripts/release
+          go test -mod=readonly -count=1 ./scripts/release
+          if compgen -G "scripts/release/*test*.py" >/dev/null; then
+            python3 -B -m unittest discover -s scripts/release
+          fi
+
+  fuzz:
+    name: Fuzz smoke tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0", "1", "2", "3", "4", "5", "6"]
+        total: ["7"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26'
+          cache: true
 
       - name: Run 5-second fuzz smoke tests
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ matrix.total }}
         run: |
           set -euo pipefail
-          go test -run=^$ -fuzz=^FuzzVerifyAccordBundle$ -fuzztime=5s ./nex
-          go test -run=^$ -fuzz=^FuzzVerifySealedAccordBundle$ -fuzztime=5s ./nex
-          go test -run=^$ -fuzz=^FuzzVerifyGoalPlanWithGates$ -fuzztime=5s ./nex
-          go test -run=^$ -fuzz=^FuzzVerifyTaskHandoff$ -fuzztime=5s ./nex
-          go test -run=^$ -fuzz=^FuzzProtocolApply$ -fuzztime=5s ./nex
-          go test -run=^$ -fuzz=^FuzzVerifySealedSettlement$ -fuzztime=5s ./internal/nexum
-          go test -run=^$ -fuzz=^FuzzDecodePayload$ -fuzztime=5s ./adapter
+          python3 - <<'PY'
+          import concurrent.futures
+          import os
+          import re
+          import subprocess
+          import sys
 
-      - name: Run CLI demo and all runnable examples
+          shard_idx = int(os.environ["SHARD_INDEX"])
+          shard_total = int(os.environ["SHARD_TOTAL"])
+          if shard_total < 1 or not (0 <= shard_idx < shard_total):
+              sys.exit(f"invalid shard parameters: index={shard_idx} total={shard_total}")
+
+          pkgs = sorted(
+              line.strip()
+              for line in subprocess.check_output(
+                  ["go", "list", "-mod=readonly", "./..."], text=True
+              ).splitlines()
+              if line.strip()
+          )
+
+          fuzz_name_re = re.compile(r"^Fuzz[A-Za-z0-9_]+$")
+
+          def list_fuzz(pkg: str):
+              out = subprocess.check_output(
+                  ["go", "test", "-mod=readonly", "-list", "^Fuzz", pkg],
+                  text=True,
+              )
+              targets = []
+              for line in out.splitlines():
+                  s = line.strip()
+                  if s.startswith("Fuzz"):
+                      if not fuzz_name_re.match(s):
+                          raise ValueError(f"invalid fuzz target name {s!r} in {pkg}")
+                      targets.append((pkg, s))
+              return targets
+
+          all_targets = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              for res in pool.map(list_fuzz, pkgs):
+                  all_targets.extend(res)
+
+          all_targets = sorted(set(all_targets))
+          if len(all_targets) < shard_total:
+              sys.exit(f"expected at least {shard_total} fuzz targets, got {len(all_targets)}")
+
+          shards = [[] for _ in range(shard_total)]
+          for idx, item in enumerate(all_targets):
+              shards[idx % shard_total].append(item)
+
+          if any(not s for s in shards):
+              sys.exit("empty fuzz shard detected")
+          if sum(len(s) for s in shards) != len(all_targets):
+              sys.exit("fuzz shard count mismatch")
+          if set().union(*shards) != set(all_targets):
+              sys.exit("fuzz shard completeness check failed")
+
+          chosen = shards[shard_idx]
+          print(f"Fuzz shard {shard_idx}/{shard_total}: running {len(chosen)}/{len(all_targets)} target(s)")
+          for pkg, name in chosen:
+              matched = subprocess.check_output(
+                  ["go", "test", "-mod=readonly", "-list", f"^{name}$", pkg],
+                  text=True,
+              ).splitlines()
+              if name not in {m.strip() for m in matched}:
+                  sys.exit(f"fuzz target {name} missing in {pkg}")
+              print(f"=== Fuzzing {pkg} {name} ===", flush=True)
+              subprocess.run(
+                  [
+                      "go",
+                      "test",
+                      "-mod=readonly",
+                      "-run=^$",
+                      f"-fuzz=^{name}$",
+                      "-fuzztime=5s",
+                      pkg,
+                  ],
+                  check=True,
+              )
+          PY
+
+  examples:
+    name: CLI demo and examples (shard ${{ matrix.shard }}/${{ matrix.total }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0", "1", "2", "3"]
+        total: ["4"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Run CLI demo and sharded runnable examples
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ matrix.total }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          echo "=== Running ./cmd/nex demo ==="
-          go run ./cmd/nex demo
-          count=0
-          for main in examples/*/main.go; do
-            dir="./$(dirname "$main")"
-            echo "=== Running $dir ==="
-            go run "$dir"
-            count=$((count + 1))
-          done
-          if [ "$count" -eq 0 ]; then
-            echo "No runnable examples found under examples/*/main.go"
-            exit 1
-          fi
-          echo "Ran $count examples successfully."
+          python3 - <<'PY'
+          import glob
+          import os
+          import subprocess
+          import sys
+
+          shard_idx = int(os.environ["SHARD_INDEX"])
+          shard_total = int(os.environ["SHARD_TOTAL"])
+          if shard_total < 1 or not (0 <= shard_idx < shard_total):
+              sys.exit(f"invalid shard parameters: index={shard_idx} total={shard_total}")
+
+          mains = sorted(glob.glob("examples/*/main.go"))
+          if not mains:
+              sys.exit("No runnable examples found under examples/*/main.go")
+
+          targets = ["./cmd/nex:demo"] + [f"./{os.path.dirname(m)}" for m in mains]
+          if len(targets) < shard_total:
+              sys.exit(f"fewer targets ({len(targets)}) than shards ({shard_total})")
+
+          shards = [[] for _ in range(shard_total)]
+          for idx, item in enumerate(targets):
+              shards[idx % shard_total].append(item)
+
+          if any(not s for s in shards):
+              sys.exit("empty examples shard detected")
+          if sum(len(s) for s in shards) != len(targets):
+              sys.exit("examples shard count mismatch")
+          if set().union(*shards) != set(targets):
+              sys.exit("examples shard completeness check failed")
+
+          chosen = shards[shard_idx]
+          print(f"Examples shard {shard_idx}/{shard_total}: running {len(chosen)}/{len(targets)} target(s)")
+          for target in chosen:
+              if target == "./cmd/nex:demo":
+                  print("=== Running ./cmd/nex demo ===", flush=True)
+                  subprocess.run(["go", "run", "-mod=readonly", "./cmd/nex", "demo"], check=True)
+              else:
+                  print(f"=== Running {target} ===", flush=True)
+                  subprocess.run(["go", "run", "-mod=readonly", target], check=True)
+          PY
+
+  site-and-manifest:
+    name: Docs site and SOURCE_MANIFEST.json (Go 1.26)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26'
+          cache: true
 
       - name: Verify documentation site build
+        shell: bash
         run: |
           set -euo pipefail
           trap 'rm -rf site/dist' EXIT
-          go run ./site
-          go test ./site ./scripts/check_public_site
+          go run -mod=readonly ./site
+          go test -mod=readonly -count=1 ./site ./scripts/check_public_site
           node --check site/dist/site.js
           node --check site/dist/ecosystem.js
-          go run ./scripts/check_public_site site/dist
+          go run -mod=readonly ./scripts/check_public_site site/dist
           for asset in index.html engineering.html tokens.css blueprint.css shell.css ecosystem.js style.css site.js agents.md favicon.png favicon.ico vercel.json; do
             test -s "site/dist/$asset"
           done
 
       - name: Verify SOURCE_MANIFEST.json completeness and SHA-256 digests
+        shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'EOF'
           import hashlib
           import json
@@ -204,8 +500,37 @@ jobs:
   verify:
     name: Verify (Go 1.26)
     runs-on: ubuntu-latest
-    needs: [race, checks]
+    permissions: {}
+    needs: [race, static, fuzz, examples, site-and-manifest]
+    if: always()
     timeout-minutes: 5
     steps:
-      - name: All verification jobs passed
-        run: echo "All race shards and repository checks passed."
+      - name: Verify all upstream jobs succeeded
+        shell: bash
+        env:
+          RACE_RESULT: ${{ needs.race.result }}
+          STATIC_RESULT: ${{ needs.static.result }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+          EXAMPLES_RESULT: ${{ needs.examples.result }}
+          SITE_AND_MANIFEST_RESULT: ${{ needs.site-and-manifest.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in \
+            "race:${RACE_RESULT}" \
+            "static:${STATIC_RESULT}" \
+            "fuzz:${FUZZ_RESULT}" \
+            "examples:${EXAMPLES_RESULT}" \
+            "site-and-manifest:${SITE_AND_MANIFEST_RESULT}"; do
+            job="${entry%%:*}"
+            result="${entry#*:}"
+            echo "upstream job ${job}: ${result}"
+            if [ "$result" != "success" ]; then
+              echo "ERROR: required upstream job '${job}' did not succeed (result='${result}')" >&2
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All race shards, static checks, fuzz targets, examples, site checks, and manifest checks passed."

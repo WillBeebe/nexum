@@ -5,8 +5,9 @@
 <h1 align="center">Nexum</h1>
 
 <p align="center">
-  <strong>Make agent agreements verifiable.</strong><br />
-  The cryptographic agreement and verification kernel for multi-agent software.
+  <em>ne·xum</em> · a binding obligation &nbsp;·&nbsp; <strong>Catena 1.0 · Layer 02</strong><br />
+  <strong>Two witnesses required. One has signed. One has gone quiet.</strong><br />
+  Typed review slots, signed agreements, and offline verification for multi-agent software.
 </p>
 
 <p align="center">
@@ -29,16 +30,22 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/stack-light.svg" />
-    <img src="assets/stack-light.svg" width="840" alt="Catena four-layer stack blueprint highlighting Nexum (Layer 02): Comlink transport, Nexum verifiable agreements, Fari / faric grammar, and Nectere swarms" />
+    <img src="assets/stack-light.svg" width="840" alt="Nexum light header plate: The witness seal — intaglio parchment certificate with twin engraved witness seals" />
   </picture>
 </p>
 
 ---
 
-Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI ([`nex`](cmd/nex)) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, work deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies offline before state can advance (`VerifyTaskHandoffs` verifies handoff batches in parallel across up to `64` verifier goroutines, with up to `64` artifacts per `TaskResult`).
+> **Two witnesses required. One has signed. One has gone quiet.**
+>
+> Replace the missing witness. Keep the first signature. The replacement owes you a review of their own.
+>
+> Nexum binds the work, the terms, and each independent review into signed records you can check offline.
+
+*The chair changes hands; the obligation stays put.* Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI ([`nex`](cmd/nex)) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, typed review slot, work deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies offline before state can advance (`VerifyTaskHandoffs` verifies handoff batches in parallel across up to `64` verifier goroutines, with up to `64` artifacts per `TaskResult`).
 
 > [!NOTE]
-> **Layer 02 · Tier 0 · Experimental · `v3.5.0`** · **[Apache-2.0](LICENSE)** · Go `1.26+` · Single external dependency (`golang.org/x/sys` `v0.47.0`). No hosted service, model API key, or GPU is required. Cryptography has not received an independent third-party audit.
+> **Layer 02 · Core · Experimental · `v3.7.0`** · **[Apache-2.0](LICENSE)** · Go `1.26+` · Single external dependency (`golang.org/x/sys` `v0.47.0`). No hosted service, model API key, or GPU is required. Cryptography has not received an independent third-party audit.
 
 ```json
 {
@@ -122,8 +129,8 @@ go run ./examples/coordination
 Pin the public release in your module or install the local demo CLI:
 
 ```sh
-go get github.com/WillBeebe/nexum/v3/nex@v3.5.0
-go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.5.0
+go get github.com/WillBeebe/nexum/v3/nex@v3.7.0
+go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.7.0
 ```
 
 See [docs/INSTALL.md](docs/INSTALL.md), [docs/DURABLE_AGREEMENTS.md](docs/DURABLE_AGREEMENTS.md), [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md), and [docs/NEXUM_V3_ARCHITECTURE.md](docs/NEXUM_V3_ARCHITECTURE.md).
@@ -174,8 +181,9 @@ Full release history and v3 migration notes live in [CHANGELOG.md](CHANGELOG.md)
 ```sh
 go vet ./...
 go test ./...
-python3 site/build.py
-python3 -B -m unittest discover -s site
+(cd site && go run -mod=readonly . -check && go run -mod=readonly .)
+go test -mod=readonly -race ./site ./scripts/check_public_site
+go run -mod=readonly ./scripts/check_public_site site/dist
 ```
 
 CI also verifies that [SOURCE_MANIFEST.json](SOURCE_MANIFEST.json) matches the SHA-256 digest of every tracked file in the repository. The static website source for [nexum.fyi](https://nexum.fyi) and [nexum.fyi/engineering.html](https://nexum.fyi/engineering.html) lives in [site/](site/).

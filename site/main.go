@@ -30,10 +30,15 @@ const (
 
 var assets = []string{
 	"style.css",
+	"identity.css",
 	"site.js",
+	"identity.js",
 	"agents.md",
+	"favicon.svg",
 	"favicon.png",
 	"favicon.ico",
+	"device-dark.svg",
+	"device-light.svg",
 	"vercel.json",
 	"engineering.html",
 	"tokens.css",
@@ -46,7 +51,12 @@ var textAssets = []string{
 	"index.html",
 	"engineering.html",
 	"style.css",
+	"identity.css",
 	"site.js",
+	"identity.js",
+	"favicon.svg",
+	"device-dark.svg",
+	"device-light.svg",
 	"tokens.css",
 	"shell.css",
 	"blueprint.css",
@@ -543,7 +553,7 @@ func checkSurfaces(root, renderedIndex string) error {
 	for _, m := range ecoLinkRE.FindAllStringSubmatch(railMatch[1], -1) {
 		railLabels = append(railLabels, m[1])
 	}
-	wantRail := []string{"Catena", "Comlink", "Nexum", "Fari", "Nectere"}
+	wantRail := []string{"Catena", "Nectere", "Cogitamus", "Fari", "Comlink", "Nexum", "Memoria", "Eventum"}
 	if strings.Join(railLabels, ",") != strings.Join(wantRail, ",") {
 		return fmt.Errorf("index.html ecosystem rail labels %v != %v", railLabels, wantRail)
 	}

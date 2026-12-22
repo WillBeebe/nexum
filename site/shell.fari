@@ -186,6 +186,15 @@ export stylesheet catena_shell
   rule ".eco-dot-nectere"
     background = "var(--nc)"
   end
+  rule ".eco-dot-cogitamus"
+    background = "#ff8e55"
+  end
+  rule ".eco-dot-memoria"
+    background = "var(--fr-voice)"
+  end
+  rule ".eco-dot-eventum"
+    background = "var(--nc)"
+  end
   rule ".eco-dot-sat"
     background = "var(--fg-dim)"
   end
