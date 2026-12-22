@@ -1605,7 +1605,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "46e71c6b5e1d5548c994aaa1db3248476c8ba802a1791b5cf531827bd3136447"
+    "sha256": "54448f48ff37f3dcbd801932e0f0d421e1a55b72d7cc85a3a3a89f015f149f5d"
   },
   {
     "path": "site/main.go",
