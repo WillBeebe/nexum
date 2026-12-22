@@ -610,7 +610,18 @@ func validateReviewSlotSettlementShape(s ReviewSlotSettlement) error {
 			return err
 		}
 	}
-	return validateReviewSlotTerminalResultShape(s.TerminalResult)
+	if err := validateReviewSlotTerminalResultShape(s.TerminalResult); err != nil {
+		return err
+	}
+	if s.Report != nil && s.TerminalResult.Outcome == TaskAccepted && !acceptedReportWorkOutcomeOK(s.Report.WorkOutcome) {
+		return newValidationError(
+			ErrReviewSlotDecisionMismatch,
+			"report.work_outcome",
+			fmt.Sprintf("accepted settlement conflicts with stage report work_outcome %q", s.Report.WorkOutcome),
+			"do not settle non-completed report as accepted",
+		)
+	}
+	return nil
 }
 
 func validateQuorumEvalFields(q QuorumEvaluation) error {
@@ -989,7 +1000,7 @@ func checkSettlementSpecAndReport(s ReviewSlotSettlement) error {
 		if err := VerifyStageReport(workerPub, rep); err != nil {
 			return err
 		}
-		if s.TerminalResult.Outcome == TaskAccepted && rep.WorkOutcome != "" && rep.WorkOutcome != WorkCompleted {
+		if s.TerminalResult.Outcome == TaskAccepted && !acceptedReportWorkOutcomeOK(rep.WorkOutcome) {
 			return newValidationError(ErrReviewSlotDecisionMismatch, "report.work_outcome", fmt.Sprintf("accepted settlement conflicts with stage report work_outcome %q", rep.WorkOutcome), "do not settle non-completed report as accepted")
 		}
 	}

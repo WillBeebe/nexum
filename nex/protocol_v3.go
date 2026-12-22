@@ -2315,13 +2315,15 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 
 // StageReport is an Ed25519-signed worker deliverable report for one stage.
 type StageReport struct {
-	ProtocolID  string      `json:"protocol_id"`
-	SpecDigest  string      `json:"spec_digest,omitempty"`
-	StageID     string      `json:"stage_id"`
-	WorkerID    string      `json:"worker_id"`
-	ModelFamily string      `json:"model_family,omitempty"`
-	Digest      string      `json:"digest"`
-	Summary     string      `json:"summary,omitempty"`
+	ProtocolID  string `json:"protocol_id"`
+	SpecDigest  string `json:"spec_digest,omitempty"`
+	StageID     string `json:"stage_id"`
+	WorkerID    string `json:"worker_id"`
+	ModelFamily string `json:"model_family,omitempty"`
+	Digest      string `json:"digest"`
+	Summary     string `json:"summary,omitempty"`
+	// WorkOutcome is an optional signed canonical worker outcome; leave empty in
+	// mixed-version deployments because strict v3.7.0 readers reject this field.
 	WorkOutcome WorkOutcome `json:"work_outcome,omitempty"`
 	SubmittedAt int64       `json:"submitted_at"`
 	Signature   []byte      `json:"signature"`
@@ -2593,12 +2595,13 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 	explicitEntries := validated.explicitEntries
 
 	type verifiedStageState struct {
-		hasReport    bool
-		hasWinner    bool
-		quorumStatus QuorumStatus
-		workerID     string
-		workerFamily string
-		targetDigest string
+		hasReport         bool
+		hasWinner         bool
+		quorumStatus      QuorumStatus
+		workerID          string
+		workerFamily      string
+		targetDigest      string
+		reportWorkOutcome WorkOutcome
 	}
 	verifiedStages := make(map[string]verifiedStageState, len(exec.Stages))
 
@@ -2660,6 +2663,7 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 			st.workerID = rep.WorkerID
 			st.workerFamily = rep.ModelFamily
 			st.targetDigest = rep.Digest
+			st.reportWorkOutcome = rep.WorkOutcome
 		}
 
 		if se.Speculative != nil {
@@ -2917,6 +2921,9 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 		case TransitionOnAccepted:
 			if !executed {
 				return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q was not executed before on_accepted transition", tr.FromStage), "execute source stage before transitioning on_accepted")
+			}
+			if !acceptedReportWorkOutcomeOK(fromState.reportWorkOutcome) {
+				return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q report work_outcome is %q, cannot transition on_accepted", tr.FromStage, fromState.reportWorkOutcome), "do not transition on_accepted from a non-completed stage report")
 			}
 			if fromSpec.Quorum != nil {
 				if fromState.quorumStatus != QuorumAccepted {

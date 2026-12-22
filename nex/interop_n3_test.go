@@ -134,6 +134,46 @@ func TestN3SubmissionBoundaryRejectsMalformedWorkOutcomeBeforeSigning(t *testing
 		}
 	}
 
+	// Shared ValidateTerminalOutcome preserves legacy omitted WorkOutcome on
+	// rejected/incomplete while rejecting malformed or contradictory pairs.
+	for _, okCase := range []struct {
+		o TaskOutcome
+		w WorkOutcome
+	}{
+		{TaskAccepted, WorkCompleted},
+		{TaskRejected, ""},
+		{TaskRejected, WorkRejected},
+		{TaskRejected, WorkFailedSafely},
+		{TaskIncomplete, ""},
+		{TaskIncomplete, WorkAttempted},
+	} {
+		if err := ValidateTerminalOutcome(okCase.o, okCase.w); err != nil {
+			t.Fatalf("ValidateTerminalOutcome(%q, %q) = %v, want nil", okCase.o, okCase.w, err)
+		}
+	}
+	for _, badCase := range []struct {
+		o         TaskOutcome
+		w         WorkOutcome
+		wantErr   error
+		wantField string
+	}{
+		{"", WorkCompleted, ErrTaskResult, "outcome"},
+		{TaskOutcome("accepted,park:true"), WorkCompleted, ErrTaskResult, "outcome"},
+		{TaskAccepted, "", ErrTerminalBindingMismatch, "work_outcome"},
+		{TaskAccepted, WorkAttempted, ErrTerminalBindingMismatch, "work_outcome"},
+		{TaskAccepted, malformedPacked, ErrProtocolEvidence, "work_outcome"},
+		{TaskRejected, malformedPacked, ErrProtocolEvidence, "work_outcome"},
+	} {
+		err := ValidateTerminalOutcome(badCase.o, badCase.w)
+		if !errors.Is(err, badCase.wantErr) {
+			t.Fatalf("ValidateTerminalOutcome(%q, %q) = %v, want %v", badCase.o, badCase.w, err, badCase.wantErr)
+		}
+		var ve *ValidationError
+		if !errors.As(err, &ve) || ve.Field != badCase.wantField {
+			t.Fatalf("ValidateTerminalOutcome(%q, %q) error = %v, want ValidationError on %q", badCase.o, badCase.w, err, badCase.wantField)
+		}
+	}
+
 	// TaskResult.Validate rejects empty/malformed TaskOutcome, invalid head/lease,
 	// and malformed artifact slots before handoff construction or persistence.
 	baseLease := TaskLease{
@@ -236,14 +276,12 @@ func TestN3SubmissionBoundaryRejectsMalformedWorkOutcomeBeforeSigning(t *testing
 		t.Fatalf("SignTaskTerminalBindingV3 allowed TaskAccepted with WorkOutcome=%q", WorkAttempted)
 	}
 
-	// Empty WorkOutcome on TaskAccepted terminal binding fails TaskTerminalBinding/BuildTaskHandoffV3.
+	// Empty WorkOutcome on TaskAccepted terminal binding fails BEFORE signing.
 	emptyAcceptedTerm := f.terminal
 	emptyAcceptedTerm.Signature = nil
 	emptyAcceptedTerm.WorkOutcome = ""
-	if signedEmpty, err := SignTaskTerminalBindingV3(f.auth, emptyAcceptedTerm); err == nil {
-		if _, hErr := BuildTaskHandoffV3(f.task, f.claim, f.spec, f.transcript, signedEmpty, &f.sodProof, f.sodCtx); hErr == nil {
-			t.Fatalf("BuildTaskHandoffV3 allowed TaskAccepted with empty WorkOutcome")
-		}
+	if signedEmpty, err := SignTaskTerminalBindingV3(f.auth, emptyAcceptedTerm); !errors.Is(err, ErrTerminalBindingMismatch) || len(signedEmpty.Signature) != 0 {
+		t.Fatalf("SignTaskTerminalBindingV3(TaskAccepted, empty WorkOutcome) = (sig=%d, err=%v), want ErrTerminalBindingMismatch", len(signedEmpty.Signature), err)
 	}
 
 	// 3. ReviewSlotSession.BuildSettlement & SignReviewSlotSettlement boundaries
@@ -326,6 +364,16 @@ func TestN3SubmissionBoundaryRejectsMalformedWorkOutcomeBeforeSigning(t *testing
 	}
 	if len(badSignedSettle.Signature) != 0 {
 		t.Fatalf("SignReviewSlotSettlement produced signature on malformed WorkOutcome")
+	}
+
+	// Direct SignReviewSlotSettlement rejects TaskAccepted over a non-completed
+	// StageReport BEFORE signing (zero signature emitted).
+	conflictSettle := cloneReviewSlotSettlement(validSettlement)
+	conflictSettle.Signature = nil
+	conflictSettle.Report = &attemptedReport
+	badConflictSettle, err := SignReviewSlotSettlement(w.auth, conflictSettle)
+	if !errors.Is(err, ErrReviewSlotDecisionMismatch) || len(badConflictSettle.Signature) != 0 {
+		t.Fatalf("SignReviewSlotSettlement(TaskAccepted + WorkAttempted report) = (sig=%d, err=%v), want ErrReviewSlotDecisionMismatch", len(badConflictSettle.Signature), err)
 	}
 }
 
@@ -1250,8 +1298,9 @@ func TestN3LanguageNeutralRequiredMethodReplayProofMatrix(t *testing.T) {
 			t.Fatalf("VerifyProtocolV3Transcript accepted same-family quorum despite RequireStrictCrossFamily")
 		}
 
-		// 3. CausalSoDGraph sub-lease delegation taint (rev1 delegated stage to worker) fails closed.
-		taintedGraph, err := NewCausalSoDGraph(
+		// 3. CausalSoDGraph sub-lease delegation taint (rev1 delegated stage to worker) fails closed,
+		// and tampered CausalSoDProofBundle fails BuildTaskHandoffV3 closed.
+		if _, err := NewCausalSoDGraph(
 			[]ActorIdentity{
 				{ID: f.authPub.ID(), PubKey: f.authPub.Signing, ModelFamily: "family-authority", ConvID: "c-auth", IsCoordinator: true},
 				{ID: f.workerPub.ID(), PubKey: f.workerPub.Signing, ModelFamily: "family-worker", ConvID: "c-work"},
@@ -1270,16 +1319,17 @@ func TestN3LanguageNeutralRequiredMethodReplayProofMatrix(t *testing.T) {
 				{ChildActorID: f.workerPub.ID(), DelegatorActorID: f.rev1Pub.ID(), StageID: "verify"},
 			},
 			f.sodPolicy,
-		)
-		if err == nil {
-			taintedProof, pErr := taintedGraph.ExportProofBundle()
-			if pErr == nil {
-				if _, hErr := BuildTaskHandoffV3(f.task, f.claim, f.spec, f.transcript, f.terminal, &taintedProof, f.sodCtx); !errors.Is(hErr, ErrCausalSoDViolation) && hErr == nil {
-					t.Fatalf("BuildTaskHandoffV3 accepted CausalSoD sub-lease taint between worker and reviewer")
-				}
-			}
-		} else if !errors.Is(err, ErrCausalSoDViolation) {
-			t.Fatalf("NewCausalSoDGraph(tainted edge) unexpected error = %v", err)
+		); !errors.Is(err, ErrCausalSoDViolation) {
+			t.Fatalf("NewCausalSoDGraph(tainted sub-lease edge) = %v, want ErrCausalSoDViolation", err)
+		}
+		tamperedSoD := cloneCausalSoDProofBundle(&f.sodProof)
+		tamperedSoD.Edges = append(tamperedSoD.Edges, SubLeaseEdge{
+			ChildActorID:     f.workerPub.ID(),
+			DelegatorActorID: f.rev1Pub.ID(),
+			StageID:          "verify",
+		})
+		if _, hErr := BuildTaskHandoffV3(f.task, f.claim, f.spec, f.transcript, f.terminal, tamperedSoD, f.sodCtx); !errors.Is(hErr, ErrCausalSoDViolation) && !errors.Is(hErr, ErrProtocolV3SoD) {
+			t.Fatalf("BuildTaskHandoffV3(tampered sub-lease SoD proof) = %v, want ErrCausalSoDViolation or ErrProtocolV3SoD", hErr)
 		}
 
 		// 4. Duplicate principal across two review slots and outsider outside EligiblePrincipals fail.
@@ -1340,7 +1390,7 @@ func TestN3LanguageNeutralRequiredMethodReplayProofMatrix(t *testing.T) {
 			t.Fatalf("semantic proof verifier accepted provisional=true preview document")
 		}
 
-		// 2. Unsealed StreamingWorkReport cannot pass VerifyStreamingWorkReportStrict.
+		// 2. Unsealed and unsigned-seal StreamingWorkReport cannot pass VerifyStreamingWorkReportStrict.
 		stream, err := NewStreamingWorkReport(f.task.ID(), 1, f.workerPub.ID())
 		if err != nil {
 			t.Fatalf("NewStreamingWorkReport: %v", err)
@@ -1350,6 +1400,25 @@ func TestN3LanguageNeutralRequiredMethodReplayProofMatrix(t *testing.T) {
 		}
 		if err := VerifyStreamingWorkReportStrict(f.workerPub, stream); !errors.Is(err, ErrStreamingSealIntegrity) {
 			t.Fatalf("VerifyStreamingWorkReportStrict(unsealed stream) = %v, want ErrStreamingSealIntegrity", err)
+		}
+		unsignedSealStream, err := NewStreamingWorkReport(f.task.ID(), 1, f.workerPub.ID())
+		if err != nil {
+			t.Fatalf("NewStreamingWorkReport(unsigned): %v", err)
+		}
+		if _, err := unsignedSealStream.AppendCheckpoint(f.worker, provBytes, "preview checkpoint 1", time.Unix(1700002100, 0).UTC()); err != nil {
+			t.Fatalf("AppendCheckpoint(unsigned): %v", err)
+		}
+		if _, err := unsignedSealStream.Seal("provisional unsigned seal"); err != nil {
+			t.Fatalf("Seal(unsigned): %v", err)
+		}
+		if err := VerifyStreamingWorkReportStrict(f.workerPub, unsignedSealStream); !errors.Is(err, ErrStreamingSealIntegrity) {
+			t.Fatalf("VerifyStreamingWorkReportStrict(unsigned seal) = %v, want ErrStreamingSealIntegrity", err)
+		}
+		if _, err := stream.SealSigned(f.worker, "signed seal"); err != nil {
+			t.Fatalf("SealSigned: %v", err)
+		}
+		if err := VerifyStreamingWorkReportStrict(f.workerPub, stream); err != nil {
+			t.Fatalf("VerifyStreamingWorkReportStrict(signed seal): %v", err)
 		}
 
 		// 3. Pending ReviewSlotSession (only 1 of 2 quorum slots verified) produces
@@ -1536,4 +1605,576 @@ func TestN3LanguageNeutralRequiredMethodReplayProofMatrix(t *testing.T) {
 			t.Fatalf("tasks.Claim admitted downstream task before upstream completion")
 		}
 	})
+}
+
+// TestN3MultiStageTransitionOnAcceptedRejectsNonCompletedWorkOutcome verifies that
+// multi-stage DAG TransitionOnAccepted blocks non-completed StageReport.WorkOutcome
+// while preserving compatibility for legacy v3.7.0 reports omitting work_outcome.
+func TestN3MultiStageTransitionOnAcceptedRejectsNonCompletedWorkOutcome(t *testing.T) {
+	t.Parallel()
+
+	decider, deciderPub := v31NewIdentity(t)
+	worker, workerPub := v31NewIdentity(t)
+
+	spec := ProtocolSpecV3{
+		Version:      ProtocolVersionV3,
+		ProtocolID:   Hash("n3-multistage-proto"),
+		Nonce:        "n3-multistage",
+		Purpose:      "Verify TransitionOnAccepted respects StageReport.WorkOutcome",
+		Participants: []Public{deciderPub, workerPub},
+		Stages: []StageSpec{
+			{
+				ID:              "build",
+				Entry:           true,
+				Kind:            StageKindWork,
+				AllowedWorkers:  []string{workerPub.ID()},
+				AllowedDeciders: []string{deciderPub.ID()},
+			},
+			{
+				ID:             "publish",
+				Terminal:       true,
+				Kind:           StageKindWork,
+				AllowedWorkers: []string{workerPub.ID()},
+			},
+		},
+		Transitions: []TransitionRule{
+			{From: "build", To: "publish", Condition: TransitionOnAccepted},
+		},
+	}
+	specDigest, err := spec.Digest()
+	if err != nil {
+		t.Fatalf("spec.Digest: %v", err)
+	}
+	trRec, err := SignStageTransition(decider, StageTransitionRecord{
+		ProtocolID: spec.ProtocolID,
+		SpecDigest: specDigest,
+		FromStage:  "build",
+		ToStage:    "publish",
+		Condition:  TransitionOnAccepted,
+		DeciderID:  deciderPub.ID(),
+		Timestamp:  1700003002,
+	})
+	if err != nil {
+		t.Fatalf("SignStageTransition: %v", err)
+	}
+	pubRep, err := SignStageReport(worker, StageReport{
+		ProtocolID:  spec.ProtocolID,
+		SpecDigest:  specDigest,
+		StageID:     "publish",
+		WorkerID:    workerPub.ID(),
+		ModelFamily: "family-worker",
+		Digest:      Hash("publish-output"),
+		Summary:     "published",
+		WorkOutcome: WorkCompleted,
+		SubmittedAt: 1700003002,
+	})
+	if err != nil {
+		t.Fatalf("SignStageReport(publish): %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		wo      WorkOutcome
+		wantErr error
+	}{
+		{name: "legacy_omitted_allowed", wo: "", wantErr: nil},
+		{name: "completed_allowed", wo: WorkCompleted, wantErr: nil},
+		{name: "attempted_blocked", wo: WorkAttempted, wantErr: ErrProtocolV3Transition},
+		{name: "failed_safely_blocked", wo: WorkFailedSafely, wantErr: ErrProtocolV3Transition},
+		{name: "rejected_blocked", wo: WorkRejected, wantErr: ErrProtocolV3Transition},
+		{name: "spec_defect_blocked", wo: WorkSpecDefect, wantErr: ErrProtocolV3Transition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buildRep, err := SignStageReport(worker, StageReport{
+				ProtocolID:  spec.ProtocolID,
+				SpecDigest:  specDigest,
+				StageID:     "build",
+				WorkerID:    workerPub.ID(),
+				ModelFamily: "family-worker",
+				Digest:      Hash("build-" + tc.name),
+				Summary:     "build " + tc.name,
+				WorkOutcome: tc.wo,
+				SubmittedAt: 1700003001,
+			})
+			if err != nil {
+				t.Fatalf("SignStageReport(build %s): %v", tc.name, err)
+			}
+			exec := ProtocolV3Transcript{
+				ProtocolID: spec.ProtocolID,
+				Stages: []StageExecution{
+					{StageID: "build", Report: &buildRep},
+					{StageID: "publish", Report: &pubRep},
+				},
+				Transitions: []StageTransitionRecord{trRec},
+			}
+			err = VerifyProtocolV3Transcript(spec, exec)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("VerifyProtocolV3Transcript(%s) = %v, want nil", tc.name, err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("VerifyProtocolV3Transcript(%s) = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestN3AccordEvidenceGatingAndLegacyCompat verifies that Accord evidence gates
+// reject provisional (TaskIncomplete) and dissenting (TaskRejected) handoffs from
+// reaching authorization while legacy v3.7.0 handoffs (omitting StageReport.WorkOutcome)
+// still pass attestation, resolution, and authorization unchanged.
+func TestN3AccordEvidenceGatingAndLegacyCompat(t *testing.T) {
+	t.Parallel()
+
+	runAccordWithHandoff := func(t *testing.T, name string, f n3InteropFixture, h TaskHandoffV3) (PublicAccordV3Outcome, V3AccordExportBundle) {
+		t.Helper()
+		actionHash := Hash("deploy-action-" + name)
+		paramsHash := Hash("deploy-params-" + name)
+		spec := PublicAccordV3Spec{
+			WireGeneration:     WireGenerationV3,
+			WireSchema:         WireSchemaV3,
+			WireKind:           WireKindAccordPublicV3,
+			AccordID:           "n3-accord-" + name,
+			Nonce:              "nonce-" + name,
+			Purpose:            "Gate downstream authorization on verified upstream handoff",
+			Scope:              "org.example/n3/gate",
+			PolicyHash:         Hash("gate-policy-" + name),
+			Privacy:            BallotPrivacyPublic,
+			Participants:       []Public{f.authPub, f.rev1Pub, f.rev2Pub},
+			ResolveAuthorities: []string{f.authPub.ID()},
+			Voters: []TwoPhaseVoter{
+				{Actor: f.rev1Pub.ID(), Weight: 1},
+				{Actor: f.rev2Pub.ID(), Weight: 1},
+			},
+			Evidence: []EvidenceSlot{
+				{
+					ID:                    "upstream",
+					Kind:                  EvidenceTaskHandoffV3,
+					GoalID:                f.goalID,
+					TaskID:                f.task.ID(),
+					ExpectedAuthority:     f.authPub.ID(),
+					ExpectedSpecDigest:    f.specDigest,
+					MinGeneration:         1,
+					RequireCausalSoD:      true,
+					ExpectedSoDPolicyHash: f.sodCtx.ExpectedPolicyDigest,
+					RequiredAttester:      f.authPub.ID(),
+				},
+			},
+			GenesisOptions: []AccordOption{
+				{
+					ID:       "authorize",
+					Title:    "Authorize downstream action",
+					Priority: 1,
+					Binding: OptionBinding{
+						Kind:           BindingDisposition,
+						Disposition:    DispositionContinue,
+						ActionHash:     actionHash,
+						ParametersHash: paramsHash,
+					},
+					Guard: OptionGuard{
+						AllOf: []EvidencePredicate{
+							{EvidenceID: "upstream", Op: GuardOutcomeIn, Outcomes: []TaskOutcome{TaskAccepted}},
+							{EvidenceID: "upstream", Op: GuardNoWitnessDissent},
+						},
+					},
+				},
+			},
+			MaxOptions:            2,
+			BallotMode:            BallotApproval,
+			MinParticipationCount: 2,
+			MinApprovalCount:      2,
+		}
+		acc, err := NewPublicAccordV3(spec)
+		if err != nil {
+			t.Fatalf("NewPublicAccordV3(%s): %v", name, err)
+		}
+		acc.SetTrustedSoDContext(f.sodCtx)
+		hCopy := h
+		if _, err := acc.AttestEvidence(f.auth, AttestPayload{
+			EvidenceID: "upstream",
+			HandoffV3:  &hCopy,
+		}, 150); err != nil {
+			t.Fatalf("AttestEvidence(%s): %v", name, err)
+		}
+		propStateDigest := acc.ProposalStateDigest()
+		for _, voter := range []Identity{f.rev1, f.rev2} {
+			bal, err := SignPublicAccordV3Ballot(voter, spec, propStateDigest, 1, map[string]BallotPosition{"authorize": BallotApprove}, Hash("ok"), 151)
+			if err != nil {
+				t.Fatalf("SignPublicAccordV3Ballot(%s): %v", name, err)
+			}
+			if err := acc.CastBallot(bal); err != nil {
+				t.Fatalf("CastBallot(%s): %v", name, err)
+			}
+		}
+		out, err := acc.Resolve(f.auth, Hash("resolve-"+name), 152)
+		if err != nil {
+			t.Fatalf("Resolve(%s): %v", name, err)
+		}
+		return out, NewV3PublicAccordExportBundle(acc.Bundle())
+	}
+
+	// 1. Provisional TaskIncomplete handoff is disqualified by GuardOutcomeIn(TaskAccepted)
+	// and cannot authorize downstream disposition.
+	fInc := buildN3InteropFixture(t, "accord-inc", 1)
+	trIncDigest, _ := ComputeProtocolV3TranscriptDigest(fInc.spec, fInc.transcript)
+	incTerm, err := SignTaskTerminalBindingV3(fInc.auth, TaskTerminalBindingV3{
+		GoalID:               fInc.goalID,
+		TaskID:               fInc.task.ID(),
+		AuthorityID:          fInc.authPub.ID(),
+		WorkerID:             fInc.workerPub.ID(),
+		ProtocolID:           fInc.spec.ProtocolID,
+		SpecDigest:           fInc.specDigest,
+		TranscriptDigest:     trIncDigest,
+		Generation:           1,
+		FinalizedAtHeight:    140,
+		SelectedStageID:      "verify",
+		SelectedReportDigest: fInc.report.Digest,
+		WorkOutcome:          WorkAttempted,
+		ResolutionOutcome:    "incomplete",
+		Outcome:              TaskIncomplete,
+		ProtocolPhase:        "incomplete",
+		IncompleteArtifacts:  []NamedArtifact{{Name: fInc.slot, Ref: fInc.proofRef}},
+		Artifacts:            []TaskArtifact{{Slot: fInc.slot, Digest: fInc.proofRef.Digest}},
+		ReasonHash:           Hash("provisional-accord"),
+		RequireCausalSoD:     true,
+		SoDPolicyDigest:      fInc.sodCtx.ExpectedPolicyDigest,
+	})
+	if err != nil {
+		t.Fatalf("SignTaskTerminalBindingV3(accord-inc): %v", err)
+	}
+	incHandoff, err := BuildTaskHandoffV3(fInc.task, fInc.claim, fInc.spec, fInc.transcript, incTerm, &fInc.sodProof, fInc.sodCtx)
+	if err != nil {
+		t.Fatalf("BuildTaskHandoffV3(accord-inc): %v", err)
+	}
+	incOut, incBundle := runAccordWithHandoff(t, "inc", fInc, incHandoff)
+	if incOut.Phase != AccordPhaseDeadlocked || incOut.DeadlockReason != DeadlockAllDisqualifiedByEvidence {
+		t.Fatalf("provisional handoff accord outcome = (%s, %s), want deadlocked/%s", incOut.Phase, incOut.DeadlockReason, DeadlockAllDisqualifiedByEvidence)
+	}
+	if _, err := AuthorizeDispositionFromV3Accord(incBundle, "n3-accord-inc", incOut.Head, fInc.sodCtx, DispositionContinue, Hash("deploy-action-inc"), Hash("deploy-params-inc")); !errors.Is(err, ErrAccordBinding) {
+		t.Fatalf("AuthorizeDispositionFromV3Accord(provisional) = %v, want ErrAccordBinding", err)
+	}
+
+	// 2. Dissenting TaskRejected handoff is disqualified by GuardOutcomeIn + GuardNoWitnessDissent.
+	fDis := buildN3InteropFixture(t, "accord-dis", 1)
+	chDigest, _ := ComputeReviewChallengeDigest(fDis.spec, "verify", fDis.report.Digest)
+	dissentRev, err := SignGradedReview(fDis.rev2, GradedReview{
+		ProtocolID:      fDis.spec.ProtocolID,
+		StageID:         "verify",
+		TargetDigest:    fDis.report.Digest,
+		ModelFamily:     "family-beta",
+		Severity:        SeverityCritical,
+		Approve:         false,
+		Score:           0.10,
+		Assessment:      "blocking dissent",
+		ChallengeDigest: chDigest,
+	})
+	if err != nil {
+		t.Fatalf("SignGradedReview(accord-dis): %v", err)
+	}
+	disTranscript := ProtocolV3Transcript{
+		ProtocolID: fDis.spec.ProtocolID,
+		Stages: []StageExecution{
+			{StageID: "verify", Report: &fDis.report, Reviews: []GradedReview{fDis.reviews[0], dissentRev}, Status: QuorumRejected},
+		},
+	}
+	disTrDigest, _ := ComputeProtocolV3TranscriptDigest(fDis.spec, disTranscript)
+	disTerm, err := SignTaskTerminalBindingV3(fDis.auth, TaskTerminalBindingV3{
+		GoalID:               fDis.goalID,
+		TaskID:               fDis.task.ID(),
+		AuthorityID:          fDis.authPub.ID(),
+		WorkerID:             fDis.workerPub.ID(),
+		ProtocolID:           fDis.spec.ProtocolID,
+		SpecDigest:           fDis.specDigest,
+		TranscriptDigest:     disTrDigest,
+		Generation:           1,
+		FinalizedAtHeight:    140,
+		SelectedStageID:      "verify",
+		SelectedReportDigest: fDis.report.Digest,
+		WorkOutcome:          WorkRejected,
+		ResolutionOutcome:    "reject",
+		Outcome:              TaskRejected,
+		ProtocolPhase:        "complete",
+		Disposition:          DispositionRefuse,
+		Artifacts:            []TaskArtifact{{Slot: "failure", Digest: Hash("dissent-fail")}},
+		ReasonHash:           Hash("dissent-accord"),
+		RequireCausalSoD:     true,
+		SoDPolicyDigest:      fDis.sodCtx.ExpectedPolicyDigest,
+	})
+	if err != nil {
+		t.Fatalf("SignTaskTerminalBindingV3(accord-dis): %v", err)
+	}
+	disHandoff, err := BuildTaskHandoffV3(fDis.task, fDis.claim, fDis.spec, disTranscript, disTerm, &fDis.sodProof, fDis.sodCtx)
+	if err != nil {
+		t.Fatalf("BuildTaskHandoffV3(accord-dis): %v", err)
+	}
+	disOut, disBundle := runAccordWithHandoff(t, "dis", fDis, disHandoff)
+	if disOut.Phase != AccordPhaseDeadlocked || disOut.DeadlockReason != DeadlockAllDisqualifiedByEvidence {
+		t.Fatalf("dissenting handoff accord outcome = (%s, %s), want deadlocked/%s", disOut.Phase, disOut.DeadlockReason, DeadlockAllDisqualifiedByEvidence)
+	}
+	if _, err := AuthorizeDispositionFromV3Accord(disBundle, "n3-accord-dis", disOut.Head, fDis.sodCtx, DispositionContinue, Hash("deploy-action-dis"), Hash("deploy-params-dis")); !errors.Is(err, ErrAccordBinding) {
+		t.Fatalf("AuthorizeDispositionFromV3Accord(dissenting) = %v, want ErrAccordBinding", err)
+	}
+
+	// 3. Legacy v3.7.0 handoff (StageReport omits work_outcome) satisfies the
+	// Accord evidence gate and authorizes downstream disposition unchanged.
+	fLeg := buildN3InteropFixture(t, "accord-leg", 1)
+	legReport, err := SignStageReport(fLeg.worker, StageReport{
+		ProtocolID:  fLeg.spec.ProtocolID,
+		SpecDigest:  fLeg.specDigest,
+		StageID:     "verify",
+		WorkerID:    fLeg.workerPub.ID(),
+		ModelFamily: "family-worker",
+		Digest:      fLeg.proofRef.Digest,
+		Summary:     "legacy v3.7.0 report",
+		SubmittedAt: 1700002000,
+	})
+	if err != nil {
+		t.Fatalf("SignStageReport(accord-leg): %v", err)
+	}
+	legTranscript := ProtocolV3Transcript{
+		ProtocolID: fLeg.spec.ProtocolID,
+		Stages: []StageExecution{
+			{StageID: "verify", Report: &legReport, Reviews: fLeg.reviews, Status: QuorumAccepted},
+		},
+	}
+	legTrDigest, _ := ComputeProtocolV3TranscriptDigest(fLeg.spec, legTranscript)
+	legTerm, err := SignTaskTerminalBindingV3(fLeg.auth, TaskTerminalBindingV3{
+		GoalID:               fLeg.goalID,
+		TaskID:               fLeg.task.ID(),
+		AuthorityID:          fLeg.authPub.ID(),
+		WorkerID:             fLeg.workerPub.ID(),
+		ProtocolID:           fLeg.spec.ProtocolID,
+		SpecDigest:           fLeg.specDigest,
+		TranscriptDigest:     legTrDigest,
+		Generation:           1,
+		FinalizedAtHeight:    140,
+		SelectedStageID:      "verify",
+		SelectedReportDigest: legReport.Digest,
+		WorkOutcome:          WorkCompleted,
+		ResolutionOutcome:    "accept",
+		Outcome:              TaskAccepted,
+		ProtocolPhase:        "complete",
+		Disposition:          DispositionContinue,
+		Manifest:             &fLeg.manifest,
+		Artifacts:            []TaskArtifact{{Slot: fLeg.slot, Digest: fLeg.proofRef.Digest}},
+		ReasonHash:           Hash("legacy-accord"),
+		RequireCausalSoD:     true,
+		SoDPolicyDigest:      fLeg.sodCtx.ExpectedPolicyDigest,
+	})
+	if err != nil {
+		t.Fatalf("SignTaskTerminalBindingV3(accord-leg): %v", err)
+	}
+	legHandoff, err := BuildTaskHandoffV3(fLeg.task, fLeg.claim, fLeg.spec, legTranscript, legTerm, &fLeg.sodProof, fLeg.sodCtx)
+	if err != nil {
+		t.Fatalf("BuildTaskHandoffV3(accord-leg): %v", err)
+	}
+	legOut, legBundle := runAccordWithHandoff(t, "leg", fLeg, legHandoff)
+	if legOut.Phase != AccordPhaseDecided || legOut.WinningOptionID != "authorize" {
+		t.Fatalf("legacy handoff accord outcome = (%s, %s), want decided/authorize", legOut.Phase, legOut.WinningOptionID)
+	}
+	receipt, err := AuthorizeDispositionFromV3Accord(legBundle, "n3-accord-leg", legOut.Head, fLeg.sodCtx, DispositionContinue, Hash("deploy-action-leg"), Hash("deploy-params-leg"))
+	if err != nil || receipt.WinningOptionID != "authorize" {
+		t.Fatalf("AuthorizeDispositionFromV3Accord(legacy) = (%+v, err=%v), want authorize", receipt, err)
+	}
+}
+
+// TestN3FrozenV370ReaderOldNewCompatibility exercises a frozen v3.7.0 StageReport
+// and transcript struct (matching main without work_outcome) against both old and
+// new producers under Nexum's strict JSON decoder:
+//  1. Old v3.7.0 signed report -> new reader verifies cleanly.
+//  2. New report with omitted work_outcome ("") -> frozen v3.7.0 strict reader
+//     accepts and produces byte-identical canonical bytes.
+//  3. New report with explicit work_outcome -> frozen v3.7.0 strict reader fails
+//     closed with ErrWireUnknownField (mixed-version strict boundary).
+//  4. New report with explicit work_outcome -> new reader verifies cleanly.
+func TestN3FrozenV370ReaderOldNewCompatibility(t *testing.T) {
+	t.Parallel()
+
+	type frozenV370StageReportSignPayload struct {
+		ProtocolID  string `json:"protocol_id"`
+		SpecDigest  string `json:"spec_digest,omitempty"`
+		StageID     string `json:"stage_id"`
+		WorkerID    string `json:"worker_id"`
+		ModelFamily string `json:"model_family,omitempty"`
+		Digest      string `json:"digest"`
+		Summary     string `json:"summary,omitempty"`
+		SubmittedAt int64  `json:"submitted_at"`
+	}
+	type frozenV370StageReport struct {
+		ProtocolID  string `json:"protocol_id"`
+		SpecDigest  string `json:"spec_digest,omitempty"`
+		StageID     string `json:"stage_id"`
+		WorkerID    string `json:"worker_id"`
+		ModelFamily string `json:"model_family,omitempty"`
+		Digest      string `json:"digest"`
+		Summary     string `json:"summary,omitempty"`
+		SubmittedAt int64  `json:"submitted_at"`
+		Signature   []byte `json:"signature"`
+	}
+	type frozenV370StageExecution struct {
+		StageID     string                      `json:"stage_id"`
+		Report      *frozenV370StageReport      `json:"report,omitempty"`
+		Speculative *SpeculativeAttemptSnapshot `json:"speculative,omitempty"`
+		Reviews     []GradedReview              `json:"reviews,omitempty"`
+		Status      QuorumStatus                `json:"status,omitempty"`
+	}
+	type frozenV370ProtocolTranscript struct {
+		ProtocolID  string                     `json:"protocol_id"`
+		Stages      []frozenV370StageExecution `json:"stages"`
+		Transitions []StageTransitionRecord    `json:"transitions,omitempty"`
+	}
+
+	f := buildN3InteropFixture(t, "frozen-v370-reader", 1)
+
+	// 1. Old v3.7.0 producer signs a frozen StageReport (no WorkOutcome field)
+	// using the unchanged ProtocolV3StageReportSignDomain.
+	v370Payload := frozenV370StageReportSignPayload{
+		ProtocolID:  f.spec.ProtocolID,
+		SpecDigest:  f.specDigest,
+		StageID:     "verify",
+		WorkerID:    f.workerPub.ID(),
+		ModelFamily: "family-worker",
+		Digest:      f.proofRef.Digest,
+		Summary:     "frozen v3.7.0 report",
+		SubmittedAt: 1700004000,
+	}
+	v370Sig, err := protocolV3Sign(f.worker, ProtocolV3StageReportSignDomain, v370Payload)
+	if err != nil {
+		t.Fatalf("protocolV3Sign(frozen v3.7.0): %v", err)
+	}
+	oldReport := frozenV370StageReport{
+		ProtocolID:  v370Payload.ProtocolID,
+		SpecDigest:  v370Payload.SpecDigest,
+		StageID:     v370Payload.StageID,
+		WorkerID:    v370Payload.WorkerID,
+		ModelFamily: v370Payload.ModelFamily,
+		Digest:      v370Payload.Digest,
+		Summary:     v370Payload.Summary,
+		SubmittedAt: v370Payload.SubmittedAt,
+		Signature:   v370Sig,
+	}
+	oldReportBytes, err := EncodeCanonicalJSON(oldReport, MaxWireSmallBytes)
+	if err != nil {
+		t.Fatalf("EncodeCanonicalJSON(oldReport): %v", err)
+	}
+	oldTrBytes, err := EncodeCanonicalJSON(frozenV370ProtocolTranscript{
+		ProtocolID: f.spec.ProtocolID,
+		Stages: []frozenV370StageExecution{
+			{
+				StageID: "verify",
+				Report:  &oldReport,
+				Reviews: f.reviews,
+				Status:  QuorumAccepted,
+			},
+		},
+	}, MaxWireBundleBytes)
+	if err != nil {
+		t.Fatalf("EncodeCanonicalJSON(oldTr): %v", err)
+	}
+
+	// New reader decodes and verifies the old v3.7.0 transcript and report unchanged.
+	decodedOldTr, err := DecodeProtocolV3TranscriptStrict(oldTrBytes)
+	if err != nil {
+		t.Fatalf("DecodeProtocolV3TranscriptStrict(old v3.7.0 transcript): %v", err)
+	}
+	if len(decodedOldTr.Stages) != 1 || decodedOldTr.Stages[0].Report == nil || decodedOldTr.Stages[0].Report.WorkOutcome != "" {
+		t.Fatalf("decoded old transcript report mismatch: %+v", decodedOldTr.Stages)
+	}
+	if err := VerifyStageReport(f.workerPub, *decodedOldTr.Stages[0].Report); err != nil {
+		t.Fatalf("VerifyStageReport(old v3.7.0 report): %v", err)
+	}
+	if err := VerifyProtocolV3Transcript(f.spec, decodedOldTr); err != nil {
+		t.Fatalf("VerifyProtocolV3Transcript(old v3.7.0 transcript): %v", err)
+	}
+
+	// 2. New producer with omitted WorkOutcome ("") produces byte-identical wire
+	// bytes that the frozen v3.7.0 strict reader accepts cleanly.
+	newOmittedReport, err := SignStageReport(f.worker, StageReport{
+		ProtocolID:  v370Payload.ProtocolID,
+		SpecDigest:  v370Payload.SpecDigest,
+		StageID:     v370Payload.StageID,
+		WorkerID:    v370Payload.WorkerID,
+		ModelFamily: v370Payload.ModelFamily,
+		Digest:      v370Payload.Digest,
+		Summary:     v370Payload.Summary,
+		SubmittedAt: v370Payload.SubmittedAt,
+	})
+	if err != nil {
+		t.Fatalf("SignStageReport(omitted): %v", err)
+	}
+	newOmittedBytes, err := EncodeCanonicalJSON(newOmittedReport, MaxWireSmallBytes)
+	if err != nil {
+		t.Fatalf("EncodeCanonicalJSON(newOmittedReport): %v", err)
+	}
+	if !bytes.Equal(newOmittedBytes, oldReportBytes) {
+		t.Fatalf("new report with omitted work_outcome drifted from frozen v3.7.0 bytes:\ngot:  %s\nwant: %s", newOmittedBytes, oldReportBytes)
+	}
+	var parsedOldReport frozenV370StageReport
+	if err := DecodeStrictJSON(newOmittedBytes, MaxWireSmallBytes, &parsedOldReport); err != nil {
+		t.Fatalf("frozen v3.7.0 strict reader rejected omitted work_outcome report: %v", err)
+	}
+	newOmittedTrBytes, err := EncodeProtocolV3TranscriptCanonical(ProtocolV3Transcript{
+		ProtocolID: f.spec.ProtocolID,
+		Stages: []StageExecution{
+			{StageID: "verify", Report: &newOmittedReport, Reviews: f.reviews, Status: QuorumAccepted},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeProtocolV3TranscriptCanonical(omitted): %v", err)
+	}
+	var parsedOldTr frozenV370ProtocolTranscript
+	if err := DecodeStrictJSON(newOmittedTrBytes, MaxWireBundleBytes, &parsedOldTr); err != nil {
+		t.Fatalf("frozen v3.7.0 strict reader rejected omitted work_outcome transcript: %v", err)
+	}
+
+	// 3. New producer with explicit WorkOutcome: strict frozen v3.7.0 reader MUST
+	// fail closed with ErrWireUnknownField on both StageReport and Transcript.
+	newExplicitReport, err := SignStageReport(f.worker, StageReport{
+		ProtocolID:  v370Payload.ProtocolID,
+		SpecDigest:  v370Payload.SpecDigest,
+		StageID:     v370Payload.StageID,
+		WorkerID:    v370Payload.WorkerID,
+		ModelFamily: v370Payload.ModelFamily,
+		Digest:      v370Payload.Digest,
+		Summary:     v370Payload.Summary,
+		WorkOutcome: WorkCompleted,
+		SubmittedAt: v370Payload.SubmittedAt,
+	})
+	if err != nil {
+		t.Fatalf("SignStageReport(explicit WorkCompleted): %v", err)
+	}
+	newExplicitBytes, err := EncodeCanonicalJSON(newExplicitReport, MaxWireSmallBytes)
+	if err != nil {
+		t.Fatalf("EncodeCanonicalJSON(newExplicitReport): %v", err)
+	}
+	if !bytes.Contains(newExplicitBytes, []byte(`"work_outcome":"completed"`)) {
+		t.Fatalf("explicit work_outcome missing from wire JSON: %s", string(newExplicitBytes))
+	}
+	var rejectedReport frozenV370StageReport
+	if err := DecodeStrictJSON(newExplicitBytes, MaxWireSmallBytes, &rejectedReport); !errors.Is(err, ErrWireUnknownField) {
+		t.Fatalf("frozen v3.7.0 strict reader on explicit work_outcome report = %v, want ErrWireUnknownField", err)
+	}
+	newExplicitTr := ProtocolV3Transcript{
+		ProtocolID: f.spec.ProtocolID,
+		Stages: []StageExecution{
+			{StageID: "verify", Report: &newExplicitReport, Reviews: f.reviews, Status: QuorumAccepted},
+		},
+	}
+	newExplicitTrBytes, err := EncodeProtocolV3TranscriptCanonical(newExplicitTr)
+	if err != nil {
+		t.Fatalf("EncodeProtocolV3TranscriptCanonical(explicit): %v", err)
+	}
+	var rejectedTr frozenV370ProtocolTranscript
+	if err := DecodeStrictJSON(newExplicitTrBytes, MaxWireBundleBytes, &rejectedTr); !errors.Is(err, ErrWireUnknownField) {
+		t.Fatalf("frozen v3.7.0 strict reader on explicit work_outcome transcript = %v, want ErrWireUnknownField", err)
+	}
+
+	// 4. New reader accepts and verifies the explicit work_outcome transcript cleanly.
+	decodedNewTr, err := DecodeProtocolV3TranscriptStrict(newExplicitTrBytes)
+	if err != nil {
+		t.Fatalf("DecodeProtocolV3TranscriptStrict(explicit): %v", err)
+	}
+	if err := VerifyProtocolV3Transcript(f.spec, decodedNewTr); err != nil {
+		t.Fatalf("VerifyProtocolV3Transcript(explicit): %v", err)
+	}
 }

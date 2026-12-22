@@ -292,10 +292,6 @@ func (b TaskTerminalBindingV3) Digest() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func validWorkOutcomeV3(w WorkOutcome) bool {
-	return w == "" || ValidWorkOutcome(w)
-}
-
 func validateTaskTerminalBindingV3Shape(b TaskTerminalBindingV3) error {
 	if err := ValidateWireHeaderV3(b.WireGeneration, b.WireSchema, b.WireKind, WireKindTaskTerminalBindingV3); err != nil {
 		return fmt.Errorf("%w: %w", ErrTerminalBindingMismatch, err)
@@ -323,13 +319,11 @@ func validateTaskTerminalBindingV3Shape(b TaskTerminalBindingV3) error {
 	if b.SelectedReportDigest != "" && !protocolHash(b.SelectedReportDigest) {
 		return fmt.Errorf("%w: invalid selected_report_digest", ErrTerminalBindingMismatch)
 	}
-	if !validWorkOutcomeV3(b.WorkOutcome) {
-		return newValidationError(
-			ErrTerminalBindingMismatch,
-			"work_outcome",
-			fmt.Sprintf("invalid work_outcome %q", b.WorkOutcome),
-			"use completed, attempted, rejected, failed_safely, violation_reported, specification_defect_reported, or unreported_at_deadline",
-		)
+	if err := ValidateTerminalOutcome(b.Outcome, b.WorkOutcome); err != nil {
+		if errors.Is(err, ErrTerminalBindingMismatch) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrTerminalBindingMismatch, err)
 	}
 	if b.SoDPolicyDigest != "" && !protocolHash(b.SoDPolicyDigest) {
 		return fmt.Errorf("%w: invalid sod_policy_digest", ErrTerminalBindingMismatch)
@@ -838,7 +832,7 @@ func verifyTerminalAgainstTranscript(
 			if !sf.hasReport && !sf.hasWinner {
 				return fmt.Errorf("%w: accepted outcome requires verified report or speculative winner on selected stage", ErrTerminalBindingMismatch)
 			}
-			if sf.reportWorkOutcome != "" && sf.reportWorkOutcome != WorkCompleted {
+			if !acceptedReportWorkOutcomeOK(sf.reportWorkOutcome) {
 				return fmt.Errorf("%w: accepted outcome conflicts with stage report work_outcome %q", ErrTerminalBindingMismatch, sf.reportWorkOutcome)
 			}
 			if sf.hasQuorumOrReviews && sf.quorumStatus != QuorumAccepted {

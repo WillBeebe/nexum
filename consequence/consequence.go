@@ -8,6 +8,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
@@ -224,6 +225,10 @@ func Replay(s Spec, steps []Step, head string, initial, key []byte, reduce Reduc
 func (r session) authorize(actor nex.Identity, action []byte) (Intent, error) {
 	if len(action) == 0 {
 		return Intent{}, ErrInvalid
+	}
+	pub, err := actor.Public()
+	if err != nil || pub.ID() != r.actor {
+		return Intent{}, fmt.Errorf("%w: %w", ErrInvalid, decision.ErrInvalid)
 	}
 	if r.count == MaxSteps || len(action) > MaxPayload || r.size+len(action)+overhead*2+saltSize+1 > MaxSealed {
 		return Intent{}, ErrLimit

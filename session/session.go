@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -287,15 +288,19 @@ func (s *Session) OpenSpecV3(spec nex.ProtocolSpecV3) (adapter.AuthenticatedResp
 // across retries; a reused request returns the stored signed bytes without
 // re-signing a new command.
 type ApplyInput struct {
-	ProtocolID          string
-	Request             string
-	Action              string // "report", "review", "transcript", "finalize", "ack"
-	Destination         string
-	Stage               string
-	ModelFamily         string
-	Summary             string
-	Digest              string
-	Outcome             nex.TaskOutcome
+	ProtocolID  string
+	Request     string
+	Action      string // "report", "review", "transcript", "finalize", "ack"
+	Destination string
+	Stage       string
+	ModelFamily string
+	Summary     string
+	Digest      string
+	Outcome     nex.TaskOutcome
+	// WorkOutcome sets TaskTerminalBindingV3.WorkOutcome on "finalize" (defaulted
+	// from Outcome when empty). On "report", non-empty WorkOutcome is opt-in and
+	// signs StageReport.WorkOutcome under nexum.wire/v3; leave empty in
+	// mixed-version deployments because strict v3.7.0 readers reject the field.
 	WorkOutcome         nex.WorkOutcome
 	Disposition         string
 	Reason              string
@@ -660,12 +665,19 @@ func (s *Session) stage(in ApplyInput) error {
 	}
 	if in.Outcome != "" {
 		if err := nex.ValidateTaskOutcome(in.Outcome); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", nex.ErrProtocolEvidence, err)
 		}
 	}
 	if in.WorkOutcome != "" {
 		if err := nex.ValidateWorkOutcome(in.WorkOutcome); err != nil {
-			return err
+			switch in.Action {
+			case "finalize":
+				return fmt.Errorf("%w: %w", nex.ErrTerminalBindingMismatch, err)
+			case "report", "transcript":
+				return fmt.Errorf("%w: %w", nex.ErrProtocolV3Transcript, err)
+			default:
+				return err
+			}
 		}
 	}
 	for _, field := range []string{in.Stage, in.ModelFamily, in.Summary, in.Reason, in.Assessment, in.Disposition, in.Method} {
@@ -858,6 +870,13 @@ func (s *Session) stage(in ApplyInput) error {
 		if in.Transcript == nil {
 			return nex.ErrProtocolV3Transcript
 		}
+		for _, se := range in.Transcript.Stages {
+			if se.Report != nil && se.Report.WorkOutcome != "" {
+				if err := nex.ValidateWorkOutcome(se.Report.WorkOutcome); err != nil {
+					return fmt.Errorf("%w: %w", nex.ErrProtocolV3Transcript, err)
+				}
+			}
+		}
 		trCopy := cloneTranscriptV3(*in.Transcript)
 		cmd = adapter.ProtocolCommandV3{
 			WireGeneration: nex.WireGenerationV3,
@@ -873,6 +892,17 @@ func (s *Session) stage(in ApplyInput) error {
 	case "finalize":
 		var signedTerm nex.TaskTerminalBindingV3
 		if in.Terminal != nil {
+			if err := nex.ValidateTerminalOutcome(in.Terminal.Outcome, in.Terminal.WorkOutcome); err != nil {
+				if !errors.Is(err, nex.ErrTerminalBindingMismatch) {
+					return fmt.Errorf("%w: %w", nex.ErrTerminalBindingMismatch, err)
+				}
+				return err
+			}
+			if in.Terminal.Outcome == nex.TaskAccepted {
+				if err := validateAcceptedFinalizeStage(spec, tr, in.Terminal.SelectedStageID); err != nil {
+					return err
+				}
+			}
 			signedTerm = *in.Terminal
 		} else {
 			stSpec, err := findStageSpec(spec, in.Stage)
@@ -934,6 +964,9 @@ func (s *Session) stage(in ApplyInput) error {
 			case nex.TaskAccepted:
 				if len(in.Artifacts) == 0 {
 					return nex.ErrProtocolEvidence
+				}
+				if err := validateAcceptedFinalizeStage(spec, tr, stSpec.ID); err != nil {
+					return err
 				}
 				term.ProtocolPhase = "complete"
 				term.ResolutionOutcome = "accept"
@@ -1021,6 +1054,76 @@ func (s *Session) stage(in ApplyInput) error {
 		SignedObject: signed,
 		Destination:  in.Destination,
 	})
+}
+
+func validateAcceptedFinalizeStage(spec nex.ProtocolSpecV3, tr nex.ProtocolV3Transcript, stageID string) error {
+	if stageID == "" {
+		return fmt.Errorf("%w: accepted outcome requires selected_stage_id", nex.ErrTerminalBindingMismatch)
+	}
+	stSpec, err := findStageSpec(spec, stageID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", nex.ErrTerminalBindingMismatch, err)
+	}
+	seIdx := findStageExecIndex(tr.Stages, stSpec.ID)
+	if seIdx < 0 {
+		return fmt.Errorf("%w: selected_stage_id %q was not executed in transcript", nex.ErrTerminalBindingMismatch, stSpec.ID)
+	}
+	se := tr.Stages[seIdx]
+	hasReport := se.Report != nil
+	hasWinner := se.Speculative != nil && se.Speculative.Winner != nil
+	if !hasReport && !hasWinner {
+		return fmt.Errorf("%w: accepted outcome requires stage report or speculative winner on %q", nex.ErrTerminalBindingMismatch, stSpec.ID)
+	}
+	var workerFamily string
+	if se.Report != nil {
+		workerFamily = se.Report.ModelFamily
+		if se.Report.WorkOutcome != "" {
+			if err := nex.ValidateTerminalOutcome(nex.TaskAccepted, se.Report.WorkOutcome); err != nil {
+				return err
+			}
+		}
+	}
+	if se.Speculative != nil && se.Speculative.Winner != nil {
+		for _, att := range se.Speculative.Attempts {
+			if att.AttemptID == se.Speculative.Winner.AttemptID {
+				workerFamily = att.ModelFamily
+				break
+			}
+		}
+	}
+	policy := spec.ReviewPolicy
+	if stSpec.ReviewPolicy != nil {
+		policy = *stSpec.ReviewPolicy
+	}
+	var quorumStatus nex.QuorumStatus
+	hasQuorumOrReviews := false
+	if stSpec.Quorum != nil {
+		eval, evalErr := stSpec.Quorum.EvaluateQuorumWithContext(se.Reviews, policy, workerFamily)
+		if evalErr != nil {
+			return fmt.Errorf("%w: %w", nex.ErrTerminalBindingMismatch, evalErr)
+		}
+		quorumStatus = eval.Status
+		hasQuorumOrReviews = true
+	} else if len(se.Reviews) > 0 {
+		q := nex.WitnessQuorum{RequiredM: len(se.Reviews), TotalN: len(se.Reviews)}
+		eval, evalErr := q.EvaluateQuorumWithContext(se.Reviews, policy, workerFamily)
+		if evalErr != nil {
+			return fmt.Errorf("%w: %w", nex.ErrTerminalBindingMismatch, evalErr)
+		}
+		quorumStatus = eval.Status
+		hasQuorumOrReviews = true
+	}
+	if hasQuorumOrReviews {
+		if se.Status != "" && se.Status != quorumStatus {
+			return fmt.Errorf("%w: recorded stage status %q does not match evaluated status %q", nex.ErrTerminalBindingMismatch, se.Status, quorumStatus)
+		}
+		if quorumStatus != nex.QuorumAccepted {
+			return fmt.Errorf("%w: accepted outcome conflicts with stage quorum status %q", nex.ErrTerminalBindingMismatch, quorumStatus)
+		}
+	} else if se.Status == nex.QuorumRejected {
+		return fmt.Errorf("%w: accepted outcome conflicts with rejected witness quorum", nex.ErrTerminalBindingMismatch)
+	}
+	return nil
 }
 
 func buildEvidenceManifest(stageID string, in ApplyInput) *nex.EvidenceManifest {

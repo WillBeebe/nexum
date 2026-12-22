@@ -831,3 +831,279 @@ func TestWireV3StrictDecodeRefusals(t *testing.T) {
 		t.Fatalf("CanonicalJSONDigest non-hex: %v", err)
 	}
 }
+
+// TestWireV3StageReportWorkOutcomeGoldenVector pins canonical SHA-256 golden
+// digests for StageReport, ProtocolV3Transcript, ProtocolV3EvidenceBundle, and
+// TaskHandoffV3 when StageReport.WorkOutcome is explicitly set (opt-in field
+// under nexum.wire/v3). Existing omitted-work_outcome golden pins in
+// TestWireV3GoldenVectors remain untouched.
+func TestWireV3StageReportWorkOutcomeGoldenVector(t *testing.T) {
+	t.Parallel()
+
+	authID, authPub := wireV3DeterministicIdentity(t, "authority-1")
+	workerID, workerPub := wireV3DeterministicIdentity(t, "worker-1")
+	wit1ID, wit1Pub := wireV3DeterministicIdentity(t, "witness-1")
+	wit2ID, wit2Pub := wireV3DeterministicIdentity(t, "witness-2")
+
+	specV3 := ProtocolSpecV3{
+		Version:      ProtocolVersionV3,
+		ProtocolID:   "proto-v3-golden-01",
+		Purpose:      "Golden V3 single-stage verified workflow",
+		Participants: []Public{authPub, workerPub, wit1Pub, wit2Pub},
+		Stages: []StageSpec{
+			{
+				ID:               "build",
+				Entry:            true,
+				Terminal:         true,
+				Kind:             StageKindWork,
+				AllowedWorkers:   []string{workerPub.ID()},
+				AllowedWitnesses: []string{wit1Pub.ID(), wit2Pub.ID()},
+				Quorum:           &WitnessQuorum{RequiredM: 2, TotalN: 2, RequiredFamilies: 2},
+			},
+		},
+		ReviewPolicy: GradedReviewPolicy{BlockOnCritical: true, MaxAllowedMajor: 0, MinAverageScore: 0.75},
+	}
+	specDigest, err := specV3.Digest()
+	if err != nil {
+		t.Fatalf("specV3.Digest: %v", err)
+	}
+
+	reportPayloadHash := Hash("golden-report-payload-v3")
+	stageReport, err := SignStageReport(workerID, StageReport{
+		ProtocolID:  specV3.ProtocolID,
+		SpecDigest:  specDigest,
+		StageID:     "build",
+		WorkerID:    workerPub.ID(),
+		ModelFamily: "gemini",
+		Digest:      reportPayloadHash,
+		Summary:     "golden build output",
+		WorkOutcome: WorkCompleted,
+		SubmittedAt: 1700000010,
+	})
+	if err != nil {
+		t.Fatalf("SignStageReport: %v", err)
+	}
+	challenge, err := ComputeReviewChallengeDigest(specV3, "build", stageReport.Digest)
+	if err != nil {
+		t.Fatalf("ComputeReviewChallengeDigest: %v", err)
+	}
+	rev1, err := SignGradedReview(wit1ID, GradedReview{
+		ProtocolID:      specV3.ProtocolID,
+		StageID:         "build",
+		TargetDigest:    stageReport.Digest,
+		ReviewerID:      wit1Pub.ID(),
+		ModelFamily:     "anthropic",
+		Severity:        SeverityAdvisory,
+		Approve:         true,
+		Score:           0.95,
+		Assessment:      "golden witness 1 verified",
+		ChallengeDigest: challenge,
+	})
+	if err != nil {
+		t.Fatalf("SignGradedReview 1: %v", err)
+	}
+	rev2, err := SignGradedReview(wit2ID, GradedReview{
+		ProtocolID:      specV3.ProtocolID,
+		StageID:         "build",
+		TargetDigest:    stageReport.Digest,
+		ReviewerID:      wit2Pub.ID(),
+		ModelFamily:     "openai",
+		Severity:        SeverityMinor,
+		Approve:         true,
+		Score:           0.90,
+		Assessment:      "golden witness 2 verified",
+		ChallengeDigest: challenge,
+	})
+	if err != nil {
+		t.Fatalf("SignGradedReview 2: %v", err)
+	}
+	transcript := ProtocolV3Transcript{
+		ProtocolID: specV3.ProtocolID,
+		Stages: []StageExecution{
+			{
+				StageID: "build",
+				Status:  QuorumAccepted,
+				Report:  &stageReport,
+				Reviews: []GradedReview{rev1, rev2},
+			},
+		},
+	}
+	transcriptDigest, err := ComputeProtocolV3TranscriptDigest(specV3, transcript)
+	if err != nil {
+		t.Fatalf("ComputeProtocolV3TranscriptDigest: %v", err)
+	}
+	goalID := Hash("golden-goal-v3-01")
+	taskSpec := TaskSpec{
+		GoalID:            goalID,
+		Nonce:             "golden-nonce-task-01",
+		Purpose:           "Build and verify V3 release artifact",
+		Scope:             "release/v3",
+		SpecificationHash: Hash("golden-spec-hash"),
+		AcceptanceHash:    Hash("golden-accept-hash"),
+		FailurePolicyHash: Hash("golden-fail-hash"),
+		Authority:         authPub,
+		Outputs:           []string{"release_tarball"},
+		FailureOutputs:    []string{"failure_log"},
+	}
+	claimV3, err := SignTaskClaimV3(authID, TaskClaimV3{
+		GoalID:             goalID,
+		TaskID:             taskSpec.ID(),
+		AuthorityID:        authPub.ID(),
+		WorkerID:           workerPub.ID(),
+		RequestID:          "req-golden-01",
+		ProtocolID:         specV3.ProtocolID,
+		SpecDigest:         specDigest,
+		ExpectedGeneration: 0,
+		Generation:         1,
+		LeaseUntilHeight:   100,
+	})
+	if err != nil {
+		t.Fatalf("SignTaskClaimV3: %v", err)
+	}
+	outArtifactDigest := Hash("golden-artifact-v3")
+	manifest := &EvidenceManifest{
+		MethodHash: Hash("golden-method-v3"),
+		Outputs: []NamedArtifact{
+			{Name: "release_tarball", Ref: ArtifactRef{Digest: outArtifactDigest, MediaType: "application/octet-stream", Size: 1024}},
+		},
+		Claims: []string{Hash("build-verified")},
+	}
+	terminalV3, err := SignTaskTerminalBindingV3(authID, TaskTerminalBindingV3{
+		GoalID:               goalID,
+		TaskID:               taskSpec.ID(),
+		AuthorityID:          authPub.ID(),
+		WorkerID:             workerPub.ID(),
+		ProtocolID:           specV3.ProtocolID,
+		SpecDigest:           specDigest,
+		TranscriptDigest:     transcriptDigest,
+		Generation:           1,
+		FinalizedAtHeight:    42,
+		SelectedStageID:      "build",
+		SelectedReportDigest: stageReport.Digest,
+		WorkOutcome:          WorkCompleted,
+		ResolutionOutcome:    "accept",
+		Outcome:              TaskAccepted,
+		ProtocolPhase:        "complete",
+		Disposition:          DispositionContinue,
+		Manifest:             manifest,
+		Artifacts:            []TaskArtifact{{Slot: "release_tarball", Digest: outArtifactDigest}},
+		ReasonHash:           Hash("golden-terminal-reason"),
+	})
+	if err != nil {
+		t.Fatalf("SignTaskTerminalBindingV3: %v", err)
+	}
+	handoffV3, err := BuildTaskHandoffV3(taskSpec, claimV3, specV3, transcript, terminalV3, nil, TrustedSoDContextV3{})
+	if err != nil {
+		t.Fatalf("BuildTaskHandoffV3: %v", err)
+	}
+	protoBundle, err := BuildProtocolV3EvidenceBundle(authPub, specV3, transcript, terminalV3, nil, TrustedSoDContextV3{})
+	if err != nil {
+		t.Fatalf("BuildProtocolV3EvidenceBundle: %v", err)
+	}
+
+	const (
+		wantStageReportDigest    = "f0efc5c86d9a11e9bd8f869c542c7c083fa19321c7f490fedbef801f165601aa"
+		wantTranscriptDigest     = "7b5ca3784f963095d8f3f3d0e7e8d7c7be0f8c8c69a183bb258617132cdcfc5a"
+		wantProtocolBundleDigest = "3fd309e2fde3291f11c9576d6739ad1b5846e7502bec8535ca56298bc8f45c38"
+		wantTaskHandoffDigest    = "2de915102ed9f643683bfeb1e0382e3ceb69e03e6e533f57f02f3c71464b3f4e"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		wantDigest string
+		encode     func() ([]byte, error)
+		roundTrip  func([]byte) ([]byte, error)
+	}{
+		{
+			name:       "stage_report_with_work_outcome",
+			wantDigest: wantStageReportDigest,
+			encode:     func() ([]byte, error) { return EncodeCanonicalJSON(stageReport, MaxWireSmallBytes) },
+			roundTrip: func(raw []byte) ([]byte, error) {
+				var d StageReport
+				if err := DecodeStrictJSON(raw, MaxWireSmallBytes, &d); err != nil {
+					return nil, err
+				}
+				if err := VerifyStageReport(workerPub, d); err != nil {
+					return nil, err
+				}
+				return EncodeCanonicalJSON(d, MaxWireSmallBytes)
+			},
+		},
+		{
+			name:       "protocol_transcript_with_work_outcome",
+			wantDigest: wantTranscriptDigest,
+			encode:     func() ([]byte, error) { return EncodeProtocolV3TranscriptCanonical(transcript) },
+			roundTrip: func(raw []byte) ([]byte, error) {
+				d, err := DecodeProtocolV3TranscriptStrict(raw)
+				if err != nil {
+					return nil, err
+				}
+				if err := VerifyProtocolV3Transcript(specV3, d); err != nil {
+					return nil, err
+				}
+				return EncodeProtocolV3TranscriptCanonical(d)
+			},
+		},
+		{
+			name:       "protocol_v3_bundle_with_work_outcome",
+			wantDigest: wantProtocolBundleDigest,
+			encode:     func() ([]byte, error) { return EncodeProtocolV3EvidenceBundleCanonical(protoBundle) },
+			roundTrip: func(raw []byte) ([]byte, error) {
+				d, err := DecodeProtocolV3EvidenceBundleStrict(raw)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := VerifyProtocolV3EvidenceBundle(d, ProtocolV3EvidencePins{
+					ExpectedProtocolID: specV3.ProtocolID,
+					ExpectedAuthority:  authPub.ID(),
+					ExpectedSpecDigest: specDigest,
+				}); err != nil {
+					return nil, err
+				}
+				return EncodeProtocolV3EvidenceBundleCanonical(d)
+			},
+		},
+		{
+			name:       "task_handoff_v3_with_work_outcome",
+			wantDigest: wantTaskHandoffDigest,
+			encode:     func() ([]byte, error) { return EncodeTaskHandoffV3Canonical(handoffV3) },
+			roundTrip: func(raw []byte) ([]byte, error) {
+				d, err := DecodeTaskHandoffV3Strict(raw)
+				if err != nil {
+					return nil, err
+				}
+				if _, _, err := VerifyTaskHandoffV3(d, TaskHandoffV3Pins{
+					ExpectedTaskID:     taskSpec.ID(),
+					ExpectedResultHash: Hash(d.Result),
+					ExpectedGoalID:     goalID,
+					ExpectedAuthority:  authPub.ID(),
+					ExpectedSpecDigest: specDigest,
+				}); err != nil {
+					return nil, err
+				}
+				return EncodeTaskHandoffV3Canonical(d)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := tc.encode()
+			if err != nil {
+				t.Fatalf("encode %s: %v", tc.name, err)
+			}
+			if !bytes.Contains(raw, []byte(`"work_outcome":"completed"`)) {
+				t.Fatalf("%s missing explicit work_outcome field", tc.name)
+			}
+			gotDigest := CanonicalJSONDigest(raw)
+			if gotDigest != tc.wantDigest {
+				t.Fatalf("%s golden SHA-256 mismatch:\ngot:  %s\nwant: %s", tc.name, gotDigest, tc.wantDigest)
+			}
+			rt, err := tc.roundTrip(raw)
+			if err != nil {
+				t.Fatalf("roundTrip %s: %v", tc.name, err)
+			}
+			if !bytes.Equal(raw, rt) {
+				t.Fatalf("%s canonical round-trip drifted", tc.name)
+			}
+		})
+	}
+}

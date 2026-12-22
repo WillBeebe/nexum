@@ -75,6 +75,34 @@ func (w WorkOutcome) Validate() error {
 	return ValidateWorkOutcome(w)
 }
 
+// ValidateTerminalOutcome verifies that outcome is a canonical TaskOutcome,
+// that any non-empty workOutcome is a canonical WorkOutcome, and that an
+// accepted terminal outcome requires WorkCompleted. Omitting workOutcome ("")
+// remains valid for legacy TaskRejected and TaskIncomplete terminal bindings.
+func ValidateTerminalOutcome(outcome TaskOutcome, workOutcome WorkOutcome) error {
+	if err := ValidateTaskOutcome(outcome); err != nil {
+		return err
+	}
+	if workOutcome != "" {
+		if err := ValidateWorkOutcome(workOutcome); err != nil {
+			return err
+		}
+	}
+	if outcome == TaskAccepted && workOutcome != WorkCompleted {
+		return newValidationError(
+			ErrTerminalBindingMismatch,
+			"work_outcome",
+			fmt.Sprintf("accepted outcome requires work_outcome %q, got %q", WorkCompleted, workOutcome),
+			"set work_outcome to completed for accepted terminal bindings",
+		)
+	}
+	return nil
+}
+
+func acceptedReportWorkOutcomeOK(w WorkOutcome) bool {
+	return w == "" || w == WorkCompleted
+}
+
 // ExecutionAttestation optionally binds non-authoritative runtime provenance
 // (provider family, model ID, cost tier, escalation rung, or metadata hash)
 // so offline verification can audit cross-family diversity and escalation history.

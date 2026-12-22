@@ -1017,8 +1017,11 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 
 func taskResultV3(task TaskSpec, lease TaskLease, bundle ProtocolV3EvidenceBundle, head string, resolvedDeps []TaskDependency) (TaskResult, error) {
 	term := bundle.Terminal
-	if !validWorkOutcomeV3(term.WorkOutcome) {
-		return TaskResult{}, ErrTaskResult
+	if err := ValidateTerminalOutcome(term.Outcome, term.WorkOutcome); err != nil {
+		if errors.Is(err, ErrTaskResult) {
+			return TaskResult{}, err
+		}
+		return TaskResult{}, fmt.Errorf("%w: %w", ErrTaskResult, err)
 	}
 	result := TaskResult{Lease: cloneTaskLease(lease), Head: head}
 	switch term.Outcome {

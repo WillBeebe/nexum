@@ -89,19 +89,38 @@ func TestN3ConsequenceProvisionalIntentCannotAuthorize(t *testing.T) {
 		t.Fatalf("OpenIntent = %q, want %q", openedAction, action)
 	}
 
+	// Wrong or empty actor identity fails Authorize BEFORE signing and matches
+	// both consequence.ErrInvalid and decision.ErrInvalid.
+	if badIntent, err := Authorize(spec, nil, "", initial, aesKey[:], observer, action, n3ConsequenceReducer); !errors.Is(err, ErrInvalid) || !errors.Is(err, decision.ErrInvalid) || len(badIntent.Action.Signature) != 0 {
+		t.Fatalf("Authorize(wrong actor) = (sig=%d, err=%v), want ErrInvalid+decision.ErrInvalid", len(badIntent.Action.Signature), err)
+	}
+	if badIntent, err := Authorize(spec, nil, "", initial, aesKey[:], nex.Identity{}, action, n3ConsequenceReducer); !errors.Is(err, ErrInvalid) || !errors.Is(err, decision.ErrInvalid) || len(badIntent.Action.Signature) != 0 {
+		t.Fatalf("Authorize(empty actor) = (sig=%d, err=%v), want ErrInvalid+decision.ErrInvalid", len(badIntent.Action.Signature), err)
+	}
+
 	// Forging a Step directly from a provisional Intent (without observer signature
-	// or with actor acting as self-observer) must fail fail-closed.
+	// or with actor acting as self-observer) must fail closed with ErrInvalid.
 	forgedStep := Step{
 		Action:    intent.Action,
 		Before:    intent.Before,
 		After:     nex.Hash([]byte(`{"seq":1,"balance":125}`)),
 		ActionBox: intent.ActionBox,
 	}
-	if err := Verify(spec, []Step{forgedStep}, forgedStep.Outcome.ID()); !errors.Is(err, ErrInvalid) && err == nil {
-		t.Fatalf("expected Verify to reject unsigned forged step, got %v", err)
+	if err := Verify(spec, []Step{forgedStep}, forgedStep.Outcome.ID()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Verify(unsigned forged step) = %v, want ErrInvalid", err)
 	}
-	if _, err := Replay(spec, []Step{forgedStep}, forgedStep.Outcome.ID(), initial, aesKey[:], n3ConsequenceReducer); err == nil {
-		t.Fatalf("expected Replay to reject provisional forged step")
+	if _, err := Replay(spec, []Step{forgedStep}, forgedStep.Outcome.ID(), initial, aesKey[:], n3ConsequenceReducer); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Replay(provisional forged step) = %v, want ErrInvalid", err)
+	}
+
+	// Provisional Intent with no committed Step cannot produce a Disclosure.
+	if d, err := Disclose(spec, nil, "", initial, aesKey[:], n3ConsequenceReducer); !errors.Is(err, ErrInvalid) || len(d.State) != 0 {
+		t.Fatalf("Disclose(provisional empty steps) = (len=%d, err=%v), want ErrInvalid", len(d.State), err)
+	}
+
+	// Unconfirmed evidence fails Observe BEFORE signing an outcome.
+	if badStep, badState, err := Observe(spec, nil, "", initial, aesKey[:], observer, intent, []byte(`{"confirmed":false}`), n3ConsequenceReducer); err == nil || len(badState) != 0 || len(badStep.Outcome.Signature) != 0 {
+		t.Fatalf("Observe(unconfirmed evidence) unexpectedly succeeded: sig=%d state=%q err=%v", len(badStep.Outcome.Signature), badState, err)
 	}
 
 	// Actor cannot self-observe an Intent when Observer is distinct.
@@ -126,9 +145,29 @@ func TestN3ConsequenceProvisionalIntentCannotAuthorize(t *testing.T) {
 		t.Fatalf("Replay state = %q, want %q", replayed, state1)
 	}
 
-	// Verification against empty/stale head while step exists must fail closed.
-	if err := Verify(spec, []Step{step1}, ""); !errors.Is(err, ErrStale) && err == nil {
-		t.Fatalf("expected Verify with empty head to reject committed step, got %v", err)
+	// Selective Disclosure opens only the committed final state and fails closed on tampering.
+	disc, err := Disclose(spec, []Step{step1}, head1, initial, aesKey[:], n3ConsequenceReducer)
+	if err != nil {
+		t.Fatalf("Disclose(step1): %v", err)
+	}
+	if string(disc.State) != string(state1) {
+		t.Fatalf("Disclose state = %q, want %q", disc.State, state1)
+	}
+	if err := VerifyDisclosure(spec, []Step{step1}, head1, disc); err != nil {
+		t.Fatalf("VerifyDisclosure(step1): %v", err)
+	}
+	tamperedDisc := Disclosure{State: append([]byte(nil), disc.State...), Salt: append([]byte(nil), disc.Salt...)}
+	tamperedDisc.State[0] ^= 0x01
+	if err := VerifyDisclosure(spec, []Step{step1}, head1, tamperedDisc); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("VerifyDisclosure(tampered state) = %v, want ErrInvalid", err)
+	}
+	if err := VerifyDisclosure(spec, []Step{step1}, "", disc); !errors.Is(err, ErrStale) {
+		t.Fatalf("VerifyDisclosure(empty head) = %v, want ErrStale", err)
+	}
+
+	// Verification against empty/stale head while step exists must fail closed with ErrStale.
+	if err := Verify(spec, []Step{step1}, ""); !errors.Is(err, ErrStale) {
+		t.Fatalf("Verify(empty head) = %v, want ErrStale", err)
 	}
 }
 
@@ -216,15 +255,17 @@ func TestN3ConsequenceTamperAndSeparationFailClosed(t *testing.T) {
 		t.Fatalf("Replay(attacker outcome) = %v, want ErrInvalid", rErr)
 	}
 
-	// Self-observation / colliding actor==observer identity fails closed in Append/Observe.
+	// Self-observation / colliding actor==observer identity fails closed with ErrInvalid.
 	sameSpec := spec
 	sameSpec.Observer = actorPub
-	if _, _, err := Append(sameSpec, nil, "", initial, aesKey[:], actor, actor, []byte(`{"delta":1}`), []byte(`{"confirmed":true}`), n3ConsequenceReducer); err == nil {
-		// Even if two distinct identities aren't enforced by Spec alone, wrong key or tampered outcome fails.
-		badOutcomeStep := step1
-		badOutcomeStep.Outcome = decision.Node{Signature: []byte("tampered")}
-		if vErr := Verify(spec, []Step{badOutcomeStep}, badOutcomeStep.Outcome.ID()); !errors.Is(vErr, ErrInvalid) {
-			t.Fatalf("Verify(tampered outcome) = %v, want ErrInvalid", vErr)
-		}
+	if st, _, err := Append(sameSpec, nil, "", initial, aesKey[:], actor, actor, []byte(`{"delta":1}`), []byte(`{"confirmed":true}`), n3ConsequenceReducer); !errors.Is(err, ErrInvalid) || len(st.Action.Signature) != 0 || len(st.Outcome.Signature) != 0 {
+		t.Fatalf("Append(actor==observer) = (aSig=%d, oSig=%d, err=%v), want ErrInvalid", len(st.Action.Signature), len(st.Outcome.Signature), err)
+	}
+
+	// Tampered Outcome signature unconditionally fails Verify with ErrInvalid.
+	badOutcomeStep := step1
+	badOutcomeStep.Outcome = decision.Node{Signature: []byte("tampered")}
+	if vErr := Verify(spec, []Step{badOutcomeStep}, badOutcomeStep.Outcome.ID()); !errors.Is(vErr, ErrInvalid) {
+		t.Fatalf("Verify(tampered outcome) = %v, want ErrInvalid", vErr)
 	}
 }
