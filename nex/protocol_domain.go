@@ -46,6 +46,35 @@ const (
 	WorkUnreported   WorkOutcome = "unreported_at_deadline"
 )
 
+// ValidWorkOutcome reports whether w is one of the canonical non-empty WorkOutcome values.
+func ValidWorkOutcome(w WorkOutcome) bool {
+	switch w {
+	case WorkCompleted, WorkAttempted, WorkRejected, WorkFailedSafely, WorkViolated, WorkSpecDefect, WorkUnreported:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateWorkOutcome verifies that w is a valid non-empty canonical WorkOutcome,
+// rejecting malformed or concatenated strings before signing or submission.
+func ValidateWorkOutcome(w WorkOutcome) error {
+	if ValidWorkOutcome(w) {
+		return nil
+	}
+	return newValidationError(
+		ErrProtocolEvidence,
+		"work_outcome",
+		fmt.Sprintf("invalid work_outcome %q", w),
+		"use completed, attempted, rejected, failed_safely, violation_reported, specification_defect_reported, or unreported_at_deadline",
+	)
+}
+
+// Validate checks that w is a valid non-empty canonical WorkOutcome.
+func (w WorkOutcome) Validate() error {
+	return ValidateWorkOutcome(w)
+}
+
 // ExecutionAttestation optionally binds non-authoritative runtime provenance
 // (provider family, model ID, cost tier, escalation rung, or metadata hash)
 // so offline verification can audit cross-family diversity and escalation history.

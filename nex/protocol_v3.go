@@ -2315,26 +2315,28 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 
 // StageReport is an Ed25519-signed worker deliverable report for one stage.
 type StageReport struct {
-	ProtocolID  string `json:"protocol_id"`
-	SpecDigest  string `json:"spec_digest,omitempty"`
-	StageID     string `json:"stage_id"`
-	WorkerID    string `json:"worker_id"`
-	ModelFamily string `json:"model_family,omitempty"`
-	Digest      string `json:"digest"`
-	Summary     string `json:"summary,omitempty"`
-	SubmittedAt int64  `json:"submitted_at"`
-	Signature   []byte `json:"signature"`
+	ProtocolID  string      `json:"protocol_id"`
+	SpecDigest  string      `json:"spec_digest,omitempty"`
+	StageID     string      `json:"stage_id"`
+	WorkerID    string      `json:"worker_id"`
+	ModelFamily string      `json:"model_family,omitempty"`
+	Digest      string      `json:"digest"`
+	Summary     string      `json:"summary,omitempty"`
+	WorkOutcome WorkOutcome `json:"work_outcome,omitempty"`
+	SubmittedAt int64       `json:"submitted_at"`
+	Signature   []byte      `json:"signature"`
 }
 
 type stageReportSignPayload struct {
-	ProtocolID  string `json:"protocol_id"`
-	SpecDigest  string `json:"spec_digest,omitempty"`
-	StageID     string `json:"stage_id"`
-	WorkerID    string `json:"worker_id"`
-	ModelFamily string `json:"model_family,omitempty"`
-	Digest      string `json:"digest"`
-	Summary     string `json:"summary,omitempty"`
-	SubmittedAt int64  `json:"submitted_at"`
+	ProtocolID  string      `json:"protocol_id"`
+	SpecDigest  string      `json:"spec_digest,omitempty"`
+	StageID     string      `json:"stage_id"`
+	WorkerID    string      `json:"worker_id"`
+	ModelFamily string      `json:"model_family,omitempty"`
+	Digest      string      `json:"digest"`
+	Summary     string      `json:"summary,omitempty"`
+	WorkOutcome WorkOutcome `json:"work_outcome,omitempty"`
+	SubmittedAt int64       `json:"submitted_at"`
 }
 
 func validateStageReportFields(report StageReport) error {
@@ -2357,6 +2359,14 @@ func validateStageReportFields(report StageReport) error {
 	}
 	if err := validateUTF8TextField(ErrProtocolV3Transcript, "summary", report.Summary, true, maxProtocolV3TextBytes, "", "keep summary <= 4096 bytes"); err != nil {
 		return err
+	}
+	if report.WorkOutcome != "" && !ValidWorkOutcome(report.WorkOutcome) {
+		return newValidationError(
+			ErrProtocolV3Transcript,
+			"work_outcome",
+			fmt.Sprintf("invalid work_outcome %q", report.WorkOutcome),
+			"omit work_outcome or use completed, attempted, rejected, failed_safely, violation_reported, specification_defect_reported, or unreported_at_deadline",
+		)
 	}
 	if err := validatePositiveTimestamp(ErrProtocolV3Transcript, "submitted_at", report.SubmittedAt); err != nil {
 		return err
@@ -2387,6 +2397,7 @@ func SignStageReport(worker Identity, report StageReport) (StageReport, error) {
 		ModelFamily: out.ModelFamily,
 		Digest:      out.Digest,
 		Summary:     out.Summary,
+		WorkOutcome: out.WorkOutcome,
 		SubmittedAt: out.SubmittedAt,
 	})
 	if err != nil {
@@ -2419,6 +2430,7 @@ func verifyStageReportKnownSigner(pub Public, report StageReport) error {
 		ModelFamily: report.ModelFamily,
 		Digest:      report.Digest,
 		Summary:     report.Summary,
+		WorkOutcome: report.WorkOutcome,
 		SubmittedAt: report.SubmittedAt,
 	}, report.Signature)
 }

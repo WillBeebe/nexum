@@ -293,12 +293,7 @@ func (b TaskTerminalBindingV3) Digest() (string, error) {
 }
 
 func validWorkOutcomeV3(w WorkOutcome) bool {
-	switch w {
-	case "", WorkCompleted, WorkAttempted, WorkRejected, WorkFailedSafely, WorkViolated, WorkSpecDefect, WorkUnreported:
-		return true
-	default:
-		return false
-	}
+	return w == "" || ValidWorkOutcome(w)
 }
 
 func validateTaskTerminalBindingV3Shape(b TaskTerminalBindingV3) error {
@@ -329,7 +324,12 @@ func validateTaskTerminalBindingV3Shape(b TaskTerminalBindingV3) error {
 		return fmt.Errorf("%w: invalid selected_report_digest", ErrTerminalBindingMismatch)
 	}
 	if !validWorkOutcomeV3(b.WorkOutcome) {
-		return fmt.Errorf("%w: invalid work_outcome %q", ErrTerminalBindingMismatch, b.WorkOutcome)
+		return newValidationError(
+			ErrTerminalBindingMismatch,
+			"work_outcome",
+			fmt.Sprintf("invalid work_outcome %q", b.WorkOutcome),
+			"use completed, attempted, rejected, failed_safely, violation_reported, specification_defect_reported, or unreported_at_deadline",
+		)
 	}
 	if b.SoDPolicyDigest != "" && !protocolHash(b.SoDPolicyDigest) {
 		return fmt.Errorf("%w: invalid sod_policy_digest", ErrTerminalBindingMismatch)
@@ -640,6 +640,7 @@ type derivedStageFact struct {
 	hasWinner           bool
 	workerID            string
 	targetDigest        string
+	reportWorkOutcome   WorkOutcome
 	quorumStatus        QuorumStatus
 	hasQuorumOrReviews  bool
 	reviewingWitnesses  []string
@@ -713,6 +714,7 @@ func verifyAndDeriveTranscriptV3(
 			sf.workerID = se.Report.WorkerID
 			workerFamily = se.Report.ModelFamily
 			sf.targetDigest = se.Report.Digest
+			sf.reportWorkOutcome = se.Report.WorkOutcome
 		}
 		if se.Speculative != nil && se.Speculative.Winner != nil {
 			sf.hasWinner = true
@@ -835,6 +837,9 @@ func verifyTerminalAgainstTranscript(
 		if terminal.Outcome == TaskAccepted {
 			if !sf.hasReport && !sf.hasWinner {
 				return fmt.Errorf("%w: accepted outcome requires verified report or speculative winner on selected stage", ErrTerminalBindingMismatch)
+			}
+			if sf.reportWorkOutcome != "" && sf.reportWorkOutcome != WorkCompleted {
+				return fmt.Errorf("%w: accepted outcome conflicts with stage report work_outcome %q", ErrTerminalBindingMismatch, sf.reportWorkOutcome)
 			}
 			if sf.hasQuorumOrReviews && sf.quorumStatus != QuorumAccepted {
 				return fmt.Errorf("%w: accepted outcome conflicts with stage quorum status %q", ErrTerminalBindingMismatch, sf.quorumStatus)

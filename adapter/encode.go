@@ -120,12 +120,24 @@ func validateProtocolCommandV3(cmd ProtocolCommandV3) error {
 		if cmd.Transcript.ProtocolID != cmd.ProtocolID {
 			return ErrForeign
 		}
+		for _, se := range cmd.Transcript.Stages {
+			if se.Report != nil && se.Report.WorkOutcome != "" {
+				if err := nex.ValidateWorkOutcome(se.Report.WorkOutcome); err != nil {
+					return err
+				}
+			}
+		}
 	case ProtocolActionFinalizeV3:
 		if cmd.Authority == nil || cmd.Terminal == nil || cmd.Spec != nil || cmd.Transcript != nil {
 			return ErrItem
 		}
 		if cmd.Terminal.ProtocolID != cmd.ProtocolID {
 			return ErrForeign
+		}
+		if cmd.Terminal.WorkOutcome != "" {
+			if err := nex.ValidateWorkOutcome(cmd.Terminal.WorkOutcome); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

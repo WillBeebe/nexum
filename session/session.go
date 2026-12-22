@@ -658,6 +658,16 @@ func (s *Session) stage(in ApplyInput) error {
 	if err := adapterID(in.Request); err != nil || adapterID(in.ProtocolID) != nil || adapterID(in.Destination) != nil {
 		return adapter.ErrItem
 	}
+	if in.Outcome != "" {
+		if err := nex.ValidateTaskOutcome(in.Outcome); err != nil {
+			return err
+		}
+	}
+	if in.WorkOutcome != "" {
+		if err := nex.ValidateWorkOutcome(in.WorkOutcome); err != nil {
+			return err
+		}
+	}
 	for _, field := range []string{in.Stage, in.ModelFamily, in.Summary, in.Reason, in.Assessment, in.Disposition, in.Method} {
 		if field != "" && boundedText(field) != nil {
 			return adapter.ErrItem
@@ -727,6 +737,7 @@ func (s *Session) stage(in ApplyInput) error {
 			ModelFamily: modelFamily,
 			Digest:      digest,
 			Summary:     summary,
+			WorkOutcome: in.WorkOutcome,
 			SubmittedAt: int64(s.currentHeightLocked()),
 		})
 		if err != nil {

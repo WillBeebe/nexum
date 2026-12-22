@@ -53,6 +53,49 @@ type TaskResult struct {
 	Artifacts []TaskArtifact
 }
 
+// ValidateTaskResult checks structural and domain invariants on r (lease bounds,
+// terminal head digest, canonical TaskOutcome, and artifact slots) before
+// persistence, handoff construction, or signing.
+func ValidateTaskResult(r TaskResult) error {
+	if !protocolHash(r.Lease.GoalID) || !protocolHash(r.Lease.TaskID) ||
+		!validAccordID(r.Lease.ProtocolID) || !protocolHash(r.Lease.WorkerID) ||
+		validateOperationID(r.Lease.RequestID) != nil {
+		return newValidationError(ErrTaskResult, "lease", "invalid TaskLease identifiers", "provide valid GoalID, TaskID, ProtocolID, WorkerID, and RequestID")
+	}
+	if r.Lease.Generation == 0 || r.Lease.Generation > MaxSafeJSONUint ||
+		r.Lease.LeaseUntilHeight < 2 || r.Lease.LeaseUntilHeight > MaxSafeJSONUint {
+		return newValidationError(ErrTaskResult, "lease", "invalid TaskLease generation or lease_until_height", "set Generation >= 1 and LeaseUntilHeight >= 2")
+	}
+	if err := validateSubLeaseCheckpoint(r.Lease); err != nil {
+		return fmt.Errorf("%w: %w", ErrTaskResult, err)
+	}
+	if !protocolHash(r.Head) {
+		return validateProtocolHashField(ErrTaskResult, "head", r.Head, "provide a 64-char lowercase hex SHA-256 terminal head")
+	}
+	if err := ValidateTaskOutcome(r.Outcome); err != nil {
+		return err
+	}
+	if len(r.Artifacts) > 64 {
+		return newBoundValidationError(ErrTaskResult, "artifacts", int64(len(r.Artifacts)), 64, "artifacts count exceeds 64", "keep artifacts <= 64")
+	}
+	seenSlots := make(map[string]bool, len(r.Artifacts))
+	for i, a := range r.Artifacts {
+		if !coordinationName(a.Slot) || !protocolHash(a.Digest) {
+			return newValidationError(ErrTaskResult, fmt.Sprintf("artifacts[%d]", i), "invalid artifact slot or digest", "provide valid slot name and 64-char SHA-256 digest")
+		}
+		if seenSlots[a.Slot] {
+			return newValidationError(ErrTaskResult, fmt.Sprintf("artifacts[%d].slot", i), fmt.Sprintf("duplicate artifact slot %q", a.Slot), "deduplicate artifact slots")
+		}
+		seenSlots[a.Slot] = true
+	}
+	return nil
+}
+
+// Validate checks structural and domain invariants on r.
+func (r TaskResult) Validate() error {
+	return ValidateTaskResult(r)
+}
+
 type taskCheckpoint struct {
 	Version      int
 	Lease        TaskLease
@@ -974,6 +1017,9 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 
 func taskResultV3(task TaskSpec, lease TaskLease, bundle ProtocolV3EvidenceBundle, head string, resolvedDeps []TaskDependency) (TaskResult, error) {
 	term := bundle.Terminal
+	if !validWorkOutcomeV3(term.WorkOutcome) {
+		return TaskResult{}, ErrTaskResult
+	}
 	result := TaskResult{Lease: cloneTaskLease(lease), Head: head}
 	switch term.Outcome {
 	case TaskIncomplete:
@@ -982,7 +1028,7 @@ func taskResultV3(task TaskSpec, lease TaskLease, bundle ProtocolV3EvidenceBundl
 		}
 		result.Outcome = TaskIncomplete
 	case TaskAccepted:
-		if term.ProtocolPhase != "complete" || term.ResolutionOutcome != "accept" || term.Manifest == nil {
+		if term.ProtocolPhase != "complete" || term.ResolutionOutcome != "accept" || term.WorkOutcome != WorkCompleted || term.Manifest == nil {
 			return TaskResult{}, ErrTaskResult
 		}
 		if err := matchPlannedDependencies(task.PlannedDependencies, resolvedDeps); err != nil {
