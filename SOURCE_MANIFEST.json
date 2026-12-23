@@ -4,6 +4,10 @@
     "sha256": "48ece0d6c0e953f75a3db0b8533f2754d1f3c5e9ef83fadfc15955f4cf68fe89"
   },
   {
+    "path": "AGENTS.md",
+    "sha256": "d266770745f65d4e4b4a3112fe08e8c46d11aa89e4c2b20ae3a30007285cc8de"
+  },
+  {
     "path": "CHANGELOG.md",
     "sha256": "edff81e2e2ad0a79c02a2644059c1c9ba27316e31676f1aa0be3bbae86458a52"
   },
