@@ -1,4 +1,4 @@
-github.com/WillBeebe/mater v0.1.0 h1:sxPdm/OLHu5Wr5msgYE3RS6kJ5TTLdasqEJJ4KnF/eQ=
-github.com/WillBeebe/mater v0.1.0/go.mod h1:WunKY2clP0Gg+21lRbF5ikLtvwl4oBdN3toZSYBQ1Vs=
+github.com/WillBeebe/mater v0.2.0 h1:pWkHNzO4Vkn4ScVuGfvca5UthESuz5k06Hu6hMCoG+A=
+github.com/WillBeebe/mater v0.2.0/go.mod h1:WunKY2clP0Gg+21lRbF5ikLtvwl4oBdN3toZSYBQ1Vs=
 golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
 golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
