@@ -1,0 +1,212 @@
+fari 4
+# Pure discrete Nexum v3 protocol policy rules (privacy, vetoes, outcomes,
+# appeals, epochs, and quorum settlement state machine).
+
+choice BallotPrivacyV3
+    Public
+    TwoPhaseSealed
+    ThresholdPaillier
+    RetiredSealedPaillier
+    OtherPrivacy
+end
+
+choice VetoModeV3
+    Disabled
+    Blocking
+    Overridable
+    OtherVeto
+end
+
+choice AccordPhaseV3
+    Open
+    Decided
+    Deadlocked
+    Expired
+    OtherPhase
+end
+
+choice TaskOutcomeV3
+    Accepted
+    Rejected
+    Incomplete
+    OtherOutcome
+end
+
+choice WorkOutcomeV3
+    Completed
+    Attempted
+    WorkRejected
+    FailedSafely
+    ViolationReported
+    SpecDefectReported
+    UnreportedAtDeadline
+    EmptyWorkOutcome
+    OtherWorkOutcome
+end
+
+choice DispositionV3
+    Continue
+    Retry
+    Renegotiate
+    Refuse
+    Hold
+    Remediate
+    EmptyDisposition
+    OtherDisposition
+end
+
+choice TransitionReasonV3
+    InitialAssignment
+    ConfirmedTerminalLoss
+    ExplicitRelease
+    AuthorizedRevocation
+    OtherTransitionReason
+end
+
+choice AppealVerdictOption
+    AppealReject
+    AppealRemand
+    AppealUphold
+    OtherAppealOption
+end
+
+choice BallotPositionV3
+    BallotApprove
+    BallotDissent
+    BallotAbstain
+    OtherBallotPosition
+end
+
+choice QuorumStatusV3
+    QuorumPending
+    QuorumAccepted
+    QuorumRejected
+end
+
+export decision v3_privacy_allowed(privacy: BallotPrivacyV3) -> Bool ! {}
+    return match privacy
+        Public            -> true
+        TwoPhaseSealed    -> true
+        ThresholdPaillier -> true
+        _                 -> false
+    end
+end
+
+export decision veto_allowed_for_privacy(privacy: BallotPrivacyV3, veto: VetoModeV3) -> Bool ! {}
+    return match privacy | veto
+        Public            | Disabled    -> true
+        Public            | Blocking    -> true
+        Public            | Overridable -> true
+        TwoPhaseSealed    | Disabled    -> true
+        ThresholdPaillier | Disabled    -> true
+        _                 | _           -> false
+    end
+end
+
+export decision accord_phase_is_terminal(phase: AccordPhaseV3) -> Bool ! {}
+    return match phase
+        Decided    -> true
+        Deadlocked -> true
+        Expired    -> true
+        _          -> false
+    end
+end
+
+export decision allowed_protocol_disposition(d: DispositionV3) -> Bool ! {}
+    return match d
+        Continue    -> true
+        Retry       -> true
+        Renegotiate -> true
+        Refuse      -> true
+        _           -> false
+    end
+end
+
+export decision allowed_binding_disposition(d: DispositionV3) -> Bool ! {}
+    return match d
+        Continue    -> true
+        Retry       -> true
+        Renegotiate -> true
+        Refuse      -> true
+        Hold        -> true
+        Remediate   -> true
+        _           -> false
+    end
+end
+
+export decision valid_work_outcome(w: WorkOutcomeV3) -> Bool ! {}
+    return match w
+        Completed            -> true
+        Attempted            -> true
+        WorkRejected         -> true
+        FailedSafely         -> true
+        ViolationReported    -> true
+        SpecDefectReported   -> true
+        UnreportedAtDeadline -> true
+        _                    -> false
+    end
+end
+
+export decision valid_terminal_outcome(outcome: TaskOutcomeV3, work: WorkOutcomeV3) -> Bool ! {}
+    return match outcome | work
+        Accepted   | Completed            -> true
+        Rejected   | Completed            -> true
+        Rejected   | Attempted            -> true
+        Rejected   | WorkRejected         -> true
+        Rejected   | FailedSafely         -> true
+        Rejected   | ViolationReported    -> true
+        Rejected   | SpecDefectReported   -> true
+        Rejected   | UnreportedAtDeadline -> true
+        Rejected   | EmptyWorkOutcome     -> true
+        Incomplete | Completed            -> true
+        Incomplete | Attempted            -> true
+        Incomplete | WorkRejected         -> true
+        Incomplete | FailedSafely         -> true
+        Incomplete | ViolationReported    -> true
+        Incomplete | SpecDefectReported   -> true
+        Incomplete | UnreportedAtDeadline -> true
+        Incomplete | EmptyWorkOutcome     -> true
+        _          | _                    -> false
+    end
+end
+
+export decision transition_reason_valid_for_epoch(reason: TransitionReasonV3, initial_epoch: Bool) -> Bool ! {}
+    return match reason | initial_epoch
+        InitialAssignment     | true  -> true
+        ConfirmedTerminalLoss | false -> true
+        ExplicitRelease       | false -> true
+        AuthorizedRevocation  | false -> true
+        _                     | _     -> false
+    end
+end
+
+export decision appeal_ballot_choice_valid(option: AppealVerdictOption, pos: BallotPositionV3) -> Bool ! {}
+    return match option | pos
+        AppealReject | BallotApprove -> true
+        AppealRemand | BallotApprove -> true
+        AppealUphold | BallotApprove -> true
+        AppealUphold | BallotAbstain -> true
+        _            | _             -> false
+    end
+end
+
+export decision quorum_early_outcome(
+    approvals_met: Bool,
+    families_met: Bool,
+    avg_score_met: Bool,
+    major_exceeded: Bool,
+    quorum_unreachable: Bool,
+    families_unreachable: Bool,
+    score_unreachable: Bool,
+    remaining_zero: Bool
+) -> QuorumStatusV3 ! {}
+    return match major_exceeded | quorum_unreachable | families_unreachable | score_unreachable | approvals_met | families_met | avg_score_met | remaining_zero
+        true  | _     | _     | _     | _     | _     | _     | _     -> QuorumRejected
+        false | true  | _     | _     | _     | _     | _     | _     -> QuorumRejected
+        false | false | true  | _     | _     | _     | _     | _     -> QuorumRejected
+        false | false | false | true  | _     | _     | _     | _     -> QuorumRejected
+        false | false | false | false | true  | true  | true  | _     -> QuorumAccepted
+        false | false | false | false | true  | true  | false | true  -> QuorumRejected
+        _     | _     | _     | _     | _     | _     | _     | _     -> QuorumPending
+    end
+end

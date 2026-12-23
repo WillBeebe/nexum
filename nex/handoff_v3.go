@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
 
 // Domain separation prefixes for native V3 task claims, terminal bindings,
@@ -362,20 +364,22 @@ func validateTaskTerminalBindingV3Shape(b TaskTerminalBindingV3) error {
 		}
 	}
 
+	if len(b.Outcome) > 32 || len(b.ProtocolPhase) > 32 || len(b.ResolutionOutcome) > 32 || len(b.WorkOutcome) > 32 || len(b.Disposition) > 32 ||
+		!validUTF8NoControl(string(b.Outcome)) || !validUTF8NoControl(b.ProtocolPhase) || !validUTF8NoControl(b.ResolutionOutcome) || !validUTF8NoControl(string(b.WorkOutcome)) || !validUTF8NoControl(b.Disposition) {
+		return fmt.Errorf("%w: invalid outcome or disposition fields", ErrTerminalBindingMismatch)
+	}
+	mres, merr := protov3.TryValidateTerminalOutcomeMatrix(
+		string(b.Outcome), b.ProtocolPhase, b.ResolutionOutcome, string(b.WorkOutcome), b.Disposition,
+		true, b.SelectedStageID != "", b.SelectedReportDigest != "", b.Manifest != nil, len(b.IncompleteArtifacts) != 0, len(b.SuccessorSpecDigests) != 0,
+	)
+	if merr != nil {
+		return fmt.Errorf("%w: %v", ErrTerminalBindingMismatch, merr)
+	}
+	if !mres.Ok {
+		return fmt.Errorf("%w: %s", ErrTerminalBindingMismatch, mres.Err.Reason)
+	}
 	switch b.Outcome {
 	case TaskAccepted:
-		if b.ProtocolPhase != "complete" || b.ResolutionOutcome != "accept" || b.WorkOutcome != WorkCompleted {
-			return fmt.Errorf("%w: accepted outcome requires complete/accept/completed", ErrTerminalBindingMismatch)
-		}
-		if !allowedProtocolDisposition(b.Disposition) {
-			return fmt.Errorf("%w: invalid disposition %q", ErrTerminalBindingMismatch, b.Disposition)
-		}
-		if b.SelectedStageID == "" || b.SelectedReportDigest == "" {
-			return fmt.Errorf("%w: accepted outcome requires selected_stage_id and selected_report_digest", ErrTerminalBindingMismatch)
-		}
-		if b.Manifest == nil || len(b.IncompleteArtifacts) != 0 {
-			return fmt.Errorf("%w: accepted outcome requires manifest and no incomplete_artifacts", ErrTerminalBindingMismatch)
-		}
 		// Every returned artifact must match a reviewed (Name, Digest) in Manifest.Outputs.
 		for _, art := range b.Artifacts {
 			idx := slices.IndexFunc(b.Manifest.Outputs, func(na NamedArtifact) bool {
@@ -385,20 +389,7 @@ func validateTaskTerminalBindingV3Shape(b TaskTerminalBindingV3) error {
 				return fmt.Errorf("%w: artifact %q not backed by manifest.outputs", ErrTerminalBindingMismatch, art.Slot)
 			}
 		}
-	case TaskRejected:
-		if b.ProtocolPhase != "complete" || (b.ResolutionOutcome != "reject" && b.ResolutionOutcome != "breach") {
-			return fmt.Errorf("%w: rejected outcome requires complete + reject|breach", ErrTerminalBindingMismatch)
-		}
-		if !allowedProtocolDisposition(b.Disposition) || len(b.IncompleteArtifacts) != 0 {
-			return fmt.Errorf("%w: invalid disposition or incomplete_artifacts on rejected outcome", ErrTerminalBindingMismatch)
-		}
 	case TaskIncomplete:
-		if b.ProtocolPhase != "incomplete" || b.ResolutionOutcome != "incomplete" || b.Disposition != "" {
-			return fmt.Errorf("%w: incomplete outcome requires phase=incomplete, resolution=incomplete, empty disposition", ErrTerminalBindingMismatch)
-		}
-		if len(b.SuccessorSpecDigests) != 0 {
-			return fmt.Errorf("%w: incomplete outcome cannot propose successors", ErrTerminalBindingMismatch)
-		}
 		// Every artifact must correspond to IncompleteArtifacts.
 		if len(b.Artifacts) != len(b.IncompleteArtifacts) {
 			return fmt.Errorf("%w: incomplete artifacts count mismatch", ErrTerminalBindingMismatch)
@@ -411,8 +402,6 @@ func validateTaskTerminalBindingV3Shape(b TaskTerminalBindingV3) error {
 				return fmt.Errorf("%w: incomplete artifact %q missing from incomplete_artifacts", ErrTerminalBindingMismatch, art.Slot)
 			}
 		}
-	default:
-		return fmt.Errorf("%w: invalid outcome %q", ErrTerminalBindingMismatch, b.Outcome)
 	}
 	return nil
 }

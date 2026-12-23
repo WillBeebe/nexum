@@ -2,7 +2,8 @@ package nex
 
 import (
 	"slices"
-	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
 )
 
 // BallotMode controls how many options a single participant may approve.
@@ -107,22 +108,45 @@ type OptionTally struct {
 }
 
 func allowedBallotPosition(pos BallotPosition) bool {
-	return pos == BallotApprove || pos == BallotDissent || pos == BallotAbstain
+	return len(pos) <= 64 && govcore.AllowedBallotPosition(string(pos))
+}
+
+func toGovRoleReqs(reqs []RoleRequirement) []govcore.RoleReq {
+	out := make([]govcore.RoleReq, len(reqs))
+	for i, r := range reqs {
+		out[i] = govcore.RoleReq{Role: r.Role, MinApprovals: r.MinApprovals, MinWeight: r.MinWeight}
+	}
+	return out
+}
+
+func toF5UintMap(m map[string]uint64) govcore.F5Map[string, uint64] {
+	entries := make([]govcore.F5MapEntry[string, uint64], 0, len(m))
+	for k, v := range m {
+		entries = append(entries, govcore.F5MapEntry[string, uint64]{Key: k, Val: v})
+	}
+	slices.SortFunc(entries, func(a, b govcore.F5MapEntry[string, uint64]) int {
+		if a.Key < b.Key {
+			return -1
+		}
+		if a.Key > b.Key {
+			return 1
+		}
+		return 0
+	})
+	return govcore.F5Map[string, uint64]{Entries: entries}
 }
 
 func validateRoleRequirements(reqs []RoleRequirement, roleVoterCount, roleVoterWeight map[string]uint64) error {
-	if len(reqs) > maxAccordDomainRoles {
+	if len(reqs) > maxAccordDomainRoles || len(roleVoterCount) > 512 || len(roleVoterWeight) > 512 {
 		return ErrAccordSpec
 	}
-	seen := make(map[string]bool, len(reqs))
 	for _, r := range reqs {
-		if !validAccordID(r.Role) || seen[r.Role] || r.MinApprovals < 1 {
+		if len(r.Role) > 128 {
 			return ErrAccordSpec
 		}
-		if roleVoterCount[r.Role] < r.MinApprovals || roleVoterWeight[r.Role] < r.MinWeight {
-			return ErrAccordSpec
-		}
-		seen[r.Role] = true
+	}
+	if !govcore.ValidateRoleRequirements(toGovRoleReqs(reqs), toF5UintMap(roleVoterCount), toF5UintMap(roleVoterWeight)) {
+		return ErrAccordSpec
 	}
 	return nil
 }
@@ -131,31 +155,15 @@ func mergeMandatoryRoles(global, extra []RoleRequirement) []RoleRequirement {
 	if len(global) == 0 && len(extra) == 0 {
 		return nil
 	}
-	merged := make(map[string]RoleRequirement, len(global)+len(extra))
-	for _, r := range global {
-		merged[r.Role] = r
-	}
-	for _, r := range extra {
-		if cur, ok := merged[r.Role]; ok {
-			if r.MinApprovals > cur.MinApprovals {
-				cur.MinApprovals = r.MinApprovals
-			}
-			if r.MinWeight > cur.MinWeight {
-				cur.MinWeight = r.MinWeight
-			}
-			merged[r.Role] = cur
-		} else {
-			merged[r.Role] = r
+	if len(global) <= 32 && len(extra) <= 32 {
+		merged := govcore.MergeMandatoryRoles(toGovRoleReqs(global), toGovRoleReqs(extra))
+		out := make([]RoleRequirement, len(merged))
+		for i, r := range merged {
+			out[i] = RoleRequirement{Role: r.Role, MinApprovals: r.MinApprovals, MinWeight: r.MinWeight}
 		}
+		return out
 	}
-	out := make([]RoleRequirement, 0, len(merged))
-	for _, r := range merged {
-		out = append(out, r)
-	}
-	slices.SortFunc(out, func(a, b RoleRequirement) int {
-		return strings.Compare(a.Role, b.Role)
-	})
-	return out
+	return nil
 }
 
 func cloneEvidenceSummary(facts []VerifiedEvidenceFact) []VerifiedEvidenceFact {

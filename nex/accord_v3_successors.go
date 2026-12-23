@@ -3,6 +3,8 @@ package nex
 import (
 	"fmt"
 	"slices"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
 )
 
 // AccordV3SuccessorSetDomain domain-separates the SHA-256 commitment over a
@@ -55,23 +57,27 @@ func ValidateSuccessorV3Specs(proposedDigests []string, specs []ProtocolSpecV3) 
 	if len(specs) == 0 || len(specs) > maxReturnSuccessorSpecs {
 		return ErrAccordBinding
 	}
-	if len(proposedDigests) == 0 || !uniqueStrings(proposedDigests, maxAccordEvidence*maxReturnSuccessorSpecs, protocolHash) {
+	if len(proposedDigests) == 0 || len(proposedDigests) > 256 {
 		return ErrAccordBinding
 	}
-	allowed := make(map[string]bool, len(proposedDigests))
 	for _, d := range proposedDigests {
-		allowed[d] = true
+		if len(d) > 64 {
+			return ErrAccordBinding
+		}
 	}
-	seen := make(map[string]bool, len(specs))
-	for _, s := range specs {
+	candDigests := make([]string, len(specs))
+	for i, s := range specs {
 		if s.Version != ProtocolVersionV3 || s.Validate() != nil {
 			return ErrAccordBinding
 		}
 		d, err := s.Digest()
-		if err != nil || seen[d] || !allowed[d] {
+		if err != nil {
 			return ErrAccordBinding
 		}
-		seen[d] = true
+		candDigests[i] = d
+	}
+	if !govcore.ValidateSuccessorDigests(proposedDigests, candDigests) {
+		return ErrAccordBinding
 	}
 	return nil
 }

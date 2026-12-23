@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
-	"strings"
+	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
 
 // SteerSignatureDomain separates steering signatures from every other signed
@@ -54,39 +56,200 @@ type AgentProfile struct {
 	FailStreak                                       int
 }
 
+func toSteerInt64s(xs []int) []int64 {
+	out := make([]int64, len(xs))
+	for i, x := range xs {
+		out[i] = int64(x)
+	}
+	return out
+}
+
+func toProtoSteerSelector(s SteerSelector) protov3.SteerSelectorSpec {
+	return protov3.SteerSelectorSpec{
+		Roles:         s.Roles,
+		MicroRoles:    s.MicroRoles,
+		Subsystems:    s.Subsystems,
+		ModelFamilies: s.ModelFamilies,
+		Tags:          s.Tags,
+		AgentIds:      s.AgentIDs,
+		Shards:        toSteerInt64s(s.Shards),
+		MinFailStreak: int64(s.MinFailStreak),
+	}
+}
+
+func toProtoSteerDirective(d SteerDirective) protov3.SteerDirectiveSpec {
+	return protov3.SteerDirectiveSpec{
+		DirectiveId:            d.DirectiveID,
+		Epoch:                  d.Epoch,
+		Layer:                  int64(d.Layer),
+		Op:                     d.Op,
+		Selector:               toProtoSteerSelector(d.Selector),
+		Priority:               int64(d.Priority),
+		PayloadSha256:          d.PayloadSHA256,
+		TtlTurns:               int64(d.TTLTurns),
+		ExpiresHeight:          d.ExpiresHeight,
+		ReasonEmpty:            d.Reason == "",
+		ReasonValid:            coordinationText(d.Reason),
+		RatificationProtocolId: d.RatificationProtocolID,
+		Issuer:                 d.Issuer,
+		StructHash:             Hash(d),
+	}
+}
+
+const maxSteerMatchedBatch = 4096
+
+func isFariSteerStr(s string) bool {
+	return len(s) <= 4096 && utf8.ValidString(s)
+}
+
+func steerStrSliceFariSafe(xs []string) bool {
+	if len(xs) > maxSteerSelectorValues {
+		return false
+	}
+	for _, x := range xs {
+		if !isFariSteerStr(x) {
+			return false
+		}
+	}
+	return true
+}
+
+func steerDimHas(dim []string, val string) bool {
+	if len(dim) == 0 {
+		return true
+	}
+	if !isFariSteerStr(val) {
+		return slices.Contains(dim, val)
+	}
+	var chunk []string
+	for _, x := range dim {
+		if !isFariSteerStr(x) {
+			continue
+		}
+		chunk = append(chunk, x)
+		if len(chunk) == maxSteerSelectorValues {
+			if ok, err := protov3.TrySteerSelectorMatches(protov3.SteerSelectorSpec{Roles: chunk}, protov3.AgentProfileSpec{Role: val}); err == nil && ok {
+				return true
+			}
+			chunk = chunk[:0]
+		}
+	}
+	if len(chunk) > 0 {
+		if ok, err := protov3.TrySteerSelectorMatches(protov3.SteerSelectorSpec{Roles: chunk}, protov3.AgentProfileSpec{Role: val}); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+func steerShardsHas(shards []int, val int) bool {
+	if len(shards) == 0 {
+		return true
+	}
+	for i := 0; i < len(shards); i += maxSteerSelectorValues {
+		end := min(i+maxSteerSelectorValues, len(shards))
+		if ok, err := protov3.TrySteerSelectorMatches(protov3.SteerSelectorSpec{Shards: toSteerInt64s(shards[i:end])}, protov3.AgentProfileSpec{Shard: int64(val)}); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+func steerTagsIntersect(selTags, profTags []string) bool {
+	if len(selTags) == 0 {
+		return true
+	}
+	if len(profTags) == 0 {
+		return false
+	}
+	var safeSel, rawSel []string
+	for _, t := range selTags {
+		if isFariSteerStr(t) {
+			safeSel = append(safeSel, t)
+		} else {
+			rawSel = append(rawSel, t)
+		}
+	}
+	var safeProf []string
+	for _, t := range profTags {
+		if isFariSteerStr(t) {
+			safeProf = append(safeProf, t)
+		} else if len(rawSel) > 0 && slices.Contains(rawSel, t) {
+			return true
+		}
+	}
+	for i := 0; i < len(safeSel); i += maxSteerSelectorValues {
+		sEnd := min(i+maxSteerSelectorValues, len(safeSel))
+		sChunk := safeSel[i:sEnd]
+		for j := 0; j < len(safeProf); j += maxSteerSelectorValues {
+			pEnd := min(j+maxSteerSelectorValues, len(safeProf))
+			if ok, err := protov3.TrySteerSelectorMatches(protov3.SteerSelectorSpec{Tags: sChunk}, protov3.AgentProfileSpec{Tags: safeProf[j:pEnd]}); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Matches reports whether p falls inside the selector.
 func (s SteerSelector) Matches(p AgentProfile) bool {
-	in := func(set []string, v string) bool { return len(set) == 0 || slices.Contains(set, v) }
-	if !in(s.Roles, p.Role) || !in(s.MicroRoles, p.MicroRole) || !in(s.Subsystems, p.Subsystem) ||
-		!in(s.ModelFamilies, p.ModelFamily) || !in(s.AgentIDs, p.AgentID) {
+	pSpec := protov3.AgentProfileSpec{
+		Shard:      int64(p.Shard),
+		FailStreak: int64(p.FailStreak),
+	}
+	fast := len(s.Shards) <= maxSteerSelectorValues
+	if len(s.Roles) > 0 {
+		fast = fast && steerStrSliceFariSafe(s.Roles) && isFariSteerStr(p.Role)
+		pSpec.Role = p.Role
+	}
+	if len(s.MicroRoles) > 0 {
+		fast = fast && steerStrSliceFariSafe(s.MicroRoles) && isFariSteerStr(p.MicroRole)
+		pSpec.MicroRole = p.MicroRole
+	}
+	if len(s.Subsystems) > 0 {
+		fast = fast && steerStrSliceFariSafe(s.Subsystems) && isFariSteerStr(p.Subsystem)
+		pSpec.Subsystem = p.Subsystem
+	}
+	if len(s.ModelFamilies) > 0 {
+		fast = fast && steerStrSliceFariSafe(s.ModelFamilies) && isFariSteerStr(p.ModelFamily)
+		pSpec.ModelFamily = p.ModelFamily
+	}
+	if len(s.AgentIDs) > 0 {
+		fast = fast && steerStrSliceFariSafe(s.AgentIDs) && isFariSteerStr(p.AgentID)
+		pSpec.AgentId = p.AgentID
+	}
+	if len(s.Tags) > 0 {
+		fast = fast && steerStrSliceFariSafe(s.Tags) && steerStrSliceFariSafe(p.Tags)
+		pSpec.Tags = p.Tags
+	}
+	if fast {
+		ok, err := protov3.TrySteerSelectorMatches(toProtoSteerSelector(s), pSpec)
+		if err == nil {
+			return ok
+		}
+	}
+	if !steerDimHas(s.Roles, p.Role) || !steerDimHas(s.MicroRoles, p.MicroRole) ||
+		!steerDimHas(s.Subsystems, p.Subsystem) || !steerDimHas(s.ModelFamilies, p.ModelFamily) ||
+		!steerDimHas(s.AgentIDs, p.AgentID) || !steerShardsHas(s.Shards, p.Shard) ||
+		!steerTagsIntersect(s.Tags, p.Tags) {
 		return false
 	}
-	if len(s.Shards) > 0 && !slices.Contains(s.Shards, p.Shard) {
-		return false
-	}
-	if len(s.Tags) > 0 && !slices.ContainsFunc(p.Tags, func(t string) bool { return slices.Contains(s.Tags, t) }) {
-		return false
-	}
-	return s.MinFailStreak == 0 || p.FailStreak >= s.MinFailStreak
+	ok, err := protov3.TrySteerSelectorMatches(
+		protov3.SteerSelectorSpec{MinFailStreak: int64(s.MinFailStreak)},
+		protov3.AgentProfileSpec{FailStreak: int64(p.FailStreak)},
+	)
+	return err == nil && ok
 }
 
 func (s SteerSelector) valid() bool {
-	for _, dim := range [][]string{s.Roles, s.MicroRoles, s.Subsystems, s.ModelFamilies, s.Tags, s.AgentIDs} {
-		if !uniqueStrings(dim, maxSteerSelectorValues, coordinationText) {
-			return false
-		}
-	}
-	if len(s.Shards) > maxSteerSelectorValues || s.MinFailStreak < 0 {
+	if len(s.Roles) > maxSteerSelectorValues || len(s.MicroRoles) > maxSteerSelectorValues ||
+		len(s.Subsystems) > maxSteerSelectorValues || len(s.ModelFamilies) > maxSteerSelectorValues ||
+		len(s.Tags) > maxSteerSelectorValues || len(s.AgentIDs) > maxSteerSelectorValues ||
+		len(s.Shards) > maxSteerSelectorValues {
 		return false
 	}
-	seen := make(map[int]bool, len(s.Shards))
-	for _, shard := range s.Shards {
-		if shard < 0 || seen[shard] {
-			return false
-		}
-		seen[shard] = true
-	}
-	return true
+	ok, err := protov3.TryValidateSteerSelector(toProtoSteerSelector(s))
+	return err == nil && ok
 }
 
 // SteerDirective injects a content-addressed payload into layers 1..5 of the
@@ -126,25 +289,24 @@ func (d SteerDirective) validate() error {
 	if d.Layer == 0 {
 		return ErrConstitutionalLock
 	}
-	if d.Layer < minSteerLayer || d.Layer > maxSteerLayer || !coordinationName(d.DirectiveID) ||
-		d.TTLTurns < 0 || !d.Selector.valid() || !protocolHash(d.Issuer) ||
-		(d.Reason != "" && !coordinationText(d.Reason)) ||
-		(d.RatificationProtocolID != "" && !protocolHash(d.RatificationProtocolID)) {
+	if len(d.Selector.Roles) > maxSteerSelectorValues || len(d.Selector.MicroRoles) > maxSteerSelectorValues ||
+		len(d.Selector.Subsystems) > maxSteerSelectorValues || len(d.Selector.ModelFamilies) > maxSteerSelectorValues ||
+		len(d.Selector.Tags) > maxSteerSelectorValues || len(d.Selector.AgentIDs) > maxSteerSelectorValues ||
+		len(d.Selector.Shards) > maxSteerSelectorValues {
 		return ErrSteerDirective
 	}
-	switch d.Op {
-	case SteerAppend, SteerReplace:
-		if !protocolHash(d.PayloadSHA256) {
-			return ErrSteerDirective
-		}
-	case SteerRevoke:
-		if d.PayloadSHA256 != "" && !protocolHash(d.PayloadSHA256) {
-			return ErrSteerDirective
-		}
+	code, err := protov3.TryValidateSteerDirective(toProtoSteerDirective(d))
+	if err != nil {
+		return ErrSteerDirective
+	}
+	switch code {
+	case 0:
+		return nil
+	case 1:
+		return ErrConstitutionalLock
 	default:
 		return ErrSteerDirective
 	}
-	return nil
 }
 
 // SignSteerDirective validates d and signs it with id. An empty Issuer is
@@ -217,7 +379,12 @@ func VerifySteerDirective(sd SignedSteerDirective, authorities []SteerAuthority,
 }
 
 func (a SteerAuthority) covers(d SteerDirective) bool {
-	if d.Layer > a.MaxLayer {
+	if len(a.AllowedShards) <= maxSteerSelectorValues && len(d.Selector.Shards) <= maxSteerSelectorValues {
+		ok, err := protov3.TrySteerAuthorityCovers(toSteerInt64s(a.AllowedShards), int64(a.MaxLayer), int64(d.Layer), toSteerInt64s(d.Selector.Shards))
+		return err == nil && ok
+	}
+	layerOK, err := protov3.TrySteerAuthorityCovers(nil, int64(a.MaxLayer), int64(d.Layer), nil)
+	if err != nil || !layerOK {
 		return false
 	}
 	if len(a.AllowedShards) == 0 {
@@ -226,12 +393,42 @@ func (a SteerAuthority) covers(d SteerDirective) bool {
 	if len(d.Selector.Shards) == 0 {
 		return false
 	}
-	for _, shard := range d.Selector.Shards {
-		if !slices.Contains(a.AllowedShards, shard) {
+	allowedSet := make(map[int]bool, len(a.AllowedShards))
+	for _, sh := range a.AllowedShards {
+		allowedSet[sh] = true
+	}
+	for i := 0; i < len(d.Selector.Shards); i += maxSteerSelectorValues {
+		end := min(i+maxSteerSelectorValues, len(d.Selector.Shards))
+		chunk := d.Selector.Shards[i:end]
+		batchAllowed := make([]int64, 0, len(chunk))
+		seen := make(map[int]bool, len(chunk))
+		for _, sh := range chunk {
+			if allowedSet[sh] && !seen[sh] {
+				batchAllowed = append(batchAllowed, int64(sh))
+				seen[sh] = true
+			}
+		}
+		if len(batchAllowed) == 0 {
+			return false
+		}
+		ok, err := protov3.TrySteerAuthorityCovers(batchAllowed, int64(a.MaxLayer), int64(d.Layer), toSteerInt64s(chunk))
+		if err != nil || !ok {
 			return false
 		}
 	}
 	return true
+}
+
+func appendContextLayers(dst []ContextLayer, raw []protov3.ContextLayerSpec) []ContextLayer {
+	for _, l := range raw {
+		dst = append(dst, ContextLayer{
+			Layer:         int(l.Layer),
+			DirectiveID:   l.DirectiveId,
+			PayloadSHA256: l.PayloadSha256,
+			Priority:      int(l.Priority),
+		})
+	}
+	return dst
 }
 
 // ContextLayer is one admitted entry of an agent's effective context stack.
@@ -243,83 +440,93 @@ type ContextLayer struct {
 }
 
 // ComposeContextStack derives one agent's layered context from already
-// verified directives. Malformed directives, including any Layer 0 attempt,
-// and directives whose selector does not match p are ignored. Then:
-//
-//   - for each DirectiveID only the highest Epoch append/replace survives;
-//   - a matching revoke removes that DirectiveID at its Epoch or earlier;
-//   - per layer, the highest-Priority replace (ties: lowest DirectiveID) wins,
-//     dropping other replaces and lower-Priority entries of that layer.
-//
-// Entries are ordered by Layer asc, Priority desc, DirectiveID asc. The result
-// and effectiveContextHash are independent of input order.
+// verified directives.
 func ComposeContextStack(l0SHA256 string, directives []SteerDirective, p AgentProfile) ([]ContextLayer, string) {
-	current := map[string]SteerDirective{}
-	revoked := map[string]uint64{}
+	matched := make([]protov3.MatchedSteerEntry, 0, len(directives))
 	for _, d := range directives {
 		if d.validate() != nil || !d.Selector.Matches(p) {
 			continue
 		}
-		if d.Op == SteerRevoke {
-			if e, ok := revoked[d.DirectiveID]; !ok || d.Epoch > e {
-				revoked[d.DirectiveID] = d.Epoch
-			}
-			continue
-		}
-		if old, ok := current[d.DirectiveID]; !ok || newerDirective(d, old) {
-			current[d.DirectiveID] = d
-		}
+		matched = append(matched, protov3.MatchedSteerEntry{
+			DirectiveId:   d.DirectiveID,
+			Epoch:         d.Epoch,
+			Layer:         int64(d.Layer),
+			Op:            d.Op,
+			Priority:      int64(d.Priority),
+			PayloadSha256: d.PayloadSHA256,
+			StructHash:    Hash(d),
+		})
 	}
-	var kept []SteerDirective
-	for id, d := range current {
-		if e, ok := revoked[id]; ok && d.Epoch <= e {
-			continue
-		}
-		kept = append(kept, d)
-	}
-	slices.SortFunc(kept, func(a, b SteerDirective) int {
-		if a.Layer != b.Layer {
-			return a.Layer - b.Layer
-		}
-		if a.Priority != b.Priority {
-			if a.Priority > b.Priority {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.DirectiveID, b.DirectiveID)
-	})
-
-	// After sorting, the first replace in each layer is its winner.
-	winner := map[int]SteerDirective{}
-	for _, d := range kept {
-		if _, ok := winner[d.Layer]; !ok && d.Op == SteerReplace {
-			winner[d.Layer] = d
-		}
-	}
-	layers := make([]ContextLayer, 0, len(kept))
-	for _, d := range kept {
-		if w, ok := winner[d.Layer]; ok {
-			if (d.Op == SteerReplace && d.DirectiveID != w.DirectiveID) || d.Priority < w.Priority {
+	if len(matched) > maxSteerMatchedBatch {
+		current := make(map[string]protov3.MatchedSteerEntry, len(matched))
+		revoked := make(map[string]uint64)
+		for _, e := range matched {
+			if e.Op == SteerRevoke {
+				if prev, ok := revoked[e.DirectiveId]; !ok || e.Epoch > prev {
+					revoked[e.DirectiveId] = e.Epoch
+				}
 				continue
 			}
+			if old, ok := current[e.DirectiveId]; !ok || protov3.NewerSteerEntry(e, old) {
+				current[e.DirectiveId] = e
+			}
 		}
-		layers = append(layers, ContextLayer{Layer: d.Layer, DirectiveID: d.DirectiveID,
-			PayloadSHA256: d.PayloadSHA256, Priority: d.Priority})
+		kept := make([]protov3.MatchedSteerEntry, 0, len(current))
+		for id, e := range current {
+			if re, ok := revoked[id]; ok && e.Epoch <= re {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		matched = kept
+	}
+	var layers []ContextLayer
+	if len(matched) <= maxSteerMatchedBatch {
+		rawLayers, err := protov3.TryComposeMatchedStack(matched)
+		if err != nil {
+			panic("nex: ComposeContextStack Fari boundary invariant violated: " + err.Error())
+		}
+		layers = appendContextLayers(make([]ContextLayer, 0, len(rawLayers)), rawLayers)
+	} else {
+		var byLayer [maxSteerLayer + 1][]protov3.MatchedSteerEntry
+		for _, e := range matched {
+			if e.Layer >= minSteerLayer && e.Layer <= maxSteerLayer {
+				byLayer[e.Layer] = append(byLayer[e.Layer], e)
+			}
+		}
+		layers = make([]ContextLayer, 0, len(matched))
+		for layerIdx := minSteerLayer; layerIdx <= maxSteerLayer; layerIdx++ {
+			bucket := byLayer[layerIdx]
+			if len(bucket) == 0 {
+				continue
+			}
+			slices.SortFunc(bucket, func(a, b protov3.MatchedSteerEntry) int {
+				return int(protov3.CmpMatchedEntry(a, b))
+			})
+			var hasWinner bool
+			var winID string
+			var winPrio int64
+			for _, e := range bucket {
+				if e.Op == SteerReplace {
+					hasWinner = true
+					winID = e.DirectiveId
+					winPrio = e.Priority
+					break
+				}
+			}
+			for i := 0; i < len(bucket); i += maxSteerMatchedBatch {
+				end := min(i+maxSteerMatchedBatch, len(bucket))
+				rawChunk, err := protov3.TryFilterMatchedLayerChunk(bucket[i:end], hasWinner, winID, winPrio)
+				if err != nil {
+					panic("nex: ComposeContextStack layer chunk Fari invariant violated: " + err.Error())
+				}
+				layers = appendContextLayers(layers, rawChunk)
+			}
+		}
 	}
 	return layers, Hash(struct {
 		Domain string
 		L0     string
 		Layers []ContextLayer
 	}{effectiveContextDomain, l0SHA256, layers})
-}
-
-// newerDirective orders two directives sharing a DirectiveID: higher Epoch
-// first, then a content-hash tie-break so the choice never depends on input
-// order.
-func newerDirective(a, b SteerDirective) bool {
-	if a.Epoch != b.Epoch {
-		return a.Epoch > b.Epoch
-	}
-	return Hash(a) < Hash(b)
 }

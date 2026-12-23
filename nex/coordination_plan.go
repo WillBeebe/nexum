@@ -9,6 +9,9 @@ import (
 	"slices"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
+	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
 
 const PlanSignatureDomain = "coordination-plan/v1"
@@ -69,12 +72,7 @@ const (
 
 // ValidTaskOutcome reports whether o is one of the canonical TaskOutcome values.
 func ValidTaskOutcome(o TaskOutcome) bool {
-	switch o {
-	case TaskAccepted, TaskRejected, TaskIncomplete:
-		return true
-	default:
-		return false
-	}
+	return len(o) <= 64 && govcore.ValidTaskOutcomes([]string{string(o)})
 }
 
 // ValidateTaskOutcome verifies that o is a canonical TaskOutcome, failing closed
@@ -323,46 +321,8 @@ func validGateResolutionForPlan(res GateResolution, goalID string, gate AccordGa
 		!validUTF8NoControl(res.OutcomeHash) {
 		return false
 	}
-	if res.GoalID != "" && res.GoalID != goalID {
-		return false
-	}
-	if res.GateID != "" && res.GateID != gate.ID {
-		return false
-	}
-	if res.AccordID != "" && res.AccordID != gate.AccordID {
-		return false
-	}
-	if res.Head != "" && !protocolHash(res.Head) {
-		return false
-	}
-	if res.OutcomeHash != "" && !protocolHash(res.OutcomeHash) {
-		return false
-	}
-	switch res.Phase {
-	case AccordPhaseDecided:
-		if !validAccordID(res.WinningOptionID) || res.DeadlockReason != "" {
-			return false
-		}
-		if res.WinningCommitment != "" && !protocolHash(res.WinningCommitment) {
-			return false
-		}
-		if len(gate.AllowedOptions) > 0 && !slices.Contains(gate.AllowedOptions, res.WinningOptionID) {
-			return false
-		}
-		return true
-	case AccordPhaseDeadlocked:
-		if res.WinningOptionID != "" || res.WinningCommitment != "" {
-			return false
-		}
-		if res.DeadlockReason != "" && !validDeadlockReason(res.DeadlockReason) {
-			return false
-		}
-		return true
-	case AccordPhaseExpired:
-		return res.WinningOptionID == "" && res.WinningCommitment == "" && res.DeadlockReason == ""
-	default:
-		return false
-	}
+	ok, err := protov3.TryValidateGateResolutionForPlan(toProtoGateResolution(res), goalID, gate.ID, gate.AccordID, gate.AllowedOptions)
+	return err == nil && ok
 }
 
 type goalTaskLocation struct {

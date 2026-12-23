@@ -1,0 +1,1551 @@
+fari 5
+export application protov3
+
+profile
+  name "nex_protov3"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 true
+  float_nan canonical
+  float_inf reject
+  float_rounding half_even
+end
+
+export record ProtoErr
+  sentinel: Utf8<0, 64>
+  field: Utf8<0, 128>
+  reason: Utf8<0, 512>
+  hint: Utf8<0, 256>
+  actual: Int64
+  limit: Int64
+  has_bounds: Bool
+end
+
+export record QuorumSpec
+  required_m: Int64
+  total_n: Int64
+  required_families: Int64
+  require_strict_cross_family: Bool
+end
+
+export record GradedReviewSpec
+  protocol_id: Utf8<0, 128>
+  stage_id: Utf8<0, 128>
+  target_digest: Utf8<0, 64>
+  reviewer_id: Utf8<0, 64>
+  model_family: Utf8<0, 128>
+  severity: Utf8<0, 32>
+  approve: Bool
+  score: Float64<canonical, reject, half_even>
+  assessment_valid: Bool
+  assessment_digest: Utf8<0, 64>
+  assessment_stream_id: Utf8<0, 128>
+  challenge_digest: Utf8<0, 64>
+end
+
+export record QuorumEvalSpec
+  status: Utf8<0, 32>
+  reason: Utf8<0, 64>
+  approval_count: Int64
+  blocking_count: Int64
+  major_count: Int64
+  distinct_families: Seq<Utf8<0, 128>, 0, 256>
+  average_score: Float64<canonical, reject, half_even>
+  approving_average_score: Float64<canonical, reject, half_even>
+  remaining_capacity: Int64
+end
+
+export record StageSpecF5
+  id: Utf8<0, 128>
+  name_empty: Bool
+  name_valid: Bool
+  kind: Utf8<0, 32>
+  entry: Bool
+  terminal: Bool
+  has_quorum: Bool
+  quorum: QuorumSpec
+  has_review_policy: Bool
+  max_allowed_major: Int64
+  block_on_critical: Bool
+  min_average_score: Float64<canonical, reject, half_even>
+  max_speculative_attempts: Int64
+  allowed_workers: Seq<Utf8<0, 64>, 0, 256>
+  allowed_witnesses: Seq<Utf8<0, 64>, 0, 256>
+  allowed_deciders: Seq<Utf8<0, 64>, 0, 256>
+end
+
+export record TransitionSpecF5
+  from_stage: Utf8<0, 128>
+  to_stage: Utf8<0, 128>
+  condition: Utf8<0, 32>
+  label_empty: Bool
+  label_valid: Bool
+end
+
+export record AccordGateSpec
+  id: Utf8<0, 128>
+  goal_id: Utf8<0, 64>
+  accord_id: Utf8<0, 128>
+  purpose_valid: Bool
+  allowed_options: Seq<Utf8<0, 128>, 0, 32>
+end
+
+export record TaskGateDepSpec
+  gate_id: Utf8<0, 128>
+  required_phase: Utf8<0, 32>
+  option_id: Utf8<0, 128>
+  expected_commitment: Utf8<0, 64>
+  expected_deadlock_reason: Utf8<0, 64>
+end
+
+export record GateResolutionSpec
+  goal_id: Utf8<0, 64>
+  gate_id: Utf8<0, 128>
+  accord_id: Utf8<0, 128>
+  head: Utf8<0, 64>
+  phase: Utf8<0, 32>
+  winning_option_id: Utf8<0, 128>
+  winning_commitment: Utf8<0, 64>
+  deadlock_reason: Utf8<0, 64>
+  outcome_hash: Utf8<0, 64>
+  resolved_at_height: UInt64
+end
+
+export record SteerSelectorSpec
+  roles: Seq<Utf8<0, 4096>, 0, 1024>
+  micro_roles: Seq<Utf8<0, 4096>, 0, 1024>
+  subsystems: Seq<Utf8<0, 4096>, 0, 1024>
+  model_families: Seq<Utf8<0, 4096>, 0, 1024>
+  tags: Seq<Utf8<0, 4096>, 0, 1024>
+  agent_ids: Seq<Utf8<0, 4096>, 0, 1024>
+  shards: Seq<Int64, 0, 1024>
+  min_fail_streak: Int64
+end
+
+export record AgentProfileSpec
+  agent_id: Utf8<0, 4096>
+  role: Utf8<0, 4096>
+  micro_role: Utf8<0, 4096>
+  subsystem: Utf8<0, 4096>
+  model_family: Utf8<0, 4096>
+  shard: Int64
+  tags: Seq<Utf8<0, 4096>, 0, 1024>
+  fail_streak: Int64
+end
+
+export record MatchedSteerEntry
+  directive_id: Utf8<0, 128>
+  epoch: UInt64
+  layer: Int64
+  op: Utf8<0, 32>
+  priority: Int64
+  payload_sha256: Utf8<0, 64>
+  struct_hash: Utf8<0, 64>
+end
+
+export record SteerDirectiveSpec
+  directive_id: Utf8<0, 128>
+  epoch: UInt64
+  layer: Int64
+  op: Utf8<0, 32>
+  selector: SteerSelectorSpec
+  priority: Int64
+  payload_sha256: Utf8<0, 64>
+  ttl_turns: Int64
+  expires_height: UInt64
+  reason_empty: Bool
+  reason_valid: Bool
+  ratification_protocol_id: Utf8<0, 64>
+  issuer: Utf8<0, 64>
+  struct_hash: Utf8<0, 64>
+end
+
+export record ContextLayerSpec
+  layer: Int64
+  directive_id: Utf8<0, 128>
+  payload_sha256: Utf8<0, 64>
+  priority: Int64
+end
+
+export record AssignmentTransSpec
+  slot_id: Utf8<0, 128>
+  prior_digest: Utf8<0, 64>
+  expected_prior_digest: Utf8<0, 64>
+  prior_epoch: UInt64
+  expected_prior_epoch: UInt64
+  next_epoch: UInt64
+  prior_principal_id: Utf8<0, 64>
+  expected_prior_principal_id: Utf8<0, 64>
+  principal_id: Utf8<0, 64>
+  reason_code: Utf8<0, 64>
+  has_prev: Bool
+end
+
+export record SlotSelectionSpec
+  slot_id: Utf8<0, 128>
+  principal_id: Utf8<0, 64>
+end
+
+pure fn make_perr(sentinel: Utf8<0, 64>, field: Utf8<0, 128>, reason: Utf8<0, 512>, hint: Utf8<0, 256>) -> ProtoErr
+  ProtoErr { sentinel: sentinel, field: field, reason: reason, hint: hint, actual: 0i64, limit: 0i64, has_bounds: false }
+end
+
+pure fn make_bperr(sentinel: Utf8<0, 64>, field: Utf8<0, 128>, actual: Int64, limit: Int64, reason: Utf8<0, 512>, hint: Utf8<0, 256>) -> ProtoErr
+  ProtoErr { sentinel: sentinel, field: field, reason: reason, hint: hint, actual: actual, limit: limit, has_bounds: true }
+end
+
+pure fn is_unicode_control(r: UInt32) -> Bool
+  r <= 0x1Fu32 || (r >= 0x7Fu32 && r <= 0x9Fu32)
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+pure fn valid_protocol_hash(s: Utf8<0, 128>) -> Bool
+  s.byte_len() == 64u64 && regex_match("^[0-9a-f]{64}$", s, max_input_bytes: 64, max_steps: 256)
+end
+
+pure fn valid_accord_id_str(s: Utf8<0, 128>) -> Bool
+  let bl: UInt64 = s.byte_len()
+  if bl < 1u64 || bl > 128u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 129 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let r_opt: Option<UInt32> = s.scalar_at(i)
+    if !r_opt.is_some() then
+      break false
+    end
+    let r: UInt32 = r_opt.unwrap_or(0u32)
+    if is_unicode_control(r) || is_unicode_space(r) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn valid_coord_name(s: Utf8<0, 128>) -> Bool
+  let bl: UInt64 = s.byte_len()
+  if bl < 1u64 || bl > 128u64 then
+    return false
+  end
+  if !s.trim().eq(s) then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 129 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let r_opt: Option<UInt32> = s.scalar_at(i)
+    if !r_opt.is_some() then
+      break false
+    end
+    let r: UInt32 = r_opt.unwrap_or(0u32)
+    if is_unicode_control(r) || is_unicode_space(r) || r == 0x2Fu32 || r == 0x5Cu32 then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn valid_coord_text_str(s: Utf8<0, 4096>) -> Bool
+  let bl: UInt64 = s.byte_len()
+  bl >= 1u64 && bl <= 4096u64
+end
+
+pure fn valid_model_family_str(s: Utf8<0, 128>) -> Bool
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 129 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let r_opt: Option<UInt32> = s.scalar_at(i)
+    if !r_opt.is_some() then
+      break false
+    end
+    let r: UInt32 = r_opt.unwrap_or(0u32)
+    if is_unicode_control(r) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn set_add_u64_64(s: Set<Utf8<0, 64>, 64>, x: Utf8<0, 64>) -> Set<Utf8<0, 64>, 64>
+  let r: Result<Set<Utf8<0, 64>, 64>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u64_256(s: Set<Utf8<0, 64>, 256>, x: Utf8<0, 64>) -> Set<Utf8<0, 64>, 256>
+  let r: Result<Set<Utf8<0, 64>, 256>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u128_32(s: Set<Utf8<0, 128>, 32>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 32>
+  let r: Result<Set<Utf8<0, 128>, 32>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u128_256(s: Set<Utf8<0, 128>, 256>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 256>
+  let r: Result<Set<Utf8<0, 128>, 256>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u4096_1024(s: Set<Utf8<0, 4096>, 1024>, x: Utf8<0, 4096>) -> Set<Utf8<0, 4096>, 1024>
+  let r: Result<Set<Utf8<0, 4096>, 1024>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_i64_1024(s: Set<Int64, 1024>, x: Int64) -> Set<Int64, 1024>
+  let r: Result<Set<Int64, 1024>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_edge_1024(s: Set<Utf8<0, 300>, 1024>, x: Utf8<0, 300>) -> Set<Utf8<0, 300>, 1024>
+  let r: Result<Set<Utf8<0, 300>, 1024>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn map_put_128_stage_256(m: Map<Utf8<0, 128>, StageSpecF5, 256>, k: Utf8<0, 128>, v: StageSpecF5) -> Map<Utf8<0, 128>, StageSpecF5, 256>
+  let r: Result<Map<Utf8<0, 128>, StageSpecF5, 256>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn map_put_128_i64_256(m: Map<Utf8<0, 128>, Int64, 256>, k: Utf8<0, 128>, v: Int64) -> Map<Utf8<0, 128>, Int64, 256>
+  let r: Result<Map<Utf8<0, 128>, Int64, 256>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn map_put_128_seq128_1024_256(m: Map<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256>, k: Utf8<0, 128>, v: Seq<Utf8<0, 128>, 0, 1024>) -> Map<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256>
+  let r: Result<Map<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn seq_append_128_256(xs: Seq<Utf8<0, 128>, 0, 256>, v: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 256>
+  let r: Result<Seq<Utf8<0, 128>, 0, 256>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_128_1024(xs: Seq<Utf8<0, 128>, 0, 1024>, v: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 1024>
+  let r: Result<Seq<Utf8<0, 128>, 0, 1024>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_sel_64(xs: Seq<SlotSelectionSpec, 0, 64>, v: SlotSelectionSpec) -> Seq<SlotSelectionSpec, 0, 64>
+  let r: Result<Seq<SlotSelectionSpec, 0, 64>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn map_put_128_entry_4096(m: Map<Utf8<0, 128>, MatchedSteerEntry, 4096>, k: Utf8<0, 128>, v: MatchedSteerEntry) -> Map<Utf8<0, 128>, MatchedSteerEntry, 4096>
+  let r: Result<Map<Utf8<0, 128>, MatchedSteerEntry, 4096>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn map_put_128_u64_4096(m: Map<Utf8<0, 128>, UInt64, 4096>, k: Utf8<0, 128>, v: UInt64) -> Map<Utf8<0, 128>, UInt64, 4096>
+  let r: Result<Map<Utf8<0, 128>, UInt64, 4096>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn map_put_i64_entry_16(m: Map<Int64, MatchedSteerEntry, 16>, k: Int64, v: MatchedSteerEntry) -> Map<Int64, MatchedSteerEntry, 16>
+  let r: Result<Map<Int64, MatchedSteerEntry, 16>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn map_put_128_str64_64(m: Map<Utf8<0, 128>, Utf8<0, 64>, 64>, k: Utf8<0, 128>, v: Utf8<0, 64>) -> Map<Utf8<0, 128>, Utf8<0, 64>, 64>
+  let r: Result<Map<Utf8<0, 128>, Utf8<0, 64>, 64>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn map_put_64_128_64(m: Map<Utf8<0, 64>, Utf8<0, 128>, 64>, k: Utf8<0, 64>, v: Utf8<0, 128>) -> Map<Utf8<0, 64>, Utf8<0, 128>, 64>
+  let r: Result<Map<Utf8<0, 64>, Utf8<0, 128>, 64>, Unit> = m.put(k, v)
+  match r Ok(v2) -> v2 Err(_) -> m end
+end
+
+pure fn seq_append_entry_4096(xs: Seq<MatchedSteerEntry, 0, 4096>, v: MatchedSteerEntry) -> Seq<MatchedSteerEntry, 0, 4096>
+  let r: Result<Seq<MatchedSteerEntry, 0, 4096>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_ctx_4096(xs: Seq<ContextLayerSpec, 0, 4096>, v: ContextLayerSpec) -> Seq<ContextLayerSpec, 0, 4096>
+  let r: Result<Seq<ContextLayerSpec, 0, 4096>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_has_u128_32(xs: Seq<Utf8<0, 128>, 0, 32>, x: Utf8<0, 128>) -> Bool
+  fold xs init false max_steps 32 |acc, item, idx|
+    if item.eq(x) then fold_break(true) else fold_continue(false) end
+  end
+end
+
+pure fn seq_has_u4096_1024(xs: Seq<Utf8<0, 4096>, 0, 1024>, x: Utf8<0, 4096>) -> Bool
+  fold xs init false max_steps 1024 |acc, item, idx|
+    if item.eq(x) then fold_break(true) else fold_continue(false) end
+  end
+end
+
+pure fn seq_has_i64_1024(xs: Seq<Int64, 0, 1024>, x: Int64) -> Bool
+  fold xs init false max_steps 1024 |acc, item, idx|
+    if item == x then fold_break(true) else fold_continue(false) end
+  end
+end
+
+export pure fn review_severity_valid(s: Utf8<0, 32>) -> Bool
+  s.eq("advisory") || s.eq("minor") || s.eq("major") || s.eq("critical") || s.eq("blocking")
+end
+
+export pure fn review_severity_rank(s: Utf8<0, 32>) -> Int64
+  if s.eq("advisory") then
+    return 1i64
+  end
+  if s.eq("minor") then
+    return 2i64
+  end
+  if s.eq("major") then
+    return 3i64
+  end
+  if s.eq("critical") then
+    return 4i64
+  end
+  if s.eq("blocking") then
+    return 5i64
+  end
+  0i64
+end
+
+export pure fn review_severity_is_blocking(s: Utf8<0, 32>, block_on_critical: Bool) -> Bool
+  s.eq("blocking") || (s.eq("critical") && block_on_critical)
+end
+
+export pure fn validate_graded_review_policy(
+  max_allowed_major: Int64,
+  min_avg_score: Float64<canonical, reject, half_even>
+) -> Result<Unit, ProtoErr>
+  if max_allowed_major < 0i64 then
+    return Err(make_bperr("ErrProtocolV3Spec", "max_allowed_major", max_allowed_major, 0i64, "must be >= 0", "set max_allowed_major to a non-negative integer"))
+  end
+  if min_avg_score < 0.0 || min_avg_score > 1.0 then
+    return Err(make_perr("ErrProtocolV3Spec", "min_average_score", "score must be finite in [0.0, 1.0]", "set min_average_score in [0.0, 1.0]"))
+  end
+  Ok(())
+end
+
+export pure fn validate_witness_quorum(q: QuorumSpec) -> Result<Unit, ProtoErr>
+  if q.required_m < 1i64 then
+    return Err(make_bperr("ErrProtocolV3Quorum", "required_m", q.required_m, 1i64, "must be >= 1", "set required_m >= 1 and <= total_n"))
+  end
+  if q.total_n < 1i64 then
+    return Err(make_bperr("ErrProtocolV3Quorum", "total_n", q.total_n, 1i64, "must be >= 1", "set total_n >= 1"))
+  end
+  if q.required_m > q.total_n then
+    return Err(make_bperr("ErrProtocolV3Quorum", "required_m", q.required_m, q.total_n, "exceeds total_n", "ensure 1 <= required_m <= total_n"))
+  end
+  if q.required_families < 0i64 then
+    return Err(make_bperr("ErrProtocolV3Quorum", "required_families", q.required_families, 0i64, "must be >= 0", "set required_families >= 0"))
+  end
+  if q.required_families > q.total_n then
+    return Err(make_bperr("ErrProtocolV3Quorum", "required_families", q.required_families, q.total_n, "exceeds total_n", "keep required_families <= required_m <= total_n"))
+  end
+  if q.required_families > q.required_m then
+    return Err(make_bperr("ErrProtocolV3Quorum", "required_families", q.required_families, q.required_m, "exceeds required_m", "keep required_families <= required_m"))
+  end
+  Ok(())
+end
+
+export pure fn validate_graded_review_shape(r: GradedReviewSpec) -> Result<Unit, ProtoErr>
+  if !valid_accord_id_str(r.protocol_id) then
+    return Err(make_perr("ErrProtocolV3Review", "protocol_id", "invalid protocol_id", "provide a valid protocol_id (1..128 bytes)"))
+  end
+  if !valid_accord_id_str(r.stage_id) then
+    return Err(make_perr("ErrProtocolV3Review", "stage_id", "invalid stage_id", "provide a valid stage_id (1..128 bytes)"))
+  end
+  if !valid_protocol_hash(r.reviewer_id) then
+    return Err(make_perr("ErrProtocolV3Review", "reviewer_id", "invalid reviewer_id", "set reviewer_id to Public.ID()"))
+  end
+  if !r.target_digest.eq("") && !valid_protocol_hash(r.target_digest) then
+    return Err(make_perr("ErrProtocolV3Review", "target_digest", "invalid target_digest", "set target_digest to SHA-256 hex or leave empty"))
+  end
+  if r.model_family.byte_len() > 128u64 || !valid_model_family_str(r.model_family) then
+    return Err(make_perr("ErrProtocolV3Review", "model_family", "invalid model_family", "keep model_family <= 128 bytes without control characters"))
+  end
+  if !review_severity_valid(r.severity) then
+    return Err(make_perr("ErrProtocolV3Review", "severity", "invalid review severity", "use advisory, minor, major, critical, or blocking"))
+  end
+  if r.severity.eq("blocking") && r.approve then
+    return Err(make_perr("ErrProtocolV3Review", "approve", "blocking severity cannot set approve=true", "set approve=false for blocking severity"))
+  end
+  if r.score < 0.0 || r.score > 1.0 then
+    return Err(make_perr("ErrProtocolV3Review", "score", "score must be in [0.0, 1.0]", "set score in [0.0, 1.0]"))
+  end
+  if !r.assessment_valid then
+    return Err(make_perr("ErrProtocolV3Review", "assessment", "invalid assessment", "provide non-empty assessment <= 4096 bytes"))
+  end
+  if !r.assessment_digest.eq("") && !valid_protocol_hash(r.assessment_digest) then
+    return Err(make_perr("ErrProtocolV3Review", "assessment_digest", "invalid assessment_digest", "set assessment_digest to SHA-256 hex"))
+  end
+  if !r.assessment_stream_id.eq("") && !valid_accord_id_str(r.assessment_stream_id) then
+    return Err(make_perr("ErrProtocolV3Review", "assessment_stream_id", "invalid assessment_stream_id", "set assessment_stream_id to a valid stream ID"))
+  end
+  if !valid_protocol_hash(r.challenge_digest) then
+    return Err(make_perr("ErrProtocolV3Review", "challenge_digest", "invalid challenge_digest", "compute challenge_digest via ComputeReviewChallengeDigest"))
+  end
+  Ok(())
+end
+
+export pure fn evaluate_quorum_with_context(
+  q: QuorumSpec,
+  max_allowed_major: Int64,
+  block_on_critical: Bool,
+  min_average_score: Float64<canonical, reject, half_even>,
+  reviews: Seq<GradedReviewSpec, 0, 256>,
+  worker_model_family: Utf8<0, 128>
+) -> Result<QuorumEvalSpec, ProtoErr>
+  validate_witness_quorum(q)?
+  validate_graded_review_policy(max_allowed_major, min_average_score)?
+  let n_rev: Int64 = reviews.len() as Int64
+  if n_rev > q.total_n then
+    return Err(make_bperr("ErrProtocolV3Quorum", "reviews", n_rev, q.total_n, "review count exceeds total_n", "submit at most total_n reviews"))
+  end
+
+  let mut eff_families: Int64 = q.required_families
+  if q.require_strict_cross_family then
+    if q.required_m >= 2i64 && eff_families < 2i64 then
+      eff_families = 2i64
+    else
+      if q.required_m == 1i64 && eff_families < 1i64 then
+        eff_families = 1i64
+      end
+    end
+  end
+
+  let init_seen: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+  let init_fams: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+  let acc0: (Option<ProtoErr>, Set<Utf8<0, 64>, 256>, Set<Utf8<0, 128>, 256>, Int64, Int64, Int64, Float64<canonical, reject, half_even>, Float64<canonical, reject, half_even>) = (None<ProtoErr>, init_seen, init_fams, 0i64, 0i64, 0i64, 0.0, 0.0)
+
+  let scan: (Option<ProtoErr>, Set<Utf8<0, 64>, 256>, Set<Utf8<0, 128>, 256>, Int64, Int64, Int64, Float64<canonical, reject, half_even>, Float64<canonical, reject, half_even>) = fold reviews init acc0 max_steps 256 |acc, rev, idx|
+      if acc.0.is_some() then
+        fold_break(acc)
+      end
+      if !valid_protocol_hash(rev.reviewer_id) then
+        fold_break((Some(make_perr("ErrProtocolV3Review", "reviewer_id", "invalid reviewer_id", "use a valid Public.ID()")), acc.1, acc.2, acc.3, acc.4, acc.5, acc.6, acc.7))
+      end
+      if acc.1.has(rev.reviewer_id) then
+        fold_break((Some(make_perr("ErrProtocolV3Review", "reviewer_id", "duplicate reviewer_id in quorum", "each witness may submit at most one review")), acc.1, acc.2, acc.3, acc.4, acc.5, acc.6, acc.7))
+      end
+      if rev.model_family.byte_len() > 128u64 || !valid_model_family_str(rev.model_family) then
+        fold_break((Some(make_perr("ErrProtocolV3Review", "model_family", "invalid model_family", "keep model_family valid")), acc.1, acc.2, acc.3, acc.4, acc.5, acc.6, acc.7))
+      end
+      if !review_severity_valid(rev.severity) then
+        fold_break((Some(make_perr("ErrProtocolV3Review", "severity", "invalid review severity", "use valid severity")), acc.1, acc.2, acc.3, acc.4, acc.5, acc.6, acc.7))
+      end
+      if rev.severity.eq("blocking") && rev.approve then
+        fold_break((Some(make_perr("ErrProtocolV3Review", "approve", "blocking severity cannot set approve=true", "set approve=false")), acc.1, acc.2, acc.3, acc.4, acc.5, acc.6, acc.7))
+      end
+      if rev.score < 0.0 || rev.score > 1.0 then
+        fold_break((Some(make_perr("ErrProtocolV3Review", "score", "score must be in [0.0, 1.0]", "set score in [0.0, 1.0]")), acc.1, acc.2, acc.3, acc.4, acc.5, acc.6, acc.7))
+      end
+      let next_seen: Set<Utf8<0, 64>, 256> = set_add_u64_256(acc.1, rev.reviewer_id)
+      let next_tot: Float64<canonical, reject, half_even> = acc.6 + rev.score
+      let mut blocked: Bool = !rev.approve || review_severity_is_blocking(rev.severity, block_on_critical)
+      if !blocked && q.require_strict_cross_family then
+        if rev.model_family.eq("") || (!worker_model_family.eq("") && rev.model_family.eq(worker_model_family)) then
+          blocked = true
+        end
+      end
+      if blocked then
+        fold_continue((None<ProtoErr>, next_seen, acc.2, acc.3, acc.4 + 1i64, acc.5, next_tot, acc.7))
+      else
+        let n_maj: Int64 = if rev.severity.eq("major") then acc.5 + 1i64 else acc.5 end
+        let n_fams: Set<Utf8<0, 128>, 256> = if !rev.model_family.eq("") then set_add_u128_256(acc.2, rev.model_family) else acc.2 end
+        fold_continue((None<ProtoErr>, next_seen, n_fams, acc.3 + 1i64, acc.4, n_maj, next_tot, acc.7 + rev.score))
+      end
+    end
+
+  match scan.0
+    Some(e) -> do return Err(e) end
+    None -> ()
+  end
+
+  let fams: Seq<Utf8<0, 128>, 0, 256> = scan.2.items().sort()
+  let approvals: Int64 = scan.3
+  let blocking: Int64 = scan.4
+  let majors: Int64 = scan.5
+  let total_score: Float64<canonical, reject, half_even> = scan.6
+  let app_score: Float64<canonical, reject, half_even> = scan.7
+  let remaining: Int64 = q.total_n - n_rev
+  let avg_score: Float64<canonical, reject, half_even> = if n_rev > 0i64 then total_score / (n_rev as Float64<canonical, reject, half_even>) else 0.0 end
+  let app_avg: Float64<canonical, reject, half_even> = if approvals > 0i64 then app_score / (approvals as Float64<canonical, reject, half_even>) else 0.0 end
+
+  let mut status: Utf8<0, 32> = "pending"
+  let mut reason: Utf8<0, 64> = "awaiting_quorum"
+
+  if majors > max_allowed_major then
+    status = "rejected"
+    reason = "major_severity_limit_exceeded"
+  else
+    if blocking > q.total_n - q.required_m then
+      status = "rejected"
+      reason = "quorum_unreachable"
+    else
+      if eff_families > 0i64 && ((fams.len() as Int64) + remaining) < eff_families then
+        status = "rejected"
+        reason = "family_diversity_unreachable"
+      else
+        if min_average_score > 0.0 && (approvals + remaining) >= q.required_m && (approvals + remaining) > 0i64 then
+          let max_possible_app: Float64<canonical, reject, half_even> = (approvals + remaining) as Float64<canonical, reject, half_even>
+          let max_possible_avg: Float64<canonical, reject, half_even> = (app_score + (remaining as Float64<canonical, reject, half_even>)) / max_possible_app
+          if (max_possible_avg + 0.000000000001) < min_average_score then
+            status = "rejected"
+            reason = "min_average_score_unreachable"
+          end
+        end
+        if status.eq("pending") && approvals >= q.required_m && (fams.len() as Int64) >= eff_families then
+          if (app_avg + 0.000000000001) >= min_average_score then
+            status = "accepted"
+            reason = "quorum_met"
+          else
+            if remaining == 0i64 then
+              status = "rejected"
+              reason = "min_average_score_unmet"
+            end
+          end
+        end
+      end
+    end
+  end
+
+  Ok(QuorumEvalSpec {
+    status: status,
+    reason: reason,
+    approval_count: approvals,
+    blocking_count: blocking,
+    major_count: majors,
+    distinct_families: fams,
+    average_score: avg_score,
+    approving_average_score: app_avg,
+    remaining_capacity: remaining
+  })
+end
+
+pure fn set_add_u128_64(s: Set<Utf8<0, 128>, 64>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 64>
+  let r: Result<Set<Utf8<0, 128>, 64>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn abs_f64(x: Float64<canonical, reject, half_even>) -> Float64<canonical, reject, half_even>
+  if x < 0.0 then 0.0 - x else x end
+end
+
+export pure fn quorum_eval_equal(a: QuorumEvalSpec, b: QuorumEvalSpec) -> Bool
+  let eq1: Bool = a.status.eq(b.status) && a.reason.eq(b.reason) && a.approval_count == b.approval_count && a.blocking_count == b.blocking_count && a.major_count == b.major_count && a.remaining_capacity == b.remaining_capacity
+  if !eq1 then
+    return false
+  end
+  if abs_f64(a.average_score - b.average_score) > 0.000000000001 || abs_f64(a.approving_average_score - b.approving_average_score) > 0.000000000001 then
+    return false
+  end
+  if a.distinct_families.len() != b.distinct_families.len() then
+    return false
+  end
+  let n: UInt64 = a.distinct_families.len()
+  repeat max_iters 257 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let fa: Utf8<0, 128> = a.distinct_families.get(i).unwrap_or("")
+    let fb: Utf8<0, 128> = b.distinct_families.get(i).unwrap_or("")
+    if !fa.eq(fb) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn stage_kind_valid(k: Utf8<0, 32>) -> Bool
+  k.eq("") || k.eq("work") || k.eq("review") || k.eq("speculative") || k.eq("accord") || k.eq("terminal")
+end
+
+pure fn transition_cond_valid(c: Utf8<0, 32>) -> Bool
+  c.eq("") || c.eq("always") || c.eq("on_accepted") || c.eq("on_rejected") || c.eq("on_winner_commit")
+end
+
+pure fn normalize_transition_cond(c: Utf8<0, 32>) -> Utf8<0, 32>
+  if c.eq("") then "on_accepted" else c end
+end
+
+pure fn validate_stage_actor_slice(actors: Seq<Utf8<0, 64>, 0, 256>, field: Utf8<0, 128>, has_parts: Bool, part_set: Set<Utf8<0, 64>, 256>) -> Result<Unit, ProtoErr>
+  if actors.len() > 256u64 then
+    return Err(make_bperr("ErrProtocolV3Spec", field, actors.len() as Int64, 256i64, "actor list exceeds 256", "keep stage actor lists <= 256"))
+  end
+  let init_seen: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+  let res: (Option<ProtoErr>, Set<Utf8<0, 64>, 256>) = fold actors init (None<ProtoErr>, init_seen) max_steps 256 |acc, a, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if !valid_protocol_hash(a) then
+      fold_break((Some(make_perr("ErrProtocolV3Spec", field, "invalid actor id", "use valid Public.ID()")), acc.1))
+    end
+    if acc.1.has(a) then
+      fold_break((Some(make_perr("ErrProtocolV3Spec", field, "duplicate actor in stage list", "deduplicate actor list")), acc.1))
+    end
+    if has_parts && !part_set.has(a) then
+      fold_break((Some(make_perr("ErrProtocolV3Spec", field, "actor is not in spec.participants", "register actor in spec.participants")), acc.1))
+    end
+    fold_continue((None<ProtoErr>, set_add_u64_256(acc.1, a)))
+  end
+  if res.0.is_some() then
+    return Err(res.0.unwrap_or(make_perr("ErrProtocolV3Spec", field, "actor error", "")))
+  end
+  Ok(())
+end
+
+pure fn validate_stage_item(st: StageSpecF5, has_parts: Bool, part_set: Set<Utf8<0, 64>, 256>) -> Result<Unit, ProtoErr>
+  if st.has_quorum then
+    validate_witness_quorum(st.quorum)?
+  end
+  if st.has_review_policy then
+    validate_graded_review_policy(st.max_allowed_major, st.min_average_score)?
+  end
+  if st.max_speculative_attempts < 0i64 || st.max_speculative_attempts > 64i64 then
+    return Err(make_bperr("ErrProtocolV3Spec", "stages.max_speculative_attempts", st.max_speculative_attempts, 64i64, "max_speculative_attempts out of bounds [0,64]", "set in [0,64]"))
+  end
+  validate_stage_actor_slice(st.allowed_workers, "stages.allowed_workers", has_parts, part_set)?
+  validate_stage_actor_slice(st.allowed_witnesses, "stages.allowed_witnesses", has_parts, part_set)?
+  validate_stage_actor_slice(st.allowed_deciders, "stages.allowed_deciders", has_parts, part_set)?
+  if st.has_quorum && st.allowed_witnesses.len() > 0u64 && (st.allowed_witnesses.len() as Int64) < st.quorum.total_n then
+    return Err(make_bperr("ErrProtocolV3Quorum", "stages.allowed_witnesses", st.allowed_witnesses.len() as Int64, st.quorum.total_n, "fewer allowed_witnesses than quorum.total_n", "add at least quorum.total_n distinct witnesses"))
+  end
+  let wset: Set<Utf8<0, 64>, 256> = fold st.allowed_workers init (set_new<Utf8<0, 64>, 256>()) max_steps 256 |wacc, w, widx|
+    fold_continue(set_add_u64_256(wacc, w))
+  end
+  let sod_bad: Bool = fold st.allowed_witnesses init false max_steps 256 |sacc, wit, widx|
+    if wset.has(wit) then fold_break(true) else fold_continue(false) end
+  end
+  if sod_bad then
+    return Err(make_perr("ErrProtocolV3SoD", "stages.allowed_witnesses", "actor cannot be both allowed_worker and allowed_witness", "assign distinct identities"))
+  end
+  Ok(())
+end
+
+export pure fn validate_protocol_spec_v3(
+  version: Int64,
+  protocol_id: Utf8<0, 128>,
+  nonce: Utf8<0, 128>,
+  purpose_empty: Bool,
+  purpose_valid: Bool,
+  max_allowed_major: Int64,
+  block_on_critical: Bool,
+  min_average_score: Float64<canonical, reject, half_even>,
+  participant_ids: Seq<Utf8<0, 64>, 0, 256>,
+  stages: Seq<StageSpecF5, 0, 256>,
+  transitions: Seq<TransitionSpecF5, 0, 1024>
+) -> Result<Seq<Utf8<0, 128>, 0, 256>, ProtoErr>
+  if version != 0i64 && version != 3i64 then
+    return Err(make_bperr("ErrProtocolV3Spec", "version", version, 3i64, "unsupported protocol version", "set version to ProtocolVersionV3 (3) or omit"))
+  end
+  if !valid_accord_id_str(protocol_id) then
+    return Err(make_perr("ErrProtocolV3Spec", "protocol_id", "invalid protocol_id", "provide valid protocol_id (1..128 bytes)"))
+  end
+  if !nonce.eq("") && !valid_accord_id_str(nonce) then
+    return Err(make_perr("ErrProtocolV3Spec", "nonce", "invalid nonce", "leave nonce empty or provide valid ID"))
+  end
+  if !purpose_empty && !purpose_valid then
+    return Err(make_perr("ErrProtocolV3Spec", "purpose", "invalid purpose", "keep purpose <= 4096 bytes, trimmed, valid UTF-8"))
+  end
+  validate_graded_review_policy(max_allowed_major, min_average_score)?
+  if stages.len() == 0u64 then
+    return Err(make_bperr("ErrProtocolV3Spec", "stages", 0i64, 1i64, "must declare at least one stage", "add one or more StageSpec entries"))
+  end
+  if stages.len() > 256u64 then
+    return Err(make_bperr("ErrProtocolV3Spec", "stages", stages.len() as Int64, 256i64, "exceeds max stage count", "keep stages <= 256"))
+  end
+  if transitions.len() > 1024u64 then
+    return Err(make_bperr("ErrProtocolV3Spec", "transitions", transitions.len() as Int64, 1024i64, "exceeds max transition count", "keep transitions <= 1024"))
+  end
+
+  let has_parts: Bool = participant_ids.len() > 0u64
+  let init_ps: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+  let part_set: Set<Utf8<0, 64>, 256> = fold participant_ids init init_ps max_steps 256 |acc, pid, idx|
+    fold_continue(set_add_u64_256(acc, pid))
+  end
+
+  let init_smap: Map<Utf8<0, 128>, StageSpecF5, 256> = map_new<Utf8<0, 128>, StageSpecF5, 256>()
+  let init_entries: Seq<Utf8<0, 128>, 0, 256> = []
+  let st_res: (Option<ProtoErr>, Map<Utf8<0, 128>, StageSpecF5, 256>, Seq<Utf8<0, 128>, 0, 256>) = fold stages init (None<ProtoErr>, init_smap, init_entries) max_steps 256 |acc, st, idx|
+      if acc.0.is_some() then
+        fold_break(acc)
+      end
+      if !valid_accord_id_str(st.id) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "stages.id", "invalid stage id", "provide valid stage id")), acc.1, acc.2))
+      end
+      if !st.name_empty && !st.name_valid then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "stages.name", "invalid stage name", "keep stage name <= 4096 bytes, trimmed")), acc.1, acc.2))
+      end
+      if acc.1.has(st.id) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "stages.id", "duplicate stage id", "ensure stage IDs are unique")), acc.1, acc.2))
+      end
+      if !stage_kind_valid(st.kind) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "stages.kind", "invalid stage kind", "use work, review, speculative, accord, terminal, or empty")), acc.1, acc.2))
+      end
+      let st_err: Option<ProtoErr> = match validate_stage_item(st, has_parts, part_set)
+        Ok(_) -> None<ProtoErr>
+        Err(e) -> Some(e)
+      end
+      if st_err.is_some() then
+        fold_break((st_err, acc.1, acc.2))
+      end
+      let next_entries: Seq<Utf8<0, 128>, 0, 256> = if st.entry then seq_append_128_256(acc.2, st.id) else acc.2 end
+      fold_continue((None<ProtoErr>, map_put_128_stage_256(acc.1, st.id, st), next_entries))
+    end
+
+  if st_res.0.is_some() then
+    return Err(st_res.0.unwrap_or(make_perr("ErrProtocolV3Spec", "stages", "stage error", "")))
+  end
+
+  let stage_by_id: Map<Utf8<0, 128>, StageSpecF5, 256> = st_res.1
+  let explicit_entries: Seq<Utf8<0, 128>, 0, 256> = st_res.2
+
+  let init_adj: Map<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256> = map_new<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256>()
+  let init_indeg: Map<Utf8<0, 128>, Int64, 256> = fold stages init (map_new<Utf8<0, 128>, Int64, 256>()) max_steps 256 |acc, st, idx|
+    fold_continue(map_put_128_i64_256(acc, st.id, 0i64))
+  end
+  let init_edges: Set<Utf8<0, 300>, 1024> = set_new<Utf8<0, 300>, 1024>()
+
+  let tr_res: (Option<ProtoErr>, Map<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256>, Map<Utf8<0, 128>, Int64, 256>, Set<Utf8<0, 300>, 1024>) = fold transitions init (None<ProtoErr>, init_adj, init_indeg, init_edges) max_steps 1024 |acc, tr, idx|
+      if acc.0.is_some() then
+        fold_break(acc)
+      end
+      if !valid_accord_id_str(tr.from_stage) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions.from", "invalid transition source", "reference valid stage id")), acc.1, acc.2, acc.3))
+      end
+      if !valid_accord_id_str(tr.to_stage) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions.to", "invalid transition target", "reference valid stage id")), acc.1, acc.2, acc.3))
+      end
+      if !transition_cond_valid(tr.condition) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions.condition", "invalid transition condition", "use always, on_accepted, on_rejected, on_winner_commit, or empty")), acc.1, acc.2, acc.3))
+      end
+      if !tr.label_empty && !tr.label_valid then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions.label", "must be valid UTF-8 without NUL or control chars", "remove control characters from label")), acc.1, acc.2, acc.3))
+      end
+      let f_opt: Option<StageSpecF5> = stage_by_id.get(tr.from_stage)
+      if !f_opt.is_some() then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions.from", "unknown source stage", "reference a stage declared in spec.stages")), acc.1, acc.2, acc.3))
+      end
+      if !stage_by_id.has(tr.to_stage) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions.to", "unknown target stage", "reference a stage declared in spec.stages")), acc.1, acc.2, acc.3))
+      end
+      let from_terminal: Bool = match f_opt
+        Some(fs) -> fs.terminal
+        None -> false
+      end
+      if from_terminal then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions.from", "terminal stage cannot have outgoing transitions", "remove outgoing transitions from terminal stages")), acc.1, acc.2, acc.3))
+      end
+      if tr.from_stage.eq(tr.to_stage) then
+        fold_break((Some(make_perr("ErrProtocolV3Cycle", "transitions", "self-loop transition on stage", "target a distinct downstream stage")), acc.1, acc.2, acc.3))
+      end
+      let ek: Utf8<0, 300> = tr.from_stage.concat("\n").concat(tr.to_stage).concat("\n").concat(normalize_transition_cond(tr.condition))
+      if acc.3.has(ek) then
+        fold_break((Some(make_perr("ErrProtocolV3Spec", "transitions", "duplicate transition rule", "remove duplicate transition rules")), acc.1, acc.2, acc.3))
+      end
+      let prev_adj: Seq<Utf8<0, 128>, 0, 1024> = acc.1.get(tr.from_stage).unwrap_or([])
+      let next_adj: Map<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256> = map_put_128_seq128_1024_256(acc.1, tr.from_stage, seq_append_128_1024(prev_adj, tr.to_stage))
+      let prev_deg: Int64 = acc.2.get(tr.to_stage).unwrap_or(0i64)
+      let next_indeg: Map<Utf8<0, 128>, Int64, 256> = map_put_128_i64_256(acc.2, tr.to_stage, prev_deg + 1i64)
+      fold_continue((None<ProtoErr>, next_adj, next_indeg, set_add_edge_1024(acc.3, ek)))
+    end
+
+  if tr_res.0.is_some() then
+    return Err(tr_res.0.unwrap_or(make_perr("ErrProtocolV3Spec", "transitions", "transition error", "")))
+  end
+
+  let adj: Map<Utf8<0, 128>, Seq<Utf8<0, 128>, 0, 1024>, 256> = tr_res.1
+  let in_deg: Map<Utf8<0, 128>, Int64, 256> = tr_res.2
+
+  let init_ready: Seq<Utf8<0, 128>, 0, 256> = fold stages init [] max_steps 256 |acc, st, idx|
+    if in_deg.get(st.id).unwrap_or(0i64) == 0i64 then
+      fold_continue(seq_append_128_256(acc, st.id))
+    else
+      fold_continue(acc)
+    end
+  end
+  let sorted_ready0: Seq<Utf8<0, 128>, 0, 256> = init_ready.sort()
+
+  let topo_res: (Seq<Utf8<0, 128>, 0, 256>, Map<Utf8<0, 128>, Int64, 256>, Seq<Utf8<0, 128>, 0, 256>) = repeat max_iters 260 with st: (Seq<Utf8<0, 128>, 0, 256>, Map<Utf8<0, 128>, Int64, 256>, Seq<Utf8<0, 128>, 0, 256>) = (sorted_ready0, in_deg, [])
+      if st.0.len() == 0u64 then
+        break st
+      end
+      let cur: Utf8<0, 128> = st.0.get(0u64).unwrap_or("")
+      let rest_len: UInt64 = st.0.len()
+      let rest: Seq<Utf8<0, 128>, 0, 256> = fold st.0 init [] max_steps 256 |racc, x, idx|
+        if idx == 0u64 then fold_continue(racc) else fold_continue(seq_append_128_256(racc, x)) end
+      end
+      let next_order: Seq<Utf8<0, 128>, 0, 256> = seq_append_128_256(st.2, cur)
+      let neighbors: Seq<Utf8<0, 128>, 0, 1024> = adj.get(cur).unwrap_or([])
+      let n_res: (Seq<Utf8<0, 128>, 0, 256>, Map<Utf8<0, 128>, Int64, 256>) = fold neighbors init (rest, st.1) max_steps 1024 |nacc, nxt, nidx|
+          let ndeg: Int64 = nacc.1.get(nxt).unwrap_or(0i64) - 1i64
+          let m2: Map<Utf8<0, 128>, Int64, 256> = map_put_128_i64_256(nacc.1, nxt, ndeg)
+          if ndeg == 0i64 then
+            fold_continue((seq_append_128_256(nacc.0, nxt).sort(), m2))
+          else
+            fold_continue((nacc.0, m2))
+          end
+        end
+      continue((n_res.0, n_res.1, next_order))
+    end
+
+  let topo_order: Seq<Utf8<0, 128>, 0, 256> = topo_res.2
+  if topo_order.len() != stages.len() then
+    return Err(make_bperr("ErrProtocolV3Cycle", "transitions", topo_order.len() as Int64, stages.len() as Int64, "stage graph contains a cycle", "break cycles so stages form a DAG"))
+  end
+
+  let entries: Seq<Utf8<0, 128>, 0, 256> = if explicit_entries.len() > 0u64 then
+    explicit_entries
+  else
+    let first_zero: Option<Utf8<0, 128>> = fold stages init None<Utf8<0, 128>> max_steps 256 |acc, st, idx|
+      if in_deg.get(st.id).unwrap_or(0i64) == 0i64 then fold_break(Some(st.id)) else fold_continue(acc) end
+    end
+    match first_zero
+      Some(fid) -> [fid]
+      None -> []
+    end
+  end
+
+  if entries.len() == 0u64 then
+    return Err(make_perr("ErrProtocolV3Unreachable", "stages", "no entry stage found", "mark at least one stage Entry=true or ensure an entry stage has in-degree 0"))
+  end
+
+  let init_reach: Set<Utf8<0, 128>, 256> = fold entries init (set_new<Utf8<0, 128>, 256>()) max_steps 256 |acc, eid, idx|
+    fold_continue(set_add_u128_256(acc, eid))
+  end
+
+  let reach_res: (Seq<Utf8<0, 128>, 0, 256>, Set<Utf8<0, 128>, 256>) = repeat max_iters 260 with bst: (Seq<Utf8<0, 128>, 0, 256>, Set<Utf8<0, 128>, 256>) = (entries, init_reach)
+      if bst.0.len() == 0u64 then
+        break bst
+      end
+      let cur: Utf8<0, 128> = bst.0.get(0u64).unwrap_or("")
+      let rest: Seq<Utf8<0, 128>, 0, 256> = fold bst.0 init [] max_steps 256 |racc, x, idx|
+        if idx == 0u64 then fold_continue(racc) else fold_continue(seq_append_128_256(racc, x)) end
+      end
+      let neighbors: Seq<Utf8<0, 128>, 0, 1024> = adj.get(cur).unwrap_or([])
+      let b_res: (Seq<Utf8<0, 128>, 0, 256>, Set<Utf8<0, 128>, 256>) = fold neighbors init (rest, bst.1) max_steps 1024 |nacc, nxt, nidx|
+          if !nacc.1.has(nxt) then
+            fold_continue((seq_append_128_256(nacc.0, nxt), set_add_u128_256(nacc.1, nxt)))
+          else
+            fold_continue(nacc)
+          end
+        end
+      continue(b_res)
+    end
+
+  if reach_res.1.len() != stages.len() then
+    return Err(make_bperr("ErrProtocolV3Unreachable", "stages", reach_res.1.len() as Int64, stages.len() as Int64, "not all stages are reachable from entry stage(s)", "connect unreachable stages via transitions or mark independent roots Entry=true"))
+  end
+
+  Ok(topo_order)
+end
+
+export pure fn validate_accord_gate(g: AccordGateSpec, expected_goal_id: Utf8<0, 64>) -> Bool
+  if !valid_coord_name(g.id) || !g.goal_id.eq(expected_goal_id) || !valid_protocol_hash(g.goal_id) then
+    return false
+  end
+  if !valid_accord_id_str(g.accord_id) || !g.purpose_valid || g.allowed_options.len() > 32u64 then
+    return false
+  end
+  let init_seen: Set<Utf8<0, 128>, 32> = set_new<Utf8<0, 128>, 32>()
+  let res: (Bool, Set<Utf8<0, 128>, 32>) = fold g.allowed_options init (true, init_seen) max_steps 32 |acc, opt, idx|
+    if !acc.0 || !valid_accord_id_str(opt) || acc.1.has(opt) then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_u128_32(acc.1, opt)))
+    end
+  end
+  res.0
+end
+
+pure fn valid_deadlock_reason(r: Utf8<0, 64>) -> Bool
+  r.eq("quorum_not_met") || r.eq("no_options") || r.eq("all_options_disqualified_by_evidence") || r.eq("all_eligible_options_vetoed") || r.eq("no_option_met_threshold") || r.eq("unbroken_tie")
+end
+
+export pure fn validate_task_gate_dependencies(deps: Seq<TaskGateDepSpec, 0, 256>) -> Bool
+  if deps.len() > 256u64 then
+    return false
+  end
+  let init_seen: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+  let res: (Bool, Set<Utf8<0, 128>, 256>) = fold deps init (true, init_seen) max_steps 256 |acc, dep, idx|
+    if !acc.0 || !valid_coord_name(dep.gate_id) || acc.1.has(dep.gate_id) then
+      fold_break((false, acc.1))
+    end
+    let mut ok: Bool = false
+    if dep.required_phase.eq("decided") then
+      ok = valid_accord_id_str(dep.option_id) && dep.expected_deadlock_reason.eq("") && (dep.expected_commitment.eq("") || valid_protocol_hash(dep.expected_commitment))
+    else
+      if dep.required_phase.eq("deadlocked") then
+        ok = dep.option_id.eq("") && dep.expected_commitment.eq("") && (dep.expected_deadlock_reason.eq("") || valid_deadlock_reason(dep.expected_deadlock_reason))
+      else
+        if dep.required_phase.eq("expired") then
+          ok = dep.option_id.eq("") && dep.expected_commitment.eq("") && dep.expected_deadlock_reason.eq("")
+        end
+      end
+    end
+    if !ok then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_u128_256(acc.1, dep.gate_id)))
+    end
+  end
+  res.0
+end
+
+export pure fn validate_gate_resolution(
+  res: GateResolutionSpec,
+  goal_id: Utf8<0, 64>,
+  gate_id: Utf8<0, 128>,
+  expected_accord_id: Utf8<0, 128>,
+  allowed_options: Seq<Utf8<0, 128>, 0, 32>
+) -> Bool
+  let ok1: Bool = res.goal_id.eq(goal_id) && valid_protocol_hash(res.goal_id) && res.gate_id.eq(gate_id) && valid_coord_name(res.gate_id)
+  let ok2: Bool = valid_accord_id_str(res.accord_id) && valid_protocol_hash(res.head) && valid_protocol_hash(res.outcome_hash) && res.resolved_at_height > 0u64
+  if !ok1 || !ok2 then
+    return false
+  end
+  if !expected_accord_id.eq("") && !res.accord_id.eq(expected_accord_id) then
+    return false
+  end
+  if res.phase.eq("decided") then
+    if !valid_accord_id_str(res.winning_option_id) || !valid_protocol_hash(res.winning_commitment) || !res.deadlock_reason.eq("") then
+      return false
+    end
+    if allowed_options.len() > 0u64 && !seq_has_u128_32(allowed_options, res.winning_option_id) then
+      return false
+    end
+    return true
+  end
+  if res.phase.eq("deadlocked") then
+    return res.winning_option_id.eq("") && res.winning_commitment.eq("") && valid_deadlock_reason(res.deadlock_reason)
+  end
+  if res.phase.eq("expired") then
+    return res.winning_option_id.eq("") && res.winning_commitment.eq("") && res.deadlock_reason.eq("")
+  end
+  false
+end
+
+export pure fn gate_satisfies_dependency(dep: TaskGateDepSpec, res: GateResolutionSpec) -> Bool
+  if !res.phase.eq(dep.required_phase) then
+    return false
+  end
+  if dep.required_phase.eq("decided") then
+    if !res.winning_option_id.eq(dep.option_id) then
+      return false
+    end
+    if !dep.expected_commitment.eq("") && !res.winning_commitment.eq(dep.expected_commitment) then
+      return false
+    end
+    return true
+  end
+  if dep.required_phase.eq("deadlocked") then
+    if !dep.expected_deadlock_reason.eq("") && !res.deadlock_reason.eq(dep.expected_deadlock_reason) then
+      return false
+    end
+    return true
+  end
+  dep.required_phase.eq("expired")
+end
+
+export pure fn steer_selector_matches(s: SteerSelectorSpec, p: AgentProfileSpec) -> Bool
+  if s.roles.len() > 0u64 && !seq_has_u4096_1024(s.roles, p.role) then
+    return false
+  end
+  if s.micro_roles.len() > 0u64 && !seq_has_u4096_1024(s.micro_roles, p.micro_role) then
+    return false
+  end
+  if s.subsystems.len() > 0u64 && !seq_has_u4096_1024(s.subsystems, p.subsystem) then
+    return false
+  end
+  if s.model_families.len() > 0u64 && !seq_has_u4096_1024(s.model_families, p.model_family) then
+    return false
+  end
+  if s.agent_ids.len() > 0u64 && !seq_has_u4096_1024(s.agent_ids, p.agent_id) then
+    return false
+  end
+  if s.shards.len() > 0u64 && !seq_has_i64_1024(s.shards, p.shard) then
+    return false
+  end
+  if s.tags.len() > 0u64 then
+    let tag_set: Set<Utf8<0, 4096>, 1024> = fold s.tags init (set_new<Utf8<0, 4096>, 1024>()) max_steps 1024 |tacc, st, tidx|
+      fold_continue(set_add_u4096_1024(tacc, st))
+    end
+    let matched: Bool = fold p.tags init false max_steps 1024 |acc, t, idx|
+      if tag_set.has(t) then fold_break(true) else fold_continue(false) end
+    end
+    if !matched then
+      return false
+    end
+  end
+  s.min_fail_streak == 0i64 || p.fail_streak >= s.min_fail_streak
+end
+
+pure fn unique_coord_texts(xs: Seq<Utf8<0, 4096>, 0, 1024>) -> Bool
+  let init_seen: Set<Utf8<0, 4096>, 1024> = set_new<Utf8<0, 4096>, 1024>()
+  let res: (Bool, Set<Utf8<0, 4096>, 1024>) = fold xs init (true, init_seen) max_steps 1024 |acc, x, idx|
+    if !acc.0 || !valid_coord_text_str(x) || acc.1.has(x) then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_u4096_1024(acc.1, x)))
+    end
+  end
+  res.0
+end
+
+export pure fn validate_steer_selector(s: SteerSelectorSpec) -> Bool
+  let ok1: Bool = unique_coord_texts(s.roles) && unique_coord_texts(s.micro_roles) && unique_coord_texts(s.subsystems)
+  let ok2: Bool = unique_coord_texts(s.model_families) && unique_coord_texts(s.tags) && unique_coord_texts(s.agent_ids)
+  if !ok1 || !ok2 then
+    return false
+  end
+  if s.min_fail_streak < 0i64 then
+    return false
+  end
+  let init_seen: Set<Int64, 1024> = set_new<Int64, 1024>()
+  let s_res: (Bool, Set<Int64, 1024>) = fold s.shards init (true, init_seen) max_steps 1024 |acc, sh, idx|
+    if !acc.0 || sh < 0i64 || acc.1.has(sh) then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_i64_1024(acc.1, sh)))
+    end
+  end
+  s_res.0
+end
+
+export pure fn validate_steer_directive(d: SteerDirectiveSpec) -> Int64
+  if d.layer == 0i64 then
+    return 1i64
+  end
+  let ok1: Bool = d.layer >= 1i64 && d.layer <= 5i64 && valid_coord_name(d.directive_id) && d.ttl_turns >= 0i64
+  let ok2: Bool = validate_steer_selector(d.selector) && valid_protocol_hash(d.issuer) && (d.reason_empty || d.reason_valid)
+  let ok3: Bool = d.ratification_protocol_id.eq("") || valid_protocol_hash(d.ratification_protocol_id)
+  if !ok1 || !ok2 || !ok3 then
+    return 2i64
+  end
+  if d.op.eq("append") || d.op.eq("replace") then
+    if !valid_protocol_hash(d.payload_sha256) then
+      return 2i64
+    end
+    return 0i64
+  end
+  if d.op.eq("revoke") then
+    if !d.payload_sha256.eq("") && !valid_protocol_hash(d.payload_sha256) then
+      return 2i64
+    end
+    return 0i64
+  end
+  2i64
+end
+
+export pure fn steer_authority_covers(allowed_shards: Seq<Int64, 0, 1024>, max_layer: Int64, layer: Int64, directive_shards: Seq<Int64, 0, 1024>) -> Bool
+  if layer > max_layer then
+    return false
+  end
+  if allowed_shards.len() == 0u64 then
+    return true
+  end
+  if directive_shards.len() == 0u64 then
+    return false
+  end
+  let allow_set: Set<Int64, 1024> = fold allowed_shards init (set_new<Int64, 1024>()) max_steps 1024 |acc, sh, idx|
+    fold_continue(set_add_i64_1024(acc, sh))
+  end
+  fold directive_shards init true max_steps 1024 |acc, sh, idx|
+    if !allow_set.has(sh) then fold_break(false) else fold_continue(acc) end
+  end
+end
+
+export pure fn newer_steer_entry(a: MatchedSteerEntry, b: MatchedSteerEntry) -> Bool
+  if a.epoch != b.epoch then
+    return a.epoch > b.epoch
+  end
+  a.struct_hash < b.struct_hash
+end
+
+export pure fn cmp_matched_entry(a: MatchedSteerEntry, b: MatchedSteerEntry) -> Int8
+  if a.layer != b.layer then
+    return if a.layer < b.layer then -1i8 else 1i8 end
+  end
+  if a.priority != b.priority then
+    return if a.priority > b.priority then -1i8 else 1i8 end
+  end
+  if a.directive_id < b.directive_id then
+    return -1i8
+  end
+  if a.directive_id > b.directive_id then 1i8 else 0i8 end
+end
+
+export pure fn filter_matched_layer_chunk(
+  entries: Seq<MatchedSteerEntry, 0, 4096>,
+  has_winner: Bool,
+  winner_id: Utf8<0, 128>,
+  winner_priority: Int64
+) -> Seq<ContextLayerSpec, 0, 4096>
+  let sorted: Seq<MatchedSteerEntry, 0, 4096> = entries.sort(cmp_matched_entry)
+  fold sorted init [] max_steps 4096 |acc, d, idx|
+    let drop_d: Bool = has_winner && ((d.op.eq("replace") && !d.directive_id.eq(winner_id)) || d.priority < winner_priority)
+    if drop_d then
+      fold_continue(acc)
+    else
+      fold_continue(seq_append_ctx_4096(acc, ContextLayerSpec {
+        layer: d.layer,
+        directive_id: d.directive_id,
+        payload_sha256: d.payload_sha256,
+        priority: d.priority
+      }))
+    end
+  end
+end
+
+export pure fn compose_matched_stack(entries: Seq<MatchedSteerEntry, 0, 4096>) -> Seq<ContextLayerSpec, 0, 4096>
+  let init_cur: Map<Utf8<0, 128>, MatchedSteerEntry, 4096> = map_new<Utf8<0, 128>, MatchedSteerEntry, 4096>()
+  let init_rev: Map<Utf8<0, 128>, UInt64, 4096> = map_new<Utf8<0, 128>, UInt64, 4096>()
+  let d_res: (Map<Utf8<0, 128>, MatchedSteerEntry, 4096>, Map<Utf8<0, 128>, UInt64, 4096>) = fold entries init (init_cur, init_rev) max_steps 4096 |acc, d, idx|
+      if d.op.eq("revoke") then
+        let prev_opt: Option<UInt64> = acc.1.get(d.directive_id)
+        let keep_rev: Bool = match prev_opt
+          Some(e) -> d.epoch > e
+          None -> true
+        end
+        if keep_rev then
+          fold_continue((acc.0, map_put_128_u64_4096(acc.1, d.directive_id, d.epoch)))
+        else
+          fold_continue(acc)
+        end
+      else
+        let old_opt: Option<MatchedSteerEntry> = acc.0.get(d.directive_id)
+        let take_new: Bool = match old_opt
+          Some(old) -> newer_steer_entry(d, old)
+          None -> true
+        end
+        if take_new then
+          fold_continue((map_put_128_entry_4096(acc.0, d.directive_id, d), acc.1))
+        else
+          fold_continue(acc)
+        end
+      end
+    end
+
+  let ents: Seq<(Utf8<0, 128>, MatchedSteerEntry), 0, 4096> = d_res.0.entries()
+  let rev_map: Map<Utf8<0, 128>, UInt64, 4096> = d_res.1
+  let kept0: Seq<MatchedSteerEntry, 0, 4096> = fold ents init [] max_steps 4096 |acc, ent, idx|
+    let d: MatchedSteerEntry = ent.1
+    let is_rev: Bool = match rev_map.get(ent.0)
+      Some(re) -> d.epoch <= re
+      None -> false
+    end
+    if is_rev then fold_continue(acc) else fold_continue(seq_append_entry_4096(acc, d)) end
+  end
+  let kept: Seq<MatchedSteerEntry, 0, 4096> = kept0.sort(cmp_matched_entry)
+
+  let init_win: Map<Int64, MatchedSteerEntry, 16> = map_new<Int64, MatchedSteerEntry, 16>()
+  let winner: Map<Int64, MatchedSteerEntry, 16> = fold kept init init_win max_steps 4096 |acc, d, idx|
+    if !acc.has(d.layer) && d.op.eq("replace") then
+      fold_continue(map_put_i64_entry_16(acc, d.layer, d))
+    else
+      fold_continue(acc)
+    end
+  end
+
+  fold kept init [] max_steps 4096 |acc, d, idx|
+    let drop_d: Bool = match winner.get(d.layer)
+      Some(w) -> (d.op.eq("replace") && !d.directive_id.eq(w.directive_id)) || d.priority < w.priority
+      None -> false
+    end
+    if drop_d then
+      fold_continue(acc)
+    else
+      fold_continue(seq_append_ctx_4096(acc, ContextLayerSpec {
+        layer: d.layer,
+        directive_id: d.directive_id,
+        payload_sha256: d.payload_sha256,
+        priority: d.priority
+      }))
+    end
+  end
+end
+
+export pure fn compose_context_stack(directives: Seq<SteerDirectiveSpec, 0, 1024>, p: AgentProfileSpec) -> Seq<ContextLayerSpec, 0, 4096>
+  let matched: Seq<MatchedSteerEntry, 0, 4096> = fold directives init [] max_steps 1024 |acc, d, idx|
+    if validate_steer_directive(d) != 0i64 || !steer_selector_matches(d.selector, p) then
+      fold_continue(acc)
+    else
+      fold_continue(seq_append_entry_4096(acc, MatchedSteerEntry {
+        directive_id: d.directive_id,
+        epoch: d.epoch,
+        layer: d.layer,
+        op: d.op,
+        priority: d.priority,
+        payload_sha256: d.payload_sha256,
+        struct_hash: d.struct_hash
+      }))
+    end
+  end
+  compose_matched_stack(matched)
+end
+
+pure fn transition_reason_valid_for_epoch(r: Utf8<0, 64>, next_epoch: UInt64) -> Bool
+  if next_epoch == 1u64 then
+    return r.eq("initial_assignment")
+  end
+  r.eq("confirmed_terminal_loss") || r.eq("explicit_release") || r.eq("authorized_revocation")
+end
+
+pure fn check_trans_step(tr: AssignmentTransSpec, disq: Set<Utf8<0, 64>, 256>) -> Result<Set<Utf8<0, 64>, 256>, ProtoErr>
+  if !transition_reason_valid_for_epoch(tr.reason_code, tr.next_epoch) then
+    return Err(make_perr("ErrReviewSlotTransition", "reason_code", "invalid reason_code for epoch", "use initial_assignment for epoch 1 and terminal_loss/release/revocation for replacement"))
+  end
+  if disq.has(tr.principal_id) then
+    return Err(make_perr("ErrReviewSlotDuplicatePrincipal", "principal_id", "cannot reassign previously lost or revoked principal", "select a clean eligible principal"))
+  end
+  let mut next_disq: Set<Utf8<0, 64>, 256> = disq
+  if !tr.has_prev then
+    if tr.next_epoch != 1u64 || !tr.prior_digest.eq("") || tr.prior_epoch != 0u64 || !tr.prior_principal_id.eq("") then
+      return Err(make_perr("ErrReviewSlotSkippedEpoch", "next_epoch", "initial transition must start at epoch 1 with zero prior links", "start chain at epoch 1"))
+    end
+  else
+    if tr.next_epoch != tr.expected_prior_epoch + 1u64 then
+      let err_code: Utf8<0, 64> = if tr.next_epoch == tr.expected_prior_epoch then "ErrReviewSlotFork" else if tr.next_epoch < tr.expected_prior_epoch then "ErrReviewSlotStaleEpoch" else "ErrReviewSlotSkippedEpoch" end end
+      return Err(make_perr(err_code, "next_epoch", "epoch must strictly increment by 1", "advance epoch contiguously"))
+    end
+    if !tr.prior_digest.eq(tr.expected_prior_digest) || tr.prior_epoch != tr.expected_prior_epoch || !tr.prior_principal_id.eq(tr.expected_prior_principal_id) then
+      return Err(make_perr("ErrReviewSlotFork", "prior_assignment_digest", "transition forks from prior assignment chain", "chain prior fields strictly"))
+    end
+    if tr.reason_code.eq("confirmed_terminal_loss") || tr.reason_code.eq("authorized_revocation") then
+      next_disq = set_add_u64_256(next_disq, tr.expected_prior_principal_id)
+    end
+  end
+  Ok(next_disq)
+end
+
+export pure fn verify_assignment_transition_chain(
+  declared_slots: Seq<Utf8<0, 128>, 0, 64>,
+  transitions: Seq<AssignmentTransSpec, 0, 4096>
+) -> Result<Seq<SlotSelectionSpec, 0, 64>, ProtoErr>
+  let init_slots: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  let slot_set: Set<Utf8<0, 128>, 64> = fold declared_slots init init_slots max_steps 64 |acc, sid, idx|
+    fold_continue(set_add_u128_64(acc, sid))
+  end
+  let init_disq: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+  let init_sel: Map<Utf8<0, 128>, Utf8<0, 64>, 64> = map_new<Utf8<0, 128>, Utf8<0, 64>, 64>()
+  let res: (Option<ProtoErr>, Set<Utf8<0, 64>, 256>, Map<Utf8<0, 128>, Utf8<0, 64>, 64>) = fold transitions init (None<ProtoErr>, init_disq, init_sel) max_steps 4096 |acc, tr, idx|
+      if acc.0.is_some() then
+        fold_break(acc)
+      end
+      if !slot_set.has(tr.slot_id) then
+        fold_break((Some(make_perr("ErrReviewSlotTransition", "slot_id", "unknown slot", "target a declared subject slot")), acc.1, acc.2))
+      end
+      match check_trans_step(tr, acc.1)
+        Err(te) -> fold_break((Some(te), acc.1, acc.2))
+        Ok(nd) -> fold_continue((None<ProtoErr>, nd, map_put_128_str64_64(acc.2, tr.slot_id, tr.principal_id)))
+      end
+    end
+
+  if res.0.is_some() then
+    return Err(res.0.unwrap_or(make_perr("ErrReviewSlotTransition", "transitions", "transition error", "")))
+  end
+
+  let final_disq: Set<Utf8<0, 64>, 256> = res.1
+  let sel_map: Map<Utf8<0, 128>, Utf8<0, 64>, 64> = res.2
+  let init_act: Map<Utf8<0, 64>, Utf8<0, 128>, 64> = map_new<Utf8<0, 64>, Utf8<0, 128>, 64>()
+  let p_res: (Option<ProtoErr>, Map<Utf8<0, 64>, Utf8<0, 128>, 64>, Seq<SlotSelectionSpec, 0, 64>) = fold declared_slots init (None<ProtoErr>, init_act, []) max_steps 64 |acc, sid, idx|
+      if acc.0.is_some() then
+        fold_break(acc)
+      end
+      match sel_map.get(sid)
+        None -> fold_continue(acc)
+        Some(pid) -> do
+          if acc.1.has(pid) then
+            fold_break((Some(make_perr("ErrReviewSlotDuplicatePrincipal", "selected_assignments", "principal assigned simultaneously to multiple slots", "assign distinct principals across slots")), acc.1, acc.2))
+          end
+          if final_disq.has(pid) then
+            fold_break((Some(make_perr("ErrReviewSlotDuplicatePrincipal", "selected_assignments", "selected principal was terminated or revoked", "cannot select previously lost/revoked principal")), acc.1, acc.2))
+          end
+          fold_continue((None<ProtoErr>, map_put_64_128_64(acc.1, pid, sid), seq_append_sel_64(acc.2, SlotSelectionSpec { slot_id: sid, principal_id: pid })))
+        end
+      end
+    end
+
+  if p_res.0.is_some() then
+    return Err(p_res.0.unwrap_or(make_perr("ErrReviewSlotDuplicatePrincipal", "selected_assignments", "principal conflict", "")))
+  end
+  Ok(p_res.2)
+end
+
+pure fn allowed_proto_disp(d: Utf8<0, 32>) -> Bool
+  d.eq("continue") || d.eq("retry") || d.eq("renegotiate") || d.eq("refuse")
+end
+
+export pure fn validate_gate_resolution_for_plan(
+  res: GateResolutionSpec,
+  goal_id: Utf8<0, 64>,
+  expected_gate_id: Utf8<0, 128>,
+  expected_accord_id: Utf8<0, 128>,
+  allowed_options: Seq<Utf8<0, 128>, 0, 32>
+) -> Bool
+  if !res.goal_id.eq("") && !res.goal_id.eq(goal_id) then
+    return false
+  end
+  if !res.gate_id.eq("") && !res.gate_id.eq(expected_gate_id) then
+    return false
+  end
+  if !res.accord_id.eq("") && !res.accord_id.eq(expected_accord_id) then
+    return false
+  end
+  if !res.head.eq("") && !valid_protocol_hash(res.head) then
+    return false
+  end
+  if !res.outcome_hash.eq("") && !valid_protocol_hash(res.outcome_hash) then
+    return false
+  end
+  if res.phase.eq("decided") then
+    if !valid_accord_id_str(res.winning_option_id) || !res.deadlock_reason.eq("") then
+      return false
+    end
+    if !res.winning_commitment.eq("") && !valid_protocol_hash(res.winning_commitment) then
+      return false
+    end
+    if allowed_options.len() > 0u64 && !seq_has_u128_32(allowed_options, res.winning_option_id) then
+      return false
+    end
+    return true
+  end
+  if res.phase.eq("deadlocked") then
+    if !res.winning_option_id.eq("") || !res.winning_commitment.eq("") then
+      return false
+    end
+    if !res.deadlock_reason.eq("") && !valid_deadlock_reason(res.deadlock_reason) then
+      return false
+    end
+    return true
+  end
+  if res.phase.eq("expired") then
+    return res.winning_option_id.eq("") && res.winning_commitment.eq("") && res.deadlock_reason.eq("")
+  end
+  false
+end
+
+export pure fn validate_terminal_outcome_matrix(
+  outcome: Utf8<0, 32>,
+  protocol_phase: Utf8<0, 32>,
+  resolution_outcome: Utf8<0, 32>,
+  work_outcome: Utf8<0, 32>,
+  disposition: Utf8<0, 32>,
+  require_binding: Bool,
+  has_selected_stage: Bool,
+  has_selected_report: Bool,
+  has_manifest: Bool,
+  has_incomplete_artifacts: Bool,
+  has_successors: Bool
+) -> Result<Unit, ProtoErr>
+  if outcome.eq("accepted") then
+    if !protocol_phase.eq("complete") || !resolution_outcome.eq("accept") || !work_outcome.eq("completed") then
+      return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.outcome", "accepted outcome requires complete/accept/completed", "align phase, resolution_outcome, and work_outcome"))
+    end
+    if !allowed_proto_disp(disposition) then
+      return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.disposition", "invalid disposition", "use continue, retry, renegotiate, or refuse"))
+    end
+    if require_binding then
+      if !has_selected_stage || !has_selected_report then
+        return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.outcome", "accepted outcome requires selected_stage_id and selected_report_digest", "populate selected stage and report digest"))
+      end
+      if !has_manifest || has_incomplete_artifacts then
+        return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.outcome", "accepted outcome requires manifest and no incomplete_artifacts", "attach manifest and clear incomplete_artifacts"))
+      end
+    end
+    return Ok(())
+  end
+  if outcome.eq("rejected") then
+    if !protocol_phase.eq("complete") || (!resolution_outcome.eq("reject") && !resolution_outcome.eq("breach")) then
+      return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.outcome", "rejected outcome requires complete + reject|breach", "align phase and resolution_outcome"))
+    end
+    if !allowed_proto_disp(disposition) || (require_binding && has_incomplete_artifacts) then
+      return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.disposition", "invalid disposition or incomplete_artifacts on rejected outcome", "use continue, retry, renegotiate, or refuse"))
+    end
+    return Ok(())
+  end
+  if outcome.eq("incomplete") then
+    if !protocol_phase.eq("incomplete") || !resolution_outcome.eq("incomplete") || !disposition.eq("") then
+      return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.outcome", "incomplete outcome requires incomplete/incomplete and empty disposition", "clear disposition on incomplete outcome"))
+    end
+    if require_binding && has_successors then
+      return Err(make_perr("ErrReviewSlotSettlement", "terminal_result.outcome", "incomplete outcome cannot propose successors", "clear successor_spec_digests"))
+    end
+    return Ok(())
+  end
+  Err(make_perr("ErrReviewSlotSettlement", "terminal_result.outcome", "invalid outcome", "use accepted, rejected, or incomplete"))
+end
+
+export pure fn validate_quorum_eval_fields(
+  status: Utf8<0, 32>,
+  avg_score: Float64<canonical, reject, half_even>,
+  app_avg_score: Float64<canonical, reject, half_even>,
+  distinct_families: Seq<Utf8<0, 128>, 0, 256>
+) -> Result<Unit, ProtoErr>
+  if !status.eq("pending") && !status.eq("accepted") && !status.eq("rejected") then
+    return Err(make_perr("ErrReviewSlotDecisionMismatch", "quorum_decision.status", "invalid quorum status", "use pending, accepted, or rejected"))
+  end
+  if avg_score < 0.0 || avg_score > 1.0 then
+    return Err(make_perr("ErrReviewSlotDecisionMismatch", "quorum_decision.average_score", "score must be in [0.0, 1.0]", "set score in [0.0, 1.0]"))
+  end
+  if app_avg_score < 0.0 || app_avg_score > 1.0 then
+    return Err(make_perr("ErrReviewSlotDecisionMismatch", "quorum_decision.approving_average_score", "score must be in [0.0, 1.0]", "set score in [0.0, 1.0]"))
+  end
+  let sorted_fams: Seq<Utf8<0, 128>, 0, 256> = distinct_families.sort()
+  let fam_err: (Option<ProtoErr>, Set<Utf8<0, 128>, 256>) = fold distinct_families init (None<ProtoErr>, set_new<Utf8<0, 128>, 256>()) max_steps 256 |acc, fam, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if !valid_model_family_str(fam) then
+      fold_break((Some(make_perr("ErrReviewSlotDecisionMismatch", "quorum_decision.distinct_families", "invalid model family", "keep model_family valid")), acc.1))
+    end
+    if acc.1.has(fam) || !fam.eq(sorted_fams.get(idx).unwrap_or("")) then
+      fold_break((Some(make_perr("ErrReviewSlotDecisionMismatch", "quorum_decision.distinct_families", "distinct_families must be unique and sorted", "sort distinct_families ascending")), acc.1))
+    end
+    fold_continue((None<ProtoErr>, set_add_u128_256(acc.1, fam)))
+  end
+  match fam_err.0
+    Some(e) -> Err(e)
+    None -> Ok(())
+  end
+end
+
+export pure fn sample_quorum_pass(_tick: Int64) -> Bool
+  let q: QuorumSpec = QuorumSpec { required_m: 2i64, total_n: 3i64, required_families: 2i64, require_strict_cross_family: true }
+  let r1: GradedReviewSpec = GradedReviewSpec { protocol_id: "p1", stage_id: "s1", target_digest: "", reviewer_id: "1111111111111111111111111111111111111111111111111111111111111111", model_family: "gemini", severity: "advisory", approve: true, score: 0.9, assessment_valid: true, assessment_digest: "", assessment_stream_id: "", challenge_digest: "2222222222222222222222222222222222222222222222222222222222222222" }
+  let r2: GradedReviewSpec = GradedReviewSpec { protocol_id: "p1", stage_id: "s1", target_digest: "", reviewer_id: "3333333333333333333333333333333333333333333333333333333333333333", model_family: "claude", severity: "minor", approve: true, score: 0.85, assessment_valid: true, assessment_digest: "", assessment_stream_id: "", challenge_digest: "2222222222222222222222222222222222222222222222222222222222222222" }
+  match evaluate_quorum_with_context(q, 0i64, true, 0.8, [r1, r2], "gpt")
+    Ok(ev) -> ev.status.eq("accepted")
+    Err(_) -> false
+  end
+end
+
+export pure fn check_dag_cycle_prop(idx: Int64) -> Bool
+  let s1: StageSpecF5 = StageSpecF5 { id: "a", name_empty: true, name_valid: true, kind: "work", entry: true, terminal: false, has_quorum: false, quorum: QuorumSpec { required_m: 1i64, total_n: 1i64, required_families: 0i64, require_strict_cross_family: false }, has_review_policy: false, max_allowed_major: 0i64, block_on_critical: false, min_average_score: 0.0, max_speculative_attempts: 0i64, allowed_workers: [], allowed_witnesses: [], allowed_deciders: [] }
+  let s2: StageSpecF5 = StageSpecF5 { id: "b", name_empty: true, name_valid: true, kind: "terminal", entry: false, terminal: true, has_quorum: false, quorum: QuorumSpec { required_m: 1i64, total_n: 1i64, required_families: 0i64, require_strict_cross_family: false }, has_review_policy: false, max_allowed_major: 0i64, block_on_critical: false, min_average_score: 0.0, max_speculative_attempts: 0i64, allowed_workers: [], allowed_witnesses: [], allowed_deciders: [] }
+  let t1: TransitionSpecF5 = TransitionSpecF5 { from_stage: "a", to_stage: "b", condition: "on_accepted", label_empty: true, label_valid: true }
+  let t2: TransitionSpecF5 = TransitionSpecF5 { from_stage: "a", to_stage: "a", condition: "always", label_empty: true, label_valid: true }
+  if idx == 0i64 then
+    match validate_protocol_spec_v3(3i64, "p1", "", true, true, 0i64, true, 0.0, [], [s1, s2], [t1])
+      Ok(ord) -> ord.len() == 2u64
+      Err(_) -> false
+    end
+  else
+    match validate_protocol_spec_v3(3i64, "p1", "", true, true, 0i64, true, 0.0, [], [s1, s2], [t1, t2])
+      Ok(_) -> false
+      Err(e) -> e.sentinel.eq("ErrProtocolV3Cycle")
+    end
+  end
+end

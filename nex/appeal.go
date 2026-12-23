@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
 )
 
 const (
@@ -279,7 +281,7 @@ func VerifyAppeal(c AppealCase, proof AppealProof, expectedHead string) (AppealD
 			return AppealDecision{}, fmt.Errorf("%w: ballot must select exactly one verdict or abstain", ErrAppealProof)
 		}
 		ch := ballot.Choices[0]
-		if ch.Position != BallotApprove && (ch.Position != BallotAbstain || ch.OptionID != AppealUphold) {
+		if !govcore.CheckAppealBallotChoice(ch.OptionID, string(ch.Position)) {
 			return AppealDecision{}, fmt.Errorf("%w: ballot must select one verdict or abstain", ErrAppealProof)
 		}
 		rationale := proof.Rationales[ballot.VoterID]

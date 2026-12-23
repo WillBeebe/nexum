@@ -1,0 +1,20 @@
+generator gen_dag_cases
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 1
+end
+
+property prop_dag_acyclic_enforced
+  forall idx: Int64 from gen_dag_cases
+  invariant check_dag_cycle_prop(idx)
+  max_cases 8
+  shrink_max_steps 4
+end
+
+scenario quorum_early_accept
+  entry sample_quorum_pass
+  seed 42
+  event at 0ms call 0
+  assert quorum_accepted sample_quorum_pass(0) "quorum_met"
+end

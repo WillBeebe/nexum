@@ -1,0 +1,20 @@
+generator gen_privacy_inputs
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 5
+end
+
+property prop_retired_privacy_rejected
+  forall idx: Int64 from gen_privacy_inputs
+  invariant check_retired_privacy_prop(idx)
+  max_cases 16
+  shrink_max_steps 4
+end
+
+scenario accord_tie_and_authorization
+  entry sample_eval_winner
+  seed 42
+  event at 0ms call 0
+  assert decided_winner sample_eval_winner_ok(0) "majority_wins"
+end

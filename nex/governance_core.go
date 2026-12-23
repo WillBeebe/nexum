@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
 )
 
 // Pure, generation-independent governance core.
@@ -394,362 +396,133 @@ type GovernancePromotionPlan struct {
 // NormalizeV3BallotPrivacy validates and normalizes a V3 ballot privacy mode.
 // Retired V2 sealed_paillier is hard-rejected rather than downgraded or translated.
 func NormalizeV3BallotPrivacy(raw, defaultMode BallotPrivacy) (BallotPrivacy, error) {
-	mode := raw
-	if mode == "" {
-		mode = defaultMode
+	res, err := govcore.TryNormalizeV3BallotPrivacy(string(raw), string(defaultMode))
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrGovernancePolicy, err)
 	}
-	switch mode {
-	case BallotPrivacyPublic, BallotPrivacyTwoPhaseSealed, BallotPrivacyThresholdPaillier:
-		return mode, nil
-	case BallotPrivacy("sealed_paillier"):
-		return "", fmt.Errorf("%w: %q is retired and not permitted on V3", ErrGovernanceRetiredPrivacy, mode)
-	default:
-		return "", fmt.Errorf("%w: unsupported ballot privacy %q", ErrGovernancePolicy, mode)
+	if !res.Ok {
+		if res.Err.Code == "ErrGovernanceRetiredPrivacy" {
+			return "", fmt.Errorf("%w: %s", ErrGovernanceRetiredPrivacy, res.Err.Reason)
+		}
+		return "", fmt.Errorf("%w: %s", ErrGovernancePolicy, res.Err.Reason)
 	}
+	return BallotPrivacy(res.Val), nil
+}
+
+func nilIfEmptyStr(s []string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	return s
+}
+
+func toGovRules(rules GovernanceRules) govcore.GovRules {
+	mandatory := make([]govcore.RoleReq, len(rules.MandatoryRoles))
+	for i, r := range rules.MandatoryRoles {
+		mandatory[i] = govcore.RoleReq{Role: r.Role, MinApprovals: r.MinApprovals, MinWeight: r.MinWeight}
+	}
+	return govcore.GovRules{
+		BallotMode:             string(rules.BallotMode),
+		Privacy:                string(rules.Privacy),
+		MinParticipationCount:  rules.MinParticipationCount,
+		MinParticipationWeight: rules.MinParticipationWeight,
+		MinApprovalCount:       rules.MinApprovalCount,
+		MinApprovalWeight:      rules.MinApprovalWeight,
+		MinApprovalMarginWeight: rules.MinApprovalMarginWeight,
+		MandatoryRoles:         mandatory,
+		Veto: govcore.VetoPolicySpec{
+			Mode:               string(rules.Veto.Mode),
+			MaxVetoesPerActor:  rules.Veto.MaxVetoesPerActor,
+			OverrideWeight:     rules.Veto.OverrideWeight,
+			RequireEvidence:    rules.Veto.RequireEvidence,
+			AllowedDomainRoles: slices.Clone(rules.Veto.AllowedDomainRoles),
+		},
+		TieBreak:                   string(rules.TieBreak),
+		RequireIndependentResolver: rules.RequireIndependentResolver,
+	}
+}
+
+func toGovPredicates(ps []GovernancePredicate) []govcore.GovPredicate {
+	out := make([]govcore.GovPredicate, len(ps))
+	for i, p := range ps {
+		outcomes := make([]string, len(p.Outcomes))
+		for j, o := range p.Outcomes {
+			outcomes[j] = string(o)
+		}
+		out[i] = govcore.GovPredicate{
+			EvidenceId:    p.EvidenceID,
+			Op:            string(p.Op),
+			Outcomes:      outcomes,
+			Slot:          p.Slot,
+			Digest:        p.Digest,
+			ActorId:       p.ActorID,
+			Dispositions:  slices.Clone(p.Dispositions),
+			MinGeneration: p.MinGeneration,
+		}
+	}
+	return out
+}
+
+func toGovOptions(opts []GovernanceOption) []govcore.GovOption {
+	out := make([]govcore.GovOption, len(opts))
+	for i, o := range opts {
+		extra := make([]govcore.RoleReq, len(o.ExtraMandatoryRoles))
+		for j, r := range o.ExtraMandatoryRoles {
+			extra[j] = govcore.RoleReq{Role: r.Role, MinApprovals: r.MinApprovals, MinWeight: r.MinWeight}
+		}
+		out[i] = govcore.GovOption{
+			Id:       o.ID,
+			Priority: o.Priority,
+			Guard: govcore.GovGuard{
+				AllOf: toGovPredicates(o.Guard.AllOf),
+				AnyOf: toGovPredicates(o.Guard.AnyOf),
+			},
+			ExtraMandatoryRoles: extra,
+			BindingKind:         string(o.BindingKind),
+			BindingCommitment:   o.BindingCommitment,
+			BindingDisposition:  o.BindingDisposition,
+			BindingActionHash:   o.BindingActionHash,
+		}
+	}
+	return out
+}
+
+func govErrorToGo(sentinel error, e govcore.GovError) error {
+	if e.Code == "ErrGovernanceRetiredPrivacy" {
+		return fmt.Errorf("%w: %s", ErrGovernanceRetiredPrivacy, e.Reason)
+	}
+	if e.SecondaryCode == "ErrGovernanceRetiredPrivacy" {
+		return fmt.Errorf("%w: %w: %s", sentinel, ErrGovernanceRetiredPrivacy, e.Reason)
+	}
+	return fmt.Errorf("%w: %s", sentinel, e.Reason)
 }
 
 // ValidateGovernanceAdmission enforces privacy-mode, veto, quorum, approval,
 // margin, mandatory-role, and option admission invariants independently of any
 // wire format.
 func ValidateGovernanceAdmission(rules GovernanceRules, voters []GovernanceVoter, options []GovernanceOption, evidenceSlotIDs []string) error {
-	privacy, err := NormalizeV3BallotPrivacy(rules.Privacy, BallotPrivacyPublic)
-	if err != nil {
-		return err
-	}
-	switch rules.BallotMode {
-	case BallotSingleChoice, BallotApproval:
-	default:
-		return fmt.Errorf("%w: unsupported ballot mode %q", ErrGovernancePolicy, rules.BallotMode)
-	}
-	switch rules.EffectiveTieBreak() {
-	case TieBreakDeadlock, TieBreakLowestPriority, TieBreakFewestDissents, TieBreakLexicographicID:
-	default:
-		return fmt.Errorf("%w: unsupported tie_break %q", ErrGovernancePolicy, rules.TieBreak)
-	}
-	// Sealed and threshold modes do not support blocking/overridable vetoes;
-	// fail closed rather than silently relaxing requested veto rules.
-	if privacy != BallotPrivacyPublic && rules.Veto.Mode != "" && rules.Veto.Mode != VetoDisabled {
-		return fmt.Errorf("%w: veto mode %q is not supported for privacy mode %q", ErrGovernancePolicy, rules.Veto.Mode, privacy)
-	}
 	if len(voters) == 0 || len(voters) > maxAccordParticipants {
 		return fmt.Errorf("%w: voters count %d out of bounds [1,%d]", ErrGovernancePolicy, len(voters), maxAccordParticipants)
 	}
-	seenVoters := make(map[string]bool, len(voters))
-	roleCount := make(map[string]uint64)
-	roleWeight := make(map[string]uint64)
-	var totalWeight uint64
-	for _, v := range voters {
-		if v.Actor == "" || seenVoters[v.Actor] || v.Weight == 0 {
-			return fmt.Errorf("%w: invalid or duplicate voter %q", ErrGovernancePolicy, v.Actor)
-		}
-		if v.Weight > maxAccordTotalWeight || totalWeight > maxAccordTotalWeight-v.Weight {
-			return fmt.Errorf("%w: total voting weight overflow", ErrGovernancePolicy)
-		}
-		seenVoters[v.Actor] = true
-		totalWeight += v.Weight
-		seenRoles := make(map[string]bool, len(v.DomainRoles))
-		for _, dr := range v.DomainRoles {
-			if dr == "" || seenRoles[dr] {
-				return fmt.Errorf("%w: invalid or duplicate domain role %q", ErrGovernancePolicy, dr)
-			}
-			seenRoles[dr] = true
-			roleCount[dr]++
-			roleWeight[dr] += v.Weight
+	if len(options) > 64 || len(evidenceSlotIDs) > 32 {
+		return fmt.Errorf("%w: options or evidence slots exceed bounds", ErrGovernancePolicy)
+	}
+	gVoters := make([]govcore.GovVoter, len(voters))
+	for i, v := range voters {
+		gVoters[i] = govcore.GovVoter{
+			Actor:       v.Actor,
+			Weight:      v.Weight,
+			DomainRoles: slices.Clone(v.DomainRoles),
 		}
 	}
-	voterCount := uint64(len(voters))
-	if rules.MinParticipationCount > voterCount || rules.MinParticipationWeight > totalWeight {
-		return fmt.Errorf("%w: participation quorum exceeds total voters/weight", ErrGovernancePolicy)
+	res, err := govcore.TryValidateGovernanceAdmission(toGovRules(rules), gVoters, toGovOptions(options), evidenceSlotIDs)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrGovernancePolicy, err)
 	}
-	if rules.effectiveMinApprovalCount() > voterCount || rules.effectiveMinApprovalWeight() > totalWeight || rules.MinApprovalMarginWeight > totalWeight {
-		return fmt.Errorf("%w: approval threshold or margin exceeds total voters/weight", ErrGovernancePolicy)
-	}
-	vp := rules.Veto
-	if vp.Mode == "" {
-		vp.Mode = VetoDisabled
-	}
-	if err := validateGovernanceVetoPolicy(vp, len(evidenceSlotIDs), rules.effectiveMinApprovalWeight(), totalWeight); err != nil {
-		return err
-	}
-	if err := validateGovernanceRoleReqs(rules.MandatoryRoles, roleCount, roleWeight); err != nil {
-		return err
-	}
-	slotSet := make(map[string]bool, len(evidenceSlotIDs))
-	for _, sid := range evidenceSlotIDs {
-		slotSet[sid] = true
-	}
-	seenOpt := make(map[string]bool, len(options))
-	for _, opt := range options {
-		if opt.ID == "" || seenOpt[opt.ID] {
-			return fmt.Errorf("%w: invalid or duplicate option %q", ErrGovernancePolicy, opt.ID)
-		}
-		seenOpt[opt.ID] = true
-		if err := validateGovernanceRoleReqs(opt.ExtraMandatoryRoles, roleCount, roleWeight); err != nil {
-			return err
-		}
-		for _, p := range opt.Guard.AllOf {
-			if !slotSet[p.EvidenceID] {
-				return fmt.Errorf("%w: guard references undeclared evidence %q", ErrGovernancePolicy, p.EvidenceID)
-			}
-		}
-		for _, p := range opt.Guard.AnyOf {
-			if !slotSet[p.EvidenceID] {
-				return fmt.Errorf("%w: guard references undeclared evidence %q", ErrGovernancePolicy, p.EvidenceID)
-			}
-		}
+	if !res.Ok {
+		return govErrorToGo(ErrGovernancePolicy, res.Err)
 	}
 	return nil
-}
-
-func validateGovernanceVetoPolicy(vp GovernanceVetoPolicy, evidenceCount int, minAppWeight, totalWeight uint64) error {
-	switch vp.Mode {
-	case VetoDisabled:
-		if vp.MaxVetoesPerActor != 0 || vp.OverrideWeight != 0 || vp.RequireEvidence || len(vp.AllowedDomainRoles) != 0 {
-			return fmt.Errorf("%w: disabled veto policy must leave veto parameters zero", ErrGovernancePolicy)
-		}
-		return nil
-	case VetoBlocking:
-		if vp.MaxVetoesPerActor < 1 || vp.MaxVetoesPerActor > maxAccordOptions || vp.OverrideWeight != 0 {
-			return fmt.Errorf("%w: invalid blocking veto bounds", ErrGovernancePolicy)
-		}
-	case VetoOverridable:
-		if vp.MaxVetoesPerActor < 1 || vp.MaxVetoesPerActor > maxAccordOptions {
-			return fmt.Errorf("%w: invalid overridable veto bounds", ErrGovernancePolicy)
-		}
-		if vp.OverrideWeight <= minAppWeight || vp.OverrideWeight > totalWeight {
-			return fmt.Errorf("%w: veto override_weight must be in (min_approval_weight, total_weight]", ErrGovernancePolicy)
-		}
-	default:
-		return fmt.Errorf("%w: unknown veto mode %q", ErrGovernancePolicy, vp.Mode)
-	}
-	if vp.RequireEvidence && evidenceCount < 1 {
-		return fmt.Errorf("%w: veto require_evidence needs at least one declared evidence slot", ErrGovernancePolicy)
-	}
-	return nil
-}
-
-func validateGovernanceRoleReqs(reqs []GovernanceRoleRequirement, roleCount, roleWeight map[string]uint64) error {
-	if len(reqs) > maxAccordDomainRoles {
-		return fmt.Errorf("%w: mandatory roles exceed %d", ErrGovernancePolicy, maxAccordDomainRoles)
-	}
-	seen := make(map[string]bool, len(reqs))
-	for _, r := range reqs {
-		if r.Role == "" || seen[r.Role] || r.MinApprovals < 1 {
-			return fmt.Errorf("%w: invalid mandatory role requirement %q", ErrGovernancePolicy, r.Role)
-		}
-		if roleCount[r.Role] < r.MinApprovals || roleWeight[r.Role] < r.MinWeight {
-			return fmt.Errorf("%w: mandatory role %q unsatisfiable by voter roster", ErrGovernancePolicy, r.Role)
-		}
-		seen[r.Role] = true
-	}
-	return nil
-}
-
-func mergeGovernanceRoles(global, extra []GovernanceRoleRequirement) []GovernanceRoleRequirement {
-	if len(global) == 0 && len(extra) == 0 {
-		return nil
-	}
-	merged := make(map[string]GovernanceRoleRequirement, len(global)+len(extra))
-	for _, r := range global {
-		merged[r.Role] = r
-	}
-	for _, r := range extra {
-		if cur, ok := merged[r.Role]; ok {
-			if r.MinApprovals > cur.MinApprovals {
-				cur.MinApprovals = r.MinApprovals
-			}
-			if r.MinWeight > cur.MinWeight {
-				cur.MinWeight = r.MinWeight
-			}
-			merged[r.Role] = cur
-		} else {
-			merged[r.Role] = r
-		}
-	}
-	out := make([]GovernanceRoleRequirement, 0, len(merged))
-	for _, r := range merged {
-		out = append(out, r)
-	}
-	slices.SortFunc(out, func(a, b GovernanceRoleRequirement) int {
-		return strings.Compare(a.Role, b.Role)
-	})
-	return out
-}
-
-func evaluateGovernancePredicate(p GovernancePredicate, facts *GovernanceEvidenceSet) (passed bool, attestedRef bool, reason string) {
-	fact, ok := facts.Get(p.EvidenceID)
-	switch p.Op {
-	case GuardAttested:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		return true, true, ""
-	case GuardNotAttested:
-		if ok {
-			return false, false, "evidence_already_attested"
-		}
-		return true, false, ""
-	case GuardOutcomeIn:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if slices.Contains(p.Outcomes, fact.Outcome) {
-			return true, true, ""
-		}
-		return false, false, "outcome_mismatch"
-	case GuardArtifactSlot:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if !slices.Contains(p.Outcomes, fact.Outcome) {
-			return false, false, "outcome_mismatch"
-		}
-		for _, a := range fact.Artifacts {
-			if a.Slot == p.Slot && (p.Digest == "" || a.Digest == p.Digest) {
-				return true, true, ""
-			}
-		}
-		return false, false, "artifact_slot_missing"
-	case GuardNoWitnessDissent:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if fact.ProtocolPhase != "complete" {
-			return false, false, "protocol_not_complete"
-		}
-		if len(fact.MissingWitnesses) > 0 {
-			return false, false, "missing_witnesses"
-		}
-		if fact.HasWitnessDissent {
-			return false, false, "witness_dissent_present"
-		}
-		return true, true, ""
-	case GuardHasWitnessDissent:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if fact.HasWitnessDissent {
-			return true, true, ""
-		}
-		return false, false, "no_witness_dissent"
-	case GuardWitnessReviewed:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if slices.Contains(fact.ReviewingWitnesses, p.ActorID) {
-			return true, true, ""
-		}
-		return false, false, "witness_did_not_review"
-	case GuardWitnessApproved:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if !slices.Contains(fact.ReviewingWitnesses, p.ActorID) {
-			return false, false, "witness_did_not_review"
-		}
-		if slices.Contains(fact.DissentingWitnesses, p.ActorID) {
-			return false, false, "witness_dissented"
-		}
-		return true, true, ""
-	case GuardParticipantPresent:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if slices.Contains(fact.Participants, p.ActorID) {
-			return true, true, ""
-		}
-		return false, false, "participant_not_present"
-	case GuardAuthorityMatch:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if fact.AuthorityID == p.ActorID {
-			return true, true, ""
-		}
-		return false, false, "authority_mismatch"
-	case GuardDispositionIn:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if fact.Disposition != "" && slices.Contains(p.Dispositions, fact.Disposition) {
-			return true, true, ""
-		}
-		return false, false, "disposition_mismatch"
-	case GuardMinGeneration:
-		if !ok {
-			return false, false, "evidence_not_attested"
-		}
-		if fact.Generation >= p.MinGeneration {
-			return true, true, ""
-		}
-		return false, false, "generation_below_minimum"
-	default:
-		return false, false, "evidence_not_attested"
-	}
-}
-
-func evaluateGovernanceGuard(optID string, guard GovernanceGuard, facts *GovernanceEvidenceSet) OptionGuardStatus {
-	status := OptionGuardStatus{
-		OptionID: optID,
-		Passed:   true,
-	}
-	satisfiedSet := make(map[string]bool)
-
-	for i, p := range guard.AllOf {
-		ok, attestedRef, reason := evaluateGovernancePredicate(p, facts)
-		if ok {
-			if attestedRef {
-				satisfiedSet[p.EvidenceID] = true
-			}
-		} else {
-			status.Passed = false
-			status.FailedPredicates = append(status.FailedPredicates, PredicateFailure{
-				Clause:     "all_of",
-				Index:      i,
-				EvidenceID: p.EvidenceID,
-				Op:         p.Op,
-				Reason:     reason,
-			})
-		}
-	}
-
-	if len(guard.AnyOf) > 0 {
-		anyPassed := false
-		var anyFailures []PredicateFailure
-		for i, p := range guard.AnyOf {
-			ok, attestedRef, reason := evaluateGovernancePredicate(p, facts)
-			if ok {
-				anyPassed = true
-				if attestedRef {
-					satisfiedSet[p.EvidenceID] = true
-				}
-			} else {
-				anyFailures = append(anyFailures, PredicateFailure{
-					Clause:     "any_of",
-					Index:      i,
-					EvidenceID: p.EvidenceID,
-					Op:         p.Op,
-					Reason:     reason,
-				})
-			}
-		}
-		if !anyPassed {
-			status.Passed = false
-			status.FailedPredicates = append(status.FailedPredicates, anyFailures...)
-		}
-	}
-
-	if len(satisfiedSet) > 0 {
-		status.SatisfiedEvidenceIDs = make([]string, 0, len(satisfiedSet))
-		for id := range satisfiedSet {
-			status.SatisfiedEvidenceIDs = append(status.SatisfiedEvidenceIDs, id)
-		}
-		slices.Sort(status.SatisfiedEvidenceIDs)
-	}
-	if len(status.FailedPredicates) == 0 {
-		status.FailedPredicates = nil
-	}
-	return status
 }
 
 // EvaluateGovernance runs the single deterministic, generation-independent
@@ -762,340 +535,216 @@ func EvaluateGovernance(
 	facts *GovernanceEvidenceSet,
 	expectedScope GovernanceEvidenceScope,
 ) (GovernanceDecision, error) {
+	var gFacts []govcore.GovEvidenceFact
 	if facts != nil {
 		if facts.Scope() != expectedScope {
 			return GovernanceDecision{}, fmt.Errorf("%w: evidence set scope %+v != expected %+v", ErrGovernanceScopeMismatch, facts.Scope(), expectedScope)
 		}
+		gFacts = make([]govcore.GovEvidenceFact, 0, len(facts.facts))
 		for _, f := range facts.facts {
 			if !f.IsVerified() || f.Scope != expectedScope {
 				return GovernanceDecision{}, ErrGovernanceUnverifiedFact
 			}
-		}
-	}
-
-	// Canonical option ordering eliminates input slice order dependence.
-	sortedOpts := make([]GovernanceOption, len(options))
-	copy(sortedOpts, options)
-	slices.SortFunc(sortedOpts, func(a, b GovernanceOption) int {
-		return strings.Compare(a.ID, b.ID)
-	})
-
-	var partCount, partWeight uint64
-	if state.UseAggregates {
-		partCount = state.ParticipatingCount
-		partWeight = state.ParticipatingWeight
-	} else {
-		seen := make(map[string]uint64)
-		for _, v := range state.PublicVotes {
-			if _, ok := seen[v.Actor]; !ok {
-				seen[v.Actor] = v.Weight
-				partCount++
-				partWeight += v.Weight
+			arts := make([]govcore.GovArtifact, len(f.Artifacts))
+			for j, a := range f.Artifacts {
+				arts[j] = govcore.GovArtifact{Slot: a.Slot, Digest: a.Digest}
 			}
+			gFacts = append(gFacts, govcore.GovEvidenceFact{
+				EvidenceId:          f.EvidenceID,
+				ProtocolPhase:       f.ProtocolPhase,
+				Outcome:             string(f.Outcome),
+				Disposition:         f.Disposition,
+				AuthorityId:         f.AuthorityID,
+				Generation:          f.Generation,
+				HasWitnessDissent:   f.HasWitnessDissent,
+				DissentingWitnesses: slices.Clone(f.DissentingWitnesses),
+				ReviewingWitnesses:  slices.Clone(f.ReviewingWitnesses),
+				MissingWitnesses:    slices.Clone(f.MissingWitnesses),
+				Participants:        slices.Clone(f.Participants),
+				Artifacts:           arts,
+			})
 		}
 	}
 
-	decision := GovernanceDecision{
-		ParticipatingCount:  partCount,
-		ParticipatingWeight: partWeight,
-	}
-
-	if len(sortedOpts) == 0 {
-		decision.Phase = AccordPhaseDeadlocked
-		decision.DeadlockReason = DeadlockNoOptions
-		return decision, nil
-	}
-
-	tallies := make([]OptionTally, len(sortedOpts))
-	passedWithoutVeto := make(map[string]bool, len(sortedOpts))
-
-	var votesByOption map[string][]GovernancePublicVote
-	var vetoesByOption map[string][]GovernanceVeto
-	var aggByOption map[string]GovernanceAggregateOption
-
-	if state.UseAggregates {
-		aggByOption = make(map[string]GovernanceAggregateOption, len(state.Aggregates))
-		for _, a := range state.Aggregates {
-			aggByOption[a.OptionID] = a
-		}
-	} else {
-		votesByOption = make(map[string][]GovernancePublicVote, len(sortedOpts))
-		for _, v := range state.PublicVotes {
-			votesByOption[v.OptionID] = append(votesByOption[v.OptionID], v)
-		}
-		vetoesByOption = make(map[string][]GovernanceVeto, len(sortedOpts))
-		for _, vt := range state.Vetoes {
-			vetoesByOption[vt.OptionID] = append(vetoesByOption[vt.OptionID], vt)
+	gVotes := make([]govcore.GovPublicVote, len(state.PublicVotes))
+	for i, v := range state.PublicVotes {
+		gVotes[i] = govcore.GovPublicVote{
+			Actor:         v.Actor,
+			GrantId:       v.GrantID,
+			OptionId:      v.OptionID,
+			Position:      string(v.Position),
+			Weight:        v.Weight,
+			DomainRoles:   slices.Clone(v.DomainRoles),
+			RationaleHash: v.RationaleHash,
+			Height:        v.Height,
+			ReceiptHash:   v.ReceiptHash,
 		}
 	}
-
-	minCount := rules.effectiveMinApprovalCount()
-	minWeight := rules.effectiveMinApprovalWeight()
-	vetoMode := rules.Veto.Mode
-	if vetoMode == "" {
-		vetoMode = VetoDisabled
+	gVetoes := make([]govcore.GovVeto, len(state.Vetoes))
+	for i, vt := range state.Vetoes {
+		gVetoes[i] = govcore.GovVeto{
+			Actor:       vt.Actor,
+			GrantId:     vt.GrantID,
+			OptionId:    vt.OptionID,
+			DomainRoles: slices.Clone(vt.DomainRoles),
+			ReasonHash:  vt.ReasonHash,
+			EvidenceIds: slices.Clone(vt.EvidenceIDs),
+			Height:      vt.Height,
+			ReceiptHash: vt.ReceiptHash,
+		}
+	}
+	gAggs := make([]govcore.GovAggOption, len(state.Aggregates))
+	for i, a := range state.Aggregates {
+		rts := make([]govcore.GovAggRoleTally, len(a.RoleTallies))
+		for j, rt := range a.RoleTallies {
+			rts[j] = govcore.GovAggRoleTally{Role: rt.Role, ApproveCount: rt.ApproveCount, ApproveWeight: rt.ApproveWeight}
+		}
+		gAggs[i] = govcore.GovAggOption{
+			OptionId:      a.OptionID,
+			ApproveCount:  a.ApproveCount,
+			ApproveWeight: a.ApproveWeight,
+			DissentCount:  a.DissentCount,
+			DissentWeight: a.DissentWeight,
+			RoleTallies:   rts,
+		}
 	}
 
-	for i, opt := range sortedOpts {
-		gs := evaluateGovernanceGuard(opt.ID, opt.Guard, facts)
-		tally := OptionTally{
-			OptionID:             opt.ID,
-			Priority:             opt.Priority,
-			GuardPassed:          gs.Passed,
-			SatisfiedEvidenceIDs: gs.SatisfiedEvidenceIDs,
-			FailedPredicates:     gs.FailedPredicates,
-		}
+	gDec, err := govcore.TryEvaluateGovernance(
+		toGovRules(rules),
+		toGovOptions(options),
+		govcore.GovBallotState{
+			UseAggregates:       state.UseAggregates,
+			PublicVotes:         gVotes,
+			Vetoes:              gVetoes,
+			ParticipatingCount:  state.ParticipatingCount,
+			ParticipatingWeight: state.ParticipatingWeight,
+			Aggregates:          gAggs,
+		},
+		gFacts,
+	)
+	if err != nil {
+		return GovernanceDecision{}, fmt.Errorf("%w: %v", ErrGovernancePolicy, err)
+	}
+	return fromGovDecision(gDec), nil
+}
 
-		requiredRoles := mergeGovernanceRoles(rules.MandatoryRoles, opt.ExtraMandatoryRoles)
-		roleApprovals := make(map[string]uint64)
-		roleWeights := make(map[string]uint64)
-
-		if state.UseAggregates {
-			agg := aggByOption[opt.ID]
-			tally.ApproveCount = agg.ApproveCount
-			tally.ApproveWeight = agg.ApproveWeight
-			tally.DissentCount = agg.DissentCount
-			tally.DissentWeight = agg.DissentWeight
-			for _, rt := range agg.RoleTallies {
-				roleApprovals[rt.Role] = rt.ApproveCount
-				roleWeights[rt.Role] = rt.ApproveWeight
-			}
-		} else {
-			for _, v := range votesByOption[opt.ID] {
-				switch v.Position {
-				case BallotApprove:
-					tally.ApproveCount++
-					tally.ApproveWeight += v.Weight
-					tally.Approvers = append(tally.Approvers, v.Actor)
-					for _, dr := range v.DomainRoles {
-						roleApprovals[dr]++
-						roleWeights[dr] += v.Weight
-					}
-				case BallotDissent:
-					tally.DissentCount++
-					tally.DissentWeight += v.Weight
-					tally.Dissenters = append(tally.Dissenters, v.Actor)
-				case BallotAbstain:
-					tally.AbstainCount++
-					tally.AbstainWeight += v.Weight
-					tally.Abstainers = append(tally.Abstainers, v.Actor)
-				}
-			}
-			slices.Sort(tally.Approvers)
-			slices.Sort(tally.Dissenters)
-			slices.Sort(tally.Abstainers)
-		}
-
-		for _, req := range requiredRoles {
-			if roleApprovals[req.Role] < req.MinApprovals || roleWeights[req.Role] < req.MinWeight {
-				tally.MissingRoles = append(tally.MissingRoles, req.Role)
-			}
-		}
-		slices.Sort(tally.MissingRoles)
-
-		if !state.UseAggregates {
-			optVetoes := vetoesByOption[opt.ID]
-			if len(optVetoes) > 0 {
-				tally.Vetoed = true
-				tally.Vetoers = make([]string, len(optVetoes))
-				for j, vt := range optVetoes {
-					tally.Vetoers[j] = vt.Actor
-				}
-				slices.Sort(tally.Vetoers)
-				switch vetoMode {
-				case VetoBlocking:
-					tally.VetoEffective = true
-				case VetoOverridable:
-					tally.VetoOverridden = tally.ApproveWeight >= rules.Veto.OverrideWeight
-					tally.VetoEffective = !tally.VetoOverridden
+func fromGovDecision(d govcore.GovDecision) GovernanceDecision {
+	tallies := make([]OptionTally, len(d.Tallies))
+	for i, t := range d.Tallies {
+		var fails []PredicateFailure
+		if len(t.FailedPredicates) > 0 {
+			fails = make([]PredicateFailure, len(t.FailedPredicates))
+			for j, fp := range t.FailedPredicates {
+				fails[j] = PredicateFailure{
+					Clause:     fp.Clause,
+					Index:      int(fp.Index),
+					EvidenceID: fp.EvidenceId,
+					Op:         GuardOp(fp.Op),
+					Reason:     fp.Reason,
 				}
 			}
 		}
-
-		marginOK := tally.ApproveWeight >= tally.DissentWeight &&
-			tally.ApproveWeight-tally.DissentWeight >= rules.MinApprovalMarginWeight
-		countOK := tally.ApproveCount >= minCount
-		weightOK := tally.ApproveWeight >= minWeight
-		rolesOK := len(tally.MissingRoles) == 0
-
-		// Fixed canonical DisqualificationReasons order.
-		if !tally.GuardPassed {
-			tally.DisqualificationReasons = append(tally.DisqualificationReasons, "guard_failed")
-		}
-		if tally.VetoEffective {
-			tally.DisqualificationReasons = append(tally.DisqualificationReasons, "vetoed")
-		}
-		if !countOK {
-			tally.DisqualificationReasons = append(tally.DisqualificationReasons, "below_approval_count")
-		}
-		if !weightOK {
-			tally.DisqualificationReasons = append(tally.DisqualificationReasons, "below_approval_weight")
-		}
-		if !marginOK {
-			tally.DisqualificationReasons = append(tally.DisqualificationReasons, "below_approval_margin")
-		}
-		if !rolesOK {
-			tally.DisqualificationReasons = append(tally.DisqualificationReasons, "missing_mandatory_role")
-		}
-
-		nonVetoOK := tally.GuardPassed && countOK && weightOK && marginOK && rolesOK
-		tally.Eligible = nonVetoOK && !tally.VetoEffective
-		passedWithoutVeto[opt.ID] = nonVetoOK
-		tallies[i] = tally
-	}
-	decision.Tallies = tallies
-
-	// Deadlock precedence #2: participation quorum unmet.
-	if partCount < rules.MinParticipationCount || partWeight < rules.MinParticipationWeight {
-		decision.Phase = AccordPhaseDeadlocked
-		decision.DeadlockReason = DeadlockNoQuorum
-		return decision, nil
-	}
-
-	var eligible []OptionTally
-	anyGuardPassed := false
-	anyBlockedOnlyByVeto := false
-	for _, t := range tallies {
-		if t.GuardPassed {
-			anyGuardPassed = true
-		}
-		if t.Eligible {
-			eligible = append(eligible, t)
-		} else if passedWithoutVeto[t.OptionID] && t.VetoEffective {
-			anyBlockedOnlyByVeto = true
+		tallies[i] = OptionTally{
+			OptionID:                t.OptionId,
+			Priority:                t.Priority,
+			GuardPassed:             t.GuardPassed,
+			SatisfiedEvidenceIDs:    nilIfEmptyStr(t.SatisfiedEvidenceIds),
+			FailedPredicates:        fails,
+			ApproveCount:            t.ApproveCount,
+			ApproveWeight:           t.ApproveWeight,
+			Approvers:               nilIfEmptyStr(t.Approvers),
+			DissentCount:            t.DissentCount,
+			DissentWeight:           t.DissentWeight,
+			Dissenters:              nilIfEmptyStr(t.Dissenters),
+			AbstainCount:            t.AbstainCount,
+			AbstainWeight:           t.AbstainWeight,
+			Abstainers:              nilIfEmptyStr(t.Abstainers),
+			MissingRoles:            nilIfEmptyStr(t.MissingRoles),
+			Vetoed:                  t.Vetoed,
+			VetoOverridden:          t.VetoOverridden,
+			VetoEffective:           t.VetoEffective,
+			Vetoers:                 nilIfEmptyStr(t.Vetoers),
+			Eligible:                t.Eligible,
+			DisqualificationReasons: nilIfEmptyStr(t.DisqualificationReasons),
 		}
 	}
-
-	if len(eligible) == 0 {
-		decision.Phase = AccordPhaseDeadlocked
-		switch {
-		case !anyGuardPassed:
-			decision.DeadlockReason = DeadlockAllDisqualifiedByEvidence
-		case anyBlockedOnlyByVeto:
-			decision.DeadlockReason = DeadlockAllVetoed
-		default:
-			decision.DeadlockReason = DeadlockNoThresholdMet
-		}
-		return decision, nil
+	if len(tallies) == 0 {
+		tallies = nil
 	}
-
-	var maxWeight uint64
-	for _, t := range eligible {
-		if t.ApproveWeight > maxWeight {
-			maxWeight = t.ApproveWeight
-		}
-	}
-	contenders := make([]OptionTally, 0, len(eligible))
-	for _, t := range eligible {
-		if t.ApproveWeight == maxWeight {
-			contenders = append(contenders, t)
+	var dissents []GovernancePublicVote
+	if len(d.WinningOptionDissents) > 0 {
+		dissents = make([]GovernancePublicVote, len(d.WinningOptionDissents))
+		for i, v := range d.WinningOptionDissents {
+			dissents[i] = GovernancePublicVote{
+				Actor:         v.Actor,
+				GrantID:       v.GrantId,
+				OptionID:      v.OptionId,
+				Position:      BallotPosition(v.Position),
+				Weight:        v.Weight,
+				DomainRoles:   nilIfEmptyStr(v.DomainRoles),
+				RationaleHash: v.RationaleHash,
+				Height:        v.Height,
+				ReceiptHash:   v.ReceiptHash,
+			}
 		}
 	}
-
-	if len(contenders) > 1 {
-		switch rules.EffectiveTieBreak() {
-		case TieBreakDeadlock:
-			decision.Phase = AccordPhaseDeadlocked
-			decision.DeadlockReason = DeadlockTie
-			decision.TiedOptionIDs = sortedTallyIDs(contenders)
-			return decision, nil
-		case TieBreakLowestPriority:
-			minPrio := contenders[0].Priority
-			for _, t := range contenders[1:] {
-				if t.Priority < minPrio {
-					minPrio = t.Priority
-				}
-			}
-			narrowed := make([]OptionTally, 0, len(contenders))
-			for _, t := range contenders {
-				if t.Priority == minPrio {
-					narrowed = append(narrowed, t)
-				}
-			}
-			contenders = narrowed
-			if len(contenders) > 1 {
-				decision.Phase = AccordPhaseDeadlocked
-				decision.DeadlockReason = DeadlockTie
-				decision.TiedOptionIDs = sortedTallyIDs(contenders)
-				return decision, nil
-			}
-		case TieBreakFewestDissents:
-			minDW := contenders[0].DissentWeight
-			for _, t := range contenders[1:] {
-				if t.DissentWeight < minDW {
-					minDW = t.DissentWeight
-				}
-			}
-			narrowed := make([]OptionTally, 0, len(contenders))
-			for _, t := range contenders {
-				if t.DissentWeight == minDW {
-					narrowed = append(narrowed, t)
-				}
-			}
-			contenders = narrowed
-			if len(contenders) > 1 {
-				minDC := contenders[0].DissentCount
-				for _, t := range contenders[1:] {
-					if t.DissentCount < minDC {
-						minDC = t.DissentCount
-					}
-				}
-				narrowed2 := make([]OptionTally, 0, len(contenders))
-				for _, t := range contenders {
-					if t.DissentCount == minDC {
-						narrowed2 = append(narrowed2, t)
-					}
-				}
-				contenders = narrowed2
-			}
-			if len(contenders) > 1 {
-				decision.Phase = AccordPhaseDeadlocked
-				decision.DeadlockReason = DeadlockTie
-				decision.TiedOptionIDs = sortedTallyIDs(contenders)
-				return decision, nil
-			}
-		case TieBreakLexicographicID:
-			contenders = contenders[:1]
-		}
-	}
-
-	winnerID := contenders[0].OptionID
-	var winnerOpt GovernanceOption
-	for _, opt := range sortedOpts {
-		if opt.ID == winnerID {
-			winnerOpt = opt
-			break
-		}
-	}
-
-	decision.Phase = AccordPhaseDecided
-	decision.WinningOptionID = winnerID
-	decision.WinningBindingKind = winnerOpt.BindingKind
-	decision.WinningCommitment = winnerOpt.BindingCommitment
-	decision.WinningDisposition = winnerOpt.BindingDisposition
-	decision.WinningActionHash = winnerOpt.BindingActionHash
-
-	if !state.UseAggregates {
-		for _, v := range votesByOption[winnerID] {
-			if v.Position == BallotDissent {
-				decision.WinningOptionDissents = append(decision.WinningOptionDissents, v)
+	var vetoes []GovernanceVeto
+	if len(d.WinningOptionVetoes) > 0 {
+		vetoes = make([]GovernanceVeto, len(d.WinningOptionVetoes))
+		for i, vt := range d.WinningOptionVetoes {
+			vetoes[i] = GovernanceVeto{
+				Actor:       vt.Actor,
+				GrantID:     vt.GrantId,
+				OptionID:    vt.OptionId,
+				DomainRoles: nilIfEmptyStr(vt.DomainRoles),
+				ReasonHash:  vt.ReasonHash,
+				EvidenceIDs: nilIfEmptyStr(vt.EvidenceIds),
+				Height:      vt.Height,
+				ReceiptHash: vt.ReceiptHash,
 			}
 		}
-		slices.SortFunc(decision.WinningOptionDissents, func(a, b GovernancePublicVote) int {
-			if c := strings.Compare(a.Actor, b.Actor); c != 0 {
-				return c
-			}
-			return strings.Compare(a.OptionID, b.OptionID)
-		})
-		decision.WinningOptionVetoes = append([]GovernanceVeto(nil), vetoesByOption[winnerID]...)
-		slices.SortFunc(decision.WinningOptionVetoes, func(a, b GovernanceVeto) int {
-			if c := strings.Compare(a.Actor, b.Actor); c != 0 {
-				return c
-			}
-			return strings.Compare(a.OptionID, b.OptionID)
-		})
 	}
-	return decision, nil
+	return GovernanceDecision{
+		Phase:                 AccordPhase(d.Phase),
+		WinningOptionID:       d.WinningOptionId,
+		WinningBindingKind:    BindingKind(d.WinningBindingKind),
+		WinningCommitment:     d.WinningCommitment,
+		WinningDisposition:    d.WinningDisposition,
+		WinningActionHash:     d.WinningActionHash,
+		ParticipatingCount:    d.ParticipatingCount,
+		ParticipatingWeight:   d.ParticipatingWeight,
+		Tallies:               tallies,
+		DeadlockReason:        DeadlockReason(d.DeadlockReason),
+		TiedOptionIDs:         nilIfEmptyStr(d.TiedOptionIds),
+		WinningOptionDissents: dissents,
+		WinningOptionVetoes:   vetoes,
+	}
+}
+
+func toGovDecision(d GovernanceDecision) govcore.GovDecision {
+	tallies := make([]govcore.GovOptionTally, len(d.Tallies))
+	for i, t := range d.Tallies {
+		tallies[i] = govcore.GovOptionTally{
+			OptionId:      t.OptionID,
+			Priority:      t.Priority,
+			Eligible:      t.Eligible,
+			ApproveWeight: t.ApproveWeight,
+			ApproveCount:  t.ApproveCount,
+			DissentWeight: t.DissentWeight,
+		}
+	}
+	return govcore.GovDecision{
+		Phase:               string(d.Phase),
+		WinningOptionId:     d.WinningOptionID,
+		WinningBindingKind:  string(d.WinningBindingKind),
+		WinningCommitment:   d.WinningCommitment,
+		WinningDisposition:  d.WinningDisposition,
+		WinningActionHash:   d.WinningActionHash,
+		ParticipatingCount:  d.ParticipatingCount,
+		ParticipatingWeight: d.ParticipatingWeight,
+		Tallies:             tallies,
+		DeadlockReason:      string(d.DeadlockReason),
+	}
 }
 
 // EvaluateGovernancePromotion applies generation-independent promotion policy
@@ -1107,111 +756,38 @@ func EvaluateGovernancePromotion(
 	sourceOptions []GovernanceOption,
 	req GovernancePromotionPolicy,
 ) (GovernancePromotionPlan, error) {
-	if sourcePrivacy != BallotPrivacyPublic {
-		return GovernancePromotionPlan{}, fmt.Errorf("%w: promotion source must be public (got %q)", ErrGovernancePromotion, sourcePrivacy)
-	}
-	isTieDeadlock := sourceDecision.Phase == AccordPhaseDeadlocked && sourceDecision.DeadlockReason == DeadlockTie
-	if sourceDecision.Phase != AccordPhaseDecided && !isTieDeadlock {
-		return GovernancePromotionPlan{}, fmt.Errorf("%w: source phase %q (deadlock=%q) is not promotable", ErrGovernancePromotion, sourceDecision.Phase, sourceDecision.DeadlockReason)
-	}
-	targetPrivacy, err := NormalizeV3BallotPrivacy(req.TargetPrivacy, BallotPrivacyTwoPhaseSealed)
-	if err != nil {
-		return GovernancePromotionPlan{}, fmt.Errorf("%w: %w", ErrGovernancePromotion, err)
-	}
-	if targetPrivacy != BallotPrivacyPublic && req.TargetVeto.Mode != "" && req.TargetVeto.Mode != VetoDisabled {
-		return GovernancePromotionPlan{}, fmt.Errorf("%w: veto mode %q unsupported on target %q", ErrGovernancePromotion, req.TargetVeto.Mode, targetPrivacy)
-	}
-	if req.TopK < 0 {
-		return GovernancePromotionPlan{}, fmt.Errorf("%w: negative top_k %d", ErrGovernancePromotion, req.TopK)
-	}
-	if req.TopK > 0 && len(req.OptionIDs) > 0 {
-		return GovernancePromotionPlan{}, fmt.Errorf("%w: specify either top_k or explicit option_ids, not both", ErrGovernancePromotion)
-	}
 	if len(sourceOptions) == 0 {
 		return GovernancePromotionPlan{}, fmt.Errorf("%w: source has no options", ErrGovernancePromotion)
 	}
-
+	res, err := govcore.TryEvaluateGovernancePromotion(
+		toGovDecision(sourceDecision),
+		string(sourcePrivacy),
+		toGovOptions(sourceOptions),
+		govcore.GovPromotionPolicy{
+			TargetPrivacy:  string(req.TargetPrivacy),
+			TopK:           int64(req.TopK),
+			OptionIds:      slices.Clone(req.OptionIDs),
+			TargetVetoMode: string(req.TargetVeto.Mode),
+		},
+	)
+	if err != nil {
+		return GovernancePromotionPlan{}, fmt.Errorf("%w: %v", ErrGovernancePromotion, err)
+	}
+	if !res.Ok {
+		return GovernancePromotionPlan{}, govErrorToGo(ErrGovernancePromotion, res.Err)
+	}
 	optByID := make(map[string]GovernanceOption, len(sourceOptions))
 	for _, opt := range sourceOptions {
 		optByID[opt.ID] = opt
 	}
-	tallyByID := make(map[string]OptionTally, len(sourceDecision.Tallies))
-	for _, t := range sourceDecision.Tallies {
-		tallyByID[t.OptionID] = t
-	}
-
-	var selected []GovernanceOption
-	if len(req.OptionIDs) > 0 {
-		seen := make(map[string]bool, len(req.OptionIDs))
-		for _, id := range req.OptionIDs {
-			if seen[id] {
-				return GovernancePromotionPlan{}, fmt.Errorf("%w: duplicate promotion option_id %q", ErrGovernancePromotion, id)
-			}
-			opt, ok := optByID[id]
-			if !ok {
-				return GovernancePromotionPlan{}, fmt.Errorf("%w: option_id %q not present in source Accord", ErrGovernancePromotion, id)
-			}
-			seen[id] = true
-			selected = append(selected, opt)
-		}
-	} else {
-		ranked := make([]GovernanceOption, len(sourceOptions))
-		copy(ranked, sourceOptions)
-		slices.SortFunc(ranked, func(a, b GovernanceOption) int {
-			ta, tb := tallyByID[a.ID], tallyByID[b.ID]
-			if ta.Eligible != tb.Eligible {
-				if ta.Eligible {
-					return -1
-				}
-				return 1
-			}
-			if ta.ApproveWeight != tb.ApproveWeight {
-				if ta.ApproveWeight > tb.ApproveWeight {
-					return -1
-				}
-				return 1
-			}
-			if ta.ApproveCount != tb.ApproveCount {
-				if ta.ApproveCount > tb.ApproveCount {
-					return -1
-				}
-				return 1
-			}
-			if ta.DissentWeight != tb.DissentWeight {
-				if ta.DissentWeight < tb.DissentWeight {
-					return -1
-				}
-				return 1
-			}
-			if a.Priority != b.Priority {
-				if a.Priority < b.Priority {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(a.ID, b.ID)
-		})
-		k := req.TopK
-		if k == 0 || k > len(ranked) {
-			k = len(ranked)
-		}
-		selected = ranked[:k]
-	}
-
-	if len(selected) == 0 || len(selected) > maxAccordOptions {
-		return GovernancePromotionPlan{}, fmt.Errorf("%w: promoted option count %d out of bounds [1,%d]", ErrGovernancePromotion, len(selected), maxAccordOptions)
-	}
-	slices.SortFunc(selected, func(a, b GovernanceOption) int {
-		return strings.Compare(a.ID, b.ID)
-	})
-	ids := make([]string, len(selected))
-	for i, opt := range selected {
-		ids[i] = opt.ID
+	frozen := make([]GovernanceOption, len(res.Val.FrozenOptionIds))
+	for i, id := range res.Val.FrozenOptionIds {
+		frozen[i] = optByID[id]
 	}
 	return GovernancePromotionPlan{
-		TargetPrivacy:   targetPrivacy,
-		FrozenOptions:   selected,
-		FrozenOptionIDs: ids,
+		TargetPrivacy:   BallotPrivacy(res.Val.TargetPrivacy),
+		FrozenOptions:   frozen,
+		FrozenOptionIDs: nilIfEmptyStr(res.Val.FrozenOptionIds),
 	}, nil
 }
 
@@ -1225,48 +801,19 @@ func EvaluateGovernanceAuthorization(
 	candidateSuccessors []string,
 	successorSetCommitment string,
 ) error {
-	if decision.Phase != AccordPhaseDecided || decision.WinningOptionID == "" || decision.WinningCommitment == "" {
-		return fmt.Errorf("%w: accord did not reach decided outcome (phase=%q)", ErrGovernanceAuthorization, decision.Phase)
+	res, err := govcore.TryEvaluateGovernanceAuthorization(
+		toGovDecision(decision),
+		string(targetKind),
+		candidateCommitment,
+		proposedSuccessors,
+		candidateSuccessors,
+		successorSetCommitment,
+	)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrGovernanceAuthorization, err)
 	}
-	if len(candidateSuccessors) > 0 {
-		if len(proposedSuccessors) == 0 {
-			return fmt.Errorf("%w: no proposed successors in verified upstream evidence", ErrGovernanceAuthorization)
-		}
-		allowed := make(map[string]bool, len(proposedSuccessors))
-		for _, h := range proposedSuccessors {
-			allowed[h] = true
-		}
-		seen := make(map[string]bool, len(candidateSuccessors))
-		for _, c := range candidateSuccessors {
-			if c == "" || seen[c] || !allowed[c] {
-				return fmt.Errorf("%w: successor %q is duplicate or was not proposed in upstream evidence", ErrGovernanceAuthorization, c)
-			}
-			seen[c] = true
-		}
-		switch decision.WinningBindingKind {
-		case BindingProtocolSpecV3:
-			if len(candidateSuccessors) != 1 || candidateSuccessors[0] != decision.WinningCommitment {
-				return fmt.Errorf("%w: single successor commitment mismatch", ErrGovernanceAuthorization)
-			}
-			return nil
-		case BindingDisposition:
-			if decision.WinningDisposition != DispositionContinue && decision.WinningDisposition != DispositionRetry {
-				return fmt.Errorf("%w: disposition %q cannot authorize successors", ErrGovernanceAuthorization, decision.WinningDisposition)
-			}
-			if successorSetCommitment == "" || decision.WinningActionHash != successorSetCommitment {
-				return fmt.Errorf("%w: successor set action_hash mismatch", ErrGovernanceAuthorization)
-			}
-			return nil
-		default:
-			return fmt.Errorf("%w: unsupported successor binding kind %q", ErrGovernanceAuthorization, decision.WinningBindingKind)
-		}
-	}
-
-	if decision.WinningBindingKind != targetKind {
-		return fmt.Errorf("%w: winning binding kind %q != requested %q", ErrGovernanceAuthorization, decision.WinningBindingKind, targetKind)
-	}
-	if candidateCommitment == "" || candidateCommitment != decision.WinningCommitment {
-		return fmt.Errorf("%w: commitment mismatch", ErrGovernanceAuthorization)
+	if !res.Ok {
+		return govErrorToGo(ErrGovernanceAuthorization, res.Err)
 	}
 	return nil
 }

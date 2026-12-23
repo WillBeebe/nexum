@@ -1,5 +1,11 @@
 package nex
 
+import (
+	"slices"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
+)
+
 // EvidenceKind identifies the native V3 cryptographic proof format bound to an EvidenceSlot.
 type EvidenceKind string
 
@@ -127,152 +133,141 @@ type OptionGuardStatus struct {
 	FailedPredicates     []PredicateFailure `json:"failed_predicates,omitempty"`
 }
 
+func toGovEvidenceSlot(slot EvidenceSlot) govcore.GovEvidenceSlot {
+	return govcore.GovEvidenceSlot{
+		Id:                    slot.ID,
+		Kind:                  string(slot.Kind),
+		GoalId:                slot.GoalID,
+		TaskId:                slot.TaskID,
+		ExpectedAuthority:     slot.ExpectedAuthority,
+		ExpectedResultHash:    slot.ExpectedResultHash,
+		MinGeneration:         slot.MinGeneration,
+		ProtocolId:            slot.ProtocolID,
+		ExpectedHead:          slot.ExpectedHead,
+		ExpectedSpecDigest:    slot.ExpectedSpecDigest,
+		RequireCausalSod:      slot.RequireCausalSoD,
+		ExpectedSodPolicyHash: slot.ExpectedSoDPolicyHash,
+		RequiredAttester:      slot.RequiredAttester,
+	}
+}
+
+func toF5SetStrings(m map[string]bool) govcore.F5Set[string] {
+	items := make([]string, 0, len(m))
+	for k, ok := range m {
+		if ok {
+			items = append(items, k)
+		}
+	}
+	slices.Sort(items)
+	return govcore.F5Set[string]{Items: items}
+}
+
+func toF5EvidenceSlotMap(m map[string]EvidenceSlot) govcore.F5Map[string, govcore.GovEvidenceSlot] {
+	entries := make([]govcore.F5MapEntry[string, govcore.GovEvidenceSlot], 0, len(m))
+	for k, v := range m {
+		entries = append(entries, govcore.F5MapEntry[string, govcore.GovEvidenceSlot]{
+			Key: k,
+			Val: toGovEvidenceSlot(v),
+		})
+	}
+	slices.SortFunc(entries, func(a, b govcore.F5MapEntry[string, govcore.GovEvidenceSlot]) int {
+		if a.Key < b.Key {
+			return -1
+		}
+		if a.Key > b.Key {
+			return 1
+		}
+		return 0
+	})
+	return govcore.F5Map[string, govcore.GovEvidenceSlot]{Entries: entries}
+}
+
+func toGovPredicate(p EvidencePredicate) govcore.GovPredicate {
+	outcomes := make([]string, len(p.Outcomes))
+	for i, o := range p.Outcomes {
+		outcomes[i] = string(o)
+	}
+	return govcore.GovPredicate{
+		EvidenceId:    p.EvidenceID,
+		Op:            string(p.Op),
+		Outcomes:      outcomes,
+		Slot:          p.Slot,
+		Digest:        p.Digest,
+		ActorId:       p.ActorID,
+		Dispositions:  slices.Clone(p.Dispositions),
+		MinGeneration: p.MinGeneration,
+	}
+}
+
 func validateEvidenceSlot(slot EvidenceSlot, attesterActors map[string]bool) error {
-	if !validAccordID(slot.ID) {
+	if len(attesterActors) > 256 || len(slot.ID) > 128 || len(slot.Kind) > 64 ||
+		len(slot.GoalID) > 64 || len(slot.TaskID) > 64 || len(slot.ExpectedAuthority) > 64 ||
+		len(slot.ExpectedResultHash) > 64 || len(slot.ProtocolID) > 128 ||
+		len(slot.ExpectedHead) > 64 || len(slot.ExpectedSpecDigest) > 64 ||
+		len(slot.ExpectedSoDPolicyHash) > 64 || len(slot.RequiredAttester) > 128 {
 		return ErrAccordSpec
 	}
-	if slot.RequiredAttester != "" && !attesterActors[slot.RequiredAttester] {
+	for a := range attesterActors {
+		if len(a) > 128 {
+			return ErrAccordSpec
+		}
+	}
+	if !govcore.ValidateEvidenceSlot(toGovEvidenceSlot(slot), toF5SetStrings(attesterActors)) {
 		return ErrAccordSpec
 	}
-	switch slot.Kind {
-	case EvidenceTaskHandoffV3:
-		if !protocolHash(slot.GoalID) || !protocolHash(slot.TaskID) || !protocolHash(slot.ExpectedAuthority) {
-			return ErrAccordSpec
-		}
-		if slot.ProtocolID != "" || slot.ExpectedHead != "" {
-			return ErrAccordSpec
-		}
-		if slot.ExpectedSpecDigest != "" && !protocolHash(slot.ExpectedSpecDigest) {
-			return ErrAccordSpec
-		}
-		if slot.ExpectedSoDPolicyHash != "" && !protocolHash(slot.ExpectedSoDPolicyHash) {
-			return ErrAccordSpec
-		}
-		if slot.ExpectedResultHash != "" {
-			if !protocolHash(slot.ExpectedResultHash) {
-				return ErrAccordSpec
-			}
-		} else if slot.RequiredAttester == "" {
-			return ErrAccordSpec
-		}
-		return nil
-
-	case EvidenceProtocolV3:
-		if !validAccordID(slot.ProtocolID) || !protocolHash(slot.ExpectedAuthority) {
-			return ErrAccordSpec
-		}
-		if slot.GoalID != "" || slot.TaskID != "" || slot.ExpectedResultHash != "" || slot.MinGeneration != 0 {
-			return ErrAccordSpec
-		}
-		if slot.ExpectedSpecDigest != "" && !protocolHash(slot.ExpectedSpecDigest) {
-			return ErrAccordSpec
-		}
-		if slot.ExpectedSoDPolicyHash != "" && !protocolHash(slot.ExpectedSoDPolicyHash) {
-			return ErrAccordSpec
-		}
-		if slot.ExpectedHead != "" {
-			if !protocolHash(slot.ExpectedHead) {
-				return ErrAccordSpec
-			}
-		} else if slot.RequiredAttester == "" {
-			return ErrAccordSpec
-		}
-		return nil
-
-	default:
-		return ErrAccordSpec
-	}
+	return nil
 }
 
 func validTaskOutcomes(outcomes []TaskOutcome) bool {
 	if len(outcomes) == 0 || len(outcomes) > 3 {
 		return false
 	}
-	seen := make(map[TaskOutcome]bool, len(outcomes))
-	for _, o := range outcomes {
-		switch o {
-		case TaskAccepted, TaskRejected, TaskIncomplete:
-		default:
+	strs := make([]string, len(outcomes))
+	for i, o := range outcomes {
+		if len(o) > 64 {
 			return false
 		}
-		if seen[o] {
-			return false
-		}
-		seen[o] = true
+		strs[i] = string(o)
 	}
-	return true
+	return govcore.ValidTaskOutcomes(strs)
 }
 
 func validProtocolDispositions(dispositions []string) bool {
 	if len(dispositions) == 0 || len(dispositions) > 4 {
 		return false
 	}
-	seen := make(map[string]bool, len(dispositions))
 	for _, d := range dispositions {
-		if !allowedProtocolDisposition(d) || seen[d] {
+		if len(d) > 64 {
 			return false
 		}
-		seen[d] = true
 	}
-	return true
+	return govcore.ValidProtocolDispositions(dispositions)
 }
 
 func validateEvidencePredicate(p EvidencePredicate, evidenceByID map[string]EvidenceSlot) error {
-	if !validAccordID(p.EvidenceID) {
+	if len(evidenceByID) > 32 || len(p.EvidenceID) > 128 || len(p.Op) > 64 ||
+		len(p.Outcomes) > 16 || len(p.Slot) > 128 || len(p.Digest) > 64 ||
+		len(p.ActorID) > 64 || len(p.Dispositions) > 16 {
 		return ErrAccordSpec
 	}
-	slot, ok := evidenceByID[p.EvidenceID]
-	if !ok {
+	for _, o := range p.Outcomes {
+		if len(o) > 64 {
+			return ErrAccordSpec
+		}
+	}
+	for _, d := range p.Dispositions {
+		if len(d) > 64 {
+			return ErrAccordSpec
+		}
+	}
+	if !govcore.ValidateEvidencePredicate(toGovPredicate(p), toF5EvidenceSlotMap(evidenceByID)) {
 		return ErrAccordSpec
 	}
-	switch p.Op {
-	case GuardAttested, GuardNotAttested, GuardNoWitnessDissent, GuardHasWitnessDissent:
-		if len(p.Outcomes) != 0 || p.Slot != "" || p.Digest != "" || p.ActorID != "" || len(p.Dispositions) != 0 || p.MinGeneration != 0 {
-			return ErrAccordSpec
-		}
-		return nil
-
-	case GuardOutcomeIn:
-		if !validTaskOutcomes(p.Outcomes) || p.Slot != "" || p.Digest != "" || p.ActorID != "" || len(p.Dispositions) != 0 || p.MinGeneration != 0 {
-			return ErrAccordSpec
-		}
-		return nil
-
-	case GuardArtifactSlot:
-		if !validTaskOutcomes(p.Outcomes) || !validAccordSlotName(p.Slot) || p.ActorID != "" || len(p.Dispositions) != 0 || p.MinGeneration != 0 {
-			return ErrAccordSpec
-		}
-		if p.Digest != "" && !protocolHash(p.Digest) {
-			return ErrAccordSpec
-		}
-		return nil
-
-	case GuardWitnessReviewed, GuardWitnessApproved, GuardParticipantPresent, GuardAuthorityMatch:
-		if !protocolHash(p.ActorID) || len(p.Outcomes) != 0 || p.Slot != "" || p.Digest != "" || len(p.Dispositions) != 0 || p.MinGeneration != 0 {
-			return ErrAccordSpec
-		}
-		return nil
-
-	case GuardDispositionIn:
-		if !validProtocolDispositions(p.Dispositions) || len(p.Outcomes) != 0 || p.Slot != "" || p.Digest != "" || p.ActorID != "" || p.MinGeneration != 0 {
-			return ErrAccordSpec
-		}
-		return nil
-
-	case GuardMinGeneration:
-		if slot.Kind != EvidenceTaskHandoffV3 || p.MinGeneration < 1 ||
-			len(p.Outcomes) != 0 || p.Slot != "" || p.Digest != "" || p.ActorID != "" || len(p.Dispositions) != 0 {
-			return ErrAccordSpec
-		}
-		return nil
-
-	default:
-		return ErrAccordSpec
-	}
+	return nil
 }
 
 func validateOptionGuard(g OptionGuard, evidenceByID map[string]EvidenceSlot) error {
-	if len(g.AllOf) > maxAccordPredicates || len(g.AnyOf) > maxAccordPredicates {
+	if len(g.AllOf) > maxAccordPredicates || len(g.AnyOf) > maxAccordPredicates || len(evidenceByID) > 32 {
 		return ErrAccordSpec
 	}
 	for _, p := range g.AllOf {

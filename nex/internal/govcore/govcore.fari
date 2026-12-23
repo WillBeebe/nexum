@@ -1,0 +1,1820 @@
+fari 5
+export application govcore
+
+profile name "nex_govcore_v3" max_loop_steps 4194304 max_alloc_bytes 536870912 max_call_depth 32
+
+export record GovError
+  code: Utf8<0, 64>
+  secondary_code: Utf8<0, 64>
+  field: Utf8<0, 128>
+  reason: Utf8<0, 512>
+  hint: Utf8<0, 256>
+  actual: Int64
+  limit: Int64
+  has_bounds: Bool
+end
+
+export record RoleReq
+  role: Utf8<0, 128>
+  min_approvals: UInt64
+  min_weight: UInt64
+end
+
+export record VetoPolicySpec
+  mode: Utf8<0, 32>
+  max_vetoes_per_actor: UInt32
+  override_weight: UInt64
+  require_evidence: Bool
+  allowed_domain_roles: Seq<Utf8<0, 128>, 0, 16>
+end
+
+export record GovRules
+  ballot_mode: Utf8<0, 32>
+  privacy: Utf8<0, 32>
+  min_participation_count: UInt64
+  min_participation_weight: UInt64
+  min_approval_count: UInt64
+  min_approval_weight: UInt64
+  min_approval_margin_weight: UInt64
+  mandatory_roles: Seq<RoleReq, 0, 16>
+  veto: VetoPolicySpec
+  tie_break: Utf8<0, 32>
+  require_independent_resolver: Bool
+end
+
+export record GovEvidenceSlot
+  id: Utf8<0, 128>
+  kind: Utf8<0, 64>
+  goal_id: Utf8<0, 64>
+  task_id: Utf8<0, 64>
+  expected_authority: Utf8<0, 64>
+  expected_result_hash: Utf8<0, 64>
+  min_generation: UInt64
+  protocol_id: Utf8<0, 128>
+  expected_head: Utf8<0, 64>
+  expected_spec_digest: Utf8<0, 64>
+  require_causal_sod: Bool
+  expected_sod_policy_hash: Utf8<0, 64>
+  required_attester: Utf8<0, 128>
+end
+
+export record GovPredicate
+  evidence_id: Utf8<0, 128>
+  op: Utf8<0, 64>
+  outcomes: Seq<Utf8<0, 64>, 0, 16>
+  slot: Utf8<0, 128>
+  digest: Utf8<0, 64>
+  actor_id: Utf8<0, 64>
+  dispositions: Seq<Utf8<0, 64>, 0, 16>
+  min_generation: UInt64
+end
+
+export record GovGuard
+  all_of: Seq<GovPredicate, 0, 32>
+  any_of: Seq<GovPredicate, 0, 32>
+end
+
+export record GovOption
+  id: Utf8<0, 128>
+  priority: UInt32
+  guard: GovGuard
+  extra_mandatory_roles: Seq<RoleReq, 0, 16>
+  binding_kind: Utf8<0, 32>
+  binding_commitment: Utf8<0, 64>
+  binding_disposition: Utf8<0, 32>
+  binding_action_hash: Utf8<0, 64>
+end
+
+export record GovVoter
+  actor: Utf8<0, 128>
+  weight: UInt64
+  domain_roles: Seq<Utf8<0, 128>, 0, 16>
+end
+
+export record GovArtifact
+  slot: Utf8<0, 128>
+  digest: Utf8<0, 64>
+end
+
+export record GovEvidenceFact
+  evidence_id: Utf8<0, 128>
+  protocol_phase: Utf8<0, 32>
+  outcome: Utf8<0, 32>
+  disposition: Utf8<0, 32>
+  authority_id: Utf8<0, 64>
+  generation: UInt64
+  has_witness_dissent: Bool
+  dissenting_witnesses: Seq<Utf8<0, 64>, 0, 64>
+  reviewing_witnesses: Seq<Utf8<0, 64>, 0, 64>
+  missing_witnesses: Seq<Utf8<0, 64>, 0, 64>
+  participants: Seq<Utf8<0, 64>, 0, 256>
+  artifacts: Seq<GovArtifact, 0, 64>
+end
+
+export record GovPredicateFailure
+  clause: Utf8<0, 16>
+  index: Int64
+  evidence_id: Utf8<0, 128>
+  op: Utf8<0, 64>
+  reason: Utf8<0, 64>
+end
+
+export record GovOptionTally
+  option_id: Utf8<0, 128>
+  priority: UInt32
+  guard_passed: Bool
+  satisfied_evidence_ids: Seq<Utf8<0, 128>, 0, 64>
+  failed_predicates: Seq<GovPredicateFailure, 0, 64>
+  approve_count: UInt64
+  approve_weight: UInt64
+  approvers: Seq<Utf8<0, 128>, 0, 256>
+  dissent_count: UInt64
+  dissent_weight: UInt64
+  dissenters: Seq<Utf8<0, 128>, 0, 256>
+  abstain_count: UInt64
+  abstain_weight: UInt64
+  abstainers: Seq<Utf8<0, 128>, 0, 256>
+  missing_roles: Seq<Utf8<0, 128>, 0, 32>
+  vetoed: Bool
+  veto_overridden: Bool
+  veto_effective: Bool
+  vetoers: Seq<Utf8<0, 128>, 0, 8192>
+  eligible: Bool
+  disqualification_reasons: Seq<Utf8<0, 64>, 0, 8>
+end
+
+export record GovPublicVote
+  actor: Utf8<0, 128>
+  grant_id: Utf8<0, 128>
+  option_id: Utf8<0, 128>
+  position: Utf8<0, 32>
+  weight: UInt64
+  domain_roles: Seq<Utf8<0, 128>, 0, 16>
+  rationale_hash: Utf8<0, 64>
+  height: UInt64
+  receipt_hash: Utf8<0, 64>
+end
+
+export record GovVeto
+  actor: Utf8<0, 128>
+  grant_id: Utf8<0, 128>
+  option_id: Utf8<0, 128>
+  domain_roles: Seq<Utf8<0, 128>, 0, 16>
+  reason_hash: Utf8<0, 64>
+  evidence_ids: Seq<Utf8<0, 128>, 0, 16>
+  height: UInt64
+  receipt_hash: Utf8<0, 64>
+end
+
+export record GovAggRoleTally
+  role: Utf8<0, 128>
+  approve_count: UInt64
+  approve_weight: UInt64
+end
+
+export record GovAggOption
+  option_id: Utf8<0, 128>
+  approve_count: UInt64
+  approve_weight: UInt64
+  dissent_count: UInt64
+  dissent_weight: UInt64
+  role_tallies: Seq<GovAggRoleTally, 0, 16>
+end
+
+export record GovBallotState
+  use_aggregates: Bool
+  public_votes: Seq<GovPublicVote, 0, 8192>
+  vetoes: Seq<GovVeto, 0, 8192>
+  participating_count: UInt64
+  participating_weight: UInt64
+  aggregates: Seq<GovAggOption, 0, 32>
+end
+
+export record GovDecision
+  phase: Utf8<0, 32>
+  winning_option_id: Utf8<0, 128>
+  winning_binding_kind: Utf8<0, 32>
+  winning_commitment: Utf8<0, 64>
+  winning_disposition: Utf8<0, 32>
+  winning_action_hash: Utf8<0, 64>
+  participating_count: UInt64
+  participating_weight: UInt64
+  tallies: Seq<GovOptionTally, 0, 32>
+  deadlock_reason: Utf8<0, 64>
+  tied_option_ids: Seq<Utf8<0, 128>, 0, 32>
+  winning_option_dissents: Seq<GovPublicVote, 0, 8192>
+  winning_option_vetoes: Seq<GovVeto, 0, 8192>
+end
+
+export record GovPromotionPolicy
+  target_privacy: Utf8<0, 32>
+  top_k: Int64
+  option_ids: Seq<Utf8<0, 128>, 0, 32>
+  target_veto_mode: Utf8<0, 32>
+end
+
+export record GovPromotionPlan
+  target_privacy: Utf8<0, 32>
+  frozen_options: Seq<GovOption, 0, 32>
+  frozen_option_ids: Seq<Utf8<0, 128>, 0, 32>
+end
+
+export record GovOptionRankKey
+  opt: GovOption
+  eligible: Bool
+  approve_weight: UInt64
+  approve_count: UInt64
+  dissent_weight: UInt64
+end
+
+pure fn make_err(code: Utf8<0, 64>, reason: Utf8<0, 512>) -> GovError
+  GovError {
+    code: code,
+    secondary_code: "",
+    field: "",
+    reason: reason,
+    hint: "",
+    actual: 0i64,
+    limit: 0i64,
+    has_bounds: false
+  }
+end
+
+pure fn make_err2(code: Utf8<0, 64>, secondary: Utf8<0, 64>, reason: Utf8<0, 512>) -> GovError
+  GovError {
+    code: code,
+    secondary_code: secondary,
+    field: "",
+    reason: reason,
+    hint: "",
+    actual: 0i64,
+    limit: 0i64,
+    has_bounds: false
+  }
+end
+
+pure fn make_val_err(code: Utf8<0, 64>, field: Utf8<0, 128>, reason: Utf8<0, 512>, hint: Utf8<0, 256>) -> GovError
+  GovError {
+    code: code,
+    secondary_code: "",
+    field: field,
+    reason: reason,
+    hint: hint,
+    actual: 0i64,
+    limit: 0i64,
+    has_bounds: false
+  }
+end
+
+pure fn make_bound_err(code: Utf8<0, 64>, field: Utf8<0, 128>, actual: Int64, limit: Int64, reason: Utf8<0, 512>, hint: Utf8<0, 256>) -> GovError
+  GovError {
+    code: code,
+    secondary_code: "",
+    field: field,
+    reason: reason,
+    hint: hint,
+    actual: actual,
+    limit: limit,
+    has_bounds: true
+  }
+end
+
+pure fn set_add_u64_8(s: Set<Utf8<0, 64>, 8>, x: Utf8<0, 64>) -> Set<Utf8<0, 64>, 8>
+  let r: Result<Set<Utf8<0, 64>, 8>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u64_32(s: Set<Utf8<0, 64>, 32>, x: Utf8<0, 64>) -> Set<Utf8<0, 64>, 32>
+  let r: Result<Set<Utf8<0, 64>, 32>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u64_256(s: Set<Utf8<0, 64>, 256>, x: Utf8<0, 64>) -> Set<Utf8<0, 64>, 256>
+  let r: Result<Set<Utf8<0, 64>, 256>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u128_32(s: Set<Utf8<0, 128>, 32>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 32>
+  let r: Result<Set<Utf8<0, 128>, 32>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u128_64(s: Set<Utf8<0, 128>, 64>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 64>
+  let r: Result<Set<Utf8<0, 128>, 64>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn set_add_u128_300(s: Set<Utf8<0, 128>, 300>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 300>
+  let r: Result<Set<Utf8<0, 128>, 300>, Unit> = s.add(x)
+  match r Ok(v) -> v Err(_) -> s end
+end
+
+pure fn map_put_128_u64_128(m: Map<Utf8<0, 128>, UInt64, 128>, k: Utf8<0, 128>, v: UInt64) -> Map<Utf8<0, 128>, UInt64, 128>
+  let r: Result<Map<Utf8<0, 128>, UInt64, 128>, Unit> = m.put(k, v)
+  match r Ok(out) -> out Err(_) -> m end
+end
+
+pure fn map_put_128_u64_512(m: Map<Utf8<0, 128>, UInt64, 512>, k: Utf8<0, 128>, v: UInt64) -> Map<Utf8<0, 128>, UInt64, 512>
+  let r: Result<Map<Utf8<0, 128>, UInt64, 512>, Unit> = m.put(k, v)
+  match r Ok(out) -> out Err(_) -> m end
+end
+
+pure fn map_put_128_rr_32(m: Map<Utf8<0, 128>, RoleReq, 32>, k: Utf8<0, 128>, v: RoleReq) -> Map<Utf8<0, 128>, RoleReq, 32>
+  let r: Result<Map<Utf8<0, 128>, RoleReq, 32>, Unit> = m.put(k, v)
+  match r Ok(out) -> out Err(_) -> m end
+end
+
+pure fn map_put_128_fact_32(m: Map<Utf8<0, 128>, GovEvidenceFact, 32>, k: Utf8<0, 128>, v: GovEvidenceFact) -> Map<Utf8<0, 128>, GovEvidenceFact, 32>
+  let r: Result<Map<Utf8<0, 128>, GovEvidenceFact, 32>, Unit> = m.put(k, v)
+  match r Ok(out) -> out Err(_) -> m end
+end
+
+pure fn map_put_128_bool_64(m: Map<Utf8<0, 128>, Bool, 64>, k: Utf8<0, 128>, v: Bool) -> Map<Utf8<0, 128>, Bool, 64>
+  let r: Result<Map<Utf8<0, 128>, Bool, 64>, Unit> = m.put(k, v)
+  match r Ok(out) -> out Err(_) -> m end
+end
+
+pure fn map_put_128_opt_64(m: Map<Utf8<0, 128>, GovOption, 64>, k: Utf8<0, 128>, v: GovOption) -> Map<Utf8<0, 128>, GovOption, 64>
+  let r: Result<Map<Utf8<0, 128>, GovOption, 64>, Unit> = m.put(k, v)
+  match r Ok(out) -> out Err(_) -> m end
+end
+
+pure fn map_put_128_tally_64(m: Map<Utf8<0, 128>, GovOptionTally, 64>, k: Utf8<0, 128>, v: GovOptionTally) -> Map<Utf8<0, 128>, GovOptionTally, 64>
+  let r: Result<Map<Utf8<0, 128>, GovOptionTally, 64>, Unit> = m.put(k, v)
+  match r Ok(out) -> out Err(_) -> m end
+end
+
+pure fn seq_append_u128_32(xs: Seq<Utf8<0, 128>, 0, 32>, v: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 32>
+  let r: Result<Seq<Utf8<0, 128>, 0, 32>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_u128_256(xs: Seq<Utf8<0, 128>, 0, 256>, v: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 256>
+  let r: Result<Seq<Utf8<0, 128>, 0, 256>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_u64_8(xs: Seq<Utf8<0, 64>, 0, 8>, v: Utf8<0, 64>) -> Seq<Utf8<0, 64>, 0, 8>
+  let r: Result<Seq<Utf8<0, 64>, 0, 8>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_pf_64(xs: Seq<GovPredicateFailure, 0, 64>, v: GovPredicateFailure) -> Seq<GovPredicateFailure, 0, 64>
+  let r: Result<Seq<GovPredicateFailure, 0, 64>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_concat_pf_64(a: Seq<GovPredicateFailure, 0, 64>, b: Seq<GovPredicateFailure, 0, 64>) -> Seq<GovPredicateFailure, 0, 64>
+  let r: Result<Seq<GovPredicateFailure, 0, 64>, Unit> = a.concat(b)
+  match r Ok(out) -> out Err(_) -> a end
+end
+
+pure fn seq_append_tally_32(xs: Seq<GovOptionTally, 0, 32>, v: GovOptionTally) -> Seq<GovOptionTally, 0, 32>
+  let r: Result<Seq<GovOptionTally, 0, 32>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_opt_32(xs: Seq<GovOption, 0, 32>, v: GovOption) -> Seq<GovOption, 0, 32>
+  let r: Result<Seq<GovOption, 0, 32>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+pure fn seq_append_rk_32(xs: Seq<GovOptionRankKey, 0, 32>, v: GovOptionRankKey) -> Seq<GovOptionRankKey, 0, 32>
+  let r: Result<Seq<GovOptionRankKey, 0, 32>, Unit> = xs.append(v)
+  match r Ok(out) -> out Err(_) -> xs end
+end
+
+export pure fn is_unicode_control(r: UInt32) -> Bool
+  r <= 0x1Fu32 || (r >= 0x7Fu32 && r <= 0x9Fu32)
+end
+
+export pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+export pure fn valid_protocol_hash(s: Utf8<0, 65536>) -> Bool
+  s.byte_len() == 64u64 && regex_match("^[0-9a-f]{64}$", s, max_input_bytes: 64, max_steps: 256)
+end
+
+export pure fn valid_utf8_no_control_bytes(raw: Bytes<0, 65536>) -> Bool
+  match from_bytes(raw)
+    Ok(s) -> do
+      let n: UInt64 = s.scalar_len()
+      repeat max_iters 65536 with i: UInt64 = 0u64
+        if i >= n then
+          break true
+        end
+        let r_opt: Option<UInt32> = s.scalar_at(i)
+        if !r_opt.is_some() then
+          break false
+        end
+        let r: UInt32 = r_opt.unwrap_or(0u32)
+        if is_unicode_control(r) then
+          break false
+        end
+        continue(i + 1u64)
+      end
+    end
+    Err(_) -> false
+  end
+end
+
+export pure fn valid_utf8_no_nul_bytes(raw: Bytes<0, 65536>) -> Bool
+  match from_bytes(raw)
+    Ok(s) -> do
+      let n: UInt64 = s.scalar_len()
+      repeat max_iters 65536 with i: UInt64 = 0u64
+        if i >= n then
+          break true
+        end
+        let r_opt: Option<UInt32> = s.scalar_at(i)
+        if !r_opt.is_some() then
+          break false
+        end
+        let r: UInt32 = r_opt.unwrap_or(0u32)
+        if r == 0u32 then
+          break false
+        end
+        continue(i + 1u64)
+      end
+    end
+    Err(_) -> false
+  end
+end
+
+export pure fn valid_accord_id_bytes(raw: Bytes<0, 65536>) -> Bool
+  if raw.len() < 1u64 || raw.len() > 128u64 then
+    return false
+  end
+  match from_bytes(raw)
+    Ok(s) -> do
+      let n: UInt64 = s.scalar_len()
+      repeat max_iters 129 with i: UInt64 = 0u64
+        if i >= n then
+          break true
+        end
+        let r_opt: Option<UInt32> = s.scalar_at(i)
+        if !r_opt.is_some() then
+          break false
+        end
+        let r: UInt32 = r_opt.unwrap_or(0u32)
+        if is_unicode_control(r) || is_unicode_space(r) then
+          break false
+        end
+        continue(i + 1u64)
+      end
+    end
+    Err(_) -> false
+  end
+end
+
+export pure fn valid_accord_text_bytes(raw: Bytes<0, 65536>) -> Bool
+  if raw.len() < 1u64 || raw.len() > 4096u64 then
+    return false
+  end
+  match from_bytes(raw)
+    Ok(s) -> do
+      if !s.trim().eq(s) then
+        return false
+      end
+      let n: UInt64 = s.scalar_len()
+      repeat max_iters 4097 with i: UInt64 = 0u64
+        if i >= n then
+          break true
+        end
+        let r_opt: Option<UInt32> = s.scalar_at(i)
+        if !r_opt.is_some() then
+          break false
+        end
+        let r: UInt32 = r_opt.unwrap_or(0u32)
+        if is_unicode_control(r) then
+          break false
+        end
+        continue(i + 1u64)
+      end
+    end
+    Err(_) -> false
+  end
+end
+
+export pure fn valid_operation_id_bytes(raw: Bytes<0, 65536>) -> Bool
+  if raw.len() < 1u64 || raw.len() > 128u64 then
+    return false
+  end
+  match from_bytes(raw)
+    Ok(s) -> do
+      if !s.trim().eq(s) then
+        return false
+      end
+      let n: UInt64 = s.scalar_len()
+      repeat max_iters 129 with i: UInt64 = 0u64
+        if i >= n then
+          break true
+        end
+        let r_opt: Option<UInt32> = s.scalar_at(i)
+        if !r_opt.is_some() then
+          break false
+        end
+        let r: UInt32 = r_opt.unwrap_or(0u32)
+        if is_unicode_control(r) || is_unicode_space(r) || r == 0x2Fu32 || r == 0x5Cu32 then
+          break false
+        end
+        continue(i + 1u64)
+      end
+    end
+    Err(_) -> false
+  end
+end
+
+export pure fn allowed_protocol_disposition(d: Utf8<0, 128>) -> Bool
+  d.eq("continue") || d.eq("retry") || d.eq("renegotiate") || d.eq("refuse")
+end
+
+export pure fn allowed_binding_disposition(d: Utf8<0, 128>) -> Bool
+  allowed_protocol_disposition(d) || d.eq("hold") || d.eq("remediate")
+end
+
+export pure fn allowed_ballot_position(pos: Utf8<0, 64>) -> Bool
+  pos.eq("approve") || pos.eq("dissent") || pos.eq("abstain")
+end
+
+export pure fn valid_task_outcome(o: Utf8<0, 64>) -> Bool
+  o.eq("accepted") || o.eq("rejected") || o.eq("incomplete")
+end
+
+export pure fn valid_task_outcomes(outcomes: Seq<Utf8<0, 64>, 0, 16>) -> Bool
+  if outcomes.len() == 0u64 || outcomes.len() > 3u64 then
+    return false
+  end
+  let init_seen: Set<Utf8<0, 64>, 8> = set_new<Utf8<0, 64>, 8>()
+  let res: (Bool, Set<Utf8<0, 64>, 8>) = fold outcomes init (true, init_seen) max_steps 16 |acc, o, idx|
+    if !acc.0 || !valid_task_outcome(o) || acc.1.has(o) then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_u64_8(acc.1, o)))
+    end
+  end
+  res.0
+end
+
+export pure fn valid_protocol_dispositions(disps: Seq<Utf8<0, 64>, 0, 16>) -> Bool
+  if disps.len() == 0u64 || disps.len() > 4u64 then
+    return false
+  end
+  let init_seen: Set<Utf8<0, 64>, 8> = set_new<Utf8<0, 64>, 8>()
+  let res: (Bool, Set<Utf8<0, 64>, 8>) = fold disps init (true, init_seen) max_steps 16 |acc, d, idx|
+    if !acc.0 || !allowed_protocol_disposition(d) || acc.1.has(d) then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_u64_8(acc.1, d)))
+    end
+  end
+  res.0
+end
+
+export pure fn validate_evidence_slot(slot: GovEvidenceSlot, attester_actors: Set<Utf8<0, 128>, 256>) -> Bool
+  if !valid_accord_id_bytes(slot.id.to_bytes()) then
+    return false
+  end
+  if !slot.required_attester.eq("") && !attester_actors.has(slot.required_attester) then
+    return false
+  end
+  if slot.kind.eq("task_handoff_v3") then
+    if !valid_protocol_hash(slot.goal_id) || !valid_protocol_hash(slot.task_id) || !valid_protocol_hash(slot.expected_authority) then
+      return false
+    end
+    if !slot.protocol_id.eq("") || !slot.expected_head.eq("") then
+      return false
+    end
+    if !slot.expected_spec_digest.eq("") && !valid_protocol_hash(slot.expected_spec_digest) then
+      return false
+    end
+    if !slot.expected_sod_policy_hash.eq("") && !valid_protocol_hash(slot.expected_sod_policy_hash) then
+      return false
+    end
+    if !slot.expected_result_hash.eq("") then
+      return valid_protocol_hash(slot.expected_result_hash)
+    end
+    return !slot.required_attester.eq("")
+  end
+  if slot.kind.eq("protocol_v3_bundle") then
+    if !valid_accord_id_bytes(slot.protocol_id.to_bytes()) || !valid_protocol_hash(slot.expected_authority) then
+      return false
+    end
+    if !slot.goal_id.eq("") || !slot.task_id.eq("") || !slot.expected_result_hash.eq("") || slot.min_generation != 0u64 then
+      return false
+    end
+    if !slot.expected_spec_digest.eq("") && !valid_protocol_hash(slot.expected_spec_digest) then
+      return false
+    end
+    if !slot.expected_sod_policy_hash.eq("") && !valid_protocol_hash(slot.expected_sod_policy_hash) then
+      return false
+    end
+    if !slot.expected_head.eq("") then
+      return valid_protocol_hash(slot.expected_head)
+    end
+    return !slot.required_attester.eq("")
+  end
+  false
+end
+
+export pure fn validate_evidence_predicate(p: GovPredicate, evidence_by_id: Map<Utf8<0, 128>, GovEvidenceSlot, 32>) -> Bool
+  if !valid_accord_id_bytes(p.evidence_id.to_bytes()) then
+    return false
+  end
+  let slot_opt: Option<GovEvidenceSlot> = evidence_by_id.get(p.evidence_id)
+  if !slot_opt.is_some() then
+    return false
+  end
+  let slot: GovEvidenceSlot = match slot_opt
+    Some(s) -> s
+    None -> GovEvidenceSlot { id: "", kind: "", goal_id: "", task_id: "", expected_authority: "", expected_result_hash: "", min_generation: 0u64, protocol_id: "", expected_head: "", expected_spec_digest: "", require_causal_sod: false, expected_sod_policy_hash: "", required_attester: "" }
+  end
+  let op: Utf8<0, 64> = p.op
+  if op.eq("attested") || op.eq("not_attested") || op.eq("no_witness_dissent") || op.eq("has_witness_dissent") then
+    return p.outcomes.len() == 0u64 && p.slot.eq("") && p.digest.eq("") && p.actor_id.eq("") && p.dispositions.len() == 0u64 && p.min_generation == 0u64
+  end
+  if op.eq("outcome_in") then
+    return valid_task_outcomes(p.outcomes) && p.slot.eq("") && p.digest.eq("") && p.actor_id.eq("") && p.dispositions.len() == 0u64 && p.min_generation == 0u64
+  end
+  if op.eq("artifact_slot") then
+    if !valid_task_outcomes(p.outcomes) || !valid_operation_id_bytes(p.slot.to_bytes()) || !p.actor_id.eq("") || p.dispositions.len() != 0u64 || p.min_generation != 0u64 then
+      return false
+    end
+    if !p.digest.eq("") && !valid_protocol_hash(p.digest) then
+      return false
+    end
+    return true
+  end
+  if op.eq("witness_reviewed") || op.eq("witness_approved") || op.eq("participant_present") || op.eq("authority_match") then
+    return valid_protocol_hash(p.actor_id) && p.outcomes.len() == 0u64 && p.slot.eq("") && p.digest.eq("") && p.dispositions.len() == 0u64 && p.min_generation == 0u64
+  end
+  if op.eq("disposition_in") then
+    return valid_protocol_dispositions(p.dispositions) && p.outcomes.len() == 0u64 && p.slot.eq("") && p.digest.eq("") && p.actor_id.eq("") && p.min_generation == 0u64
+  end
+  if op.eq("min_generation") then
+    return slot.kind.eq("task_handoff_v3") && p.min_generation >= 1u64 && p.outcomes.len() == 0u64 && p.slot.eq("") && p.digest.eq("") && p.actor_id.eq("") && p.dispositions.len() == 0u64
+  end
+  false
+end
+
+export pure fn validate_option_guard(g: GovGuard, evidence_by_id: Map<Utf8<0, 128>, GovEvidenceSlot, 32>) -> Bool
+  if g.all_of.len() > 32u64 || g.any_of.len() > 32u64 then
+    return false
+  end
+  let ok_all: Bool = fold g.all_of init true max_steps 32 |acc, p, idx|
+    if !acc || !validate_evidence_predicate(p, evidence_by_id) then
+      fold_break(false)
+    else
+      fold_continue(true)
+    end
+  end
+  if !ok_all then
+    return false
+  end
+  fold g.any_of init true max_steps 32 |acc, p, idx|
+    if !acc || !validate_evidence_predicate(p, evidence_by_id) then
+      fold_break(false)
+    else
+      fold_continue(true)
+    end
+  end
+end
+
+export pure fn validate_role_requirements(reqs: Seq<RoleReq, 0, 32>, role_count: Map<Utf8<0, 128>, UInt64, 512>, role_weight: Map<Utf8<0, 128>, UInt64, 512>) -> Bool
+  if reqs.len() > 16u64 then
+    return false
+  end
+  let init_seen: Set<Utf8<0, 128>, 32> = set_new<Utf8<0, 128>, 32>()
+  let res: (Bool, Set<Utf8<0, 128>, 32>) = fold reqs init (true, init_seen) max_steps 32 |acc, r, idx|
+    if !acc.0 || !valid_accord_id_bytes(r.role.to_bytes()) || acc.1.has(r.role) || r.min_approvals < 1u64 then
+      fold_break((false, acc.1))
+    else
+      let c: UInt64 = role_count.get(r.role).unwrap_or(0u64)
+      let w: UInt64 = role_weight.get(r.role).unwrap_or(0u64)
+      if c < r.min_approvals || w < r.min_weight then
+        fold_break((false, acc.1))
+      else
+        fold_continue((true, set_add_u128_32(acc.1, r.role)))
+      end
+    end
+  end
+  res.0
+end
+
+pure fn cmp_role_req(a: RoleReq, b: RoleReq) -> Int8
+  if a.role < b.role then
+    -1i8
+  else
+    if a.role > b.role then 1i8 else 0i8 end
+  end
+end
+
+export pure fn merge_mandatory_roles(global: Seq<RoleReq, 0, 32>, extra: Seq<RoleReq, 0, 32>) -> Seq<RoleReq, 0, 32>
+  if global.len() == 0u64 && extra.len() == 0u64 then
+    return []
+  end
+  let m0: Map<Utf8<0, 128>, RoleReq, 32> = map_new<Utf8<0, 128>, RoleReq, 32>()
+  let m1: Map<Utf8<0, 128>, RoleReq, 32> = fold global init m0 max_steps 32 |acc, r, idx|
+    fold_continue(map_put_128_rr_32(acc, r.role, r))
+  end
+  let m2: Map<Utf8<0, 128>, RoleReq, 32> = fold extra init m1 max_steps 32 |acc, r, idx|
+    let cur_opt: Option<RoleReq> = acc.get(r.role)
+    let upd: RoleReq = match cur_opt
+      Some(cur) ->
+        let ma: UInt64 = if r.min_approvals > cur.min_approvals then r.min_approvals else cur.min_approvals end
+        let mw: UInt64 = if r.min_weight > cur.min_weight then r.min_weight else cur.min_weight end
+        RoleReq { role: r.role, min_approvals: ma, min_weight: mw }
+      end
+      None -> r
+    end
+    fold_continue(map_put_128_rr_32(acc, r.role, upd))
+  end
+  let ents: Seq<(Utf8<0, 128>, RoleReq), 0, 32> = m2.entries()
+  let out: Seq<RoleReq, 0, 32> = ents.map(fn(e: (Utf8<0, 128>, RoleReq)) -> RoleReq => e.1)
+  out.sort(cmp_role_req)
+end
+
+export pure fn normalize_v3_ballot_privacy(raw: Utf8<0, 64>, default_mode: Utf8<0, 64>) -> Result<Utf8<0, 32>, GovError>
+  let mode: Utf8<0, 64> = if raw.eq("") then default_mode else raw end
+  if mode.eq("public") then
+    return Ok("public")
+  end
+  if mode.eq("two_phase_sealed") then
+    return Ok("two_phase_sealed")
+  end
+  if mode.eq("threshold_paillier") then
+    return Ok("threshold_paillier")
+  end
+  if mode.eq("sealed_paillier") then
+    return Err(make_err("ErrGovernanceRetiredPrivacy", "sealed_paillier is retired and not permitted on V3"))
+  end
+  Err(make_err("ErrGovernancePolicy", "unsupported ballot privacy"))
+end
+
+pure fn max_accord_total_weight() -> UInt64
+  1125899906842624u64
+end
+
+pure fn effective_tie_break(tb: Utf8<0, 32>) -> Utf8<0, 32>
+  if tb.eq("") then "deadlock" else tb end
+end
+
+pure fn effective_min_approval_count(c: UInt64) -> UInt64
+  if c == 0u64 then 1u64 else c end
+end
+
+pure fn effective_min_approval_weight(w: UInt64) -> UInt64
+  if w == 0u64 then 1u64 else w end
+end
+
+pure fn validate_governance_veto_policy(vp: VetoPolicySpec, evidence_count: UInt64, min_app_weight: UInt64, total_weight: UInt64) -> Result<Unit, GovError>
+  if vp.mode.eq("disabled") then
+    if vp.max_vetoes_per_actor != 0u32 || vp.override_weight != 0u64 || vp.require_evidence || vp.allowed_domain_roles.len() != 0u64 then
+      return Err(make_err("ErrGovernancePolicy", "disabled veto policy must leave veto parameters zero"))
+    end
+    return Ok(())
+  end
+  if vp.mode.eq("blocking") then
+    if vp.max_vetoes_per_actor < 1u32 || vp.max_vetoes_per_actor > 32u32 || vp.override_weight != 0u64 then
+      return Err(make_err("ErrGovernancePolicy", "invalid blocking veto bounds"))
+    end
+  else
+    if vp.mode.eq("overridable") then
+      if vp.max_vetoes_per_actor < 1u32 || vp.max_vetoes_per_actor > 32u32 then
+        return Err(make_err("ErrGovernancePolicy", "invalid overridable veto bounds"))
+      end
+      if vp.override_weight <= min_app_weight || vp.override_weight > total_weight then
+        return Err(make_err("ErrGovernancePolicy", "veto override_weight must be in (min_approval_weight, total_weight]"))
+      end
+    else
+      return Err(make_err("ErrGovernancePolicy", "unknown veto mode"))
+    end
+  end
+  if vp.require_evidence && evidence_count < 1u64 then
+    return Err(make_err("ErrGovernancePolicy", "veto require_evidence needs at least one declared evidence slot"))
+  end
+  Ok(())
+end
+
+pure fn validate_governance_role_reqs(reqs: Seq<RoleReq, 0, 16>, role_count: Map<Utf8<0, 128>, UInt64, 512>, role_weight: Map<Utf8<0, 128>, UInt64, 512>) -> Result<Unit, GovError>
+  if reqs.len() > 16u64 then
+    return Err(make_err("ErrGovernancePolicy", "mandatory roles exceed 16"))
+  end
+  let init_seen: Set<Utf8<0, 128>, 32> = set_new<Utf8<0, 128>, 32>()
+  let res: (Option<GovError>, Set<Utf8<0, 128>, 32>) = fold reqs init (None<GovError>, init_seen) max_steps 16 |acc, r, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if r.role.eq("") || acc.1.has(r.role) || r.min_approvals < 1u64 then
+      fold_break((Some(make_err("ErrGovernancePolicy", "invalid mandatory role requirement")), acc.1))
+    end
+    let c: UInt64 = role_count.get(r.role).unwrap_or(0u64)
+    let w: UInt64 = role_weight.get(r.role).unwrap_or(0u64)
+    if c < r.min_approvals || w < r.min_weight then
+      fold_break((Some(make_err("ErrGovernancePolicy", "mandatory role unsatisfiable by voter roster")), acc.1))
+    end
+    fold_continue((None<GovError>, set_add_u128_32(acc.1, r.role)))
+  end
+  match res.0
+    Some(e) -> Err(e)
+    None -> Ok(())
+  end
+end
+
+export pure fn validate_governance_admission(
+  rules: GovRules,
+  voters: Seq<GovVoter, 0, 300>,
+  options: Seq<GovOption, 0, 64>,
+  evidence_slot_ids: Seq<Utf8<0, 128>, 0, 32>
+) -> Result<Unit, GovError>
+  let privacy: Utf8<0, 32> = normalize_v3_ballot_privacy(rules.privacy, "public")?
+  if !rules.ballot_mode.eq("single_choice") && !rules.ballot_mode.eq("approval") then
+    return Err(make_err("ErrGovernancePolicy", "unsupported ballot mode"))
+  end
+  let tb: Utf8<0, 32> = effective_tie_break(rules.tie_break)
+  if !tb.eq("deadlock") && !tb.eq("lowest_priority") && !tb.eq("fewest_dissents") && !tb.eq("lexicographic_id") then
+    return Err(make_err("ErrGovernancePolicy", "unsupported tie_break"))
+  end
+  if !privacy.eq("public") && !rules.veto.mode.eq("") && !rules.veto.mode.eq("disabled") then
+    return Err(make_err("ErrGovernancePolicy", "veto mode is not supported for sealed/threshold privacy mode"))
+  end
+  if voters.len() == 0u64 || voters.len() > 256u64 then
+    return Err(make_err("ErrGovernancePolicy", "voters count out of bounds [1,256]"))
+  end
+
+  let init_voters: Set<Utf8<0, 128>, 300> = set_new<Utf8<0, 128>, 300>()
+  let init_rc: Map<Utf8<0, 128>, UInt64, 512> = map_new<Utf8<0, 128>, UInt64, 512>()
+  let init_rw: Map<Utf8<0, 128>, UInt64, 512> = map_new<Utf8<0, 128>, UInt64, 512>()
+  let v_scan: (Option<GovError>, Set<Utf8<0, 128>, 300>, Map<Utf8<0, 128>, UInt64, 512>, Map<Utf8<0, 128>, UInt64, 512>, UInt64) = fold voters init (None<GovError>, init_voters, init_rc, init_rw, 0u64) max_steps 300 |acc, v, idx|
+      if acc.0.is_some() then
+        fold_break(acc)
+      end
+      if v.actor.eq("") || acc.1.has(v.actor) || v.weight == 0u64 then
+        fold_break((Some(make_err("ErrGovernancePolicy", "invalid or duplicate voter")), acc.1, acc.2, acc.3, acc.4))
+      end
+      if v.weight > max_accord_total_weight() || acc.4 > max_accord_total_weight() - v.weight then
+        fold_break((Some(make_err("ErrGovernancePolicy", "total voting weight overflow")), acc.1, acc.2, acc.3, acc.4))
+      end
+      let init_sr: Set<Utf8<0, 128>, 32> = set_new<Utf8<0, 128>, 32>()
+      let r_scan: (Option<GovError>, Set<Utf8<0, 128>, 32>, Map<Utf8<0, 128>, UInt64, 512>, Map<Utf8<0, 128>, UInt64, 512>) = fold v.domain_roles init (None<GovError>, init_sr, acc.2, acc.3) max_steps 16 |racc, dr, ridx|
+          if racc.0.is_some() then
+            fold_break(racc)
+          end
+          if dr.eq("") || racc.1.has(dr) then
+            fold_break((Some(make_err("ErrGovernancePolicy", "invalid or duplicate domain role")), racc.1, racc.2, racc.3))
+          end
+          let c_prev: UInt64 = racc.2.get(dr).unwrap_or(0u64)
+          let w_prev: UInt64 = racc.3.get(dr).unwrap_or(0u64)
+          fold_continue((None<GovError>, set_add_u128_32(racc.1, dr), map_put_128_u64_512(racc.2, dr, c_prev + 1u64), map_put_128_u64_512(racc.3, dr, w_prev + v.weight)))
+        end
+      match r_scan.0
+        Some(re) -> fold_break((Some(re), acc.1, acc.2, acc.3, acc.4))
+        None -> fold_continue((None<GovError>, set_add_u128_300(acc.1, v.actor), r_scan.2, r_scan.3, acc.4 + v.weight))
+      end
+    end
+  if v_scan.0.is_some() then
+    return Err(v_scan.0.unwrap_or(make_err("ErrGovernancePolicy", "voter validation error")))
+  end
+
+  let role_count: Map<Utf8<0, 128>, UInt64, 512> = v_scan.2
+  let role_weight: Map<Utf8<0, 128>, UInt64, 512> = v_scan.3
+  let total_weight: UInt64 = v_scan.4
+  let voter_count: UInt64 = voters.len()
+  let min_app_cnt: UInt64 = effective_min_approval_count(rules.min_approval_count)
+  let min_app_w: UInt64 = effective_min_approval_weight(rules.min_approval_weight)
+
+  if rules.min_participation_count > voter_count || rules.min_participation_weight > total_weight then
+    return Err(make_err("ErrGovernancePolicy", "participation quorum exceeds total voters/weight"))
+  end
+  if min_app_cnt > voter_count || min_app_w > total_weight || rules.min_approval_margin_weight > total_weight then
+    return Err(make_err("ErrGovernancePolicy", "approval threshold or margin exceeds total voters/weight"))
+  end
+
+  let vp: VetoPolicySpec = if rules.veto.mode.eq("") then
+    VetoPolicySpec { ..rules.veto, mode: "disabled" }
+  else
+    rules.veto
+  end
+  validate_governance_veto_policy(vp, evidence_slot_ids.len(), min_app_w, total_weight)?
+  validate_governance_role_reqs(rules.mandatory_roles, role_count, role_weight)?
+
+  let init_slots: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  let slot_set: Set<Utf8<0, 128>, 64> = fold evidence_slot_ids init init_slots max_steps 32 |acc, sid, idx|
+    fold_continue(set_add_u128_64(acc, sid))
+  end
+
+  let init_opts: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  let opt_scan: (Option<GovError>, Set<Utf8<0, 128>, 64>) = fold options init (None<GovError>, init_opts) max_steps 64 |acc, opt, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if opt.id.eq("") || acc.1.has(opt.id) then
+      fold_break((Some(make_err("ErrGovernancePolicy", "invalid or duplicate option")), acc.1))
+    end
+    match validate_governance_role_reqs(opt.extra_mandatory_roles, role_count, role_weight)
+      Err(e) -> fold_break((Some(e), acc.1))
+      Ok(_) ->
+        let all_err: Option<GovError> = fold opt.guard.all_of init None<GovError> max_steps 32 |eacc, p, pidx|
+          if !slot_set.has(p.evidence_id) then
+            fold_break(Some(make_err("ErrGovernancePolicy", "guard references undeclared evidence")))
+          else
+            fold_continue(None<GovError>)
+          end
+        end
+        match all_err
+          Some(ae) -> fold_break((Some(ae), acc.1))
+          None ->
+            let any_err: Option<GovError> = fold opt.guard.any_of init None<GovError> max_steps 32 |eacc, p, pidx|
+              if !slot_set.has(p.evidence_id) then
+                fold_break(Some(make_err("ErrGovernancePolicy", "guard references undeclared evidence")))
+              else
+                fold_continue(None<GovError>)
+              end
+            end
+            match any_err
+              Some(ane) -> fold_break((Some(ane), acc.1))
+              None -> fold_continue((None<GovError>, set_add_u128_64(acc.1, opt.id)))
+            end
+          end
+        end
+      end
+    end
+  end
+  match opt_scan.0
+    Some(e) -> Err(e)
+    None -> Ok(())
+  end
+end
+
+pure fn seq_has_str_32(xs: Seq<Utf8<0, 64>, 0, 16>, target: Utf8<0, 64>) -> Bool
+  fold xs init false max_steps 16 |acc, x, idx|
+    if x.eq(target) then fold_break(true) else fold_continue(false) end
+  end
+end
+
+pure fn seq_has_str_64(xs: Seq<Utf8<0, 64>, 0, 256>, target: Utf8<0, 64>) -> Bool
+  fold xs init false max_steps 256 |acc, x, idx|
+    if x.eq(target) then fold_break(true) else fold_continue(false) end
+  end
+end
+
+pure fn evaluate_predicate(p: GovPredicate, fact_map: Map<Utf8<0, 128>, GovEvidenceFact, 32>) -> (Bool, Bool, Utf8<0, 64>)
+  let f_opt: Option<GovEvidenceFact> = fact_map.get(p.evidence_id)
+  let op: Utf8<0, 64> = p.op
+  match f_opt
+    None ->
+      if op.eq("not_attested") then
+        (true, false, "")
+      else
+        (false, false, "evidence_not_attested")
+      end
+    end
+    Some(fact) ->
+      if op.eq("attested") then
+        return (true, true, "")
+      end
+      if op.eq("not_attested") then
+        return (false, false, "evidence_already_attested")
+      end
+      if op.eq("outcome_in") then
+        if seq_has_str_32(p.outcomes, fact.outcome) then
+          return (true, true, "")
+        end
+        return (false, false, "outcome_mismatch")
+      end
+      if op.eq("artifact_slot") then
+        if !seq_has_str_32(p.outcomes, fact.outcome) then
+          return (false, false, "outcome_mismatch")
+        end
+        let found: Bool = fold fact.artifacts init false max_steps 64 |acc, a, idx|
+          if a.slot.eq(p.slot) && (p.digest.eq("") || a.digest.eq(p.digest)) then
+            fold_break(true)
+          else
+            fold_continue(false)
+          end
+        end
+        if found then
+          return (true, true, "")
+        end
+        return (false, false, "artifact_slot_missing")
+      end
+      if op.eq("no_witness_dissent") then
+        if !fact.protocol_phase.eq("complete") then
+          return (false, false, "protocol_not_complete")
+        end
+        if fact.missing_witnesses.len() > 0u64 then
+          return (false, false, "missing_witnesses")
+        end
+        if fact.has_witness_dissent then
+          return (false, false, "witness_dissent_present")
+        end
+        return (true, true, "")
+      end
+      if op.eq("has_witness_dissent") then
+        if fact.has_witness_dissent then
+          return (true, true, "")
+        end
+        return (false, false, "no_witness_dissent")
+      end
+      if op.eq("witness_reviewed") then
+        if seq_has_str_64(fact.reviewing_witnesses, p.actor_id) then
+          return (true, true, "")
+        end
+        return (false, false, "witness_did_not_review")
+      end
+      if op.eq("witness_approved") then
+        if !seq_has_str_64(fact.reviewing_witnesses, p.actor_id) then
+          return (false, false, "witness_did_not_review")
+        end
+        if seq_has_str_64(fact.dissenting_witnesses, p.actor_id) then
+          return (false, false, "witness_dissented")
+        end
+        return (true, true, "")
+      end
+      if op.eq("participant_present") then
+        if seq_has_str_64(fact.participants, p.actor_id) then
+          return (true, true, "")
+        end
+        return (false, false, "participant_not_present")
+      end
+      if op.eq("authority_match") then
+        if fact.authority_id.eq(p.actor_id) then
+          return (true, true, "")
+        end
+        return (false, false, "authority_mismatch")
+      end
+      if op.eq("disposition_in") then
+        if !fact.disposition.eq("") && seq_has_str_32(p.dispositions, fact.disposition) then
+          return (true, true, "")
+        end
+        return (false, false, "disposition_mismatch")
+      end
+      if op.eq("min_generation") then
+        if fact.generation >= p.min_generation then
+          return (true, true, "")
+        end
+        return (false, false, "generation_below_minimum")
+      end
+      (false, false, "evidence_not_attested")
+    end
+  end
+end
+
+pure fn evaluate_guard(guard: GovGuard, fact_map: Map<Utf8<0, 128>, GovEvidenceFact, 32>) -> (Bool, Seq<Utf8<0, 128>, 0, 64>, Seq<GovPredicateFailure, 0, 64>)
+  let init_sat: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  let init_fail: Seq<GovPredicateFailure, 0, 64> = []
+  let all_res: (Bool, Set<Utf8<0, 128>, 64>, Seq<GovPredicateFailure, 0, 64>) = fold guard.all_of init (true, init_sat, init_fail) max_steps 32 |acc, p, idx|
+      let r: (Bool, Bool, Utf8<0, 64>) = evaluate_predicate(p, fact_map)
+      if r.0 then
+        let ns: Set<Utf8<0, 128>, 64> = if r.1 then set_add_u128_64(acc.1, p.evidence_id) else acc.1 end
+        fold_continue((acc.0, ns, acc.2))
+      else
+        let pf: GovPredicateFailure = GovPredicateFailure {
+          clause: "all_of",
+          index: idx as Int64,
+          evidence_id: p.evidence_id,
+          op: p.op,
+          reason: r.2
+        }
+        let nf: Seq<GovPredicateFailure, 0, 64> = seq_append_pf_64(acc.2, pf)
+        fold_continue((false, acc.1, nf))
+      end
+    end
+
+  let mut passed: Bool = all_res.0
+  let mut sat_set: Set<Utf8<0, 128>, 64> = all_res.1
+  let mut fails: Seq<GovPredicateFailure, 0, 64> = all_res.2
+
+  if guard.any_of.len() > 0u64 then
+    let any_res: (Bool, Set<Utf8<0, 128>, 64>, Seq<GovPredicateFailure, 0, 64>) = fold guard.any_of init (false, sat_set, []) max_steps 32 |acc, p, idx|
+        let r: (Bool, Bool, Utf8<0, 64>) = evaluate_predicate(p, fact_map)
+        if r.0 then
+          let ns: Set<Utf8<0, 128>, 64> = if r.1 then set_add_u128_64(acc.1, p.evidence_id) else acc.1 end
+          fold_continue((true, ns, acc.2))
+        else
+          let pf: GovPredicateFailure = GovPredicateFailure {
+            clause: "any_of",
+            index: idx as Int64,
+            evidence_id: p.evidence_id,
+            op: p.op,
+            reason: r.2
+          }
+          let nf: Seq<GovPredicateFailure, 0, 64> = seq_append_pf_64(acc.2, pf)
+          fold_continue((acc.0, acc.1, nf))
+        end
+      end
+    sat_set = any_res.1
+    if !any_res.0 then
+      passed = false
+      fails = seq_concat_pf_64(fails, any_res.2)
+    end
+  end
+
+  let sat_items: Seq<Utf8<0, 128>, 0, 64> = sat_set.items()
+  (passed, sat_items, fails)
+end
+
+pure fn cmp_gov_option_id(a: GovOption, b: GovOption) -> Int8
+  if a.id < b.id then
+    -1i8
+  else
+    if a.id > b.id then 1i8 else 0i8 end
+  end
+end
+
+pure fn cmp_pub_vote(a: GovPublicVote, b: GovPublicVote) -> Int8
+  if a.actor < b.actor then
+    -1i8
+  else
+    if a.actor > b.actor then
+      1i8
+    else
+      if a.option_id < b.option_id then
+        -1i8
+      else
+        if a.option_id > b.option_id then 1i8 else 0i8 end
+      end
+    end
+  end
+end
+
+pure fn cmp_veto(a: GovVeto, b: GovVeto) -> Int8
+  if a.actor < b.actor then
+    -1i8
+  else
+    if a.actor > b.actor then
+      1i8
+    else
+      if a.option_id < b.option_id then
+        -1i8
+      else
+        if a.option_id > b.option_id then 1i8 else 0i8 end
+      end
+    end
+  end
+end
+
+pure fn tally_single_option(
+  opt: GovOption,
+  rules: GovRules,
+  state: GovBallotState,
+  fact_map: Map<Utf8<0, 128>, GovEvidenceFact, 32>
+) -> (GovOptionTally, Bool)
+  let gs: (Bool, Seq<Utf8<0, 128>, 0, 64>, Seq<GovPredicateFailure, 0, 64>) = evaluate_guard(opt.guard, fact_map)
+  let req_roles: Seq<RoleReq, 0, 32> = merge_mandatory_roles(rules.mandatory_roles, opt.extra_mandatory_roles)
+
+  let init_rc: Map<Utf8<0, 128>, UInt64, 128> = map_new<Utf8<0, 128>, UInt64, 128>()
+  let init_rw: Map<Utf8<0, 128>, UInt64, 128> = map_new<Utf8<0, 128>, UInt64, 128>()
+
+  let mut app_c: UInt64 = 0u64
+  let mut app_w: UInt64 = 0u64
+  let mut approvers: Seq<Utf8<0, 128>, 0, 256> = []
+  let mut dis_c: UInt64 = 0u64
+  let mut dis_w: UInt64 = 0u64
+  let mut dissenters: Seq<Utf8<0, 128>, 0, 256> = []
+  let mut abs_c: UInt64 = 0u64
+  let mut abs_w: UInt64 = 0u64
+  let mut abstainers: Seq<Utf8<0, 128>, 0, 256> = []
+  let mut role_app: Map<Utf8<0, 128>, UInt64, 128> = init_rc
+  let mut role_w: Map<Utf8<0, 128>, UInt64, 128> = init_rw
+  let mut vetoed: Bool = false
+  let mut veto_overridden: Bool = false
+  let mut veto_effective: Bool = false
+  let mut vetoers: Seq<Utf8<0, 128>, 0, 8192> = []
+
+  if state.use_aggregates then
+    let agg_opt: Option<GovAggOption> = fold state.aggregates init None<GovAggOption> max_steps 32 |acc, a, idx|
+      if a.option_id.eq(opt.id) then fold_break(Some(a)) else fold_continue(acc) end
+    end
+    match agg_opt
+      Some(agg) -> do
+        app_c = agg.approve_count
+        app_w = agg.approve_weight
+        dis_c = agg.dissent_count
+        dis_w = agg.dissent_weight
+        let rm: (Map<Utf8<0, 128>, UInt64, 128>, Map<Utf8<0, 128>, UInt64, 128>) = fold agg.role_tallies init (role_app, role_w) max_steps 16 |racc, rt, ridx|
+            fold_continue((map_put_128_u64_128(racc.0, rt.role, rt.approve_count), map_put_128_u64_128(racc.1, rt.role, rt.approve_weight)))
+          end
+        role_app = rm.0
+        role_w = rm.1
+      end
+      None -> ()
+    end
+  else
+    let opt_votes: Seq<GovPublicVote, 0, 8192> = state.public_votes.filter(fn(v: GovPublicVote) -> Bool => v.option_id.eq(opt.id))
+    let vacc: (UInt64, UInt64, Seq<Utf8<0, 128>, 0, 256>, UInt64, UInt64, Seq<Utf8<0, 128>, 0, 256>, UInt64, UInt64, Seq<Utf8<0, 128>, 0, 256>, Map<Utf8<0, 128>, UInt64, 128>, Map<Utf8<0, 128>, UInt64, 128>) = fold opt_votes init (0u64, 0u64, approvers, 0u64, 0u64, dissenters, 0u64, 0u64, abstainers, role_app, role_w) max_steps 8192 |acc, v, idx|
+        if v.position.eq("approve") then
+          let rm: (Map<Utf8<0, 128>, UInt64, 128>, Map<Utf8<0, 128>, UInt64, 128>) = fold v.domain_roles init (acc.9, acc.10) max_steps 16 |racc, dr, ridx|
+              let pc: UInt64 = racc.0.get(dr).unwrap_or(0u64)
+              let pw: UInt64 = racc.1.get(dr).unwrap_or(0u64)
+              fold_continue((map_put_128_u64_128(racc.0, dr, pc + 1u64), map_put_128_u64_128(racc.1, dr, pw + v.weight)))
+            end
+          fold_continue((acc.0 + 1u64, acc.1 + v.weight, seq_append_u128_256(acc.2, v.actor), acc.3, acc.4, acc.5, acc.6, acc.7, acc.8, rm.0, rm.1))
+        else
+          if v.position.eq("dissent") then
+            fold_continue((acc.0, acc.1, acc.2, acc.3 + 1u64, acc.4 + v.weight, seq_append_u128_256(acc.5, v.actor), acc.6, acc.7, acc.8, acc.9, acc.10))
+          else
+            if v.position.eq("abstain") then
+              fold_continue((acc.0, acc.1, acc.2, acc.3, acc.4, acc.5, acc.6 + 1u64, acc.7 + v.weight, seq_append_u128_256(acc.8, v.actor), acc.9, acc.10))
+            else
+              fold_continue(acc)
+            end
+          end
+        end
+      end
+    app_c = vacc.0
+    app_w = vacc.1
+    approvers = vacc.2.sort()
+    dis_c = vacc.3
+    dis_w = vacc.4
+    dissenters = vacc.5.sort()
+    abs_c = vacc.6
+    abs_w = vacc.7
+    abstainers = vacc.8.sort()
+    role_app = vacc.9
+    role_w = vacc.10
+
+    let opt_vetoes: Seq<GovVeto, 0, 8192> = state.vetoes.filter(fn(vt: GovVeto) -> Bool => vt.option_id.eq(opt.id))
+    if opt_vetoes.len() > 0u64 then
+      vetoed = true
+      let raw_vtrs: Seq<Utf8<0, 128>, 0, 8192> = opt_vetoes.map(fn(vt: GovVeto) -> Utf8<0, 128> => vt.actor)
+      vetoers = raw_vtrs.sort()
+      let vmode: Utf8<0, 32> = if rules.veto.mode.eq("") then "disabled" else rules.veto.mode end
+      if vmode.eq("blocking") then
+        veto_effective = true
+      else
+        if vmode.eq("overridable") then
+          veto_overridden = app_w >= rules.veto.override_weight
+          veto_effective = !veto_overridden
+        end
+      end
+    end
+  end
+
+  let missing_roles: Seq<Utf8<0, 128>, 0, 32> = fold req_roles init [] max_steps 32 |acc, req, idx|
+    let rc: UInt64 = role_app.get(req.role).unwrap_or(0u64)
+    let rw: UInt64 = role_w.get(req.role).unwrap_or(0u64)
+    if rc < req.min_approvals || rw < req.min_weight then
+      fold_continue(seq_append_u128_32(acc, req.role))
+    else
+      fold_continue(acc)
+    end
+  end
+  let sorted_missing: Seq<Utf8<0, 128>, 0, 32> = missing_roles.sort()
+
+  let min_cnt: UInt64 = effective_min_approval_count(rules.min_approval_count)
+  let min_w: UInt64 = effective_min_approval_weight(rules.min_approval_weight)
+  let margin_ok: Bool = app_w >= dis_w && (app_w - dis_w) >= rules.min_approval_margin_weight
+  let count_ok: Bool = app_c >= min_cnt
+  let weight_ok: Bool = app_w >= min_w
+  let roles_ok: Bool = sorted_missing.len() == 0u64
+
+  let mut disq: Seq<Utf8<0, 64>, 0, 8> = []
+  if !gs.0 then
+    disq = seq_append_u64_8(disq, "guard_failed")
+  end
+  if veto_effective then
+    disq = seq_append_u64_8(disq, "vetoed")
+  end
+  if !count_ok then
+    disq = seq_append_u64_8(disq, "below_approval_count")
+  end
+  if !weight_ok then
+    disq = seq_append_u64_8(disq, "below_approval_weight")
+  end
+  if !margin_ok then
+    disq = seq_append_u64_8(disq, "below_approval_margin")
+  end
+  if !roles_ok then
+    disq = seq_append_u64_8(disq, "missing_mandatory_role")
+  end
+
+  let non_veto_ok: Bool = gs.0 && count_ok && weight_ok && margin_ok && roles_ok
+  let eligible: Bool = non_veto_ok && !veto_effective
+
+  let tally: GovOptionTally = GovOptionTally {
+    option_id: opt.id,
+    priority: opt.priority,
+    guard_passed: gs.0,
+    satisfied_evidence_ids: gs.1,
+    failed_predicates: gs.2,
+    approve_count: app_c,
+    approve_weight: app_w,
+    approvers: approvers,
+    dissent_count: dis_c,
+    dissent_weight: dis_w,
+    dissenters: dissenters,
+    abstain_count: abs_c,
+    abstain_weight: abs_w,
+    abstainers: abstainers,
+    missing_roles: sorted_missing,
+    vetoed: vetoed,
+    veto_overridden: veto_overridden,
+    veto_effective: veto_effective,
+    vetoers: vetoers,
+    eligible: eligible,
+    disqualification_reasons: disq
+  }
+  (tally, non_veto_ok)
+end
+
+export pure fn evaluate_governance(
+  rules: GovRules,
+  options: Seq<GovOption, 0, 32>,
+  state: GovBallotState,
+  facts: Seq<GovEvidenceFact, 0, 16>
+) -> GovDecision
+  let init_fmap: Map<Utf8<0, 128>, GovEvidenceFact, 32> = map_new<Utf8<0, 128>, GovEvidenceFact, 32>()
+  let fact_map: Map<Utf8<0, 128>, GovEvidenceFact, 32> = fold facts init init_fmap max_steps 16 |acc, f, idx|
+    fold_continue(map_put_128_fact_32(acc, f.evidence_id, f))
+  end
+
+  let sorted_opts: Seq<GovOption, 0, 32> = options.sort(cmp_gov_option_id)
+
+  let part_pair: (UInt64, UInt64) = if state.use_aggregates then
+    (state.participating_count, state.participating_weight)
+  else
+    let init_seen: Set<Utf8<0, 128>, 300> = set_new<Utf8<0, 128>, 300>()
+    let p_res: (Set<Utf8<0, 128>, 300>, UInt64, UInt64) = fold state.public_votes init (init_seen, 0u64, 0u64) max_steps 8192 |acc, v, idx|
+        if acc.0.has(v.actor) then
+          fold_continue(acc)
+        else
+          fold_continue((set_add_u128_300(acc.0, v.actor), acc.1 + 1u64, acc.2 + v.weight))
+        end
+      end
+    (p_res.1, p_res.2)
+  end
+  let part_count: UInt64 = part_pair.0
+  let part_weight: UInt64 = part_pair.1
+
+  if sorted_opts.len() == 0u64 then
+    return GovDecision {
+      phase: "deadlocked",
+      winning_option_id: "",
+      winning_binding_kind: "",
+      winning_commitment: "",
+      winning_disposition: "",
+      winning_action_hash: "",
+      participating_count: part_count,
+      participating_weight: part_weight,
+      tallies: [],
+      deadlock_reason: "no_options",
+      tied_option_ids: [],
+      winning_option_dissents: [],
+      winning_option_vetoes: []
+    }
+  end
+
+  let init_tallies: Seq<GovOptionTally, 0, 32> = []
+  let init_nv: Map<Utf8<0, 128>, Bool, 64> = map_new<Utf8<0, 128>, Bool, 64>()
+  let t_res: (Seq<GovOptionTally, 0, 32>, Map<Utf8<0, 128>, Bool, 64>) = fold sorted_opts init (init_tallies, init_nv) max_steps 32 |acc, opt, idx|
+      let one: (GovOptionTally, Bool) = tally_single_option(opt, rules, state, fact_map)
+      fold_continue((seq_append_tally_32(acc.0, one.0), map_put_128_bool_64(acc.1, opt.id, one.1)))
+    end
+  let tallies: Seq<GovOptionTally, 0, 32> = t_res.0
+  let passed_without_veto: Map<Utf8<0, 128>, Bool, 64> = t_res.1
+
+  if part_count < rules.min_participation_count || part_weight < rules.min_participation_weight then
+    return GovDecision {
+      phase: "deadlocked",
+      winning_option_id: "",
+      winning_binding_kind: "",
+      winning_commitment: "",
+      winning_disposition: "",
+      winning_action_hash: "",
+      participating_count: part_count,
+      participating_weight: part_weight,
+      tallies: tallies,
+      deadlock_reason: "quorum_not_met",
+      tied_option_ids: [],
+      winning_option_dissents: [],
+      winning_option_vetoes: []
+    }
+  end
+
+  let e_scan: (Seq<GovOptionTally, 0, 32>, Bool, Bool) = fold tallies init ([], false, false) max_steps 32 |acc, t, idx|
+      let any_gp: Bool = acc.1 || t.guard_passed
+      if t.eligible then
+        fold_continue((seq_append_tally_32(acc.0, t), any_gp, acc.2))
+      else
+        let nv: Bool = passed_without_veto.get(t.option_id).unwrap_or(false)
+        let blocked_veto: Bool = acc.2 || (nv && t.veto_effective)
+        fold_continue((acc.0, any_gp, blocked_veto))
+      end
+    end
+  let eligible: Seq<GovOptionTally, 0, 32> = e_scan.0
+  let any_guard_passed: Bool = e_scan.1
+  let any_blocked_only_by_veto: Bool = e_scan.2
+
+  if eligible.len() == 0u64 then
+    let reason: Utf8<0, 64> = if !any_guard_passed then
+      "all_options_disqualified_by_evidence"
+    else
+      if any_blocked_only_by_veto then "all_eligible_options_vetoed" else "no_option_met_threshold" end
+    end
+    return GovDecision {
+      phase: "deadlocked",
+      winning_option_id: "",
+      winning_binding_kind: "",
+      winning_commitment: "",
+      winning_disposition: "",
+      winning_action_hash: "",
+      participating_count: part_count,
+      participating_weight: part_weight,
+      tallies: tallies,
+      deadlock_reason: reason,
+      tied_option_ids: [],
+      winning_option_dissents: [],
+      winning_option_vetoes: []
+    }
+  end
+
+  let max_w: UInt64 = fold eligible init 0u64 max_steps 32 |acc, t, idx|
+    if t.approve_weight > acc then fold_continue(t.approve_weight) else fold_continue(acc) end
+  end
+  let mut contenders: Seq<GovOptionTally, 0, 32> = eligible.filter(fn(t: GovOptionTally) -> Bool => t.approve_weight == max_w)
+
+  if contenders.len() > 1u64 then
+    let tb: Utf8<0, 32> = effective_tie_break(rules.tie_break)
+    if tb.eq("deadlock") then
+      let tids: Seq<Utf8<0, 128>, 0, 32> = contenders.map(fn(t: GovOptionTally) -> Utf8<0, 128> => t.option_id).sort()
+      return GovDecision {
+        phase: "deadlocked",
+        winning_option_id: "",
+        winning_binding_kind: "",
+        winning_commitment: "",
+        winning_disposition: "",
+        winning_action_hash: "",
+        participating_count: part_count,
+        participating_weight: part_weight,
+        tallies: tallies,
+        deadlock_reason: "unbroken_tie",
+        tied_option_ids: tids,
+        winning_option_dissents: [],
+        winning_option_vetoes: []
+      }
+    end
+    if tb.eq("lowest_priority") then
+      let first_p: UInt32 = contenders.get(0u64).unwrap_or(GovOptionTally {
+        option_id: "", priority: 0u32, guard_passed: false, satisfied_evidence_ids: [], failed_predicates: [],
+        approve_count: 0u64, approve_weight: 0u64, approvers: [], dissent_count: 0u64, dissent_weight: 0u64, dissenters: [],
+        abstain_count: 0u64, abstain_weight: 0u64, abstainers: [], missing_roles: [], vetoed: false, veto_overridden: false,
+        veto_effective: false, vetoers: [], eligible: false, disqualification_reasons: []
+      }).priority
+      let min_p: UInt32 = fold contenders init first_p max_steps 32 |acc, t, idx|
+        if t.priority < acc then fold_continue(t.priority) else fold_continue(acc) end
+      end
+      contenders = contenders.filter(fn(t: GovOptionTally) -> Bool => t.priority == min_p)
+      if contenders.len() > 1u64 then
+        let tids: Seq<Utf8<0, 128>, 0, 32> = contenders.map(fn(t: GovOptionTally) -> Utf8<0, 128> => t.option_id).sort()
+        return GovDecision {
+          phase: "deadlocked",
+          winning_option_id: "",
+          winning_binding_kind: "",
+          winning_commitment: "",
+          winning_disposition: "",
+          winning_action_hash: "",
+          participating_count: part_count,
+          participating_weight: part_weight,
+          tallies: tallies,
+          deadlock_reason: "unbroken_tie",
+          tied_option_ids: tids,
+          winning_option_dissents: [],
+          winning_option_vetoes: []
+        }
+      end
+    end
+    if tb.eq("fewest_dissents") then
+      let first_dw: UInt64 = contenders.get(0u64).unwrap_or(GovOptionTally {
+        option_id: "", priority: 0u32, guard_passed: false, satisfied_evidence_ids: [], failed_predicates: [],
+        approve_count: 0u64, approve_weight: 0u64, approvers: [], dissent_count: 0u64, dissent_weight: 0u64, dissenters: [],
+        abstain_count: 0u64, abstain_weight: 0u64, abstainers: [], missing_roles: [], vetoed: false, veto_overridden: false,
+        veto_effective: false, vetoers: [], eligible: false, disqualification_reasons: []
+      }).dissent_weight
+      let min_dw: UInt64 = fold contenders init first_dw max_steps 32 |acc, t, idx|
+        if t.dissent_weight < acc then fold_continue(t.dissent_weight) else fold_continue(acc) end
+      end
+      contenders = contenders.filter(fn(t: GovOptionTally) -> Bool => t.dissent_weight == min_dw)
+      if contenders.len() > 1u64 then
+        let first_dc: UInt64 = contenders.get(0u64).unwrap_or(GovOptionTally {
+          option_id: "", priority: 0u32, guard_passed: false, satisfied_evidence_ids: [], failed_predicates: [],
+          approve_count: 0u64, approve_weight: 0u64, approvers: [], dissent_count: 0u64, dissent_weight: 0u64, dissenters: [],
+          abstain_count: 0u64, abstain_weight: 0u64, abstainers: [], missing_roles: [], vetoed: false, veto_overridden: false,
+          veto_effective: false, vetoers: [], eligible: false, disqualification_reasons: []
+        }).dissent_count
+        let min_dc: UInt64 = fold contenders init first_dc max_steps 32 |acc, t, idx|
+          if t.dissent_count < acc then fold_continue(t.dissent_count) else fold_continue(acc) end
+        end
+        contenders = contenders.filter(fn(t: GovOptionTally) -> Bool => t.dissent_count == min_dc)
+      end
+      if contenders.len() > 1u64 then
+        let tids: Seq<Utf8<0, 128>, 0, 32> = contenders.map(fn(t: GovOptionTally) -> Utf8<0, 128> => t.option_id).sort()
+        return GovDecision {
+          phase: "deadlocked",
+          winning_option_id: "",
+          winning_binding_kind: "",
+          winning_commitment: "",
+          winning_disposition: "",
+          winning_action_hash: "",
+          participating_count: part_count,
+          participating_weight: part_weight,
+          tallies: tallies,
+          deadlock_reason: "unbroken_tie",
+          tied_option_ids: tids,
+          winning_option_dissents: [],
+          winning_option_vetoes: []
+        }
+      end
+    end
+  end
+
+  let winner_id: Utf8<0, 128> = match contenders.get(0u64)
+    Some(w) -> w.option_id
+    None -> ""
+  end
+  let winner_opt: GovOption = fold sorted_opts init (GovOption {
+    id: "", priority: 0u32, guard: GovGuard { all_of: [], any_of: [] }, extra_mandatory_roles: [],
+    binding_kind: "", binding_commitment: "", binding_disposition: "", binding_action_hash: ""
+  }) max_steps 32 |acc, opt, idx|
+    if opt.id.eq(winner_id) then fold_break(opt) else fold_continue(acc) end
+  end
+
+  let mut win_dissents: Seq<GovPublicVote, 0, 8192> = []
+  let mut win_vetoes: Seq<GovVeto, 0, 8192> = []
+  if !state.use_aggregates then
+    win_dissents = state.public_votes.filter(fn(v: GovPublicVote) -> Bool => v.option_id.eq(winner_id) && v.position.eq("dissent")).sort(cmp_pub_vote)
+    win_vetoes = state.vetoes.filter(fn(vt: GovVeto) -> Bool => vt.option_id.eq(winner_id)).sort(cmp_veto)
+  end
+
+  GovDecision {
+    phase: "decided",
+    winning_option_id: winner_id,
+    winning_binding_kind: winner_opt.binding_kind,
+    winning_commitment: winner_opt.binding_commitment,
+    winning_disposition: winner_opt.binding_disposition,
+    winning_action_hash: winner_opt.binding_action_hash,
+    participating_count: part_count,
+    participating_weight: part_weight,
+    tallies: tallies,
+    deadlock_reason: "",
+    tied_option_ids: [],
+    winning_option_dissents: win_dissents,
+    winning_option_vetoes: win_vetoes
+  }
+end
+
+pure fn cmp_promo_rank(a: GovOptionRankKey, b: GovOptionRankKey) -> Int8
+  if a.eligible != b.eligible then
+    return if a.eligible then -1i8 else 1i8 end
+  end
+  if a.approve_weight != b.approve_weight then
+    return if a.approve_weight > b.approve_weight then -1i8 else 1i8 end
+  end
+  if a.approve_count != b.approve_count then
+    return if a.approve_count > b.approve_count then -1i8 else 1i8 end
+  end
+  if a.dissent_weight != b.dissent_weight then
+    return if a.dissent_weight < b.dissent_weight then -1i8 else 1i8 end
+  end
+  if a.opt.priority != b.opt.priority then
+    return if a.opt.priority < b.opt.priority then -1i8 else 1i8 end
+  end
+  cmp_gov_option_id(a.opt, b.opt)
+end
+
+export pure fn evaluate_governance_promotion(
+  source_decision: GovDecision,
+  source_privacy: Utf8<0, 32>,
+  source_options: Seq<GovOption, 0, 32>,
+  policy: GovPromotionPolicy
+) -> Result<GovPromotionPlan, GovError>
+  if !source_privacy.eq("public") then
+    return Err(make_err("ErrGovernancePromotion", "promotion source must be public"))
+  end
+  let is_tie_deadlock: Bool = source_decision.phase.eq("deadlocked") && source_decision.deadlock_reason.eq("unbroken_tie")
+  if !source_decision.phase.eq("decided") && !is_tie_deadlock then
+    return Err(make_err("ErrGovernancePromotion", "source phase is not promotable"))
+  end
+  let norm_priv_res: Result<Utf8<0, 32>, GovError> = normalize_v3_ballot_privacy(policy.target_privacy, "two_phase_sealed")
+  let target_privacy: Utf8<0, 32> = match norm_priv_res
+    Ok(p) -> p
+    Err(e) -> do
+      return Err(make_err2("ErrGovernancePromotion", e.code, e.reason))
+    end
+  end
+  if !target_privacy.eq("public") && !policy.target_veto_mode.eq("") && !policy.target_veto_mode.eq("disabled") then
+    return Err(make_err("ErrGovernancePromotion", "veto mode unsupported on target"))
+  end
+  if policy.top_k < 0i64 then
+    return Err(make_err("ErrGovernancePromotion", "negative top_k"))
+  end
+  if policy.top_k > 0i64 && policy.option_ids.len() > 0u64 then
+    return Err(make_err("ErrGovernancePromotion", "specify either top_k or explicit option_ids, not both"))
+  end
+  if source_options.len() == 0u64 then
+    return Err(make_err("ErrGovernancePromotion", "source has no options"))
+  end
+
+  let init_omap: Map<Utf8<0, 128>, GovOption, 64> = map_new<Utf8<0, 128>, GovOption, 64>()
+  let opt_map: Map<Utf8<0, 128>, GovOption, 64> = fold source_options init init_omap max_steps 32 |acc, opt, idx|
+    fold_continue(map_put_128_opt_64(acc, opt.id, opt))
+  end
+  let init_tmap: Map<Utf8<0, 128>, GovOptionTally, 64> = map_new<Utf8<0, 128>, GovOptionTally, 64>()
+  let tally_map: Map<Utf8<0, 128>, GovOptionTally, 64> = fold source_decision.tallies init init_tmap max_steps 32 |acc, t, idx|
+    fold_continue(map_put_128_tally_64(acc, t.option_id, t))
+  end
+
+  let mut selected: Seq<GovOption, 0, 32> = []
+  if policy.option_ids.len() > 0u64 then
+    let init_seen: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+    let sel_res: (Option<GovError>, Set<Utf8<0, 128>, 64>, Seq<GovOption, 0, 32>) = fold policy.option_ids init (None<GovError>, init_seen, []) max_steps 32 |acc, oid, idx|
+        if acc.0.is_some() then
+          fold_break(acc)
+        end
+        if acc.1.has(oid) then
+          fold_break((Some(make_err("ErrGovernancePromotion", "duplicate promotion option_id")), acc.1, acc.2))
+        end
+        match opt_map.get(oid)
+          Some(o) -> fold_continue((None<GovError>, set_add_u128_64(acc.1, oid), seq_append_opt_32(acc.2, o)))
+          None -> fold_break((Some(make_err("ErrGovernancePromotion", "option_id not present in source Accord")), acc.1, acc.2))
+        end
+      end
+    match sel_res.0
+      Some(e) -> do
+        return Err(e)
+      end
+      None -> do
+        selected = sel_res.2
+      end
+    end
+  else
+    let init_keyed: Seq<GovOptionRankKey, 0, 32> = []
+    let keyed: Seq<GovOptionRankKey, 0, 32> = fold source_options init init_keyed max_steps 32 |acc, o, idx|
+      let rk: GovOptionRankKey = match tally_map.get(o.id)
+        Some(t) -> GovOptionRankKey { opt: o, eligible: t.eligible, approve_weight: t.approve_weight, approve_count: t.approve_count, dissent_weight: t.dissent_weight }
+        None -> GovOptionRankKey { opt: o, eligible: false, approve_weight: 0u64, approve_count: 0u64, dissent_weight: 0u64 }
+      end
+      fold_continue(seq_append_rk_32(acc, rk))
+    end
+    let ranked: Seq<GovOptionRankKey, 0, 32> = keyed.sort(cmp_promo_rank)
+    let k: UInt64 = if policy.top_k == 0i64 || (policy.top_k as UInt64) > ranked.len() then
+      ranked.len()
+    else
+      policy.top_k as UInt64
+    end
+    let init_sel: Seq<GovOption, 0, 32> = []
+    selected = fold ranked init init_sel max_steps 32 |acc, rk, idx|
+      if idx >= k then
+        fold_break(acc)
+      end
+      fold_continue(seq_append_opt_32(acc, rk.opt))
+    end
+  end
+
+  if selected.len() == 0u64 || selected.len() > 32u64 then
+    return Err(make_err("ErrGovernancePromotion", "promoted option count out of bounds [1,32]"))
+  end
+  let sorted_sel: Seq<GovOption, 0, 32> = selected.sort(cmp_gov_option_id)
+  let ids: Seq<Utf8<0, 128>, 0, 32> = sorted_sel.map(fn(o: GovOption) -> Utf8<0, 128> => o.id)
+  Ok(GovPromotionPlan {
+    target_privacy: target_privacy,
+    frozen_options: sorted_sel,
+    frozen_option_ids: ids
+  })
+end
+
+export pure fn evaluate_governance_authorization(
+  dec: GovDecision,
+  target_kind: Utf8<0, 32>,
+  candidate_commitment: Utf8<0, 64>,
+  proposed_successors: Seq<Utf8<0, 64>, 0, 256>,
+  candidate_successors: Seq<Utf8<0, 64>, 0, 32>,
+  successor_set_commitment: Utf8<0, 64>
+) -> Result<Unit, GovError>
+  if !dec.phase.eq("decided") || dec.winning_option_id.eq("") || dec.winning_commitment.eq("") then
+    return Err(make_err("ErrGovernanceAuthorization", "accord did not reach decided outcome"))
+  end
+  if candidate_successors.len() > 0u64 then
+    if proposed_successors.len() == 0u64 then
+      return Err(make_err("ErrGovernanceAuthorization", "no proposed successors in verified upstream evidence"))
+    end
+    let init_allowed: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+    let allowed: Set<Utf8<0, 64>, 256> = fold proposed_successors init init_allowed max_steps 256 |acc, h, idx|
+      fold_continue(set_add_u64_256(acc, h))
+    end
+    let init_seen: Set<Utf8<0, 64>, 32> = set_new<Utf8<0, 64>, 32>()
+    let s_res: (Option<GovError>, Set<Utf8<0, 64>, 32>) = fold candidate_successors init (None<GovError>, init_seen) max_steps 32 |acc, c, idx|
+      if acc.0.is_some() then
+        fold_break(acc)
+      end
+      if c.eq("") || acc.1.has(c) || !allowed.has(c) then
+        fold_break((Some(make_err("ErrGovernanceAuthorization", "successor is duplicate or was not proposed in upstream evidence")), acc.1))
+      end
+      fold_continue((None<GovError>, set_add_u64_32(acc.1, c)))
+    end
+    if s_res.0.is_some() then
+      return Err(s_res.0.unwrap_or(make_err("ErrGovernanceAuthorization", "successor error")))
+    end
+    if dec.winning_binding_kind.eq("protocol_spec_v3") then
+      let first_c: Utf8<0, 64> = candidate_successors.get(0u64).unwrap_or("")
+      if candidate_successors.len() != 1u64 || !first_c.eq(dec.winning_commitment) then
+        return Err(make_err("ErrGovernanceAuthorization", "single successor commitment mismatch"))
+      end
+      return Ok(())
+    end
+    if dec.winning_binding_kind.eq("disposition") then
+      if !dec.winning_disposition.eq("continue") && !dec.winning_disposition.eq("retry") then
+        return Err(make_err("ErrGovernanceAuthorization", "disposition cannot authorize successors"))
+      end
+      if successor_set_commitment.eq("") || !dec.winning_action_hash.eq(successor_set_commitment) then
+        return Err(make_err("ErrGovernanceAuthorization", "successor set action_hash mismatch"))
+      end
+      return Ok(())
+    end
+    return Err(make_err("ErrGovernanceAuthorization", "unsupported successor binding kind"))
+  end
+
+  if !dec.winning_binding_kind.eq(target_kind) then
+    return Err(make_err("ErrGovernanceAuthorization", "winning binding kind does not match requested target"))
+  end
+  if candidate_commitment.eq("") || !candidate_commitment.eq(dec.winning_commitment) then
+    return Err(make_err("ErrGovernanceAuthorization", "commitment mismatch"))
+  end
+  Ok(())
+end
+
+export pure fn validate_successor_digests(proposed_digests: Seq<Utf8<0, 64>, 0, 256>, cand_digests: Seq<Utf8<0, 64>, 0, 32>) -> Bool
+  if cand_digests.len() == 0u64 || cand_digests.len() > 16u64 then
+    return false
+  end
+  if proposed_digests.len() == 0u64 || proposed_digests.len() > 256u64 then
+    return false
+  end
+  let init_allowed: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+  let p_res: (Bool, Set<Utf8<0, 64>, 256>) = fold proposed_digests init (true, init_allowed) max_steps 256 |acc, d, idx|
+    if !acc.0 || !valid_protocol_hash(d) || acc.1.has(d) then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_u64_256(acc.1, d)))
+    end
+  end
+  if !p_res.0 then
+    return false
+  end
+  let init_seen: Set<Utf8<0, 64>, 32> = set_new<Utf8<0, 64>, 32>()
+  let c_res: (Bool, Set<Utf8<0, 64>, 32>) = fold cand_digests init (true, init_seen) max_steps 32 |acc, d, idx|
+    if !acc.0 || !valid_protocol_hash(d) || acc.1.has(d) || !p_res.1.has(d) then
+      fold_break((false, acc.1))
+    else
+      fold_continue((true, set_add_u64_32(acc.1, d)))
+    end
+  end
+  c_res.0
+end
+
+export pure fn check_appeal_ballot_choice(option_id: Utf8<0, 128>, position: Utf8<0, 32>) -> Bool
+  position.eq("approve") || (position.eq("abstain") && option_id.eq("uphold_handoff"))
+end
+
+export pure fn privacy_case(i: Int64) -> Utf8<0, 64>
+  if i == 0i64 then
+    return "public"
+  end
+  if i == 1i64 then
+    return "two_phase_sealed"
+  end
+  if i == 2i64 then
+    return "threshold_paillier"
+  end
+  if i == 3i64 then
+    return "sealed_paillier"
+  end
+  if i == 4i64 then
+    return ""
+  end
+  "unknown"
+end
+
+export pure fn check_retired_privacy_prop(i: Int64) -> Bool
+  match normalize_v3_ballot_privacy(privacy_case(i), "public")
+    Ok(p) -> !p.eq("sealed_paillier")
+    Err(_) -> true
+  end
+end
+
+export pure fn sample_eval_winner_ok(_tick: Int64) -> Bool
+  sample_eval_winner(0i64).eq("opt-a")
+end
+
+export pure fn sample_eval_winner(_tick: Int64) -> Utf8<0, 128>
+  let rules: GovRules = GovRules { ballot_mode: "single_choice", privacy: "public", min_participation_count: 2u64, min_participation_weight: 2u64, min_approval_count: 1u64, min_approval_weight: 1u64, min_approval_margin_weight: 0u64, mandatory_roles: [], veto: VetoPolicySpec { mode: "disabled", max_vetoes_per_actor: 0u32, override_weight: 0u64, require_evidence: false, allowed_domain_roles: [] }, tie_break: "deadlock", require_independent_resolver: false }
+  let opt_a: GovOption = GovOption { id: "opt-a", priority: 1u32, guard: GovGuard { all_of: [], any_of: [] }, extra_mandatory_roles: [], binding_kind: "disposition", binding_commitment: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", binding_disposition: "continue", binding_action_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+  let opt_b: GovOption = GovOption { id: "opt-b", priority: 2u32, guard: GovGuard { all_of: [], any_of: [] }, extra_mandatory_roles: [], binding_kind: "disposition", binding_commitment: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", binding_disposition: "retry", binding_action_hash: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }
+  let v1: GovPublicVote = GovPublicVote { actor: "v1", grant_id: "g1", option_id: "opt-a", position: "approve", weight: 2u64, domain_roles: [], rationale_hash: "1111111111111111111111111111111111111111111111111111111111111111", height: 1u64, receipt_hash: "2222222222222222222222222222222222222222222222222222222222222222" }
+  let v2: GovPublicVote = GovPublicVote { actor: "v2", grant_id: "g2", option_id: "opt-b", position: "approve", weight: 1u64, domain_roles: [], rationale_hash: "3333333333333333333333333333333333333333333333333333333333333333", height: 2u64, receipt_hash: "4444444444444444444444444444444444444444444444444444444444444444" }
+  let st: GovBallotState = GovBallotState { use_aggregates: false, public_votes: [v1, v2], vetoes: [], participating_count: 0u64, participating_weight: 0u64, aggregates: [] }
+  evaluate_governance(rules, [opt_a, opt_b], st, []).winning_option_id
+end

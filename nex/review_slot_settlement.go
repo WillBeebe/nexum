@@ -9,6 +9,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
 
 // ReviewSlotTerminalResult commits the canonical task/stage outcome, artifacts,
@@ -625,9 +627,10 @@ func validateReviewSlotSettlementShape(s ReviewSlotSettlement) error {
 }
 
 func validateQuorumEvalFields(q QuorumEvaluation) error {
-	switch q.Status {
-	case QuorumPending, QuorumAccepted, QuorumRejected:
-	default:
+	if (math.Signbit(q.AverageScore) && q.AverageScore == 0) || (math.Signbit(q.ApprovingAverageScore) && q.ApprovingAverageScore == 0) {
+		return fmt.Errorf("%w: %w: negative zero in quorum scores", ErrReviewSlotDecisionMismatch, ErrWireUnsafeNumber)
+	}
+	if len(q.Status) > 32 || !validUTF8NoControl(string(q.Status)) {
 		return newValidationError(ErrReviewSlotDecisionMismatch, "quorum_decision.status", fmt.Sprintf("invalid quorum status %q", q.Status), "use pending, accepted, or rejected")
 	}
 	if err := validateScoreField(ErrReviewSlotDecisionMismatch, "quorum_decision.average_score", q.AverageScore); err != nil {
@@ -636,16 +639,17 @@ func validateQuorumEvalFields(q QuorumEvaluation) error {
 	if err := validateScoreField(ErrReviewSlotDecisionMismatch, "quorum_decision.approving_average_score", q.ApprovingAverageScore); err != nil {
 		return err
 	}
-	if (math.Signbit(q.AverageScore) && q.AverageScore == 0) || (math.Signbit(q.ApprovingAverageScore) && q.ApprovingAverageScore == 0) {
-		return fmt.Errorf("%w: %w: negative zero in quorum scores", ErrReviewSlotDecisionMismatch, ErrWireUnsafeNumber)
-	}
 	for i, fam := range q.DistinctFamilies {
 		if err := validateModelFamilyField(ErrReviewSlotDecisionMismatch, fmt.Sprintf("quorum_decision.distinct_families[%d]", i), fam); err != nil {
 			return err
 		}
-		if i > 0 && q.DistinctFamilies[i-1] >= fam {
-			return newValidationError(ErrReviewSlotDecisionMismatch, "quorum_decision.distinct_families", "distinct_families must be unique and sorted", "sort distinct_families ascending")
-		}
+	}
+	res, err := protov3.TryValidateQuorumEvalFields(string(q.Status), normalizeScore(q.AverageScore), normalizeScore(q.ApprovingAverageScore), q.DistinctFamilies)
+	if err != nil {
+		return newValidationError(ErrReviewSlotDecisionMismatch, "quorum_decision", err.Error(), "fix invalid quorum evaluation")
+	}
+	if !res.Ok {
+		return newValidationError(ErrReviewSlotDecisionMismatch, res.Err.Field, res.Err.Reason, res.Err.Hint)
 	}
 	return nil
 }
@@ -704,27 +708,16 @@ func validateReviewSlotTerminalResultShape(tr ReviewSlotTerminalResult) error {
 	if err := validateUniqueSortedStrings(ErrReviewSlotSettlement, "terminal_result.missing_slots", tr.MissingSlots, validAccordID); err != nil {
 		return err
 	}
-	switch tr.Outcome {
-	case TaskAccepted:
-		if tr.ProtocolPhase != "complete" || tr.ResolutionOutcome != "accept" || tr.WorkOutcome != WorkCompleted {
-			return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", "accepted outcome requires complete/accept/completed", "align phase, resolution_outcome, and work_outcome")
-		}
-		if !allowedProtocolDisposition(tr.Disposition) {
-			return newValidationError(ErrReviewSlotSettlement, "terminal_result.disposition", fmt.Sprintf("invalid disposition %q", tr.Disposition), "use continue, retry, renegotiate, or refuse")
-		}
-	case TaskRejected:
-		if tr.ProtocolPhase != "complete" || (tr.ResolutionOutcome != "reject" && tr.ResolutionOutcome != "breach") {
-			return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", "rejected outcome requires complete + reject|breach", "align phase and resolution_outcome")
-		}
-		if !allowedProtocolDisposition(tr.Disposition) {
-			return newValidationError(ErrReviewSlotSettlement, "terminal_result.disposition", fmt.Sprintf("invalid disposition %q", tr.Disposition), "use continue, retry, renegotiate, or refuse")
-		}
-	case TaskIncomplete:
-		if tr.ProtocolPhase != "incomplete" || tr.ResolutionOutcome != "incomplete" || tr.Disposition != "" {
-			return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", "incomplete outcome requires incomplete/incomplete and empty disposition", "clear disposition on incomplete outcome")
-		}
-	default:
-		return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", fmt.Sprintf("invalid outcome %q", tr.Outcome), "use accepted, rejected, or incomplete")
+	if len(tr.Outcome) > 32 || len(tr.ProtocolPhase) > 32 || len(tr.ResolutionOutcome) > 32 || len(tr.WorkOutcome) > 32 || len(tr.Disposition) > 32 ||
+		!validUTF8NoControl(string(tr.Outcome)) || !validUTF8NoControl(tr.ProtocolPhase) || !validUTF8NoControl(tr.ResolutionOutcome) || !validUTF8NoControl(string(tr.WorkOutcome)) || !validUTF8NoControl(tr.Disposition) {
+		return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", "invalid terminal outcome fields", "align terminal result outcome fields")
+	}
+	mres, merr := protov3.TryValidateTerminalOutcomeMatrix(string(tr.Outcome), tr.ProtocolPhase, tr.ResolutionOutcome, string(tr.WorkOutcome), tr.Disposition, false, false, false, false, false, false)
+	if merr != nil {
+		return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", merr.Error(), "align terminal result outcome fields")
+	}
+	if !mres.Ok {
+		return newValidationError(ErrReviewSlotSettlement, mres.Err.Field, mres.Err.Reason, mres.Err.Hint)
 	}
 	return nil
 }
@@ -1147,20 +1140,23 @@ func verifyLateAuditSlotVerdicts(
 	return hasBlocking, blockingPrincipals, nil
 }
 
+func toProtoQuorumEval(e QuorumEvaluation) protov3.QuorumEvalSpec {
+	return protov3.QuorumEvalSpec{
+		Status:                string(e.Status),
+		Reason:                e.Reason,
+		ApprovalCount:         int64(e.ApprovalCount),
+		BlockingCount:         int64(e.BlockingCount),
+		MajorCount:            int64(e.MajorCount),
+		DistinctFamilies:      e.DistinctFamilies,
+		AverageScore:          e.AverageScore,
+		ApprovingAverageScore: e.ApprovingAverageScore,
+		RemainingCapacity:     int64(e.RemainingCapacity),
+	}
+}
+
 func quorumEvalEqual(a, b QuorumEvaluation) bool {
-	if a.Status != b.Status || a.Reason != b.Reason ||
-		a.ApprovalCount != b.ApprovalCount || a.BlockingCount != b.BlockingCount ||
-		a.MajorCount != b.MajorCount || a.RemainingCapacity != b.RemainingCapacity ||
-		!slices.Equal(a.DistinctFamilies, b.DistinctFamilies) {
-		return false
-	}
-	if math.Abs(a.AverageScore-b.AverageScore) > 1e-12 {
-		return false
-	}
-	if math.Abs(a.ApprovingAverageScore-b.ApprovingAverageScore) > 1e-12 {
-		return false
-	}
-	return true
+	ok, err := protov3.TryQuorumEvalEqual(toProtoQuorumEval(a), toProtoQuorumEval(b))
+	return err == nil && ok
 }
 
 func verifySettlementOutcomeAndTerminal(

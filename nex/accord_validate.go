@@ -2,97 +2,32 @@ package nex
 
 import (
 	"fmt"
-	"strings"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
 )
 
 func validAccordID(s string) bool {
-	if len(s) < 1 || len(s) > 128 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 0x20 || c == 0x7f {
-			return false
-		}
-		if c >= 0x80 {
-			if !utf8.ValidString(s[i:]) {
-				return false
-			}
-			for _, r := range s[i:] {
-				if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
-					return false
-				}
-			}
-			return true
-		}
-	}
-	return true
+	return len(s) >= 1 && len(s) <= 128 && govcore.ValidAccordIdBytes([]byte(s))
 }
 
 func validAccordText(s string) bool {
-	if !utf8.ValidString(s) || len(s) < 1 || len(s) > 4096 || strings.TrimSpace(s) != s {
-		return false
-	}
-	for _, r := range s {
-		if r == 0 || unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
+	return len(s) >= 1 && len(s) <= 4096 && govcore.ValidAccordTextBytes([]byte(s))
 }
 
 func validAccordSlotName(s string) bool {
-	if !utf8.ValidString(s) || !coordinationName(s) {
-		return false
-	}
-	for _, r := range s {
-		if r == 0 || unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
+	return len(s) >= 1 && len(s) <= 128 && govcore.ValidOperationIdBytes([]byte(s))
 }
 
 func validUTF8NoControl(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c == 0x7f {
-			return false
-		}
-		if c >= 0x80 {
-			if !utf8.ValidString(s[i:]) {
-				return false
-			}
-			for _, r := range s[i:] {
-				if r == 0 || unicode.IsControl(r) {
-					return false
-				}
-			}
-			return true
-		}
-	}
-	return true
+	return len(s) <= 65536 && govcore.ValidUtf8NoControlBytes([]byte(s))
 }
 
 func validUTF8NoNUL(s string) bool {
-	if !utf8.ValidString(s) {
-		return false
-	}
-	return !strings.ContainsRune(s, 0)
+	return len(s) <= 65536 && govcore.ValidUtf8NoNulBytes([]byte(s))
 }
 
 func allowedBindingDisposition(d string) bool {
-	if allowedProtocolDisposition(d) {
-		return true
-	}
-	switch d {
-	case DispositionHold, DispositionRemediate:
-		return true
-	default:
-		return false
-	}
+	return len(d) <= 128 && govcore.AllowedBindingDisposition(d)
 }
 
 func (b OptionBinding) validateReason() string {

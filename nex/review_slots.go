@@ -11,6 +11,9 @@ import (
 	"math"
 	"slices"
 	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexpolicy"
+	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
 
 // ReviewSlotProfile identifies the single active P2A assignment-bound review-slot
@@ -590,15 +593,21 @@ const (
 )
 
 func (r AssignmentTransitionReason) validForEpoch(nextEpoch uint64) bool {
-	if nextEpoch == 1 {
-		return r == TransitionReasonInitialAssignment
-	}
+	var pr nexpolicy.TransitionReasonV3
 	switch r {
-	case TransitionReasonConfirmedTerminalLoss, TransitionReasonExplicitRelease, TransitionReasonAuthorizedRevocation:
-		return true
+	case TransitionReasonInitialAssignment:
+		pr = nexpolicy.TransitionReasonV3InitialAssignment
+	case TransitionReasonConfirmedTerminalLoss:
+		pr = nexpolicy.TransitionReasonV3ConfirmedTerminalLoss
+	case TransitionReasonExplicitRelease:
+		pr = nexpolicy.TransitionReasonV3ExplicitRelease
+	case TransitionReasonAuthorizedRevocation:
+		pr = nexpolicy.TransitionReasonV3AuthorizedRevocation
 	default:
 		return false
 	}
+	ok, err := nexpolicy.TransitionReasonValidForEpoch(pr, nextEpoch == 1)
+	return err == nil && ok
 }
 
 // AssignmentTransition is an authority-signed, hash-chained record assigning
@@ -861,60 +870,60 @@ func VerifyAssignmentTransitionHistory(
 
 	bySlot := make(map[string][]AssignmentTransition, len(subject.Slots))
 	selected := make(map[string]AssignmentTransition, len(subject.Slots))
-	disqualified := make(map[string]bool)
+	pTrans := make([]protov3.AssignmentTransSpec, 0, len(transitions))
 
 	for i, tr := range transitions {
 		if err := verifyAssignmentTransitionWithSubjectDigest(authorityPub, subject, subjectDigest, tr); err != nil {
 			return nil, nil, fmt.Errorf("transitions[%d]: %w", i, err)
 		}
-		if disqualified[tr.PrincipalID] {
-			return nil, nil, newValidationError(ErrReviewSlotDuplicatePrincipal, fmt.Sprintf("transitions[%d].principal_id", i), fmt.Sprintf("principal %s was already lost/revoked on a prior transition", tr.PrincipalID), "do not reassign a terminated or revoked principal")
-		}
+		cloned := cloneAssignmentTransition(tr)
 		hist := bySlot[tr.SlotID]
-		if len(hist) == 0 {
-			if tr.NextEpoch != 1 {
-				return nil, nil, newValidationError(ErrReviewSlotSkippedEpoch, fmt.Sprintf("transitions[%d].next_epoch", i), fmt.Sprintf("slot %q started at epoch %d without initial epoch 1", tr.SlotID, tr.NextEpoch), "record initial assignment at epoch 1 first")
-			}
-		} else {
+		item := protov3.AssignmentTransSpec{
+			SlotId:           tr.SlotID,
+			PriorDigest:      tr.PriorAssignmentDigest,
+			PriorEpoch:       tr.PriorEpoch,
+			NextEpoch:        tr.NextEpoch,
+			PriorPrincipalId: tr.PriorPrincipalID,
+			PrincipalId:      tr.PrincipalID,
+			ReasonCode:       string(tr.ReasonCode),
+		}
+		if len(hist) > 0 {
 			prev := hist[len(hist)-1]
-			if tr.NextEpoch == prev.NextEpoch {
-				return nil, nil, newValidationError(ErrReviewSlotFork, fmt.Sprintf("transitions[%d].next_epoch", i), fmt.Sprintf("forked or duplicate transition at slot %q epoch %d", tr.SlotID, tr.NextEpoch), "allow at most one transition per (slot_id, next_epoch)")
-			}
-			if tr.NextEpoch < prev.NextEpoch {
-				return nil, nil, newValidationError(ErrReviewSlotStaleEpoch, fmt.Sprintf("transitions[%d].next_epoch", i), fmt.Sprintf("stale or out-of-order epoch %d after %d on slot %q", tr.NextEpoch, prev.NextEpoch, tr.SlotID), "order slot transitions strictly ascending")
-			}
-			if tr.NextEpoch != prev.NextEpoch+1 {
-				return nil, nil, newValidationError(ErrReviewSlotSkippedEpoch, fmt.Sprintf("transitions[%d].next_epoch", i), fmt.Sprintf("skipped epoch on slot %q: got %d after %d", tr.SlotID, tr.NextEpoch, prev.NextEpoch), "advance epoch monotonically by 1")
-			}
 			prevDigest, err := prev.Digest()
 			if err != nil {
 				return nil, nil, err
 			}
-			if tr.PriorAssignmentDigest != prevDigest || tr.PriorEpoch != prev.NextEpoch || tr.PriorPrincipalID != prev.PrincipalID {
-				return nil, nil, newValidationError(ErrReviewSlotFork, fmt.Sprintf("transitions[%d].prior_assignment_digest", i), fmt.Sprintf("transition on slot %q epoch %d forks from prior assignment chain", tr.SlotID, tr.NextEpoch), "chain prior_assignment_digest and prior_principal_id strictly from previous epoch")
-			}
-			if tr.ReasonCode == TransitionReasonConfirmedTerminalLoss || tr.ReasonCode == TransitionReasonAuthorizedRevocation {
-				disqualified[prev.PrincipalID] = true
-			}
+			item.HasPrev = true
+			item.ExpectedPriorDigest = prevDigest
+			item.ExpectedPriorEpoch = prev.NextEpoch
+			item.ExpectedPriorPrincipalId = prev.PrincipalID
 		}
-		cloned := cloneAssignmentTransition(tr)
+		pTrans = append(pTrans, item)
 		bySlot[tr.SlotID] = append(hist, cloned)
 		selected[tr.SlotID] = cloned
 	}
 
-	activePrincipals := make(map[string]string, len(selected))
-	for _, slot := range subject.Slots {
-		sel, ok := selected[slot.SlotID]
-		if !ok {
-			continue
+	declaredSlots := make([]string, len(subject.Slots))
+	for i, sl := range subject.Slots {
+		declaredSlots[i] = sl.SlotID
+	}
+	res, err := protov3.TryVerifyAssignmentTransitionChain(declaredSlots, pTrans)
+	if err != nil {
+		return nil, nil, newValidationError(ErrReviewSlotTransition, "transitions", err.Error(), "verify assignment chain invariants")
+	}
+	if !res.Ok {
+		sentinel := ErrReviewSlotTransition
+		switch res.Err.Sentinel {
+		case "ErrReviewSlotSkippedEpoch":
+			sentinel = ErrReviewSlotSkippedEpoch
+		case "ErrReviewSlotStaleEpoch":
+			sentinel = ErrReviewSlotStaleEpoch
+		case "ErrReviewSlotFork":
+			sentinel = ErrReviewSlotFork
+		case "ErrReviewSlotDuplicatePrincipal":
+			sentinel = ErrReviewSlotDuplicatePrincipal
 		}
-		if otherSlot, dup := activePrincipals[sel.PrincipalID]; dup {
-			return nil, nil, newValidationError(ErrReviewSlotDuplicatePrincipal, "selected_assignments", fmt.Sprintf("principal %s assigned simultaneously to slots %q and %q", sel.PrincipalID, otherSlot, slot.SlotID), "assign distinct principals across logical review slots")
-		}
-		if disqualified[sel.PrincipalID] {
-			return nil, nil, newValidationError(ErrReviewSlotDuplicatePrincipal, "selected_assignments", fmt.Sprintf("selected principal %s was terminated or revoked", sel.PrincipalID), "cannot select a previously lost/revoked principal")
-		}
-		activePrincipals[sel.PrincipalID] = slot.SlotID
+		return nil, nil, newValidationError(sentinel, res.Err.Field, res.Err.Reason, res.Err.Hint)
 	}
 	return bySlot, selected, nil
 }

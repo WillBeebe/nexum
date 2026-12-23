@@ -1,0 +1,673 @@
+{
+  "abi": "fari.table/1",
+  "source_sha256": "9fb2d2ed6fa2914a12fe1856487a783a055e4f0344e4e5dd89eaab815c1dcf25",
+  "tables": [
+    {
+      "name": "v3_privacy_allowed",
+      "inputs": [
+        {
+          "name": "privacy",
+          "type": "BallotPrivacyV3",
+          "values": [
+            "Public",
+            "TwoPhaseSealed",
+            "ThresholdPaillier",
+            "RetiredSealedPaillier",
+            "OtherPrivacy"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "true",
+        "true",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "veto_allowed_for_privacy",
+      "inputs": [
+        {
+          "name": "privacy",
+          "type": "BallotPrivacyV3",
+          "values": [
+            "Public",
+            "TwoPhaseSealed",
+            "ThresholdPaillier",
+            "RetiredSealedPaillier",
+            "OtherPrivacy"
+          ]
+        },
+        {
+          "name": "veto",
+          "type": "VetoModeV3",
+          "values": [
+            "Disabled",
+            "Blocking",
+            "Overridable",
+            "OtherVeto"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "true",
+        "true",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "accord_phase_is_terminal",
+      "inputs": [
+        {
+          "name": "phase",
+          "type": "AccordPhaseV3",
+          "values": [
+            "Open",
+            "Decided",
+            "Deadlocked",
+            "Expired",
+            "OtherPhase"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "false",
+        "true",
+        "true",
+        "true",
+        "false"
+      ]
+    },
+    {
+      "name": "allowed_protocol_disposition",
+      "inputs": [
+        {
+          "name": "d",
+          "type": "DispositionV3",
+          "values": [
+            "Continue",
+            "Retry",
+            "Renegotiate",
+            "Refuse",
+            "Hold",
+            "Remediate",
+            "EmptyDisposition",
+            "OtherDisposition"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "true",
+        "true",
+        "true",
+        "false",
+        "false",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "allowed_binding_disposition",
+      "inputs": [
+        {
+          "name": "d",
+          "type": "DispositionV3",
+          "values": [
+            "Continue",
+            "Retry",
+            "Renegotiate",
+            "Refuse",
+            "Hold",
+            "Remediate",
+            "EmptyDisposition",
+            "OtherDisposition"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "valid_work_outcome",
+      "inputs": [
+        {
+          "name": "w",
+          "type": "WorkOutcomeV3",
+          "values": [
+            "Completed",
+            "Attempted",
+            "WorkRejected",
+            "FailedSafely",
+            "ViolationReported",
+            "SpecDefectReported",
+            "UnreportedAtDeadline",
+            "EmptyWorkOutcome",
+            "OtherWorkOutcome"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "valid_terminal_outcome",
+      "inputs": [
+        {
+          "name": "outcome",
+          "type": "TaskOutcomeV3",
+          "values": [
+            "Accepted",
+            "Rejected",
+            "Incomplete",
+            "OtherOutcome"
+          ]
+        },
+        {
+          "name": "work",
+          "type": "WorkOutcomeV3",
+          "values": [
+            "Completed",
+            "Attempted",
+            "WorkRejected",
+            "FailedSafely",
+            "ViolationReported",
+            "SpecDefectReported",
+            "UnreportedAtDeadline",
+            "EmptyWorkOutcome",
+            "OtherWorkOutcome"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "false",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "transition_reason_valid_for_epoch",
+      "inputs": [
+        {
+          "name": "reason",
+          "type": "TransitionReasonV3",
+          "values": [
+            "InitialAssignment",
+            "ConfirmedTerminalLoss",
+            "ExplicitRelease",
+            "AuthorizedRevocation",
+            "OtherTransitionReason"
+          ]
+        },
+        {
+          "name": "initial_epoch",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "false",
+        "true",
+        "true",
+        "false",
+        "true",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "appeal_ballot_choice_valid",
+      "inputs": [
+        {
+          "name": "option",
+          "type": "AppealVerdictOption",
+          "values": [
+            "AppealReject",
+            "AppealRemand",
+            "AppealUphold",
+            "OtherAppealOption"
+          ]
+        },
+        {
+          "name": "pos",
+          "type": "BallotPositionV3",
+          "values": [
+            "BallotApprove",
+            "BallotDissent",
+            "BallotAbstain",
+            "OtherBallotPosition"
+          ]
+        }
+      ],
+      "result": "Bool",
+      "rows": [
+        "true",
+        "false",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false",
+        "true",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false"
+      ]
+    },
+    {
+      "name": "quorum_early_outcome",
+      "inputs": [
+        {
+          "name": "approvals_met",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "families_met",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "avg_score_met",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "major_exceeded",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "quorum_unreachable",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "families_unreachable",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "score_unreachable",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "remaining_zero",
+          "type": "Bool",
+          "values": [
+            "false",
+            "true"
+          ]
+        }
+      ],
+      "result": "QuorumStatusV3",
+      "rows": [
+        "QuorumPending",
+        "QuorumPending",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumPending",
+        "QuorumPending",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumPending",
+        "QuorumPending",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumPending",
+        "QuorumPending",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumPending",
+        "QuorumPending",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumPending",
+        "QuorumPending",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumPending",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumAccepted",
+        "QuorumAccepted",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected",
+        "QuorumRejected"
+      ]
+    }
+  ]
+}

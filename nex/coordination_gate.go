@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexpolicy"
+	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
 
 const (
@@ -90,9 +93,14 @@ func (g AccordGate) validate(goalID string) error {
 	if !validAccordGateStrings(g) {
 		return ErrPlan
 	}
-	if !coordinationName(g.ID) || g.GoalID != goalID || !protocolHash(g.GoalID) ||
-		!validAccordID(g.AccordID) || !coordinationText(g.Purpose) ||
-		!uniqueStrings(g.AllowedOptions, maxAccordOptions, validAccordID) {
+	ok, err := protov3.TryValidateAccordGate(protov3.AccordGateSpec{
+		Id:             g.ID,
+		GoalId:         g.GoalID,
+		AccordId:       g.AccordID,
+		PurposeValid:   coordinationText(g.Purpose),
+		AllowedOptions: g.AllowedOptions,
+	}, goalID)
+	if err != nil || !ok {
 		return ErrPlan
 	}
 	return nil
@@ -116,12 +124,19 @@ func validTaskGateDependenciesStrings(deps []TaskGateDependency) bool {
 }
 
 func isTerminalAccordPhase(phase AccordPhase) bool {
+	var p nexpolicy.AccordPhaseV3
 	switch phase {
-	case AccordPhaseDecided, AccordPhaseDeadlocked, AccordPhaseExpired:
-		return true
+	case AccordPhaseDecided:
+		p = nexpolicy.AccordPhaseV3Decided
+	case AccordPhaseDeadlocked:
+		p = nexpolicy.AccordPhaseV3Deadlocked
+	case AccordPhaseExpired:
+		p = nexpolicy.AccordPhaseV3Expired
 	default:
 		return false
 	}
+	ok, err := nexpolicy.AccordPhaseIsTerminal(p)
+	return err == nil && ok
 }
 
 func validDeadlockReason(reason DeadlockReason) bool {
@@ -138,39 +153,27 @@ func validDeadlockReason(reason DeadlockReason) bool {
 	}
 }
 
+func toProtoTaskGateDeps(deps []TaskGateDependency) []protov3.TaskGateDepSpec {
+	out := make([]protov3.TaskGateDepSpec, len(deps))
+	for i, d := range deps {
+		out[i] = protov3.TaskGateDepSpec{
+			GateId:                 d.GateID,
+			RequiredPhase:          string(d.RequiredPhase),
+			OptionId:               d.OptionID,
+			ExpectedCommitment:     d.ExpectedCommitment,
+			ExpectedDeadlockReason: string(d.ExpectedDeadlockReason),
+		}
+	}
+	return out
+}
+
 func validateTaskGateDependencies(deps []TaskGateDependency) error {
 	if !validTaskGateDependenciesStrings(deps) || len(deps) > maxTaskGateDependencies {
 		return ErrTaskSpec
 	}
-	seenGates := make(map[string]bool, len(deps))
-	for _, dep := range deps {
-		if !coordinationName(dep.GateID) || seenGates[dep.GateID] || !isTerminalAccordPhase(dep.RequiredPhase) {
-			return ErrTaskSpec
-		}
-		seenGates[dep.GateID] = true
-
-		switch dep.RequiredPhase {
-		case AccordPhaseDecided:
-			if !validAccordID(dep.OptionID) || dep.ExpectedDeadlockReason != "" {
-				return ErrTaskSpec
-			}
-			if dep.ExpectedCommitment != "" && !protocolHash(dep.ExpectedCommitment) {
-				return ErrTaskSpec
-			}
-		case AccordPhaseDeadlocked:
-			if dep.OptionID != "" || dep.ExpectedCommitment != "" {
-				return ErrTaskSpec
-			}
-			if dep.ExpectedDeadlockReason != "" && !validDeadlockReason(dep.ExpectedDeadlockReason) {
-				return ErrTaskSpec
-			}
-		case AccordPhaseExpired:
-			if dep.OptionID != "" || dep.ExpectedCommitment != "" || dep.ExpectedDeadlockReason != "" {
-				return ErrTaskSpec
-			}
-		default:
-			return ErrTaskSpec
-		}
+	ok, err := protov3.TryValidateTaskGateDependencies(toProtoTaskGateDeps(deps))
+	if err != nil || !ok {
+		return ErrTaskSpec
 	}
 	return nil
 }
@@ -247,6 +250,21 @@ func (s *GoalStore) Gate(goalID, gateID string) (AccordGate, error) {
 	return detachedGate(gate, goalID, gateID)
 }
 
+func toProtoGateResolution(res GateResolution) protov3.GateResolutionSpec {
+	return protov3.GateResolutionSpec{
+		GoalId:            res.GoalID,
+		GateId:            res.GateID,
+		AccordId:          res.AccordID,
+		Head:              res.Head,
+		Phase:             string(res.Phase),
+		WinningOptionId:   res.WinningOptionID,
+		WinningCommitment: res.WinningCommitment,
+		DeadlockReason:    string(res.DeadlockReason),
+		OutcomeHash:       res.OutcomeHash,
+		ResolvedAtHeight:  res.ResolvedAtHeight,
+	}
+}
+
 func validateGateResolution(res GateResolution, goalID, gateID, expectedAccordID string, allowedOptions []string) error {
 	if !validUTF8NoControl(res.GoalID) || !validUTF8NoControl(res.GateID) ||
 		!validUTF8NoControl(res.AccordID) || !validUTF8NoControl(res.Head) ||
@@ -255,32 +273,8 @@ func validateGateResolution(res GateResolution, goalID, gateID, expectedAccordID
 		!validUTF8NoControl(res.OutcomeHash) {
 		return ErrCorruptStore
 	}
-	if res.GoalID != goalID || !protocolHash(res.GoalID) ||
-		res.GateID != gateID || !coordinationName(res.GateID) ||
-		!validAccordID(res.AccordID) || !protocolHash(res.Head) ||
-		!protocolHash(res.OutcomeHash) || res.ResolvedAtHeight == 0 {
-		return ErrCorruptStore
-	}
-	if expectedAccordID != "" && res.AccordID != expectedAccordID {
-		return ErrCorruptStore
-	}
-	switch res.Phase {
-	case AccordPhaseDecided:
-		if !validAccordID(res.WinningOptionID) || !protocolHash(res.WinningCommitment) || res.DeadlockReason != "" {
-			return ErrCorruptStore
-		}
-		if len(allowedOptions) > 0 && !slices.Contains(allowedOptions, res.WinningOptionID) {
-			return ErrCorruptStore
-		}
-	case AccordPhaseDeadlocked:
-		if res.WinningOptionID != "" || res.WinningCommitment != "" || !validDeadlockReason(res.DeadlockReason) {
-			return ErrCorruptStore
-		}
-	case AccordPhaseExpired:
-		if res.WinningOptionID != "" || res.WinningCommitment != "" || res.DeadlockReason != "" {
-			return ErrCorruptStore
-		}
-	default:
+	ok, err := protov3.TryValidateGateResolution(toProtoGateResolution(res), goalID, gateID, expectedAccordID, allowedOptions)
+	if err != nil || !ok {
 		return ErrCorruptStore
 	}
 	return nil
@@ -487,28 +481,14 @@ func (s *CoordinationStore) GateStatus(goalID, gateID string) (GateResolution, e
 }
 
 func gateSatisfiesDependency(res GateResolution, dep TaskGateDependency) bool {
-	if res.Phase != dep.RequiredPhase {
-		return false
-	}
-	switch dep.RequiredPhase {
-	case AccordPhaseDecided:
-		if res.WinningOptionID != dep.OptionID {
-			return false
-		}
-		if dep.ExpectedCommitment != "" && res.WinningCommitment != dep.ExpectedCommitment {
-			return false
-		}
-		return true
-	case AccordPhaseDeadlocked:
-		if dep.ExpectedDeadlockReason != "" && res.DeadlockReason != dep.ExpectedDeadlockReason {
-			return false
-		}
-		return true
-	case AccordPhaseExpired:
-		return true
-	default:
-		return false
-	}
+	ok, err := protov3.TryGateSatisfiesDependency(protov3.TaskGateDepSpec{
+		GateId:                 dep.GateID,
+		RequiredPhase:          string(dep.RequiredPhase),
+		OptionId:               dep.OptionID,
+		ExpectedCommitment:     dep.ExpectedCommitment,
+		ExpectedDeadlockReason: string(dep.ExpectedDeadlockReason),
+	}, toProtoGateResolution(res))
+	return err == nil && ok
 }
 
 func (s *CoordinationStore) checkGateDependencies(task TaskSpec) error {

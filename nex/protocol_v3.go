@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
 
 // ProtocolVersionV3 identifies the declarative multi-stage DAG protocol engine
@@ -83,40 +85,42 @@ const (
 	SeverityBlocking ReviewSeverity = "blocking"
 )
 
+func protoErrToError(e protov3.ProtoErr) error {
+	sentinel := ErrProtocolV3Spec
+	switch e.Sentinel {
+	case "ErrProtocolV3Cycle":
+		sentinel = ErrProtocolV3Cycle
+	case "ErrProtocolV3Unreachable":
+		sentinel = ErrProtocolV3Unreachable
+	case "ErrProtocolV3SoD":
+		sentinel = ErrProtocolV3SoD
+	case "ErrProtocolV3Quorum":
+		sentinel = ErrProtocolV3Quorum
+	case "ErrProtocolV3Review":
+		sentinel = ErrProtocolV3Review
+	}
+	if e.HasBounds {
+		return newBoundValidationError(sentinel, e.Field, e.Actual, e.Limit, e.Reason, e.Hint)
+	}
+	return newValidationError(sentinel, e.Field, e.Reason, e.Hint)
+}
+
 // Valid reports whether s is a recognized ReviewSeverity enum value.
 func (s ReviewSeverity) Valid() bool {
-	switch s {
-	case SeverityAdvisory, SeverityMinor, SeverityMajor, SeverityCritical, SeverityBlocking:
-		return true
-	default:
-		return false
-	}
+	return len(s) <= 32 && protov3.ReviewSeverityValid(string(s))
 }
 
 // Rank returns a monotonic severity rank (1=advisory .. 5=blocking), or 0 if invalid.
 func (s ReviewSeverity) Rank() int {
-	switch s {
-	case SeverityAdvisory:
-		return 1
-	case SeverityMinor:
-		return 2
-	case SeverityMajor:
-		return 3
-	case SeverityCritical:
-		return 4
-	case SeverityBlocking:
-		return 5
-	default:
+	if len(s) > 32 {
 		return 0
 	}
+	return int(protov3.ReviewSeverityRank(string(s)))
 }
 
 // IsBlocking reports whether severity s is treated as blocking under policy.
 func (s ReviewSeverity) IsBlocking(policy GradedReviewPolicy) bool {
-	if s == SeverityBlocking {
-		return true
-	}
-	return s == SeverityCritical && policy.BlockOnCritical
+	return len(s) <= 32 && protov3.ReviewSeverityIsBlocking(string(s), policy.BlockOnCritical)
 }
 
 // GradedReviewPolicy sets stage-level thresholds over graded witness reviews.
@@ -128,17 +132,14 @@ type GradedReviewPolicy struct {
 
 // Validate checks bounds and floating-point finiteness on p.
 func (p GradedReviewPolicy) Validate() error {
-	if p.MaxAllowedMajor < 0 {
-		return newBoundValidationError(
-			ErrProtocolV3Spec,
-			"max_allowed_major",
-			int64(p.MaxAllowedMajor),
-			0,
-			fmt.Sprintf("must be >= 0, got %d", p.MaxAllowedMajor),
-			"set max_allowed_major to a non-negative integer",
-		)
+	res, err := protov3.TryValidateGradedReviewPolicy(int64(p.MaxAllowedMajor), normalizeScore(p.MinAverageScore))
+	if err != nil {
+		return newValidationError(ErrProtocolV3Spec, "min_average_score", err.Error(), "set finite min_average_score in [0.0, 1.0]")
 	}
-	return validateScoreField(ErrProtocolV3Spec, "min_average_score", p.MinAverageScore)
+	if !res.Ok {
+		return protoErrToError(res.Err)
+	}
+	return nil
 }
 
 // GradedReview is an Ed25519-signed witness evaluation bound to
@@ -181,6 +182,23 @@ func normalizeScore(v float64) float64 {
 	return v
 }
 
+func toProtoGradedReview(rev GradedReview) protov3.GradedReviewSpec {
+	return protov3.GradedReviewSpec{
+		ProtocolId:         rev.ProtocolID,
+		StageId:            rev.StageID,
+		TargetDigest:       rev.TargetDigest,
+		ReviewerId:         rev.ReviewerID,
+		ModelFamily:        rev.ModelFamily,
+		Severity:           string(rev.Severity),
+		Approve:            rev.Approve,
+		Score:              normalizeScore(rev.Score),
+		AssessmentValid:    validateUTF8TextField(ErrProtocolV3Review, "assessment", rev.Assessment, false, maxProtocolV3TextBytes, "non-empty", "len") == nil,
+		AssessmentDigest:   rev.AssessmentDigest,
+		AssessmentStreamId: rev.AssessmentStreamID,
+		ChallengeDigest:    rev.ChallengeDigest,
+	}
+}
+
 func validateGradedReviewShape(rev GradedReview) error {
 	if err := validateAccordIDField(ErrProtocolV3Review, "protocol_id", rev.ProtocolID, "provide a valid protocol_id (1..128 bytes, no spaces or control characters)"); err != nil {
 		return err
@@ -188,59 +206,45 @@ func validateGradedReviewShape(rev GradedReview) error {
 	if err := validateAccordIDField(ErrProtocolV3Review, "stage_id", rev.StageID, "provide a valid stage_id (1..128 bytes, no spaces or control characters)"); err != nil {
 		return err
 	}
-	if err := validateProtocolHashField(ErrProtocolV3Review, "reviewer_id", rev.ReviewerID, "set reviewer_id to the reviewer's Public.ID()"); err != nil {
+	if err := validateProtocolHashField(ErrProtocolV3Review, "reviewer_id", rev.ReviewerID, "set reviewer_id to Public.ID() (64-char SHA-256 hex)"); err != nil {
 		return err
 	}
 	if rev.TargetDigest != "" {
-		if err := validateProtocolHashField(ErrProtocolV3Review, "target_digest", rev.TargetDigest, "set target_digest to a 64-char lowercase hex SHA-256 digest or leave empty"); err != nil {
+		if err := validateProtocolHashField(ErrProtocolV3Review, "target_digest", rev.TargetDigest, "set target_digest to a 64-char lowercase hex SHA-256 digest"); err != nil {
 			return err
 		}
 	}
 	if err := validateModelFamilyField(ErrProtocolV3Review, "model_family", rev.ModelFamily); err != nil {
 		return err
 	}
-	if !rev.Severity.Valid() {
-		return newValidationError(
-			ErrProtocolV3Review,
-			"severity",
-			fmt.Sprintf("invalid review severity %q", rev.Severity),
-			"use one of: advisory, minor, major, critical, blocking",
-		)
-	}
-	if rev.Severity == SeverityBlocking && rev.Approve {
-		return newValidationError(
-			ErrProtocolV3Review,
-			"approve",
-			"blocking severity cannot set approve=true",
-			"set approve=false for blocking severity or use a non-blocking severity",
-		)
-	}
 	if err := validateScoreField(ErrProtocolV3Review, "score", rev.Score); err != nil {
 		return err
 	}
-	if err := validateUTF8TextField(
-		ErrProtocolV3Review,
-		"assessment",
-		rev.Assessment,
-		false,
-		maxProtocolV3TextBytes,
-		"provide a non-empty assessment <= 4096 bytes",
-		"keep assessment <= 4096 bytes",
-	); err != nil {
+	if err := validateUTF8TextField(ErrProtocolV3Review, "assessment", rev.Assessment, false, maxProtocolV3TextBytes, "assessment must be non-empty valid UTF-8 without NUL or control chars", "keep assessment <= 4096 bytes"); err != nil {
 		return err
 	}
 	if rev.AssessmentDigest != "" {
-		if err := validateProtocolHashField(ErrProtocolV3Review, "assessment_digest", rev.AssessmentDigest, "set assessment_digest to a 64-char lowercase hex SHA-256 digest or leave empty"); err != nil {
+		if err := validateProtocolHashField(ErrProtocolV3Review, "assessment_digest", rev.AssessmentDigest, "set assessment_digest to a 64-char lowercase hex SHA-256 digest"); err != nil {
 			return err
 		}
 	}
 	if rev.AssessmentStreamID != "" {
-		if err := validateAccordIDField(ErrProtocolV3Review, "assessment_stream_id", rev.AssessmentStreamID, "set assessment_stream_id to a valid stream ID (1..128 bytes, no spaces or control characters) or leave empty"); err != nil {
+		if err := validateAccordIDField(ErrProtocolV3Review, "assessment_stream_id", rev.AssessmentStreamID, "provide a valid assessment_stream_id (1..128 bytes)"); err != nil {
 			return err
 		}
 	}
 	if err := validateProtocolHashField(ErrProtocolV3Review, "challenge_digest", rev.ChallengeDigest, "compute challenge_digest via ComputeReviewChallengeDigest"); err != nil {
 		return err
+	}
+	if len(rev.Severity) > 32 || !validUTF8NoControl(string(rev.Severity)) {
+		return newValidationError(ErrProtocolV3Review, "severity", fmt.Sprintf("invalid review severity %q", rev.Severity), "use advisory, minor, major, critical, or blocking")
+	}
+	res, err := protov3.TryValidateGradedReviewShape(toProtoGradedReview(rev))
+	if err != nil {
+		return newValidationError(ErrProtocolV3Review, "review", err.Error(), "fix invalid graded review field")
+	}
+	if !res.Ok {
+		return protoErrToError(res.Err)
 	}
 	return nil
 }
@@ -440,67 +444,23 @@ type WitnessQuorum struct {
 	RequireStrictCrossFamily bool `json:"require_strict_cross_family,omitempty"`
 }
 
+func toProtoQuorum(q WitnessQuorum) protov3.QuorumSpec {
+	return protov3.QuorumSpec{
+		RequiredM:                int64(q.RequiredM),
+		TotalN:                   int64(q.TotalN),
+		RequiredFamilies:         int64(q.RequiredFamilies),
+		RequireStrictCrossFamily: q.RequireStrictCrossFamily,
+	}
+}
+
 // Validate checks 1 <= RequiredM <= TotalN and family diversity bounds.
 func (q WitnessQuorum) Validate() error {
-	if q.RequiredM < 1 {
-		return newBoundValidationError(
-			ErrProtocolV3Quorum,
-			"required_m",
-			int64(q.RequiredM),
-			1,
-			fmt.Sprintf("must be >= 1, got %d", q.RequiredM),
-			"set required_m >= 1 and <= total_n",
-		)
+	res, err := protov3.TryValidateWitnessQuorum(toProtoQuorum(q))
+	if err != nil {
+		return newValidationError(ErrProtocolV3Quorum, "quorum", err.Error(), "ensure valid quorum bounds")
 	}
-	if q.TotalN < 1 {
-		return newBoundValidationError(
-			ErrProtocolV3Quorum,
-			"total_n",
-			int64(q.TotalN),
-			1,
-			fmt.Sprintf("must be >= 1, got %d", q.TotalN),
-			"set total_n >= 1",
-		)
-	}
-	if q.RequiredM > q.TotalN {
-		return newBoundValidationError(
-			ErrProtocolV3Quorum,
-			"required_m",
-			int64(q.RequiredM),
-			int64(q.TotalN),
-			"exceeds total_n",
-			"ensure 1 <= required_m <= total_n",
-		)
-	}
-	if q.RequiredFamilies < 0 {
-		return newBoundValidationError(
-			ErrProtocolV3Quorum,
-			"required_families",
-			int64(q.RequiredFamilies),
-			0,
-			fmt.Sprintf("must be >= 0, got %d", q.RequiredFamilies),
-			"set required_families >= 0",
-		)
-	}
-	if q.RequiredFamilies > q.TotalN {
-		return newBoundValidationError(
-			ErrProtocolV3Quorum,
-			"required_families",
-			int64(q.RequiredFamilies),
-			int64(q.TotalN),
-			"exceeds total_n",
-			"keep required_families <= required_m <= total_n",
-		)
-	}
-	if q.RequiredFamilies > q.RequiredM {
-		return newBoundValidationError(
-			ErrProtocolV3Quorum,
-			"required_families",
-			int64(q.RequiredFamilies),
-			int64(q.RequiredM),
-			"exceeds required_m",
-			"keep required_families <= required_m",
-		)
+	if !res.Ok {
+		return protoErrToError(res.Err)
 	}
 	return nil
 }
@@ -559,192 +519,68 @@ func (q WitnessQuorum) EvaluateQuorumWithContext(reviews []GradedReview, policy 
 			"submit at most total_n reviews",
 		)
 	}
-
-	effectiveFamilies := q.RequiredFamilies
-	if q.RequireStrictCrossFamily {
-		if q.RequiredM >= 2 && effectiveFamilies < 2 {
-			effectiveFamilies = 2
-		} else if q.RequiredM == 1 && effectiveFamilies < 1 {
-			effectiveFamilies = 1
-		}
-	}
-
-	var seenReviewers map[string]bool
-	if len(reviews) > 8 {
-		seenReviewers = make(map[string]bool, len(reviews))
-	}
-	var approvingFamiliesMap map[string]bool
-	var families []string
-	var (
-		approvals      int
-		blocking       int
-		majors         int
-		totalScore     float64
-		approvingScore float64
-	)
-
 	for i, rev := range reviews {
 		if !protocolHash(rev.ReviewerID) {
 			return QuorumEvaluation{}, validateProtocolHashField(ErrProtocolV3Review, fmt.Sprintf("reviews[%d].reviewer_id", i), rev.ReviewerID, "use a valid Public.ID() for reviewer_id")
 		}
-		dupReviewer := false
-		if seenReviewers != nil {
-			dupReviewer = seenReviewers[rev.ReviewerID]
-		} else {
-			for k := 0; k < i; k++ {
-				if reviews[k].ReviewerID == rev.ReviewerID {
-					dupReviewer = true
-					break
-				}
-			}
-		}
-		if dupReviewer {
-			return QuorumEvaluation{}, newValidationError(
-				ErrProtocolV3Review,
-				fmt.Sprintf("reviews[%d].reviewer_id", i),
-				fmt.Sprintf("duplicate reviewer_id %s in quorum", rev.ReviewerID),
-				"each witness may submit at most one review per stage",
-			)
-		}
 		if len(rev.ModelFamily) > MaxProtocolV3ModelFamilyBytes || !validUTF8NoControl(rev.ModelFamily) {
 			return QuorumEvaluation{}, validateModelFamilyField(ErrProtocolV3Review, fmt.Sprintf("reviews[%d].model_family", i), rev.ModelFamily)
 		}
-		if !rev.Severity.Valid() {
-			return QuorumEvaluation{}, newValidationError(
-				ErrProtocolV3Review,
-				fmt.Sprintf("reviews[%d].severity", i),
-				fmt.Sprintf("invalid review severity %q", rev.Severity),
-				"use one of: advisory, minor, major, critical, blocking",
-			)
+		if err := validateScoreField(ErrProtocolV3Review, fmt.Sprintf("reviews[%d].score", i), rev.Score); err != nil {
+			return QuorumEvaluation{}, err
 		}
-		if rev.Severity == SeverityBlocking && rev.Approve {
-			return QuorumEvaluation{}, newValidationError(
-				ErrProtocolV3Review,
-				fmt.Sprintf("reviews[%d].approve", i),
-				"blocking severity cannot set approve=true",
-				"set approve=false for blocking severity or use a non-blocking severity",
-			)
+	}
+	pRevs := make([]protov3.GradedReviewSpec, len(reviews))
+	for i, rev := range reviews {
+		pRevs[i] = protov3.GradedReviewSpec{
+			ReviewerId:      rev.ReviewerID,
+			ModelFamily:     rev.ModelFamily,
+			Severity:        string(rev.Severity),
+			Approve:         rev.Approve,
+			Score:           normalizeScore(rev.Score),
+			AssessmentValid: true,
 		}
-		if !(rev.Score >= 0.0 && rev.Score <= 1.0) {
-			return QuorumEvaluation{}, validateScoreField(ErrProtocolV3Review, fmt.Sprintf("reviews[%d].score", i), rev.Score)
-		}
-		if seenReviewers != nil {
-			seenReviewers[rev.ReviewerID] = true
-		}
-		totalScore += rev.Score
-
-		isBlocked := !rev.Approve || rev.Severity.IsBlocking(policy)
-		if !isBlocked && q.RequireStrictCrossFamily {
-			if rev.ModelFamily == "" || (workerModelFamily != "" && rev.ModelFamily == workerModelFamily) {
-				isBlocked = true
-			}
-		}
-
-		if isBlocked {
-			blocking++
-			continue
-		}
-
-		approvals++
-		approvingScore += rev.Score
-		if rev.Severity == SeverityMajor {
-			majors++
-		}
-		if rev.ModelFamily != "" {
-			if len(reviews) <= 8 {
-				if !slices.Contains(families, rev.ModelFamily) {
-					families = append(families, rev.ModelFamily)
+	}
+	res, err := protov3.TryEvaluateQuorumWithContext(
+		toProtoQuorum(q),
+		int64(policy.MaxAllowedMajor),
+		policy.BlockOnCritical,
+		normalizeScore(policy.MinAverageScore),
+		pRevs,
+		workerModelFamily,
+	)
+	if err != nil {
+		return QuorumEvaluation{}, newValidationError(ErrProtocolV3Review, "reviews", err.Error(), "fix invalid review input")
+	}
+	if !res.Ok {
+		e := res.Err
+		if e.Field == "reviewer_id" {
+			seen := make(map[string]bool, len(reviews))
+			for idx, rev := range reviews {
+				if seen[rev.ReviewerID] {
+					e.Field = fmt.Sprintf("reviews[%d].reviewer_id", idx)
+					break
 				}
-			} else {
-				if approvingFamiliesMap == nil {
-					approvingFamiliesMap = make(map[string]bool, len(reviews))
-				}
-				approvingFamiliesMap[rev.ModelFamily] = true
+				seen[rev.ReviewerID] = true
 			}
 		}
+		return QuorumEvaluation{}, protoErrToError(e)
 	}
-
-	if approvingFamiliesMap != nil {
-		families = make([]string, 0, len(approvingFamiliesMap))
-		for fam := range approvingFamiliesMap {
-			families = append(families, fam)
-		}
+	fams := res.Val.DistinctFamilies
+	if fams == nil {
+		fams = []string{}
 	}
-	if len(families) > 1 {
-		slices.Sort(families)
-	}
-	if families == nil {
-		families = []string{}
-	}
-
-	remaining := q.TotalN - len(reviews)
-	eval := QuorumEvaluation{
-		Status:            QuorumPending,
-		ApprovalCount:     approvals,
-		BlockingCount:     blocking,
-		MajorCount:        majors,
-		DistinctFamilies:  families,
-		RemainingCapacity: remaining,
-	}
-	if len(reviews) > 0 {
-		eval.AverageScore = totalScore / float64(len(reviews))
-	}
-	if approvals > 0 {
-		eval.ApprovingAverageScore = approvingScore / float64(approvals)
-	}
-
-	// 1. Policy hard cap on Major severity reviews among approving reviews.
-	if majors > policy.MaxAllowedMajor {
-		eval.Status = QuorumRejected
-		eval.Reason = "major_severity_limit_exceeded"
-		return eval, nil
-	}
-
-	// 2. Early rejection: blocking failures exceed N - M, making M unreachable.
-	if blocking > q.TotalN-q.RequiredM {
-		eval.Status = QuorumRejected
-		eval.Reason = "quorum_unreachable"
-		return eval, nil
-	}
-
-	// 3. Early rejection: required distinct families mathematically unreachable.
-	if effectiveFamilies > 0 && len(families)+remaining < effectiveFamilies {
-		eval.Status = QuorumRejected
-		eval.Reason = "family_diversity_unreachable"
-		return eval, nil
-	}
-
-	// 4. Early rejection: MinAverageScore mathematically unreachable even if all
-	// remaining witnesses approve with perfect 1.0 score.
-	if policy.MinAverageScore > 0 && approvals+remaining >= q.RequiredM {
-		maxPossibleApprovals := approvals + remaining
-		if maxPossibleApprovals > 0 {
-			maxPossibleAvg := (approvingScore + float64(remaining)) / float64(maxPossibleApprovals)
-			if maxPossibleAvg+1e-12 < policy.MinAverageScore {
-				eval.Status = QuorumRejected
-				eval.Reason = "min_average_score_unreachable"
-				return eval, nil
-			}
-		}
-	}
-
-	// 5. Early settlement: M approvals + family diversity + score policy met.
-	if approvals >= q.RequiredM && len(families) >= effectiveFamilies {
-		if eval.ApprovingAverageScore+1e-12 >= policy.MinAverageScore {
-			eval.Status = QuorumAccepted
-			eval.Reason = "quorum_met"
-			return eval, nil
-		}
-		if remaining == 0 {
-			eval.Status = QuorumRejected
-			eval.Reason = "min_average_score_unmet"
-			return eval, nil
-		}
-	}
-
-	eval.Status = QuorumPending
-	eval.Reason = "awaiting_quorum"
-	return eval, nil
+	return QuorumEvaluation{
+		Status:                QuorumStatus(res.Val.Status),
+		Reason:                res.Val.Reason,
+		ApprovalCount:         int(res.Val.ApprovalCount),
+		BlockingCount:         int(res.Val.BlockingCount),
+		MajorCount:            int(res.Val.MajorCount),
+		DistinctFamilies:      fams,
+		AverageScore:          res.Val.AverageScore,
+		ApprovingAverageScore: res.Val.ApprovingAverageScore,
+		RemainingCapacity:     int(res.Val.RemainingCapacity),
+	}, nil
 }
 
 // StageKind categorizes a stage in a ProtocolSpecV3 DAG.
@@ -844,472 +680,251 @@ type validatedSpecV3 struct {
 	explicitEntries []string
 }
 
-func validateUniqueStageActorSlice(sentinel error, stageIdx int, roleField string, ss []string, max int) error {
-	if len(ss) > max {
-		return validateUniqueHashSlice(sentinel, fmt.Sprintf("stages[%d].%s", stageIdx, roleField), ss, max)
-	}
-	if len(ss) <= 8 {
-		for j, s := range ss {
-			if !protocolHash(s) {
-				return validateUniqueHashSlice(sentinel, fmt.Sprintf("stages[%d].%s", stageIdx, roleField), ss, max)
-			}
-			for k := 0; k < j; k++ {
-				if ss[k] == s {
-					return validateUniqueHashSlice(sentinel, fmt.Sprintf("stages[%d].%s", stageIdx, roleField), ss, max)
-				}
-			}
-		}
-		return nil
-	}
-	seen := make(map[string]bool, len(ss))
-	for _, s := range ss {
-		if !protocolHash(s) || seen[s] {
-			return validateUniqueHashSlice(sentinel, fmt.Sprintf("stages[%d].%s", stageIdx, roleField), ss, max)
-		}
-		seen[s] = true
-	}
-	return nil
-}
-
-// Validate verifies all structural, acyclicity (Kahn's algorithm), reachability
-// from entry stage(s), quorum, policy, and Separation-of-Duties invariants.
-func (s ProtocolSpecV3) Validate() error {
-	_, err := s.validateInternal()
-	return err
-}
-
 func (s ProtocolSpecV3) validateInternal() (validatedSpecV3, error) {
+	val, _, err := s.validateAndTopo()
+	return val, err
+}
+
+func (s ProtocolSpecV3) validateAndTopo() (validatedSpecV3, []string, error) {
 	if s.Version != 0 && s.Version != ProtocolVersionV3 {
-		return validatedSpecV3{}, newBoundValidationError(
-			ErrProtocolV3Spec,
-			"version",
-			int64(s.Version),
-			ProtocolVersionV3,
-			fmt.Sprintf("unsupported protocol version %d (must be 0 or %d)", s.Version, ProtocolVersionV3),
-			"set version to ProtocolVersionV3 (3) or omit",
-		)
+		return validatedSpecV3{}, nil, newBoundValidationError(ErrProtocolV3Spec, "version", int64(s.Version), ProtocolVersionV3, fmt.Sprintf("unsupported protocol version %d (must be 0 or %d)", s.Version, ProtocolVersionV3), "set version to ProtocolVersionV3 (3) or omit")
 	}
-	if err := validateAccordIDField(ErrProtocolV3Spec, "protocol_id", s.ProtocolID, "provide a valid protocol_id (1..128 bytes, no spaces or control characters)"); err != nil {
-		return validatedSpecV3{}, err
+	if err := s.ReviewPolicy.Validate(); err != nil {
+		return validatedSpecV3{}, nil, err
+	}
+	if err := validateAccordIDField(ErrProtocolV3Spec, "protocol_id", s.ProtocolID, "provide a valid protocol_id (1..128 bytes)"); err != nil {
+		return validatedSpecV3{}, nil, err
 	}
 	if s.Nonce != "" {
-		if err := validateAccordIDField(ErrProtocolV3Spec, "nonce", s.Nonce, "leave nonce empty or provide 1..128 bytes without spaces or control characters"); err != nil {
-			return validatedSpecV3{}, err
+		if err := validateAccordIDField(ErrProtocolV3Spec, "nonce", s.Nonce, "leave nonce empty or provide valid nonce ID"); err != nil {
+			return validatedSpecV3{}, nil, err
 		}
 	}
 	if s.Purpose != "" {
-		if err := validateAccordTextField(ErrProtocolV3Spec, "purpose", s.Purpose, "keep purpose <= 4096 bytes, trimmed, valid UTF-8 without control chars"); err != nil {
-			return validatedSpecV3{}, err
+		if err := validateUTF8TextField(ErrProtocolV3Spec, "purpose", s.Purpose, true, maxProtocolV3TextBytes, "purpose must be valid UTF-8 without NUL or control chars", "keep purpose <= 4096 bytes"); err != nil {
+			return validatedSpecV3{}, nil, err
 		}
 	}
-	if err := s.ReviewPolicy.Validate(); err != nil {
-		return validatedSpecV3{}, err
-	}
-	if len(s.Stages) == 0 {
-		return validatedSpecV3{}, newBoundValidationError(
-			ErrProtocolV3Spec,
-			"stages",
-			0,
-			1,
-			"must declare at least one stage",
-			"add one or more StageSpec entries to stages",
-		)
-	}
 	if len(s.Stages) > maxProtocolV3Stages {
-		return validatedSpecV3{}, newBoundValidationError(
-			ErrProtocolV3Spec,
-			"stages",
-			int64(len(s.Stages)),
-			maxProtocolV3Stages,
-			"exceeds max stage count",
-			"keep stages <= 256",
-		)
+		return validatedSpecV3{}, nil, newBoundValidationError(ErrProtocolV3Spec, "stages", int64(len(s.Stages)), maxProtocolV3Stages, "exceeds max stage count", "keep stages <= 256")
 	}
 	if len(s.Transitions) > maxProtocolV3Transitions {
-		return validatedSpecV3{}, newBoundValidationError(
-			ErrProtocolV3Spec,
-			"transitions",
-			int64(len(s.Transitions)),
-			maxProtocolV3Transitions,
-			"exceeds max transition count",
-			"keep transitions <= 1024",
-		)
+		return validatedSpecV3{}, nil, newBoundValidationError(ErrProtocolV3Spec, "transitions", int64(len(s.Transitions)), maxProtocolV3Transitions, "exceeds max transition count", "keep transitions <= 1024")
 	}
-
 	participants := make(map[string]Public, len(s.Participants))
 	signingKeys := make(map[string]bool, len(s.Participants))
+	partIDs := make([]string, 0, len(s.Participants))
 	for i, p := range s.Participants {
 		if err := p.Validate(); err != nil {
-			return validatedSpecV3{}, newValidationError(ErrProtocolV3Spec, fmt.Sprintf("participants[%d]", i), err.Error(), "provide a valid Ed25519 Public identity")
+			return validatedSpecV3{}, nil, newValidationError(ErrProtocolV3Spec, fmt.Sprintf("participants[%d]", i), err.Error(), "provide a valid Ed25519 Public identity")
 		}
 		pid := p.ID()
 		if _, dup := participants[pid]; dup {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("participants[%d]", i),
-				fmt.Sprintf("duplicate participant id %s", pid),
-				"ensure each participant appears once in spec.participants",
-			)
+			return validatedSpecV3{}, nil, newValidationError(ErrProtocolV3Spec, fmt.Sprintf("participants[%d]", i), fmt.Sprintf("duplicate participant id %s", pid), "ensure each participant appears once in spec.participants")
 		}
 		if signingKeys[string(p.Signing)] {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("participants[%d].signing", i),
-				"duplicate participant signing key",
-				"ensure each participant has a unique Ed25519 signing key",
-			)
+			return validatedSpecV3{}, nil, newValidationError(ErrProtocolV3Spec, fmt.Sprintf("participants[%d].signing", i), "duplicate participant signing key", "ensure each participant has a unique Ed25519 signing key")
 		}
 		participants[pid] = p
 		signingKeys[string(p.Signing)] = true
+		partIDs = append(partIDs, pid)
 	}
-
 	stageByID := make(map[string]StageSpec, len(s.Stages))
-	explicitEntries := make([]string, 0, len(s.Stages))
+	var explicitEntries []string
+	stagesF5 := make([]protov3.StageSpecF5, len(s.Stages))
 	for i, st := range s.Stages {
-		if !validAccordID(st.ID) {
-			return validatedSpecV3{}, validateAccordIDField(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].id", i), st.ID, "provide a valid stage id (1..128 bytes, no spaces or control characters)")
+		if err := validateAccordIDField(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].id", i), st.ID, "provide valid stage id"); err != nil {
+			return validatedSpecV3{}, nil, err
 		}
-		if st.Name != "" && !validAccordText(st.Name) {
-			return validatedSpecV3{}, validateAccordTextField(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].name", i), st.Name, "keep stage name <= 4096 bytes, trimmed, valid UTF-8 without control chars")
-		}
-		if _, dup := stageByID[st.ID]; dup {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("stages[%d].id", i),
-				fmt.Sprintf("duplicate stage id %q", st.ID),
-				"ensure all stage IDs in spec.stages are unique",
-			)
-		}
-		if st.Kind != "" {
-			switch st.Kind {
-			case StageKindWork, StageKindReview, StageKindSpeculative, StageKindAccord, StageKindTerminal:
-			default:
-				return validatedSpecV3{}, newValidationError(
-					ErrProtocolV3Spec,
-					fmt.Sprintf("stages[%d].kind", i),
-					fmt.Sprintf("invalid stage kind %q", st.Kind),
-					"use work, review, speculative, accord, terminal, or empty",
-				)
+		if st.Name != "" {
+			if err := validateUTF8TextField(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].name", i), st.Name, true, maxProtocolV3TextBytes, "stage name must be valid UTF-8 without NUL or control chars", "keep stage name <= 4096 bytes"); err != nil {
+				return validatedSpecV3{}, nil, err
 			}
 		}
 		if st.Quorum != nil {
 			if err := st.Quorum.Validate(); err != nil {
-				return validatedSpecV3{}, err
+				return validatedSpecV3{}, nil, err
 			}
 		}
 		if st.ReviewPolicy != nil {
 			if err := st.ReviewPolicy.Validate(); err != nil {
-				return validatedSpecV3{}, err
+				return validatedSpecV3{}, nil, err
 			}
 		}
-		if st.MaxSpeculativeAttempts < 0 {
-			return validatedSpecV3{}, newBoundValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("stages[%d].max_speculative_attempts", i),
-				int64(st.MaxSpeculativeAttempts),
-				0,
-				fmt.Sprintf("must be >= 0, got %d", st.MaxSpeculativeAttempts),
-				"set max_speculative_attempts in [0, 64]",
-			)
+		if len(st.Kind) > 32 || !validUTF8NoControl(string(st.Kind)) {
+			return validatedSpecV3{}, nil, newValidationError(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].kind", i), fmt.Sprintf("invalid stage kind %q", st.Kind), "use work, review, speculative, accord, terminal, or empty")
 		}
-		if st.MaxSpeculativeAttempts > maxProtocolV3Attempts {
-			return validatedSpecV3{}, newBoundValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("stages[%d].max_speculative_attempts", i),
-				int64(st.MaxSpeculativeAttempts),
-				maxProtocolV3Attempts,
-				"exceeds max speculative attempts",
-				"keep max_speculative_attempts <= 64",
-			)
+		if len(st.AllowedWorkers) > 256 || len(st.AllowedWitnesses) > 256 || len(st.AllowedDeciders) > 256 {
+			return validatedSpecV3{}, nil, newBoundValidationError(ErrProtocolV3Spec, fmt.Sprintf("stages[%d]", i), 257, 256, "stage actor slice exceeds 256", "keep stage actor lists <= 256")
 		}
-		if err := validateUniqueStageActorSlice(ErrProtocolV3Spec, i, "allowed_workers", st.AllowedWorkers, 64); err != nil {
-			return validatedSpecV3{}, err
-		}
-		if err := validateUniqueStageActorSlice(ErrProtocolV3Spec, i, "allowed_witnesses", st.AllowedWitnesses, 64); err != nil {
-			return validatedSpecV3{}, err
-		}
-		if err := validateUniqueStageActorSlice(ErrProtocolV3Spec, i, "allowed_deciders", st.AllowedDeciders, 64); err != nil {
-			return validatedSpecV3{}, err
-		}
-		if len(participants) > 0 {
-			for j, id := range st.AllowedWorkers {
-				if _, ok := participants[id]; !ok {
-					return validatedSpecV3{}, newValidationError(
-						ErrProtocolV3Spec,
-						fmt.Sprintf("stages[%d].allowed_workers[%d]", i, j),
-						fmt.Sprintf("actor %s is not in spec.participants", id),
-						"register actor in spec.participants or remove from allowed_workers",
-					)
-				}
-			}
-			for j, id := range st.AllowedWitnesses {
-				if _, ok := participants[id]; !ok {
-					return validatedSpecV3{}, newValidationError(
-						ErrProtocolV3Spec,
-						fmt.Sprintf("stages[%d].allowed_witnesses[%d]", i, j),
-						fmt.Sprintf("actor %s is not in spec.participants", id),
-						"register actor in spec.participants or remove from allowed_witnesses",
-					)
-				}
-			}
-			for j, id := range st.AllowedDeciders {
-				if _, ok := participants[id]; !ok {
-					return validatedSpecV3{}, newValidationError(
-						ErrProtocolV3Spec,
-						fmt.Sprintf("stages[%d].allowed_deciders[%d]", i, j),
-						fmt.Sprintf("actor %s is not in spec.participants", id),
-						"register actor in spec.participants or remove from allowed_deciders",
-					)
-				}
+		for j, id := range st.AllowedWorkers {
+			if err := validateProtocolHashField(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].allowed_workers[%d]", i, j), id, "use valid 64-char actor ID"); err != nil {
+				return validatedSpecV3{}, nil, err
 			}
 		}
-		if st.Quorum != nil && len(st.AllowedWitnesses) > 0 && len(st.AllowedWitnesses) < st.Quorum.TotalN {
-			return validatedSpecV3{}, newBoundValidationError(
-				ErrProtocolV3Quorum,
-				fmt.Sprintf("stages[%d].allowed_witnesses", i),
-				int64(len(st.AllowedWitnesses)),
-				int64(st.Quorum.TotalN),
-				"fewer allowed_witnesses than quorum.total_n",
-				"add at least quorum.total_n distinct witnesses to allowed_witnesses",
-			)
-		}
-		// Built-in static SoD: no actor may be both allowed worker and allowed witness on the same stage.
-		if len(st.AllowedWorkers) > 0 && len(st.AllowedWitnesses) > 0 {
-			if len(st.AllowedWorkers) <= 8 {
-				for j, wit := range st.AllowedWitnesses {
-					if slices.Contains(st.AllowedWorkers, wit) {
-						return validatedSpecV3{}, newValidationError(
-							ErrProtocolV3SoD,
-							fmt.Sprintf("stages[%d].allowed_witnesses[%d]", i, j),
-							fmt.Sprintf("actor %s cannot be both allowed_worker and allowed_witness on stage %q", wit, st.ID),
-							"assign distinct identities to worker and witness roles",
-						)
-					}
-				}
-			} else {
-				workerSet := make(map[string]bool, len(st.AllowedWorkers))
-				for _, w := range st.AllowedWorkers {
-					workerSet[w] = true
-				}
-				for j, wit := range st.AllowedWitnesses {
-					if workerSet[wit] {
-						return validatedSpecV3{}, newValidationError(
-							ErrProtocolV3SoD,
-							fmt.Sprintf("stages[%d].allowed_witnesses[%d]", i, j),
-							fmt.Sprintf("actor %s cannot be both allowed_worker and allowed_witness on stage %q", wit, st.ID),
-							"assign distinct identities to worker and witness roles",
-						)
-					}
-				}
+		for j, id := range st.AllowedWitnesses {
+			if err := validateProtocolHashField(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].allowed_witnesses[%d]", i, j), id, "use valid 64-char actor ID"); err != nil {
+				return validatedSpecV3{}, nil, err
 			}
 		}
-
-		stageByID[st.ID] = st
+		for j, id := range st.AllowedDeciders {
+			if err := validateProtocolHashField(ErrProtocolV3Spec, fmt.Sprintf("stages[%d].allowed_deciders[%d]", i, j), id, "use valid 64-char actor ID"); err != nil {
+				return validatedSpecV3{}, nil, err
+			}
+		}
+		sf := protov3.StageSpecF5{
+			Id:                     st.ID,
+			NameEmpty:              st.Name == "",
+			NameValid:              true,
+			Kind:                   string(st.Kind),
+			Entry:                  st.Entry,
+			Terminal:               st.Terminal,
+			MaxSpeculativeAttempts: int64(st.MaxSpeculativeAttempts),
+			AllowedWorkers:         st.AllowedWorkers,
+			AllowedWitnesses:       st.AllowedWitnesses,
+			AllowedDeciders:        st.AllowedDeciders,
+		}
+		if st.Quorum != nil {
+			sf.HasQuorum = true
+			sf.Quorum = toProtoQuorum(*st.Quorum)
+		}
+		if st.ReviewPolicy != nil {
+			sf.HasReviewPolicy = true
+			sf.MaxAllowedMajor = int64(st.ReviewPolicy.MaxAllowedMajor)
+			sf.BlockOnCritical = st.ReviewPolicy.BlockOnCritical
+			sf.MinAverageScore = normalizeScore(st.ReviewPolicy.MinAverageScore)
+		}
+		stagesF5[i] = sf
+		if _, dup := stageByID[st.ID]; !dup {
+			stageByID[st.ID] = st
+		}
 		if st.Entry {
 			explicitEntries = append(explicitEntries, st.ID)
 		}
 	}
-
-	adj := make(map[string][]string, len(s.Stages))
-	inDegree := make(map[string]int, len(s.Stages))
-	for _, st := range s.Stages {
-		inDegree[st.ID] = 0
-	}
-
-	type edgeKey struct {
-		from string
-		to   string
-		cond TransitionCondition
-	}
-	seenEdges := make(map[edgeKey]bool, len(s.Transitions))
-
+	transF5 := make([]protov3.TransitionSpecF5, len(s.Transitions))
 	for i, tr := range s.Transitions {
-		if !validAccordID(tr.From) {
-			return validatedSpecV3{}, validateAccordIDField(ErrProtocolV3Spec, fmt.Sprintf("transitions[%d].from", i), tr.From, "reference a valid stage id declared in spec.stages")
+		if err := validateAccordIDField(ErrProtocolV3Spec, fmt.Sprintf("transitions[%d].from", i), tr.From, "reference valid stage id"); err != nil {
+			return validatedSpecV3{}, nil, err
 		}
-		if !validAccordID(tr.To) {
-			return validatedSpecV3{}, validateAccordIDField(ErrProtocolV3Spec, fmt.Sprintf("transitions[%d].to", i), tr.To, "reference a valid stage id declared in spec.stages")
+		if err := validateAccordIDField(ErrProtocolV3Spec, fmt.Sprintf("transitions[%d].to", i), tr.To, "reference valid stage id"); err != nil {
+			return validatedSpecV3{}, nil, err
 		}
-		if !tr.Condition.valid() {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("transitions[%d].condition", i),
-				fmt.Sprintf("invalid transition condition %q", tr.Condition),
-				"use always, on_accepted, on_rejected, on_winner_commit, or empty",
-			)
+		if len(tr.Condition) > 32 || !validUTF8NoControl(string(tr.Condition)) {
+			return validatedSpecV3{}, nil, newValidationError(ErrProtocolV3Spec, fmt.Sprintf("transitions[%d].condition", i), "invalid transition condition", "use always, on_accepted, on_rejected, on_winner_commit, or empty")
 		}
 		if tr.Label != "" && !validUTF8NoControl(tr.Label) {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("transitions[%d].label", i),
-				"must be valid UTF-8 without NUL or control characters",
-				"remove invalid UTF-8, NUL, or control characters from label",
-			)
+			return validatedSpecV3{}, nil, newValidationError(ErrProtocolV3Spec, fmt.Sprintf("transitions[%d].label", i), "must be valid UTF-8 without NUL or control chars", "remove control characters from label")
 		}
-		fromStage, okFrom := stageByID[tr.From]
-		if !okFrom {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("transitions[%d].from", i),
-				fmt.Sprintf("unknown source stage %q", tr.From),
-				"reference a stage declared in spec.stages",
-			)
-		}
-		if _, okTo := stageByID[tr.To]; !okTo {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("transitions[%d].to", i),
-				fmt.Sprintf("unknown target stage %q", tr.To),
-				"reference a stage declared in spec.stages",
-			)
-		}
-		if fromStage.Terminal {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("transitions[%d].from", i),
-				fmt.Sprintf("terminal stage %q cannot have outgoing transitions", tr.From),
-				"remove outgoing transitions from terminal stages",
-			)
-		}
-		if tr.From == tr.To {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Cycle,
-				fmt.Sprintf("transitions[%d]", i),
-				fmt.Sprintf("self-loop transition on stage %q", tr.From),
-				"target a distinct downstream stage",
-			)
-		}
-		ek := edgeKey{from: tr.From, to: tr.To, cond: tr.Condition.normalized()}
-		if seenEdges[ek] {
-			return validatedSpecV3{}, newValidationError(
-				ErrProtocolV3Spec,
-				fmt.Sprintf("transitions[%d]", i),
-				fmt.Sprintf("duplicate transition (%s -> %s, condition=%s)", tr.From, tr.To, ek.cond),
-				"remove duplicate transition rules",
-			)
-		}
-		seenEdges[ek] = true
-		adj[tr.From] = append(adj[tr.From], tr.To)
-		inDegree[tr.To]++
-	}
-
-	// Kahn's topological sort to guarantee DAG acyclicity.
-	queue := make([]string, 0, len(s.Stages))
-	for _, st := range s.Stages {
-		if inDegree[st.ID] == 0 {
-			queue = append(queue, st.ID)
+		transF5[i] = protov3.TransitionSpecF5{
+			FromStage:  tr.From,
+			ToStage:    tr.To,
+			Condition:  string(tr.Condition),
+			LabelEmpty: tr.Label == "",
+			LabelValid: true,
 		}
 	}
-	visitedTopo := 0
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		visitedTopo++
-		for _, nxt := range adj[cur] {
-			inDegree[nxt]--
-			if inDegree[nxt] == 0 {
-				queue = append(queue, nxt)
-			}
-		}
+	res, err := protov3.TryValidateProtocolSpecV3(
+		int64(s.Version), s.ProtocolID, s.Nonce, s.Purpose == "", true,
+		int64(s.ReviewPolicy.MaxAllowedMajor), s.ReviewPolicy.BlockOnCritical, normalizeScore(s.ReviewPolicy.MinAverageScore),
+		partIDs, stagesF5, transF5,
+	)
+	if err != nil {
+		return validatedSpecV3{}, nil, newValidationError(ErrProtocolV3Spec, "spec", err.Error(), "fix invalid protocol spec fields")
 	}
-	if visitedTopo != len(s.Stages) {
-		return validatedSpecV3{}, newBoundValidationError(
-			ErrProtocolV3Cycle,
-			"transitions",
-			int64(visitedTopo),
-			int64(len(s.Stages)),
-			fmt.Sprintf("stage graph contains a cycle (%d of %d stages topologically ordered)", visitedTopo, len(s.Stages)),
-			"break cycles so stages form a DAG",
-		)
+	if !res.Ok {
+		return validatedSpecV3{}, nil, protoErrToError(enrichSpecProtoErr(s, res.Err))
 	}
-
-	// Determine entry stage(s) and check forward reachability of every stage.
-	entries := s.entryStageIDs(explicitEntries)
-	if len(entries) == 0 {
-		return validatedSpecV3{}, newValidationError(
-			ErrProtocolV3Unreachable,
-			"stages",
-			"no entry stage found",
-			"mark at least one stage Entry=true or ensure an entry stage has in-degree 0",
-		)
-	}
-	reachable := make(map[string]bool, len(s.Stages))
-	bfs := append([]string(nil), entries...)
-	for _, id := range entries {
-		reachable[id] = true
-	}
-	for len(bfs) > 0 {
-		cur := bfs[0]
-		bfs = bfs[1:]
-		for _, nxt := range adj[cur] {
-			if !reachable[nxt] {
-				reachable[nxt] = true
-				bfs = append(bfs, nxt)
-			}
-		}
-	}
-	if len(reachable) != len(s.Stages) {
-		return validatedSpecV3{}, newBoundValidationError(
-			ErrProtocolV3Unreachable,
-			"stages",
-			int64(len(reachable)),
-			int64(len(s.Stages)),
-			"not all stages are reachable from entry stage(s)",
-			"connect unreachable stages via transitions or mark independent roots Entry=true",
-		)
-	}
-
-	// External Layer-2 SoDValidator hook check over declared stage role assignments.
 	if s.SoDValidator != nil {
 		validator := s.SoDValidator
 		if prep, ok := validator.(preparedSoDValidator); ok {
 			validator = prep.PrepareSoD(s)
 		}
 		for i, st := range s.Stages {
-			for j, w := range st.AllowedWorkers {
-				if err := validator.ValidateSoD(s, SoDAction{
-					ProtocolID: s.ProtocolID, StageID: st.ID, ActorID: w, Role: "worker",
-				}); err != nil {
-					return validatedSpecV3{}, fmt.Errorf("%w: %w", newValidationError(
-						ErrProtocolV3SoD,
-						fmt.Sprintf("stages[%d].allowed_workers[%d]", i, j),
-						fmt.Sprintf("actor %s rejected for role worker on stage %q", w, st.ID),
-						"resolve separation-of-duties conflict for actor",
-					), err)
-				}
+			roles := []struct {
+				role string
+				ids  []string
+			}{
+				{"worker", st.AllowedWorkers},
+				{"witness", st.AllowedWitnesses},
+				{"decider", st.AllowedDeciders},
 			}
-			for j, wit := range st.AllowedWitnesses {
-				if err := validator.ValidateSoD(s, SoDAction{
-					ProtocolID: s.ProtocolID, StageID: st.ID, ActorID: wit, Role: "witness",
-				}); err != nil {
-					return validatedSpecV3{}, fmt.Errorf("%w: %w", newValidationError(
-						ErrProtocolV3SoD,
-						fmt.Sprintf("stages[%d].allowed_witnesses[%d]", i, j),
-						fmt.Sprintf("actor %s rejected for role witness on stage %q", wit, st.ID),
-						"resolve separation-of-duties conflict for actor",
-					), err)
-				}
-			}
-			for j, dec := range st.AllowedDeciders {
-				if err := validator.ValidateSoD(s, SoDAction{
-					ProtocolID: s.ProtocolID, StageID: st.ID, ActorID: dec, Role: "decider",
-				}); err != nil {
-					return validatedSpecV3{}, fmt.Errorf("%w: %w", newValidationError(
-						ErrProtocolV3SoD,
-						fmt.Sprintf("stages[%d].allowed_deciders[%d]", i, j),
-						fmt.Sprintf("actor %s rejected for role decider on stage %q", dec, st.ID),
-						"resolve separation-of-duties conflict for actor",
-					), err)
+			for _, r := range roles {
+				for j, id := range r.ids {
+					if err := validator.ValidateSoD(s, SoDAction{ProtocolID: s.ProtocolID, StageID: st.ID, ActorID: id, Role: r.role}); err != nil {
+						return validatedSpecV3{}, nil, fmt.Errorf("%w: %w", newValidationError(ErrProtocolV3SoD, fmt.Sprintf("stages[%d].allowed_%ss[%d]", i, r.role, j), fmt.Sprintf("actor %s rejected for role %s on stage %q", id, r.role, st.ID), "resolve separation-of-duties conflict for actor"), err)
+					}
 				}
 			}
 		}
 	}
+	return validatedSpecV3{pubByID: participants, stageSpecByID: stageByID, explicitEntries: explicitEntries}, res.Val, nil
+}
 
-	return validatedSpecV3{
-		pubByID:         participants,
-		stageSpecByID:   stageByID,
-		explicitEntries: explicitEntries,
-	}, nil
+// Validate checks structural, typing, quorum, DAG, reachability, and
+// separation-of-duties invariants for s.
+func (s ProtocolSpecV3) Validate() error {
+	_, err := s.validateInternal()
+	return err
+}
+
+func enrichSpecProtoErr(s ProtocolSpecV3, e protov3.ProtoErr) protov3.ProtoErr {
+	switch e.Field {
+	case "stages.id":
+		seen := make(map[string]bool, len(s.Stages))
+		for i, st := range s.Stages {
+			if seen[st.ID] {
+				e.Field = fmt.Sprintf("stages[%d].id", i)
+				return e
+			}
+			seen[st.ID] = true
+		}
+	case "stages.kind":
+		for i, st := range s.Stages {
+			switch st.Kind {
+			case "", StageKindWork, StageKindReview, StageKindSpeculative, StageKindAccord, StageKindTerminal:
+			default:
+				e.Field = fmt.Sprintf("stages[%d].kind", i)
+				return e
+			}
+		}
+	case "stages.max_speculative_attempts":
+		for i, st := range s.Stages {
+			if st.MaxSpeculativeAttempts < 0 || st.MaxSpeculativeAttempts > maxProtocolV3Attempts {
+				e.Field = fmt.Sprintf("stages[%d].max_speculative_attempts", i)
+				return e
+			}
+		}
+	case "stages.allowed_witnesses":
+		if e.Sentinel == "ErrProtocolV3Quorum" {
+			for i, st := range s.Stages {
+				if st.Quorum != nil && len(st.AllowedWitnesses) > 0 && len(st.AllowedWitnesses) < st.Quorum.TotalN {
+					e.Field = fmt.Sprintf("stages[%d].allowed_witnesses", i)
+					return e
+				}
+			}
+		}
+		if e.Sentinel == "ErrProtocolV3SoD" {
+			for i, st := range s.Stages {
+				for j, wit := range st.AllowedWitnesses {
+					if slices.Contains(st.AllowedWorkers, wit) {
+						e.Field = fmt.Sprintf("stages[%d].allowed_witnesses[%d]", i, j)
+						return e
+					}
+				}
+			}
+		}
+	case "transitions":
+		if e.Sentinel == "ErrProtocolV3Cycle" {
+			for i, tr := range s.Transitions {
+				if tr.From == tr.To {
+					e.Field = fmt.Sprintf("transitions[%d]", i)
+					return e
+				}
+			}
+		}
+	}
+	return e
 }
 
 func (s ProtocolSpecV3) entryStageIDs(explicit []string) []string {
@@ -1331,40 +946,9 @@ func (s ProtocolSpecV3) entryStageIDs(explicit []string) []string {
 // TopologicalOrder returns a deterministic topological ordering of s.Stages
 // after verifying s.Validate().
 func (s ProtocolSpecV3) TopologicalOrder() ([]string, error) {
-	if err := s.Validate(); err != nil {
+	_, order, err := s.validateAndTopo()
+	if err != nil {
 		return nil, err
-	}
-	adj := make(map[string][]string, len(s.Stages))
-	inDegree := make(map[string]int, len(s.Stages))
-	for _, st := range s.Stages {
-		inDegree[st.ID] = 0
-	}
-	for _, tr := range s.Transitions {
-		adj[tr.From] = append(adj[tr.From], tr.To)
-		inDegree[tr.To]++
-	}
-	for k := range adj {
-		slices.Sort(adj[k])
-	}
-	ready := make([]string, 0, len(s.Stages))
-	for _, st := range s.Stages {
-		if inDegree[st.ID] == 0 {
-			ready = append(ready, st.ID)
-		}
-	}
-	slices.Sort(ready)
-	order := make([]string, 0, len(s.Stages))
-	for len(ready) > 0 {
-		cur := ready[0]
-		ready = ready[1:]
-		order = append(order, cur)
-		for _, nxt := range adj[cur] {
-			inDegree[nxt]--
-			if inDegree[nxt] == 0 {
-				ready = append(ready, nxt)
-				slices.Sort(ready)
-			}
-		}
 	}
 	return order, nil
 }

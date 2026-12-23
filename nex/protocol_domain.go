@@ -10,6 +10,9 @@ import (
 	"mime"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexpolicy"
 )
 
 // Disposition values identify allowed post-protocol return dispositions and
@@ -48,12 +51,27 @@ const (
 
 // ValidWorkOutcome reports whether w is one of the canonical non-empty WorkOutcome values.
 func ValidWorkOutcome(w WorkOutcome) bool {
+	var pw nexpolicy.WorkOutcomeV3
 	switch w {
-	case WorkCompleted, WorkAttempted, WorkRejected, WorkFailedSafely, WorkViolated, WorkSpecDefect, WorkUnreported:
-		return true
+	case WorkCompleted:
+		pw = nexpolicy.WorkOutcomeV3Completed
+	case WorkAttempted:
+		pw = nexpolicy.WorkOutcomeV3Attempted
+	case WorkRejected:
+		pw = nexpolicy.WorkOutcomeV3WorkRejected
+	case WorkFailedSafely:
+		pw = nexpolicy.WorkOutcomeV3FailedSafely
+	case WorkViolated:
+		pw = nexpolicy.WorkOutcomeV3ViolationReported
+	case WorkSpecDefect:
+		pw = nexpolicy.WorkOutcomeV3SpecDefectReported
+	case WorkUnreported:
+		pw = nexpolicy.WorkOutcomeV3UnreportedAtDeadline
 	default:
 		return false
 	}
+	ok, err := nexpolicy.ValidWorkOutcome(pw)
+	return err == nil && ok
 }
 
 // ValidateWorkOutcome verifies that w is a valid non-empty canonical WorkOutcome,
@@ -88,7 +106,39 @@ func ValidateTerminalOutcome(outcome TaskOutcome, workOutcome WorkOutcome) error
 			return err
 		}
 	}
-	if outcome == TaskAccepted && workOutcome != WorkCompleted {
+	var po nexpolicy.TaskOutcomeV3
+	switch outcome {
+	case TaskAccepted:
+		po = nexpolicy.TaskOutcomeV3Accepted
+	case TaskRejected:
+		po = nexpolicy.TaskOutcomeV3Rejected
+	case TaskIncomplete:
+		po = nexpolicy.TaskOutcomeV3Incomplete
+	default:
+		po = nexpolicy.TaskOutcomeV3OtherOutcome
+	}
+	var pw nexpolicy.WorkOutcomeV3
+	switch workOutcome {
+	case "":
+		pw = nexpolicy.WorkOutcomeV3EmptyWorkOutcome
+	case WorkCompleted:
+		pw = nexpolicy.WorkOutcomeV3Completed
+	case WorkAttempted:
+		pw = nexpolicy.WorkOutcomeV3Attempted
+	case WorkRejected:
+		pw = nexpolicy.WorkOutcomeV3WorkRejected
+	case WorkFailedSafely:
+		pw = nexpolicy.WorkOutcomeV3FailedSafely
+	case WorkViolated:
+		pw = nexpolicy.WorkOutcomeV3ViolationReported
+	case WorkSpecDefect:
+		pw = nexpolicy.WorkOutcomeV3SpecDefectReported
+	case WorkUnreported:
+		pw = nexpolicy.WorkOutcomeV3UnreportedAtDeadline
+	default:
+		pw = nexpolicy.WorkOutcomeV3OtherWorkOutcome
+	}
+	if ok, err := nexpolicy.ValidTerminalOutcome(po, pw); err != nil || !ok {
 		return newValidationError(
 			ErrTerminalBindingMismatch,
 			"work_outcome",
@@ -308,10 +358,5 @@ func uniqueStrings(ss []string, max int, valid func(string) bool) bool {
 }
 
 func allowedProtocolDisposition(d string) bool {
-	switch d {
-	case DispositionContinue, DispositionRetry, DispositionRenegotiate, DispositionRefuse:
-		return true
-	default:
-		return false
-	}
+	return len(d) <= 128 && govcore.AllowedProtocolDisposition(d)
 }
