@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/WillBeebe/mater/contracttest"
+	"github.com/WillBeebe/mater/effect"
 )
 
 const crashEffect = "effect-crash"
@@ -689,4 +692,44 @@ func (d *durableDest) write(ref EffectRef, st durableState) error {
 		return err
 	}
 	return syncDir(d.dir)
+}
+
+func TestEffectRecoveryContractMatrix(t *testing.T) {
+	contracttest.Recovery(t, ClassifyEffectRecovery)
+
+	// Unrecognized lookup inputs must fail closed to Hold even with open gate + dedup.
+	openDedup := effect.Replay{GateCurrent: true, DurableDeduplication: true}
+	for _, unknown := range []effect.Lookup{"", "timeout", "canceled", "not_found"} {
+		if got := ClassifyEffectRecovery(unknown, openDedup); got != effect.Hold {
+			t.Fatalf("unknown lookup %q: got %q, want %q", unknown, got, effect.Hold)
+		}
+	}
+
+	// Verify shadow parity across all Nexum query outcomes, errors, legacy flags, and idempotency modes.
+	outcomes := []DestinationOutcome{
+		OutcomeConfirmed,
+		OutcomeNotDispatched,
+		OutcomeUnknown,
+		DestinationOutcome("unexpected"),
+	}
+	qerrs := []error{
+		nil,
+		ErrFenced,
+		ErrAdmissionStopped,
+		ErrEffectRejected,
+		errors.New("query unavailable"),
+	}
+	for _, outcome := range outcomes {
+		for _, qerr := range qerrs {
+			for _, legacy := range []bool{false, true} {
+				for _, idem := range []bool{false, true} {
+					cmp := CompareEffectQueryParity(outcome, qerr, legacy, idem, "matrix")
+					if !cmp.Match {
+						t.Fatalf("parity mismatch outcome=%q qerr=%v legacy=%v idem=%v: %+v",
+							outcome, qerr, legacy, idem, cmp)
+					}
+				}
+			}
+		}
+	}
 }

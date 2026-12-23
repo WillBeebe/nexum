@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/WillBeebe/mater/effect"
 )
 
 const (
@@ -270,18 +272,79 @@ func (e *EffectAdapter) Apply(tenant, effectID string, dest EffectDestination, f
 	})
 }
 
-func (e *EffectAdapter) reconcile(rec *EffectRecord, id string, ref EffectRef, dest EffectDestination, fence Fence) (bool, error) {
-	outcome, qerr := dest.Query(ref, fence)
+// ClassifyEffectRecovery classifies a verified Nexum effect recovery lookup
+// against Mater's pure effect.Recover contract.
+func ClassifyEffectRecovery(lookup effect.Lookup, replay effect.Replay) effect.Disposition {
+	return effect.Recover(lookup, replay)
+}
+
+func mapQueryToMaterEffect(outcome DestinationOutcome, qerr error) (effect.Lookup, bool) {
 	// ErrFenced and admission refusal do not prove the effect never ran,
 	// even if a destination also claims OutcomeNotDispatched.
-	if qerr != nil && (outcome != OutcomeNotDispatched || errors.Is(qerr, ErrFenced) || errors.Is(qerr, ErrAdmissionStopped)) {
-		if err := e.markUnknown(rec, id); err != nil {
-			return false, err
+	if qerr != nil {
+		if outcome == OutcomeNotDispatched && !errors.Is(qerr, ErrFenced) && !errors.Is(qerr, ErrAdmissionStopped) {
+			return effect.ProvenAbsent, true
 		}
-		return false, qerr
+		return effect.Uncertain, false
 	}
 	switch outcome {
 	case OutcomeConfirmed:
+		return effect.Applied, true
+	case OutcomeNotDispatched:
+		return effect.ProvenAbsent, true
+	default:
+		return effect.Uncertain, true
+	}
+}
+
+func hostEffectDisposition(outcome DestinationOutcome, qerr error, legacy, durableIdempotent bool) effect.Disposition {
+	if qerr != nil && (outcome != OutcomeNotDispatched || errors.Is(qerr, ErrFenced) || errors.Is(qerr, ErrAdmissionStopped)) {
+		return effect.Hold
+	}
+	switch outcome {
+	case OutcomeConfirmed:
+		if qerr != nil {
+			return effect.Hold
+		}
+		return effect.RecordApplied
+	case OutcomeNotDispatched:
+		return effect.RetrySame
+	default:
+		if legacy || !durableIdempotent {
+			return effect.Hold
+		}
+		return effect.RetrySame
+	}
+}
+
+// CompareEffectQueryParity shadow-compares Nexum's native destination query
+// disposition against Mater's pure effect.Recover classification.
+func CompareEffectQueryParity(outcome DestinationOutcome, qerr error, legacy, durableIdempotent bool, reason string) effect.Comparison {
+	lookup, gateCurrent := mapQueryToMaterEffect(outcome, qerr)
+	replay := effect.Replay{
+		GateCurrent:          gateCurrent,
+		DurableDeduplication: !legacy && durableIdempotent,
+	}
+	hostDisp := hostEffectDisposition(outcome, qerr, legacy, durableIdempotent)
+	return effect.CompareRecovery(hostDisp, lookup, replay, reason)
+}
+
+func (e *EffectAdapter) reconcile(rec *EffectRecord, id string, ref EffectRef, dest EffectDestination, fence Fence) (bool, error) {
+	outcome, qerr := dest.Query(ref, fence)
+	durableIdempotent := dest.DurableIdempotent()
+	lookup, gateCurrent := mapQueryToMaterEffect(outcome, qerr)
+	replay := effect.Replay{
+		GateCurrent:          gateCurrent,
+		DurableDeduplication: !rec.Legacy && durableIdempotent,
+	}
+	disposition := ClassifyEffectRecovery(lookup, replay)
+	hostDisp := hostEffectDisposition(outcome, qerr, rec.Legacy, durableIdempotent)
+	if cmp := effect.Compare(hostDisp, disposition, "nexum_effect_reconcile"); !cmp.Match {
+		// Fail closed on any shadow parity disagreement.
+		disposition = effect.Hold
+	}
+	switch disposition {
+	case effect.RecordApplied:
 		if qerr != nil {
 			if err := e.markUnknown(rec, id); err != nil {
 				return false, err
@@ -292,19 +355,21 @@ func (e *EffectAdapter) reconcile(rec *EffectRecord, id string, ref EffectRef, d
 			return false, err
 		}
 		return false, nil
-	case OutcomeNotDispatched:
-		if err := e.markIntended(rec, id); err != nil {
-			return false, err
-		}
-		return true, nil
-	default:
-		if rec.Legacy || !dest.DurableIdempotent() {
-			if err := e.markUnknown(rec, id); err != nil {
+	case effect.RetrySame:
+		if lookup == effect.ProvenAbsent {
+			if err := e.markIntended(rec, id); err != nil {
 				return false, err
 			}
-			return false, ErrEffectReexecute
 		}
 		return true, nil
+	default: // effect.Hold and any unexpected disposition fail closed.
+		if err := e.markUnknown(rec, id); err != nil {
+			return false, err
+		}
+		if qerr != nil {
+			return false, qerr
+		}
+		return false, ErrEffectReexecute
 	}
 }
 

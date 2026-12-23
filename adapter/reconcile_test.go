@@ -826,3 +826,127 @@ func mustView(t *testing.T, w protocolWorld) nex.ProtocolV3DerivedIndex {
 	}
 	return v
 }
+
+func TestEffectReconcileMaterRecoveryInvariants(t *testing.T) {
+	t.Run("QueryFenceAndAdmissionErrorsHoldEvenWithOutcomeNotDispatchedAndIdempotent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			qerr error
+		}{
+			{name: "ErrFenced", qerr: ErrFenced},
+			{name: "ErrAdmissionStopped", qerr: ErrAdmissionStopped},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				effects, err := OpenEffects(filepath.Join(t.TempDir(), "effects"), testKey(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				intent := EffectIntent{
+					Tenant:      tenant,
+					EffectID:    "eff-query-gate-" + tc.name,
+					AgreementID: "agreement-gate",
+					Evidence:    "tool",
+				}
+				if err := effects.Intend(intent); err != nil {
+					t.Fatal(err)
+				}
+				dest := &scriptDest{space: "gate", idem: true}
+				dest.execute = func(EffectIntent, EffectRef, Fence) (DestinationOutcome, error) {
+					dest.execs++
+					return OutcomeConfirmed, nil
+				}
+				effects.beforeExecute = func() error { return errors.New("crash before execute") }
+				if err := effects.Apply(tenant, intent.EffectID, dest, crashFence()); err == nil {
+					t.Fatal("expected pre-execute crash error")
+				}
+				effects.beforeExecute = nil
+
+				dest.query = func(EffectRef, Fence) (DestinationOutcome, error) {
+					return OutcomeNotDispatched, tc.qerr
+				}
+				if err := effects.Apply(tenant, intent.EffectID, dest, crashFence()); !errors.Is(err, tc.qerr) || dest.execs != 0 {
+					t.Fatalf("expected %v with 0 executions, got err=%v execs=%d", tc.qerr, err, dest.execs)
+				}
+				rec, err := effects.Get(tenant, intent.EffectID)
+				if err != nil || rec.Phase != EffectPhaseUnknown || !rec.Reconcile || rec.Confirmed {
+					t.Fatalf("expected EffectPhaseUnknown with Reconcile=true, got %+v err=%v", rec, err)
+				}
+			})
+		}
+	})
+
+	t.Run("QueryConfirmedWithErrorHoldsAndDoesNotConfirm", func(t *testing.T) {
+		effects, err := OpenEffects(filepath.Join(t.TempDir(), "effects"), testKey(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent := EffectIntent{
+			Tenant:      tenant,
+			EffectID:    "eff-confirm-err",
+			AgreementID: "agreement-confirm-err",
+			Evidence:    "tool",
+		}
+		if err := effects.Intend(intent); err != nil {
+			t.Fatal(err)
+		}
+		dest := &scriptDest{space: "confirm-err", idem: true}
+		dest.execute = func(EffectIntent, EffectRef, Fence) (DestinationOutcome, error) {
+			dest.execs++
+			return OutcomeConfirmed, nil
+		}
+		effects.beforeExecute = func() error { return errors.New("crash before execute") }
+		if err := effects.Apply(tenant, intent.EffectID, dest, crashFence()); err == nil {
+			t.Fatal("expected pre-execute crash error")
+		}
+		effects.beforeExecute = nil
+
+		queryErr := errors.New("unverified confirmation")
+		dest.query = func(EffectRef, Fence) (DestinationOutcome, error) {
+			return OutcomeConfirmed, queryErr
+		}
+		if err := effects.Apply(tenant, intent.EffectID, dest, crashFence()); !errors.Is(err, queryErr) || dest.execs != 0 {
+			t.Fatalf("expected %v with 0 execs, got err=%v execs=%d", queryErr, err, dest.execs)
+		}
+		rec, err := effects.Get(tenant, intent.EffectID)
+		if err != nil || rec.Phase != EffectPhaseUnknown || rec.Confirmed || rec.ConfirmEvidence != "" {
+			t.Fatalf("expected unconfirmed unknown record, got %+v err=%v", rec, err)
+		}
+	})
+
+	t.Run("QueryProvenAbsentWithNonFenceRejectionReturnsToIntendedAndReexecutes", func(t *testing.T) {
+		effects, err := OpenEffects(filepath.Join(t.TempDir(), "effects"), testKey(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent := EffectIntent{
+			Tenant:      tenant,
+			EffectID:    "eff-query-absent",
+			AgreementID: "agreement-absent",
+			Evidence:    "tool",
+		}
+		if err := effects.Intend(intent); err != nil {
+			t.Fatal(err)
+		}
+		dest := &scriptDest{space: "absent", idem: false}
+		dest.execute = func(EffectIntent, EffectRef, Fence) (DestinationOutcome, error) {
+			dest.execs++
+			return OutcomeConfirmed, nil
+		}
+		effects.beforeExecute = func() error { return errors.New("crash before execute") }
+		if err := effects.Apply(tenant, intent.EffectID, dest, crashFence()); err == nil {
+			t.Fatal("expected pre-execute crash error")
+		}
+		effects.beforeExecute = nil
+
+		dest.query = func(EffectRef, Fence) (DestinationOutcome, error) {
+			return OutcomeNotDispatched, ErrEffectRejected
+		}
+		if err := effects.Apply(tenant, intent.EffectID, dest, crashFence()); err != nil || dest.execs != 1 {
+			t.Fatalf("expected clean re-execution after proven absent query, got err=%v execs=%d", err, dest.execs)
+		}
+		rec, err := effects.Get(tenant, intent.EffectID)
+		if err != nil || rec.Phase != EffectPhaseConfirmed || !rec.Confirmed {
+			t.Fatalf("expected confirmed record, got %+v err=%v", rec, err)
+		}
+	})
+}
