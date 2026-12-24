@@ -68,7 +68,7 @@ export pure fn validate_bounded_text(s: Utf8<0, 4097>) -> Result<Unit, Utf8<0, 3
 end
 
 pure fn is_hex_byte(b: UInt8) -> Bool
-  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
 end
 
 export pure fn is_valid_64_hex(s: Utf8<0, 128>) -> Bool
@@ -1942,6 +1942,23 @@ export pure fn sample_sessioncore_lifecycle(_tick: Int64) -> Bool
   let pub_live_err: Bool = match validate_public_accord_live_bundle(false, 1i64, 0i64, false) Ok(_) -> false Err(_) -> true end
   let ho_new: Bool = match check_handoff_bytes_match(false, false) Ok(w) -> w Err(_) -> false end
   let hex64: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let hex64_upper: Utf8<0, 128> = "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef0123"
+  let hex_lower_ok: Bool = is_valid_64_hex(hex64) && !is_valid_64_hex(hex64_upper)
+  let bal_upper_hex_rej: Bool = match validate_v3_apply_ballot(V3BallotValidateReq {
+    has_freeze: true, phase: "sealed_voting", accord_id: "a1", spec_accord_id: "a1",
+    voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1", freeze_ts: 120i64,
+    rationale_hash: hex64_upper, spec_digest: hex64, st_spec_digest: hex64,
+    freeze_commitment_digest: hex64, st_freeze_commitment_digest: hex64,
+    ctx_digest: hex64, expected_ctx_digest: hex64,
+    voter_allowed: true, voter_participant: true, sig_ok: true,
+    ballot_mode: "single_choice", single_choice_proof_len: 8i64, single_choice_proof_nxor: true,
+    freeze_options_count: 1i64,
+    existing_ballots: [],
+    options: [V3BallotOptMeta {
+      expected_id: "opt-a", got_id: "opt-a", dissent_rand_empty: true,
+      approve_proof_ok: true, dissent_proof_ok: true, exclusive_proof_ok: true
+    }]
+  }) Ok(_) -> false Err(code) -> code.eq("ErrTwoPhaseBallot") end
   let bal_forged_sig: Bool = match validate_v3_apply_ballot(V3BallotValidateReq {
     has_freeze: true, phase: "sealed_voting", accord_id: "a1", spec_accord_id: "a1",
     voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1", freeze_ts: 120i64,
@@ -1972,5 +1989,5 @@ export pure fn sample_sessioncore_lifecycle(_tick: Int64) -> Bool
       approve_proof_ok: true, dissent_proof_ok: true, exclusive_proof_ok: true
     }]
   }) Ok(idem) -> idem Err(_) -> false end
-  pfx_ok && !ack_step1_stale && ack_step1_ok && nxor_ok && vm.threshold_required == 2i64 && vm.winning_option_id.eq("opt-b") && pub_live_err && ho_new && bal_forged_sig && bal_replay_ok
+  pfx_ok && !ack_step1_stale && ack_step1_ok && nxor_ok && vm.threshold_required == 2i64 && vm.winning_option_id.eq("opt-b") && pub_live_err && ho_new && hex_lower_ok && bal_upper_hex_rej && bal_forged_sig && bal_replay_ok
 end

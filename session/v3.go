@@ -1481,7 +1481,10 @@ func (s *Session) incomingTwoPhaseProposeLocked(env Envelope, rawPlain []byte) (
 	}
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	if _, ok := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID()); !ok {
 		return nil, adapter.ErrForeign
@@ -1528,7 +1531,10 @@ func (s *Session) incomingTwoPhaseAttestLocked(env Envelope, rawPlain []byte) ([
 	cmdHash, err := hashV3Object(nex.TwoPhaseAttestSignDomain, at)
 	st, serr := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if serr != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(serr, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, serr
 	}
 	_, senderPart := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID())
 	attAllowed := twoPhaseAttesterAllowed(st.Bundle.Spec, at.AttesterID)
@@ -1601,7 +1607,10 @@ func (s *Session) incomingTwoPhaseFreezeLocked(env Envelope, _ []byte) ([]byte, 
 	f := *env.TwoPhaseFreeze
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	spec := st.Bundle.Spec
 	var maxPropTS int64
@@ -1801,7 +1810,10 @@ func (s *Session) incomingTwoPhaseBallotLocked(env Envelope, rawPlain []byte) ([
 	}
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	if _, ok := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID()); !ok {
 		return nil, adapter.ErrForeign
@@ -1901,7 +1913,10 @@ func (s *Session) applyVerifiedThresholdPartialLocked(st *TwoPhaseAccordState, s
 func (s *Session) incomingTwoPhaseThresholdPartialLocked(env Envelope, rawPlain []byte) ([]byte, error) {
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	if _, ok := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID()); !ok {
 		return nil, adapter.ErrForeign

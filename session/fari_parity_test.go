@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -66,11 +67,18 @@ func TestFariSessionCoreBoundariesAndFailClosedValidation(t *testing.T) {
 		}
 	}
 
-	// 3. 64-hex & binary NXOR proof header with arbitrary non-UTF8 tail.
-	if !isValid64Hex("0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef0123") {
-		t.Fatal("valid 64-hex string rejected")
+	// 3. Lowercase-only 64-hex protocol hashes & binary NXOR proof header with arbitrary non-UTF8 tail.
+	if !isValid64Hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
+		t.Fatal("valid lowercase 64-hex string rejected")
 	}
-	for _, bad := range []string{"", strings.Repeat("0", 63), strings.Repeat("0", 65), strings.Repeat("g", 64)} {
+	for _, bad := range []string{
+		"",
+		strings.Repeat("0", 63),
+		strings.Repeat("0", 65),
+		strings.Repeat("g", 64),
+		strings.Repeat("A", 64),
+		"0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef0123",
+	} {
 		if isValid64Hex(bad) {
 			t.Fatalf("invalid 64-hex %q accepted", bad)
 		}
@@ -1063,5 +1071,366 @@ func TestFariGen3ForgedBallotProposalPartialAndAckErrorPropagation(t *testing.T)
 	}
 	if _, _, err := sB.IncomingWithAck(finAckWire, alicePub); err == nil || errors.Is(err, adapter.ErrForeign) {
 		t.Fatalf("incomingAckLocked with corrupted .accords err=%v, want non-ErrForeign store error", err)
+	}
+}
+
+func TestFariGen4LowercaseHexAndStoreErrorPropagation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	aliceID, alicePub := newV3TestID(t)
+	bobID, bobPub := newV3TestID(t)
+	carolID, carolPub := newV3TestID(t)
+
+	alice, err := Open(filepath.Join(dir, "alice"), aliceID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := Open(filepath.Join(dir, "bob"), bobID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := Open(filepath.Join(dir, "carol"), carolID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsider, err := Open(filepath.Join(dir, "outsider"), bobID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Uppercase 64-hex RationaleHash rejected identically whether liveOK==true (alice) or liveOK==false (bob),
+	//    and uppercase 64-hex SnapAggDigest rejected by validate_v3_apply_threshold_partial.
+	proof, proofHead := frozenPeerEvidenceV3(t, aliceID, bobID, alicePub, bobPub, carolPub)
+	dist, err := nex.NewThresholdKeyDistribution(3072, 2, []nex.Public{alicePub, bobPub, carolPub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dist.WipeShares()
+
+	tpSpec := nex.TwoPhaseSealedAccordSpec{
+		AccordID:             "accord-gen4-hex-store",
+		Nonce:                "gen4-hex-store-n1",
+		Purpose:              "lowercase hex parity and v3 store error propagation",
+		Scope:                "release/v3",
+		Participants:         []nex.Public{alicePub, bobPub, carolPub},
+		AuthorizedProposers:  []string{alicePub.ID()},
+		AuthorizedAttesters:  []string{alicePub.ID()},
+		FreezeAuthority:      alicePub.ID(),
+		TallyAuthority:       alicePub.ID(),
+		PaillierPublicKey:    dist.PublicKey.NBytes(),
+		ThresholdPublicKey:   dist.PublicKey,
+		ThresholdAuthorities: dist.Authorities,
+		Evidence: []nex.EvidenceSlot{{
+			ID: "ci", Kind: nex.EvidenceProtocolV3, ProtocolID: proof.Spec.ProtocolID,
+			ExpectedAuthority: alicePub.ID(), ExpectedHead: proofHead,
+			RequiredAttester: alicePub.ID(),
+		}},
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: bobPub.ID(), Weight: 1},
+			{Actor: carolPub.ID(), Weight: 1},
+		},
+		MinProposals: 2,
+		MaxOptions:   2,
+		BallotMode:   nex.BallotSingleChoice,
+		TieBreak:     nex.TieBreakLexicographicID,
+	}
+
+	_, tpOpenEnv, err := alice.OpenTwoPhaseAccord(tpSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, tpOpenEnv)
+	deliverV3(t, alice, carol, tpOpenEnv)
+
+	_, p1Env, err := alice.ProposeTwoPhaseOption(tpSpec.AccordID, makeV3Option("opt-a", "Choice A", 1), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p2Env, err := alice.ProposeTwoPhaseOption(tpSpec.AccordID, makeV3Option("opt-b", "Choice B", 2), 110)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range [][]byte{p1Env, p2Env} {
+		deliverV3(t, alice, bob, env)
+		deliverV3(t, alice, carol, env)
+	}
+	_, attestEnv, err := alice.AttestTwoPhaseEvidence(tpSpec.AccordID, nex.AttestPayload{EvidenceID: "ci", ProtocolV3: &proof}, 115)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, freezeEnv, err := alice.FreezeTwoPhaseProposals(tpSpec.AccordID, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, freezeEnv)
+	deliverV3(t, alice, carol, freezeEnv)
+	if bob.twoPhaseLive[tpSpec.AccordID] != nil {
+		t.Fatal("expected bob.twoPhaseLive to be cleared after incoming freeze")
+	}
+
+	// Build a validly Ed25519-signed ballot with uppercase RationaleHash -> MUST fail with ErrTwoPhaseBallot on both bob (liveOK=false) and alice (liveOK=true).
+	bobSt, err := bob.loadTwoPhaseStateLocked(tpSpec.AccordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validBal, err := nex.EncryptTwoPhaseSealedBallot(bobSt.Bundle.Spec, *bobSt.Bundle.Freeze, bobID, map[string]nex.BallotPosition{
+		"opt-a": nex.BallotApprove,
+		"opt-b": nex.BallotDissent,
+	}, nex.Hash("valid-rationale"), 130)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperBal := validBal
+	upperBal.Ballot.RationaleHash = strings.Repeat("A", 64)
+	sigRaw, err := json.Marshal(tpBallotSignPayload{
+		AccordID:               upperBal.AccordID,
+		SpecDigest:             upperBal.SpecDigest,
+		FreezeCommitmentDigest: upperBal.FreezeCommitmentDigest,
+		ContextDigest:          upperBal.ContextDigest,
+		VoterID:                upperBal.VoterID,
+		Ballot:                 upperBal.Ballot,
+		CastAt:                 upperBal.CastAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigSum := sha256.Sum256(sigRaw)
+	sigMsg := append([]byte(nex.TwoPhaseBallotSignDomain), sigSum[:]...)
+	upperBal.Signature = ed25519.Sign(bobID.Signing, sigMsg)
+	upperBalHash, err := hashV3Object(nex.TwoPhaseBallotSignDomain, upperBal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperBalEnv, err := encode(Envelope{
+		Kind:           kindTwoPhaseBallot,
+		ProtocolID:     tpSpec.AccordID,
+		TwoPhaseBallot: &upperBal,
+		Sender:         bobPub,
+		CommandHash:    upperBalHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bob.IncomingWithAck(upperBalEnv, bobPub); !errors.Is(err, nex.ErrTwoPhaseBallot) {
+		t.Fatalf("bob (liveOK=false) uppercase RationaleHash err=%v, want ErrTwoPhaseBallot", err)
+	}
+	if _, _, err := alice.IncomingWithAck(upperBalEnv, bobPub); !errors.Is(err, nex.ErrTwoPhaseBallot) {
+		t.Fatalf("alice (liveOK=true) uppercase RationaleHash err=%v, want ErrTwoPhaseBallot", err)
+	}
+
+	upperSnapRes, err := sessioncore.TryValidateV3ApplyThresholdPartial(sessioncore.V3ThresholdPartialValidateReq{
+		HasThresholdPk:   true,
+		HasFreeze:        true,
+		SnapAccordId:     tpSpec.AccordID,
+		SpecAccordId:     tpSpec.AccordID,
+		SnapSpecDigest:   bobSt.SpecDigest,
+		StSpecDigest:     bobSt.SpecDigest,
+		SnapFreezeDigest: bobSt.Bundle.Freeze.CommitmentDigest,
+		StFreezeDigest:   bobSt.Bundle.Freeze.CommitmentDigest,
+		SnapAggDigest:    strings.Repeat("F", 64),
+		SnapAggCount:     int64(len(bobSt.Bundle.Freeze.Options)),
+		FreezeOptCount:   int64(len(bobSt.Bundle.Freeze.Options)),
+		Phase:            string(nex.TwoPhaseSealedVoting),
+	})
+	if err != nil || upperSnapRes.Ok || upperSnapRes.Err != "ErrTwoPhaseFreezeMismatch" {
+		t.Fatalf("uppercase SnapAggDigest res=%+v err=%v, want ErrTwoPhaseFreezeMismatch", upperSnapRes, err)
+	}
+
+	// Cast real ballots from bob & carol so alice can prepare threshold snapshot.
+	_, bobBalEnv, err := bob.VoteTwoPhaseSealed(tpSpec.AccordID, map[string]nex.BallotPosition{
+		"opt-a": nex.BallotApprove,
+		"opt-b": nex.BallotDissent,
+	}, nex.Hash("bob-rat"), 130)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, bob, alice, bobBalEnv)
+	deliverV3(t, bob, carol, bobBalEnv)
+
+	_, carolBalEnv, err := carol.VoteTwoPhaseSealed(tpSpec.AccordID, map[string]nex.BallotPosition{
+		"opt-a": nex.BallotApprove,
+		"opt-b": nex.BallotDissent,
+	}, nex.Hash("carol-rat"), 135)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, carol, alice, carolBalEnv)
+
+	_, snapEnv, err := alice.PrepareTwoPhaseThresholdSnapshot(tpSpec.AccordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Store-error propagation across all 5 incoming TwoPhase handlers in v3.go.
+	// Unknown protocol ID on outsider MUST still fail closed with ErrForeign.
+	for name, env := range map[string][]byte{
+		"propose": p1Env,
+		"attest":  attestEnv,
+		"freeze":  freezeEnv,
+		"ballot":  carolBalEnv,
+		"partial": snapEnv,
+	} {
+		sender := alicePub
+		if name == "ballot" {
+			sender = carolPub
+		}
+		if _, _, err := outsider.IncomingWithAck(env, sender); !errors.Is(err, adapter.ErrForeign) {
+			t.Fatalf("outsider %s err=%v, want adapter.ErrForeign", name, err)
+		}
+	}
+
+	// Corrupt bob's twophase_ record -> all 5 handlers MUST propagate the store error (not ErrForeign).
+	if err := os.WriteFile(bob.v3.fileForKey("twophase_"+tpSpec.AccordID), []byte("COMLINKPEERSYNC0\x00corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, env := range map[string][]byte{
+		"propose": p1Env,
+		"attest":  attestEnv,
+		"freeze":  freezeEnv,
+		"ballot":  carolBalEnv,
+		"partial": snapEnv,
+	} {
+		sender := alicePub
+		if name == "ballot" {
+			sender = carolPub
+		}
+		if _, _, err := bob.IncomingWithAck(env, sender); err == nil || errors.Is(err, adapter.ErrForeign) || !errors.Is(err, errCorruptPeerSync) {
+			t.Fatalf("corrupt twophase_ %s err=%v, want errCorruptPeerSync (not ErrForeign)", name, err)
+		}
+	}
+
+	// 3. Store-error propagation in accord_handoff.go incomingPublicAccordBallotLocked & VetoLocked.
+	pubSpec := nex.PublicAccordV3Spec{
+		WireGeneration:     nex.WireGenerationV3,
+		WireSchema:         nex.WireSchemaV3,
+		WireKind:           nex.WireKindAccordPublicV3,
+		AccordID:           "pub-gen4-corrupt",
+		Nonce:              "pub-gen4-corrupt-n1",
+		Purpose:            "incomingPublicAccordBallot/Veto store error propagation",
+		Scope:              "release/v3",
+		PolicyHash:         nex.Hash("policy-v3"),
+		Privacy:            nex.BallotPrivacyPublic,
+		Participants:       []nex.Public{alicePub, bobPub},
+		AuthorizedVetoers:  []string{alicePub.ID()},
+		ResolveAuthorities: []string{alicePub.ID()},
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: alicePub.ID(), Weight: 1},
+			{Actor: bobPub.ID(), Weight: 1},
+		},
+		GenesisOptions: []nex.AccordOption{{
+			ID: "opt-x", Title: "X", Priority: 1,
+			Binding: nex.OptionBinding{Kind: nex.BindingDisposition, Disposition: "continue", ActionHash: nex.Hash("ax"), ParametersHash: nex.Hash("px")},
+		}},
+		MaxOptions: 2, BallotMode: nex.BallotApproval, MinParticipationCount: 2, MinApprovalCount: 2,
+		Veto: nex.VetoPolicy{Mode: nex.VetoBlocking, MaxVetoesPerActor: 1},
+	}
+	_, pubOpenEnv, err := alice.OpenAccord(pubSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bob.IncomingWithAck(pubOpenEnv, alicePub); err != nil {
+		t.Fatal(err)
+	}
+	_, pubBalEnv, err := alice.CastPublicBallot(pubSpec.AccordID, 1, map[string]nex.BallotPosition{"opt-x": nex.BallotDissent}, nex.Hash("pub-bal-r"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pubVetoEnv, err := alice.VetoPublicOption(pubSpec.AccordID, "opt-x", nex.Hash("pub-veto-r"), nil, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown accord ID on outsider MUST still fail closed with ErrForeign.
+	if _, _, err := outsider.IncomingWithAck(pubBalEnv, alicePub); !errors.Is(err, adapter.ErrForeign) {
+		t.Fatalf("outsider public ballot err=%v, want adapter.ErrForeign", err)
+	}
+	if _, _, err := outsider.IncomingWithAck(pubVetoEnv, alicePub); !errors.Is(err, adapter.ErrForeign) {
+		t.Fatalf("outsider public veto err=%v, want adapter.ErrForeign", err)
+	}
+
+	// Clear in-memory cache and corrupt pub_accord_ -> MUST propagate errCorruptPeerSync (not ErrForeign).
+	delete(bob.publicLive, pubSpec.AccordID)
+	if err := os.WriteFile(bob.handoffs.fileForKey("pub_accord_"+pubSpec.AccordID), []byte("COMLINKPEERSYNC0\x00corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bob.IncomingWithAck(pubBalEnv, alicePub); err == nil || errors.Is(err, adapter.ErrForeign) || !errors.Is(err, errCorruptPeerSync) {
+		t.Fatalf("corrupt pub_accord_ ballot err=%v, want errCorruptPeerSync (not ErrForeign)", err)
+	}
+	if _, _, err := bob.IncomingWithAck(pubVetoEnv, alicePub); err == nil || errors.Is(err, adapter.ErrForeign) || !errors.Is(err, errCorruptPeerSync) {
+		t.Fatalf("corrupt pub_accord_ veto err=%v, want errCorruptPeerSync (not ErrForeign)", err)
+	}
+
+	// Corrupt .accords store while bob.publicLive is still populated -> MUST propagate .accords store error (not ErrForeign).
+	pubSpec2 := pubSpec
+	pubSpec2.AccordID = "pub-gen4-acc-corrupt"
+	pubSpec2.Nonce = "pub-gen4-acc-corrupt-n1"
+	_, pub2OpenEnv, err := alice.OpenAccord(pubSpec2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bob.IncomingWithAck(pub2OpenEnv, alicePub); err != nil {
+		t.Fatal(err)
+	}
+	_, pub2BalEnv, err := alice.CastPublicBallot(pubSpec2.AccordID, 1, map[string]nex.BallotPosition{"opt-x": nex.BallotDissent}, nex.Hash("pub2-bal-r"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pub2VetoEnv, err := alice.VetoPublicOption(pubSpec2.AccordID, "opt-x", nex.Hash("pub2-veto-r"), nil, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accFin, err := nex.NewPublicAccordV3(pubSpec2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2A, err := nex.SignPublicAccordV3Ballot(aliceID, pubSpec2, accFin.ProposalStateDigest(), 1, map[string]nex.BallotPosition{"opt-x": nex.BallotApprove}, nex.Hash("p2ra"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2B, err := nex.SignPublicAccordV3Ballot(bobID, pubSpec2, accFin.ProposalStateDigest(), 1, map[string]nex.BallotPosition{"opt-x": nex.BallotApprove}, nex.Hash("p2rb"), 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := accFin.CastBallot(b2A); err != nil {
+		t.Fatal(err)
+	}
+	if err := accFin.CastBallot(b2B); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := accFin.Resolve(aliceID, nex.Hash("p2done"), 102); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.accords.PutVerified(nex.NewV3PublicAccordExportBundle(accFin.Bundle()), bob.accordAuth.SoDContext); err != nil {
+		t.Fatal(err)
+	}
+	accDir := filepath.Join(dir, "bob.accords")
+	accEntries, err := os.ReadDir(accDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptedAcc := false
+	for _, ent := range accEntries {
+		name := ent.Name()
+		if ent.IsDir() || strings.HasPrefix(name, ".") || strings.Contains(name, "profile") || strings.Contains(name, "marker") {
+			continue
+		}
+		p := filepath.Join(accDir, name)
+		raw, rerr := os.ReadFile(p)
+		if rerr == nil && len(raw) > 8 {
+			raw[len(raw)-1] ^= 0xff
+			if werr := os.WriteFile(p, raw, 0600); werr != nil {
+				t.Fatal(werr)
+			}
+			corruptedAcc = true
+		}
+	}
+	if !corruptedAcc {
+		t.Fatalf("expected accord checkpoint file in %s", accDir)
+	}
+	if _, _, err := bob.IncomingWithAck(pub2BalEnv, alicePub); err == nil || errors.Is(err, adapter.ErrForeign) || errors.Is(err, nex.ErrPublicAccordV3Phase) {
+		t.Fatalf("corrupt .accords ballot err=%v, want store corruption error", err)
+	}
+	if _, _, err := bob.IncomingWithAck(pub2VetoEnv, alicePub); err == nil || errors.Is(err, adapter.ErrForeign) || errors.Is(err, nex.ErrPublicAccordV3Phase) {
+		t.Fatalf("corrupt .accords veto err=%v, want store corruption error", err)
 	}
 }

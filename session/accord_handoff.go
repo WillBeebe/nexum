@@ -465,10 +465,10 @@ func (s *Session) incomingPublicAccordBallotLocked(env Envelope, rawPlain []byte
 	}
 	acc, err := s.loadPublicAccordLiveLocked(env.ProtocolID)
 	if err != nil {
-		if errors.Is(err, nex.ErrPublicAccordV3Phase) {
-			return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, adapter.ErrForeign
 		}
-		return nil, adapter.ErrForeign
+		return nil, err
 	}
 	spec := acc.Bundle().Spec
 	if !publicAccordParticipant(spec, s.self.ID()) || !publicAccordParticipant(spec, env.Sender.ID()) {
@@ -511,10 +511,10 @@ func (s *Session) incomingPublicAccordVetoLocked(env Envelope, rawPlain []byte) 
 	}
 	acc, err := s.loadPublicAccordLiveLocked(env.ProtocolID)
 	if err != nil {
-		if errors.Is(err, nex.ErrPublicAccordV3Phase) {
-			return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, adapter.ErrForeign
 		}
-		return nil, adapter.ErrForeign
+		return nil, err
 	}
 	spec := acc.Bundle().Spec
 	if !publicAccordParticipant(spec, s.self.ID()) || !publicAccordParticipant(spec, env.Sender.ID()) {
