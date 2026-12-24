@@ -1,0 +1,20 @@
+generator gen_max_bytes
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 33554432
+end
+
+property prop_attestw5_payload_caps
+  forall max_b: Int64 from gen_max_bytes
+  invariant prop_payload_cap_and_ref_bounds(max_b)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario attestw5_lifecycle
+  entry sample_attestw5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_attestw5_lifecycle(0) "attestw5_lifecycle_ok"
+end

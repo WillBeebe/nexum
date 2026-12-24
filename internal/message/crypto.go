@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"time"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/internal/message/internal/messagew5"
 )
 
 // Seal encrypts on the sender. Its fresh key must be durably stored locally
@@ -22,11 +24,16 @@ func SealWithOptions(i Identity, recipient Public, text []byte, invitation strin
 	if err != nil {
 		return Offer{}, nil, err
 	}
-	if len(text) > MaxText || !utf8.Valid(text) || recipient.Validate() != nil {
-		return Offer{}, nil, ErrInvalid
-	}
-	if options.KeySuite != "" && !supportedKeySuite(options.KeySuite) {
-		return Offer{}, nil, ErrInvalid
+	dec, ferr := messagew5.TryValidateSealInputs(
+		int64(len(text)),
+		utf8.Valid(text),
+		recipient.Validate() == nil,
+		options.KeySuite != "",
+		int64(len(options.KeySuite)),
+		boundedStr(options.KeySuite, 64),
+	)
+	if merr := mapMsgErr(dec, ferr); merr != nil {
+		return Offer{}, nil, merr
 	}
 	id, key := make([]byte, 32), make([]byte, 32)
 	if _, err := rand.Read(id); err != nil {
@@ -63,11 +70,16 @@ func WrapKey(i Identity, o Offer, d Decision, contentKey []byte) (Release, error
 	if err != nil {
 		return Release{}, err
 	}
-	if p.ID() != o.Terms.Sender.ID() {
-		return Release{}, ErrParty
-	}
-	if d.Verify(o) != nil || d.Action != "agree" || !supportedKeySuite(o.Terms.KeySuite) || len(contentKey) != 32 {
-		return Release{}, ErrInvalid
+	dec, ferr := messagew5.TryValidateWrapKeyPre(
+		p.ID() == o.Terms.Sender.ID(),
+		d.Verify(o) == nil,
+		boundedStr(d.Action, 16),
+		int64(len(o.Terms.KeySuite)),
+		boundedStr(o.Terms.KeySuite, 64),
+		int64(len(contentKey)),
+	)
+	if merr := mapMsgErr(dec, ferr); merr != nil {
+		return Release{}, merr
 	}
 	// Refuse a damaged/mismatched local outbox key before releasing it.
 	plain, err := decrypt(contentKey, o.Ciphertext, wire("text", o.Terms))
@@ -104,14 +116,15 @@ func Open(i Identity, r Record) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.ID() != r.Offer.Terms.Recipient.ID() {
-		return nil, ErrParty
-	}
-	if r.Release == nil {
-		return nil, ErrNotReady
-	}
-	if !supportedKeySuite(r.Offer.Terms.KeySuite) {
-		return nil, ErrInvalid
+	dec, ferr := messagew5.TryValidateOpenPre(
+		true,
+		p.ID() == r.Offer.Terms.Recipient.ID(),
+		r.Release != nil,
+		int64(len(r.Offer.Terms.KeySuite)),
+		boundedStr(r.Offer.Terms.KeySuite, 64),
+	)
+	if merr := mapMsgErr(dec, ferr); merr != nil {
+		return nil, merr
 	}
 	ecdhPriv, err := ecdh.X25519().NewPrivateKey(i.Encryption)
 	if err != nil {
@@ -163,8 +176,9 @@ func decrypt(key, ciphertext, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(ciphertext) < gcm.NonceSize()+gcm.Overhead() {
-		return nil, ErrInvalid
+	dec, ferr := messagew5.TryValidateDecryptShape(int64(len(key)), int64(len(ciphertext)), int64(gcm.NonceSize()+gcm.Overhead()))
+	if merr := mapMsgErr(dec, ferr); merr != nil {
+		return nil, merr
 	}
 	return gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], aad)
 }

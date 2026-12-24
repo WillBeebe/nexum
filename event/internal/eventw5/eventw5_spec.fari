@@ -1,0 +1,20 @@
+generator gen_obs_ts
+  kind int_range
+  output Int64
+  min_int -50
+  max_int 50
+end
+
+property prop_event_token_digest_and_ts_bounds
+  forall n: Int64 from gen_obs_ts
+  invariant prop_token_and_digest_bounds(n)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario eventw5_lifecycle
+  entry sample_eventw5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_eventw5_lifecycle(0) "eventw5_lifecycle_ok"
+end

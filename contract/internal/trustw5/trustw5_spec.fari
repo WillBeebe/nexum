@@ -1,0 +1,20 @@
+generator gen_seq
+  kind int_range
+  output Int64
+  min_int -2
+  max_int 4100
+end
+
+property prop_trustw5_anchor_seq_bounds
+  forall seq_i: Int64 from gen_seq
+  invariant prop_trust_seq_bounds(seq_i)
+  max_cases 64
+  shrink_max_steps 4
+end
+
+scenario trustw5_lifecycle
+  entry sample_trustw5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_trustw5_lifecycle(0) "trustw5_lifecycle_ok"
+end

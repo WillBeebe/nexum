@@ -1,0 +1,20 @@
+generator gen_depth
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 35
+end
+
+property prop_contractw5_uint64_and_json_depth
+  forall depth_n: Int64 from gen_depth
+  invariant prop_uint64_and_json_depth_bounds(depth_n)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario contractw5_lifecycle
+  entry sample_contractw5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_contractw5_lifecycle(0) "contractw5_lifecycle_ok"
+end

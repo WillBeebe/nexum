@@ -8,6 +8,7 @@ import (
 	"math/big"
 
 	"github.com/WillBeebe/nexum/v3/internal/he"
+	"github.com/WillBeebe/nexum/v3/internal/settle/internal/settlew5"
 )
 
 // EncryptedLedger holds local Paillier keys and encryption randomness. It
@@ -45,11 +46,34 @@ func NewEncryptedLedger(bits int) (*EncryptedLedger, error) {
 	return &EncryptedLedger{p: p}, nil
 }
 
+func mapSettleErr(dec settlew5.SettleDecision, ferr error, fallback error) error {
+	if ferr != nil {
+		return fallback
+	}
+	if dec.Ok {
+		return nil
+	}
+	switch dec.ErrCode {
+	case "ErrBadLock":
+		return ErrBadLock
+	case "ErrNoLocks":
+		return ErrNoLocks
+	case "ErrBadSum":
+		return ErrBadSum
+	case "ErrAdd":
+		return he.ErrAdd
+	case "ErrSumMismatch":
+		return ErrSumMismatch
+	default:
+		return fallback
+	}
+}
+
 // SealLock encrypts one agent's partial lock amount. The plaintext never
 // enters the kernel's hands.
 func (l *EncryptedLedger) SealLock(amount int64) ([]byte, error) {
-	if amount <= 0 {
-		return nil, ErrBadLock
+	if dec, ferr := settlew5.TryValidateSealLockAmount(amount); ferr != nil || !dec.Ok {
+		return nil, mapSettleErr(dec, ferr, ErrBadLock)
 	}
 	m := big.NewInt(amount)
 	n := l.p.N()
@@ -77,13 +101,17 @@ func (l *EncryptedLedger) SealLock(amount int64) ([]byte, error) {
 // Aggregate sums sealed locks homomorphically: ciphertext in, ciphertext
 // out. Empty input fails closed.
 func (l *EncryptedLedger) Aggregate(sealed [][]byte) ([]byte, error) {
-	if l == nil || l.p == nil || len(sealed) == 0 {
-		return nil, ErrNoLocks
+	hasLedger := l != nil && l.p != nil
+	firstValid := len(sealed) > 0 && hasLedger && l.p.ValidCiphertext(sealed[0])
+	dec, ferr := settlew5.TryPlanAggregate(hasLedger, hasLedger, int64(len(sealed)), firstValid)
+	if ferr != nil || !dec.Ok {
+		err := mapSettleErr(dec, ferr, ErrNoLocks)
+		if errors.Is(err, he.ErrAdd) {
+			return nil, fmt.Errorf("settle: aggregate: %w", err)
+		}
+		return nil, err
 	}
-	if !l.p.ValidCiphertext(sealed[0]) {
-		return nil, fmt.Errorf("settle: aggregate: %w", he.ErrAdd)
-	}
-	if len(sealed) == 1 {
+	if dec.Mode == 1 {
 		return append([]byte(nil), sealed[0]...), nil
 	}
 	sum := sealed[0]
@@ -105,13 +133,19 @@ func (l *EncryptedLedger) Release(sealedSum []byte, committed int64) (int64, err
 	if err != nil {
 		return 0, fmt.Errorf("settle: release: %w", err)
 	}
-	if total.Sign() <= 0 {
-		return 0, ErrBadSum
+	var totalI64 int64
+	if total.IsInt64() {
+		totalI64 = total.Int64()
 	}
-	if !total.IsInt64() || total.Int64() != committed {
-		return 0, fmt.Errorf("%w: got %s want %d", ErrSumMismatch, total.String(), committed)
+	dec, ferr := settlew5.TryValidateRelease(int64(total.Sign()), total.IsInt64(), totalI64, committed)
+	if ferr != nil || !dec.Ok {
+		mapped := mapSettleErr(dec, ferr, ErrSumMismatch)
+		if errors.Is(mapped, ErrSumMismatch) {
+			return 0, fmt.Errorf("%w: got %s want %d", ErrSumMismatch, total.String(), committed)
+		}
+		return 0, mapped
 	}
-	return total.Int64(), nil
+	return totalI64, nil
 }
 
 // ProveEqual builds a
@@ -124,8 +158,8 @@ func (l *EncryptedLedger) Release(sealedSum []byte, committed int64) (int64, err
 // The returned proof is wire-safe: it carries no plaintext and can be
 // checked by any fleet node or auditor holding the public key.
 func (l *EncryptedLedger) ProveEqual(sealedSum []byte, committed int64) ([]byte, error) {
-	if len(l.rs) == 0 {
-		return nil, ErrNoLocks
+	if dec, ferr := settlew5.TryValidateProveEqual(int64(len(l.rs))); ferr != nil || !dec.Ok {
+		return nil, mapSettleErr(dec, ferr, ErrNoLocks)
 	}
 	r := big.NewInt(1)
 	n := l.p.N()
@@ -158,11 +192,12 @@ const maxProofBytes = 65536
 // public equality proof. It does not require Paillier private factors or
 // encryption randomness.
 func VerifyPublic(public []byte, ciphertexts [][]byte, aggregate []byte, amount int64, proof []byte) error {
-	if amount <= 0 {
-		return ErrBadLock
+	var aggFirst uint8
+	if len(aggregate) > 0 {
+		aggFirst = aggregate[0]
 	}
-	if len(ciphertexts) == 0 || len(ciphertexts) > 128 || len(aggregate) == 0 || len(aggregate) > 8192 || aggregate[0] == 0 || len(proof) == 0 || len(proof) > maxProofBytes {
-		return ErrSumMismatch
+	if pre, ferr := settlew5.TryValidateVerifyPublicPre(amount, int64(len(ciphertexts)), int64(len(aggregate)), aggFirst, int64(len(proof))); ferr != nil || !pre.Ok {
+		return mapSettleErr(pre, ferr, ErrSumMismatch)
 	}
 	p, err := he.FromPublic(public)
 	if err != nil {
@@ -171,13 +206,20 @@ func VerifyPublic(public []byte, ciphertexts [][]byte, aggregate []byte, amount 
 	if !p.ValidCiphertext(aggregate) {
 		return ErrSumMismatch
 	}
-	for _, ct := range ciphertexts {
-		if len(ct) == 0 || len(ct) > 8192 || ct[0] == 0 {
-			return ErrSumMismatch
+	shapes := make([]settlew5.CiphertextShape, len(ciphertexts))
+	for i, ct := range ciphertexts {
+		var fb uint8
+		if len(ct) > 0 {
+			fb = ct[0]
 		}
-		if !p.ValidCiphertext(ct) {
-			return he.ErrAdd
+		shapes[i] = settlew5.CiphertextShape{
+			Length:    int64(len(ct)),
+			FirstByte: fb,
+			ValidCt:   len(ct) > 0 && len(ct) <= 8192 && fb != 0 && p.ValidCiphertext(ct),
 		}
+	}
+	if ctsDec, ferr := settlew5.TryValidateVerifyPublicCts(shapes); ferr != nil || !ctsDec.Ok {
+		return mapSettleErr(ctsDec, ferr, ErrSumMismatch)
 	}
 	sum := append([]byte(nil), ciphertexts[0]...)
 	for _, ct := range ciphertexts[1:] {
@@ -186,15 +228,13 @@ func VerifyPublic(public []byte, ciphertexts [][]byte, aggregate []byte, amount 
 			return err
 		}
 	}
-	if subtle.ConstantTimeCompare(sum, aggregate) != 1 {
-		return ErrSumMismatch
-	}
+	ctEqual := subtle.ConstantTimeCompare(sum, aggregate) == 1
 	ok, err := p.VerifyEqual(aggregate, big.NewInt(amount), proof)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return ErrSumMismatch
+	if post, ferr := settlew5.TryValidateVerifyPublicPost(ctEqual, ok); ferr != nil || !post.Ok {
+		return mapSettleErr(post, ferr, ErrSumMismatch)
 	}
 	return nil
 }

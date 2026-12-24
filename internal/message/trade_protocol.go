@@ -3,6 +3,8 @@ package message
 import (
 	"fmt"
 	"time"
+
+	"github.com/WillBeebe/nexum/v3/internal/message/internal/messagew5"
 )
 
 type SendOptions struct {
@@ -34,8 +36,14 @@ type TradeAudit struct {
 // NewTradeAudit validates and builds local recovery metadata linking a fresh
 // trade ID beside a blocked head without altering relay reservations.
 func NewTradeAudit(nextTradeID string, prior TradeAudit) (TradeAudit, error) {
-	if !validID(nextTradeID) || !validID(prior.TradeID) || !validID(prior.AttemptID) || prior.HeadHash == "" || prior.Disposition == "" {
-		return TradeAudit{}, ErrInvalid
+	dec, err := messagew5.TryValidateTradeAudit(
+		int64(len(nextTradeID)), boundedStr(nextTradeID, 128),
+		int64(len(prior.TradeID)), boundedStr(prior.TradeID, 128),
+		int64(len(prior.AttemptID)), boundedStr(prior.AttemptID, 128),
+		int64(len(prior.HeadHash)), int64(len(prior.Disposition)),
+	)
+	if merr := mapMsgErr(dec, err); merr != nil {
+		return TradeAudit{}, merr
 	}
 	return TradeAudit{
 		TradeID:     nextTradeID,
@@ -79,81 +87,58 @@ func VerifyConversationOrder(records []Record) error {
 	if len(records) == 0 {
 		return nil
 	}
-	byHash := make(map[string]Record, len(records))
-	byID := make(map[string]Record, len(records))
-	convID := records[0].Offer.Terms.ConversationID
-	if convID == "" {
+	if records[0].Offer.Terms.ConversationID == "" {
 		return fmt.Errorf("message: conversation id required: %w", ErrInvalid)
 	}
+	if len(records) > 512 {
+		return fmt.Errorf("message: conversation exceeds 512 records: %w", ErrInvalid)
+	}
+	metas := make([]messagew5.ConvRecordMeta, len(records))
 	for i := range records {
 		if err := records[i].Verify(); err != nil {
 			return err
 		}
 		t := records[i].Offer.Terms
-		if t.ConversationID != convID {
-			return fmt.Errorf("message: conversation id mismatch: %w", ErrInvalid)
-		}
-		h := records[i].Offer.Hash()
-		if _, dup := byHash[h]; dup {
-			return fmt.Errorf("message: duplicate record %s: %w", h, ErrInvalid)
-		}
-		if _, dup := byID[t.ID]; dup {
-			return fmt.Errorf("message: duplicate message id %s: %w", t.ID, ErrInvalid)
-		}
-		byHash[h] = records[i]
-		byID[t.ID] = records[i]
-	}
-	for i := range records {
-		t := records[i].Offer.Terms
-		h := records[i].Offer.Hash()
-		if t.ReplyTo != "" {
-			if t.ReplyTo == t.ID {
-				return fmt.Errorf("message: self-reply %s: %w", t.ID, ErrInvalid)
-			}
-			parent, ok := byID[t.ReplyTo]
-			if !ok {
-				return fmt.Errorf("message: conversation gap: reply target %s missing", t.ReplyTo)
-			}
-			if parent.Offer.Terms.ConversationID != convID {
-				return fmt.Errorf("message: cross-conversation reply target %s: %w", t.ReplyTo, ErrInvalid)
-			}
-			if t.ReplyChain != "" && t.ReplyChain != ReplyChainHash(parent) {
-				return fmt.Errorf("message: reply chain %s does not match reply target %s: %w", t.ReplyChain, t.ReplyTo, ErrInvalid)
-			}
-		}
-		if t.ReplyChain != "" {
-			if t.ReplyChain == h {
-				return fmt.Errorf("message: self-reply chain %s: %w", h, ErrInvalid)
-			}
-			parent, ok := byHash[t.ReplyChain]
-			if !ok {
-				return fmt.Errorf("message: conversation gap: reply chain %s missing", t.ReplyChain)
-			}
-			if parent.Offer.Terms.ConversationID != convID || t.ReplyTo != parent.Offer.Terms.ID {
-				return fmt.Errorf("message: reply chain %s does not match reply target %s: %w", t.ReplyChain, t.ReplyTo, ErrInvalid)
-			}
+		metas[i] = messagew5.ConvRecordMeta{
+			Verified:   true,
+			ConvId:     t.ConversationID,
+			OfferHash:  records[i].Offer.Hash(),
+			Id:         t.ID,
+			ReplyTo:    t.ReplyTo,
+			ReplyChain: t.ReplyChain,
 		}
 	}
-	// Reject ReplyTo cycles (0 = unvisited, 1 = visiting, 2 = visited).
-	state := make(map[string]uint8, len(records))
-	for id := range byID {
-		if state[id] != 0 {
-			continue
-		}
-		cur := id
-		for cur != "" && state[cur] == 0 {
-			state[cur] = 1
-			next := byID[cur].Offer.Terms.ReplyTo
-			if next != "" && state[next] == 1 {
-				return fmt.Errorf("message: reply cycle involving %s: %w", next, ErrInvalid)
-			}
-			cur = next
-		}
-		cur = id
-		for cur != "" && state[cur] == 1 {
-			state[cur] = 2
-			cur = byID[cur].Offer.Terms.ReplyTo
-		}
+	out, err := messagew5.TryVerifyConversationOrder(metas)
+	if err != nil {
+		return fmt.Errorf("message: conversation verification failed: %w", ErrInvalid)
 	}
-	return nil
+	if out.Ok {
+		return nil
+	}
+	switch out.ErrCode {
+	case "conv_id_required":
+		return fmt.Errorf("message: conversation id required: %w", ErrInvalid)
+	case "conv_id_mismatch":
+		return fmt.Errorf("message: conversation id mismatch: %w", ErrInvalid)
+	case "dup_record":
+		return fmt.Errorf("message: duplicate record %s: %w", out.Target, ErrInvalid)
+	case "dup_id":
+		return fmt.Errorf("message: duplicate message id %s: %w", out.Target, ErrInvalid)
+	case "self_reply":
+		return fmt.Errorf("message: self-reply %s: %w", out.Target, ErrInvalid)
+	case "gap_reply_to":
+		return fmt.Errorf("message: conversation gap: reply target %s missing", out.Target)
+	case "cross_conv":
+		return fmt.Errorf("message: cross-conversation reply target %s: %w", out.Target, ErrInvalid)
+	case "chain_mismatch":
+		return fmt.Errorf("message: reply chain %s does not match reply target %s: %w", out.Target, out.Aux, ErrInvalid)
+	case "self_chain":
+		return fmt.Errorf("message: self-reply chain %s: %w", out.Target, ErrInvalid)
+	case "gap_reply_chain":
+		return fmt.Errorf("message: conversation gap: reply chain %s missing", out.Target)
+	case "reply_cycle":
+		return fmt.Errorf("message: reply cycle involving %s: %w", out.Target, ErrInvalid)
+	default:
+		return ErrInvalid
+	}
 }

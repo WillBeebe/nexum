@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/contract"
+	"github.com/WillBeebe/nexum/v3/contract/internal/attestw5"
 	"github.com/WillBeebe/nexum/v3/contract/internal/wire"
 	"github.com/WillBeebe/nexum/v3/contract/trust"
 	"github.com/WillBeebe/nexum/v3/nex"
@@ -95,8 +96,8 @@ var _ TimeAuthority = TimeService{}
 
 func (s TimeService) sign(ctx context.Context, prefix string, body any, after time.Time) (nex.SignedPacket, error) {
 	var zero nex.SignedPacket
-	if s.Clock == nil || s.Signer == nil {
-		return zero, wire.Fail(contract.CodeUntrusted, "clock")
+	if dec, ferr := attestw5.TryTimeSignPre(s.Clock != nil, s.Signer != nil); ferr != nil || !dec.Ok {
+		return zero, mapAttestErr(dec, ferr, contract.CodeUntrusted, "clock")
 	}
 	pub, err := s.Signer.Public()
 	if err != nil {
@@ -115,8 +116,8 @@ func (s TimeService) sign(ctx context.Context, prefix string, body any, after ti
 	if err != nil {
 		return zero, err
 	}
-	if at.IsZero() || at.Before(after) {
-		return zero, wire.Fail(contract.CodeBadTime, "clock")
+	if dec, ferr := attestw5.TryTimeSignClockCheck(at.IsZero(), at.Before(after)); ferr != nil || !dec.Ok {
+		return zero, mapAttestErr(dec, ferr, contract.CodeBadTime, "clock")
 	}
 	req := nex.SignedPacket{
 		Version:        1,
@@ -133,15 +134,15 @@ func (s TimeService) sign(ctx context.Context, prefix string, body any, after ti
 		return zero, err
 	}
 	seen, err := wire.Packet(p, pub, nex.PacketKindAudit, prefix)
-	if err != nil || !seen.Equal(at) || !bytes.Equal(p.PayloadBytes, b) {
-		return zero, wire.Fail(contract.CodeBadPacket, "clock")
+	if dec, ferr := attestw5.TryTimeSignPost(err == nil, err == nil && seen.Equal(at), bytes.Equal(p.PayloadBytes, b)); ferr != nil || !dec.Ok {
+		return zero, mapAttestErr(dec, ferr, contract.CodeBadPacket, "clock")
 	}
 	return p, nil
 }
 
 func (s TimeService) Begin(ctx context.Context, profile, intent string) (nex.SignedPacket, error) {
-	if !wire.Digest.MatchString(profile) || !wire.Digest.MatchString(intent) {
-		return nex.SignedPacket{}, wire.Fail(contract.CodeMalformed, "intent")
+	if dec, ferr := attestw5.TryTimeBeginCheck(wire.Digest.MatchString(profile), wire.Digest.MatchString(intent)); ferr != nil || !dec.Ok {
+		return nex.SignedPacket{}, mapAttestErr(dec, ferr, contract.CodeMalformed, "intent")
 	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -186,8 +187,8 @@ func (s TimeService) Finish(ctx context.Context, challenge nex.SignedPacket, pac
 func SignBracketed(ctx context.Context, codec Codec, signer contract.Signer, view trust.Snapshot, body Attestation, profile TimePolicy, authorities []TimeAuthority, now time.Time) (SignedReport, TimeProof, error) {
 	var zeroPkt SignedReport
 	var zeroProof TimeProof
-	if codec == nil || len(authorities) == 0 || len(authorities) > 8 {
-		return zeroPkt, zeroProof, wire.Fail(contract.CodeBadTime, "authorities")
+	if dec, ferr := attestw5.TrySignBracketedPre(codec != nil, int64(len(authorities))); ferr != nil || !dec.Ok {
+		return zeroPkt, zeroProof, mapAttestErr(dec, ferr, contract.CodeBadTime, "authorities")
 	}
 	profileID, err := ProfileID(profile)
 	if err != nil {
@@ -262,14 +263,14 @@ func ProfileID(profile TimePolicy) (string, error) {
 }
 
 func ChallengeSet(challenges []nex.SignedPacket) (string, error) {
-	if len(challenges) == 0 || len(challenges) > 8 {
-		return "", wire.Fail(contract.CodeBadTime, "count")
+	if dec, ferr := attestw5.TryChallengeSetPre(int64(len(challenges))); ferr != nil || !dec.Ok {
+		return "", mapAttestErr(dec, ferr, contract.CodeBadTime, "count")
 	}
 	ids := make([]string, len(challenges))
 	last := ""
 	for i, c := range challenges {
-		if c.AuthorID <= last {
-			return "", wire.Fail(contract.CodeBadTime, "order")
+		if dec, ferr := attestw5.TryChallengeSetOrderOk(c.AuthorID > last); ferr != nil || !dec.Ok {
+			return "", mapAttestErr(dec, ferr, contract.CodeBadTime, "order")
 		}
 		last = c.AuthorID
 		id, err := c.TryPacketHash()
@@ -305,8 +306,15 @@ func makeRoster(p TimePins, l *trust.Ledger) (roster, error) {
 	v := p.Policy
 	q, qok := wire.Number(v.Quorum)
 	span, sok := wire.Number(v.MaxSpanMS)
-	if v.Schema != TimePolicySchema || v.FariSHA256 != PolicySHA256 || !qok || q == 0 || q > uint64(len(v.Authorities)) || len(v.Authorities) > 8 || !sok || span == 0 || span > 300000 || p.MaxAge <= 0 || !wire.Identifier.MatchString(p.RootOperator) || !wire.Identifier.MatchString(p.SignerOperator) {
-		return r, bad
+	if dec, ferr := attestw5.TryMakeRosterHeaderCheck(
+		v.Schema == TimePolicySchema,
+		v.FariSHA256 == PolicySHA256,
+		qok, q, int64(len(v.Authorities)),
+		sok, span, int64(p.MaxAge),
+		wire.Identifier.MatchString(p.RootOperator),
+		wire.Identifier.MatchString(p.SignerOperator),
+	); ferr != nil || !dec.Ok {
+		return r, mapAttestErr(dec, ferr, contract.CodeUntrusted, "time_policy")
 	}
 	r.threshold = int(q)
 	r.span = time.Duration(span) * time.Millisecond
@@ -329,8 +337,13 @@ func makeRoster(p TimePins, l *trust.Ledger) (roster, error) {
 		until, valid := wire.Time(k.Until)
 		radius, rok := wire.Number(k.ErrorMS)
 		id := k.Key.ID()
-		if !ok || !valid || !from.Before(until) || !rok || radius == 0 || radius > 30000 || k.Key.Validate() != nil || id <= last || !wire.Identifier.MatchString(k.Operator) || ops[k.Operator] || l.UsesSigningKey(k.Key.Signing) || used[string(k.Key.Signing)] {
-			return r, bad
+		if dec, ferr := attestw5.TryMakeRosterAuthorityCheck(
+			ok, valid, ok && valid && from.Before(until),
+			rok, radius, k.Key.Validate() == nil, id > last,
+			wire.Identifier.MatchString(k.Operator), ops[k.Operator],
+			l.UsesSigningKey(k.Key.Signing), used[string(k.Key.Signing)],
+		); ferr != nil || !dec.Ok {
+			return r, mapAttestErr(dec, ferr, contract.CodeUntrusted, "time_policy")
 		}
 		last = id
 		ops[k.Operator] = true
@@ -354,8 +367,8 @@ func checkTime(proof []byte, r roster, a Attestation, pid, packetHash string, at
 	if err := wire.Decode(proof, 2<<20, &v); err != nil {
 		return b, err
 	}
-	if v.Schema != ProofSchema || len(v.Pairs) < 1 || len(v.Pairs) > 8 {
-		return b, wire.Fail(contract.CodeBadTime, "pairs")
+	if dec, ferr := attestw5.TryCheckTimePre(v.Schema == ProofSchema, int64(len(v.Pairs))); ferr != nil || !dec.Ok {
+		return b, mapAttestErr(dec, ferr, contract.CodeBadTime, "pairs")
 	}
 	want, err := Intent(a)
 	if err != nil {
@@ -389,15 +402,28 @@ func checkTime(proof []byte, r roster, a Attestation, pid, packetHash string, at
 		if err != nil {
 			return b, err
 		}
-		if start.Schema != ChallengeSchema || start.ProfileSHA256 != r.profile || start.IntentSHA256 != want || !wire.Digest.MatchString(start.Nonce) || start.Nonce == strings.Repeat("0", 64) || nonces[start.Nonce] || end != (TimeReceipt{StampSchema, cid, pid, packetHash}) {
-			return b, wire.Fail(contract.CodeBadTime, "binding")
-		}
-		nonces[start.Nonce] = true
 		lo := before.Add(-pin.radius)
 		hi := after.Add(pin.radius)
-		if after.Before(before) || lo.Before(pin.from) || !hi.Before(pin.until) || at.Before(lo) || at.After(hi) {
-			return b, wire.Fail(contract.CodeBadTime, "interval")
+		dec, perr := attestw5.TryCheckTimePairEval(attestw5.CheckTimePairSpec{
+			HasPin:          ok,
+			ReceiptAuthorEq: p.AuthorID == c.AuthorID,
+			StartSchemaEq:   start.Schema == ChallengeSchema,
+			ProfileEq:       start.ProfileSHA256 == r.profile,
+			IntentEq:        start.IntentSHA256 == want,
+			NonceOk:         wire.Digest.MatchString(start.Nonce),
+			NonceNonzero:    start.Nonce != strings.Repeat("0", 64),
+			NonceDup:        nonces[start.Nonce],
+			EndEq:           end == (TimeReceipt{StampSchema, cid, pid, packetHash}),
+			AfterBefore:     !after.Before(before),
+			LoBeforeFrom:    lo.Before(pin.from),
+			HiBeforeUntil:   hi.Before(pin.until),
+			AtBeforeLo:      at.Before(lo),
+			AtAfterHi:       at.After(hi),
+		})
+		if aerr := mapAttestErr(dec, perr, contract.CodeBadTime, "binding"); aerr != nil {
+			return b, aerr
 		}
+		nonces[start.Nonce] = true
 		if b.lo.IsZero() || lo.Before(b.lo) {
 			b.lo = lo
 		}

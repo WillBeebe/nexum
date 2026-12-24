@@ -1,0 +1,20 @@
+generator gen_ct_len
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 65600
+end
+
+property prop_offer_ciphertext_bounds
+  forall ct_len: Int64 from gen_ct_len
+  invariant prop_state_and_bounds_safe(ct_len)
+  max_cases 64
+  shrink_max_steps 4
+end
+
+scenario messagew5_lifecycle
+  entry sample_messagew5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_messagew5_lifecycle(0) "messagew5_lifecycle_ok"
+end

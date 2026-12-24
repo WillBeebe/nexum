@@ -1,0 +1,416 @@
+fari 5
+export application contractw5
+
+profile
+  name "nex_contractw5_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 134217728
+  max_call_depth 32
+end
+
+export record WireDecision
+  ok: Bool
+  code: Utf8<0, 32>
+  field: Utf8<0, 64>
+end
+
+export record NumberOutcome
+  ok: Bool
+  val: UInt64
+end
+
+export record TimeOutcome
+  ok: Bool
+  unix_sec: Int64
+  nsec: Int64
+end
+
+export record JsonDepthState
+  ok: Bool
+  err_code: Utf8<0, 32>
+  err_field: Utf8<0, 32>
+  depth: Int64
+  quoted: Bool
+  escaped: Bool
+end
+
+export record PacketMetaSpec
+  time_ok: Bool
+  enc_ok: Bool
+  enc_len: Int64
+  payload_len: Int64
+  gen_err: Bool
+  version: Int64
+  want_version: Int64
+  kind_eq: Bool
+  stream_id_eq: Bool
+  seq: UInt64
+  total_packets: UInt64
+  prev_hash_eq: Bool
+  pub_ok: Bool
+  sig_ok: Bool
+  prefix: Utf8<0, 64>
+end
+
+pure fn ok_wdec() -> WireDecision
+  WireDecision { ok: true, code: "", field: "" }
+end
+
+pure fn err_wdec(code: Utf8<0, 32>, field: Utf8<0, 64>) -> WireDecision
+  WireDecision { ok: false, code: code, field: field }
+end
+
+pure fn is_ascii_alpha(b: UInt8) -> Bool
+  (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+end
+
+pure fn is_ascii_digit(b: UInt8) -> Bool
+  b >= 48u8 && b <= 57u8
+end
+
+pure fn is_lower_hex(b: UInt8) -> Bool
+  is_ascii_digit(b) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn is_ident_first(b: UInt8) -> Bool
+  is_ascii_alpha(b) || is_ascii_digit(b)
+end
+
+pure fn is_ident_rest(b: UInt8) -> Bool
+  is_ident_first(b) || b == 46u8 || b == 95u8 || b == 58u8 || b == 47u8 || b == 45u8
+end
+
+export pure fn valid_identifier(raw_len: Int64, s: Utf8<0, 256>) -> Bool
+  if raw_len < 1i64 || raw_len > 128i64 || raw_len != (s.byte_len() as Int64) then
+    return false
+  end
+  if !is_ident_first(s.byte_at(0u64).unwrap_or(0u8)) then
+    return false
+  end
+  let n: UInt64 = (raw_len as UInt64)
+  repeat max_iters 130 with i: UInt64 = 1u64
+    if i >= n then
+      break true
+    end
+    if !is_ident_rest(s.byte_at(i).unwrap_or(0u8)) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn valid_digest(raw_len: Int64, s: Utf8<0, 128>) -> Bool
+  if raw_len != 64i64 || s.byte_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= 64u64 then
+      break true
+    end
+    if !is_lower_hex(s.byte_at(i).unwrap_or(0u8)) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn valid_session_id(raw_len: Int64, s: Utf8<0, 64>) -> Bool
+  if raw_len != 32i64 || s.byte_len() != 32u64 then
+    return false
+  end
+  repeat max_iters 34 with i: UInt64 = 0u64
+    if i >= 32u64 then
+      break true
+    end
+    if !is_lower_hex(s.byte_at(i).unwrap_or(0u8)) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn valid_env_name(raw_len: Int64, s: Utf8<0, 128>) -> Bool
+  if raw_len < 1i64 || raw_len > 64i64 || raw_len != (s.byte_len() as Int64) then
+    return false
+  end
+  let b0: UInt8 = s.byte_at(0u64).unwrap_or(0u8)
+  if !((b0 >= 65u8 && b0 <= 90u8) || b0 == 95u8) then
+    return false
+  end
+  let n: UInt64 = (raw_len as UInt64)
+  repeat max_iters 66 with i: UInt64 = 1u64
+    if i >= n then
+      break true
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if !((b >= 65u8 && b <= 90u8) || is_ascii_digit(b) || b == 95u8) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn parse_canonical_uint64(raw_len: Int64, s: Utf8<0, 64>) -> NumberOutcome
+  if raw_len < 1i64 || raw_len > 20i64 || raw_len != (s.byte_len() as Int64) then
+    return NumberOutcome { ok: false, val: 0u64 }
+  end
+  let b0: UInt8 = s.byte_at(0u64).unwrap_or(0u8)
+  if raw_len == 1i64 then
+    if is_ascii_digit(b0) then
+      return NumberOutcome { ok: true, val: ((b0 - 48u8) as UInt64) }
+    end
+    return NumberOutcome { ok: false, val: 0u64 }
+  end
+  if b0 < 49u8 || b0 > 57u8 then
+    return NumberOutcome { ok: false, val: 0u64 }
+  end
+  let n: UInt64 = (raw_len as UInt64)
+  let max_div10: UInt64 = 1844674407370955161u64
+  repeat max_iters 22 with i: UInt64 = 0u64, acc: UInt64 = 0u64
+    if i >= n then
+      break NumberOutcome { ok: true, val: acc }
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if !is_ascii_digit(b) then
+      break NumberOutcome { ok: false, val: 0u64 }
+    end
+    let d: UInt64 = ((b - 48u8) as UInt64)
+    if acc > max_div10 || (acc == max_div10 && d > 5u64) then
+      break NumberOutcome { ok: false, val: 0u64 }
+    end
+    continue(i + 1u64, acc * 10u64 + d)
+  end
+end
+
+pure fn parse_two_digits(s: Utf8<0, 64>, pos: UInt64) -> Int64
+  let a: UInt8 = s.byte_at(pos).unwrap_or(0u8)
+  let b: UInt8 = s.byte_at(pos + 1u64).unwrap_or(0u8)
+  if !is_ascii_digit(a) || !is_ascii_digit(b) then
+    -1i64
+  else
+    ((a - 48u8) as Int64) * 10i64 + ((b - 48u8) as Int64)
+  end
+end
+
+pure fn parse_four_digits(s: Utf8<0, 64>, pos: UInt64) -> Int64
+  let hi: Int64 = parse_two_digits(s, pos)
+  let lo: Int64 = parse_two_digits(s, pos + 2u64)
+  if hi < 0i64 || lo < 0i64 then
+    -1i64
+  else
+    hi * 100i64 + lo
+  end
+end
+
+pure fn is_leap_year(y: Int64) -> Bool
+  (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+end
+
+pure fn days_in_month(y: Int64, m: Int64) -> Int64
+  if m == 2i64 then
+    if is_leap_year(y) then 29i64 else 28i64 end
+  else
+    if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 then 30i64 else 31i64 end
+  end
+end
+
+pure fn days_from_civil(yr: Int64, mo: Int64, dy: Int64) -> Int64
+  let adj_y: Int64 = if mo <= 2i64 then yr - 1i64 else yr end
+  let era: Int64 = if adj_y >= 0i64 then adj_y / 400i64 else (adj_y - 399i64) / 400i64 end
+  let yoe: Int64 = adj_y - era * 400i64
+  let adj_m: Int64 = if mo > 2i64 then mo - 3i64 else mo + 9i64 end
+  let doy: Int64 = (153i64 * adj_m + 2i64) / 5i64 + dy - 1i64
+  let doe: Int64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+  era * 146097i64 + doe - 719468i64
+end
+
+pure fn scale_frac_nsec(digits: UInt64, acc: Int64) -> Int64
+  repeat max_iters 10 with rem: UInt64 = 9u64 - digits, s_acc: Int64 = acc
+    if rem == 0u64 then
+      break s_acc
+    end
+    continue(rem - 1u64, s_acc * 10i64)
+  end
+end
+
+# parse_canonical_utc_time enforces Go's canonical RFC3339Nano UTC layout
+# ("YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn]Z" with no trailing fractional zeros and non-zero time.Time).
+export pure fn parse_canonical_utc_time(raw_len: Int64, s: Utf8<0, 64>) -> TimeOutcome
+  if raw_len < 20i64 || raw_len > 30i64 || raw_len != (s.byte_len() as Int64) then
+    return TimeOutcome { ok: false, unix_sec: 0i64, nsec: 0i64 }
+  end
+  let n: UInt64 = (raw_len as UInt64)
+  if s.byte_at(4u64).unwrap_or(0u8) != 45u8 || s.byte_at(7u64).unwrap_or(0u8) != 45u8 || s.byte_at(10u64).unwrap_or(0u8) != 84u8 || s.byte_at(13u64).unwrap_or(0u8) != 58u8 || s.byte_at(16u64).unwrap_or(0u8) != 58u8 then
+    return TimeOutcome { ok: false, unix_sec: 0i64, nsec: 0i64 }
+  end
+  if s.byte_at(n - 1u64).unwrap_or(0u8) != 90u8 then
+    return TimeOutcome { ok: false, unix_sec: 0i64, nsec: 0i64 }
+  end
+  let yr: Int64 = parse_four_digits(s, 0u64)
+  let mo: Int64 = parse_two_digits(s, 5u64)
+  let dy: Int64 = parse_two_digits(s, 8u64)
+  let hr: Int64 = parse_two_digits(s, 11u64)
+  let mn: Int64 = parse_two_digits(s, 14u64)
+  let sc: Int64 = parse_two_digits(s, 17u64)
+  if yr < 0i64 || mo < 1i64 || mo > 12i64 || dy < 1i64 || dy > days_in_month(yr, mo) || hr < 0i64 || hr > 23i64 || mn < 0i64 || mn > 59i64 || sc < 0i64 || sc > 59i64 then
+    return TimeOutcome { ok: false, unix_sec: 0i64, nsec: 0i64 }
+  end
+  let frac_res: (Bool, Int64) = if n == 20u64 then
+    (true, 0i64)
+  else
+    if s.byte_at(19u64).unwrap_or(0u8) != 46u8 then
+      (false, 0i64)
+    else
+      let frac_len: UInt64 = (n - 1u64) - 20u64
+      if frac_len < 1u64 || frac_len > 9u64 then
+        (false, 0i64)
+      else
+        if s.byte_at(n - 2u64).unwrap_or(0u8) == 48u8 then
+          (false, 0i64)
+        else
+          repeat max_iters 12 with p: UInt64 = 20u64, acc: Int64 = 0i64
+            if p >= n - 1u64 then
+              break (true, scale_frac_nsec(frac_len, acc))
+            end
+            let fb: UInt8 = s.byte_at(p).unwrap_or(0u8)
+            if !is_ascii_digit(fb) then
+              break (false, 0i64)
+            end
+            continue(p + 1u64, acc * 10i64 + ((fb - 48u8) as Int64))
+          end
+        end
+      end
+    end
+  end
+  if !frac_res.0 then
+    return TimeOutcome { ok: false, unix_sec: 0i64, nsec: 0i64 }
+  end
+  let nsec: Int64 = frac_res.1
+  if yr == 1i64 && mo == 1i64 && dy == 1i64 && hr == 0i64 && mn == 0i64 && sc == 0i64 && nsec == 0i64 then
+    return TimeOutcome { ok: false, unix_sec: 0i64, nsec: 0i64 }
+  end
+  let days: Int64 = days_from_civil(yr, mo, dy)
+  let unix_sec: Int64 = days * 86400i64 + hr * 3600i64 + mn * 60i64 + sc
+  TimeOutcome { ok: true, unix_sec: unix_sec, nsec: nsec }
+end
+
+export pure fn check_decode_bounds(raw_len: Int64, limit: Int64, utf8_ok: Bool) -> WireDecision
+  if raw_len < 0i64 || limit < 0i64 || raw_len > limit then
+    return err_wdec("limit", "bytes")
+  end
+  if !utf8_ok then
+    return err_wdec("malformed", "utf8")
+  end
+  ok_wdec()
+end
+
+export pure fn scan_json_depth_chunk(st: JsonDepthState, chunk: Seq<UInt8, 0, 65537>) -> JsonDepthState
+  if !st.ok then
+    return st
+  end
+  let n: UInt64 = chunk.len()
+  repeat max_iters 65539 with i: UInt64 = 0u64, depth: Int64 = st.depth, quoted: Bool = st.quoted, escaped: Bool = st.escaped
+    if i >= n then
+      break JsonDepthState { ok: true, err_code: "", err_field: "", depth: depth, quoted: quoted, escaped: escaped }
+    end
+    let c: UInt8 = chunk.get(i).unwrap_or(0u8)
+    if quoted then
+      if escaped then
+        continue(i + 1u64, depth, true, false)
+      end
+      if c == 92u8 then
+        continue(i + 1u64, depth, true, true)
+      end
+      if c == 34u8 then
+        continue(i + 1u64, depth, false, false)
+      end
+      continue(i + 1u64, depth, true, false)
+    end
+    if c == 34u8 then
+      continue(i + 1u64, depth, true, false)
+    end
+    if c == 91u8 || c == 123u8 then
+      let nd: Int64 = depth + 1i64
+      if nd > 32i64 then
+        break JsonDepthState { ok: false, err_code: "limit", err_field: "depth", depth: nd, quoted: false, escaped: false }
+      end
+      continue(i + 1u64, nd, false, false)
+    end
+    if c == 93u8 || c == 125u8 then
+      continue(i + 1u64, depth - 1i64, false, false)
+    end
+    continue(i + 1u64, depth, false, false)
+  end
+end
+
+export pure fn validate_packet_meta(spec: PacketMetaSpec) -> WireDecision
+  if !spec.enc_ok || spec.enc_len > 98304i64 || spec.payload_len > 65536i64 then
+    return err_wdec("limit", spec.prefix)
+  end
+  if !spec.time_ok || spec.gen_err || spec.version != spec.want_version || !spec.kind_eq || !spec.stream_id_eq || spec.seq != 0u64 || spec.total_packets != 1u64 || !spec.prev_hash_eq || !spec.pub_ok || !spec.sig_ok then
+    return err_wdec("bad_packet", spec.prefix)
+  end
+  ok_wdec()
+end
+
+export pure fn validate_check_signed(pkt_ok: Bool, time_eq: Bool, body_eq: Bool, prefix: Utf8<0, 64>) -> WireDecision
+  if !pkt_ok then
+    return err_wdec("bad_packet", prefix)
+  end
+  if !time_eq || !body_eq then
+    return err_wdec("bad_packet", prefix)
+  end
+  ok_wdec()
+end
+
+export pure fn validate_prepare_packet(body_len: Int64, pub_ok: Bool, at_zero: Bool, prefix: Utf8<0, 64>) -> WireDecision
+  if body_len < 0i64 || body_len > 65536i64 then
+    return err_wdec("limit", prefix)
+  end
+  if !pub_ok || at_zero then
+    return err_wdec("bad_packet", prefix)
+  end
+  ok_wdec()
+end
+
+export pure fn validate_local_signer_new(id_pub_ok: Bool, pub_valid: Bool) -> WireDecision
+  if !id_pub_ok || !pub_valid then
+    return err_wdec("untrusted", "signer")
+  end
+  ok_wdec()
+end
+
+export pure fn validate_local_signer_sign(has_signer: Bool, author_id_empty: Bool, author_id_matches: Bool) -> WireDecision
+  if !has_signer then
+    return err_wdec("untrusted", "signer")
+  end
+  if !author_id_empty && !author_id_matches then
+    return err_wdec("bad_packet", "author_id")
+  end
+  ok_wdec()
+end
+
+export pure fn prop_uint64_and_json_depth_bounds(depth_n: Int64) -> Bool
+  let u0: NumberOutcome = parse_canonical_uint64(1i64, "0")
+  let u_max: NumberOutcome = parse_canonical_uint64(20i64, "18446744073709551615")
+  let u_ovf: NumberOutcome = parse_canonical_uint64(20i64, "18446744073709551616")
+  let u_lead0: NumberOutcome = parse_canonical_uint64(2i64, "01")
+  let chunk: Seq<UInt8, 0, 65537> = [123u8, 34u8, 91u8, 34u8, 125u8]
+  let st_in: JsonDepthState = JsonDepthState { ok: true, err_code: "", err_field: "", depth: depth_n, quoted: false, escaped: false }
+  let st_out: JsonDepthState = scan_json_depth_chunk(st_in, chunk)
+  let want_ok: Bool = depth_n < 32i64
+  u0.ok && u0.val == 0u64 && u_max.ok && !u_ovf.ok && !u_lead0.ok && (st_out.ok == want_ok)
+end
+
+export pure fn sample_contractw5_lifecycle(_seed: Int64) -> Bool
+  let id_ok: Bool = valid_identifier(7i64, "repo:v1") && !valid_identifier(0i64, "") && !valid_identifier(129i64, "")
+  let dig_ok: Bool = valid_digest(64i64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  let sid_ok: Bool = valid_session_id(32i64, "1234567890abcdef1234567890abcdef")
+  let env_ok: Bool = valid_env_name(8i64, "MY_ENV_1") && !valid_env_name(1i64, "1")
+  let t1: TimeOutcome = parse_canonical_utc_time(20i64, "2026-12-20T12:00:00Z")
+  let t2: TimeOutcome = parse_canonical_utc_time(30i64, "2026-12-20T12:00:00.123456789Z")
+  let t_bad0: TimeOutcome = parse_canonical_utc_time(20i64, "0001-01-01T00:00:00Z")
+  let t_bad_tz: TimeOutcome = parse_canonical_utc_time(25i64, "2026-12-20T12:00:00+00:00")
+  let t_bad_trail: TimeOutcome = parse_canonical_utc_time(24i64, "2026-12-20T12:00:00.100Z")
+  id_ok && dig_ok && sid_ok && env_ok && t1.ok && t2.ok && !t_bad0.ok && !t_bad_tz.ok && !t_bad_trail.ok
+end

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/contract"
+	"github.com/WillBeebe/nexum/v3/contract/internal/attestw5"
 	policy "github.com/WillBeebe/nexum/v3/contract/internal/histpolicy"
 	"github.com/WillBeebe/nexum/v3/contract/internal/wire"
 	"github.com/WillBeebe/nexum/v3/contract/trust"
@@ -26,65 +27,36 @@ type Historical struct {
 
 func checkRef(b []byte, ref contract.Ref, max uint64) error {
 	n, ok := wire.Number(ref.Size)
-	if !ok || n > max || n == 0 || ref.MediaType != "application/json" || uint64(len(b)) != n {
-		return wire.Fail(contract.CodeDigestMismatch, "ref")
-	}
 	r := nex.ArtifactRef{Digest: ref.SHA256, Size: n, MediaType: ref.MediaType}
-	if r.Verify(bytes.NewReader(b)) != nil {
-		return wire.Fail(contract.CodeDigestMismatch, "bytes")
-	}
-	return nil
+	dec, err := attestw5.TryCheckRefMatch(ok, n, max, int64(len(ref.MediaType)), boundedAttestStr(ref.MediaType, 32), uint64(len(b)), r.Verify(bytes.NewReader(b)) == nil)
+	return mapAttestErr(dec, err, contract.CodeDigestMismatch, "ref")
 }
 
 func matches(a Attestation, w Expect, m *nex.EvidenceManifest) bool {
-	for _, s := range []string{w.Domain, w.Principal, w.Role, w.Scope, w.Audience, w.Kind, w.Subject} {
-		if !wire.Identifier.MatchString(s) {
-			return false
-		}
-	}
-	if a.Schema != Schema || a.Domain != w.Domain || a.Principal != w.Principal || a.Scope != w.Scope || a.Audience != w.Audience || a.Role != w.Role || a.Kind != w.Kind || a.Subject != w.Subject || !reflect.DeepEqual(a.Attempt, w.Attempt) || !reflect.DeepEqual(a.Manifest, w.Manifest) || a.Previous != w.Previous {
-		return false
-	}
-	k, ok := roleKind(a.Kind, a.Role)
-	if !ok {
-		return false
-	}
-	if a.Previous != "" && (k != policy.EvidenceKindClaim || !wire.Digest.MatchString(a.Previous)) {
-		return false
-	}
-	if !validateAttempt(a.Attempt) {
-		return false
-	}
-	switch k {
-	case policy.EvidenceKindReport:
-		if a.Attempt == nil {
-			return m == nil
-		}
-		if m == nil {
-			return false
-		}
+	idsValid := wire.Identifier.MatchString(w.Domain) && wire.Identifier.MatchString(w.Principal) && wire.Identifier.MatchString(w.Role) && wire.Identifier.MatchString(w.Scope) && wire.Identifier.MatchString(w.Audience) && wire.Identifier.MatchString(w.Kind) && wire.Identifier.MatchString(w.Subject)
+	fieldsEq := a.Schema == Schema && a.Domain == w.Domain && a.Principal == w.Principal && a.Scope == w.Scope && a.Audience == w.Audience && a.Role == w.Role && a.Kind == w.Kind && a.Subject == w.Subject && reflect.DeepEqual(a.Attempt, w.Attempt) && reflect.DeepEqual(a.Manifest, w.Manifest) && a.Previous == w.Previous
+	k, rkOK := roleKind(a.Kind, a.Role)
+	var manifestReportMatch bool
+	if k == policy.EvidenceKindReport && a.Attempt != nil && m != nil {
 		size, _ := wire.Number(a.Payload.Size)
 		for _, o := range m.Outputs {
 			if o.Name == "report" {
-				return o.Ref.Digest == a.Payload.SHA256 && o.Ref.Size == size && o.Ref.MediaType == a.Payload.MediaType
+				manifestReportMatch = o.Ref.Digest == a.Payload.SHA256 && o.Ref.Size == size && o.Ref.MediaType == a.Payload.MediaType
+				break
 			}
 		}
-	case policy.EvidenceKindClaim:
-		return a.Attempt == nil && m == nil
-	case policy.EvidenceKindGrant:
-		return a.Attempt != nil && m == nil
-	case policy.EvidenceKindReceipt:
-		return a.Attempt != nil && m != nil
 	}
-	return false
+	ok, err := attestw5.TryMatchesExpect(idsValid, fieldsEq, rkOK, int64(k), a.Previous != "", wire.Digest.MatchString(a.Previous), validateAttempt(a.Attempt), a.Attempt != nil, m != nil, manifestReportMatch)
+	return err == nil && ok
 }
 
 // VerifyHistorical authenticates bytes and a time bracket, not the native
 // payload semantics. Its output is intentionally not Verified or a live lease.
 func VerifyHistorical(in Archive, anchor trust.Anchor, pins TimePins, want Expect, now time.Time) (Historical, error) {
 	var none Historical
-	if now.IsZero() || want.Domain != anchor.Domain || want.MaxAge <= 0 || want.MaxBytes == 0 {
-		return none, wire.Fail(contract.CodeUntrusted, "expect")
+	exDec, exErr := attestw5.TryValidateVerifyExpect(true, now.IsZero(), want.Domain == anchor.Domain, int64(want.MaxAge), want.MaxBytes)
+	if aerr := mapAttestErr(exDec, exErr, contract.CodeUntrusted, "expect"); aerr != nil {
+		return none, aerr
 	}
 	l, err := trust.ReplayPinned(in.Log, anchor, now)
 	if err != nil {
@@ -145,11 +117,39 @@ func VerifyHistorical(in Archive, anchor trust.Anchor, pins TimePins, want Expec
 	}
 	// Use the outer hull, not the best subset of timestamps. A single trusted
 	// pair suffices to bound signing if the configured threshold assumption holds.
-	fresh := !pins.AsOf.IsZero() && !pins.AsOf.After(now) && now.Before(pins.AsOf.Add(pins.MaxAge)) && !pins.AsOf.Before(b.hi) && !l.CheckpointAt().Before(b.hi)
-	ordered := !b.hi.After(now) && b.hi.Sub(b.lo) <= r.span
-	keyOK := !b.lo.Before(window.From) && b.hi.Before(window.Until)
-	dataOK := b.hi.Before(expires) && b.hi.Before(at.Add(want.MaxAge))
-	result, err := policy.History(fresh, window.Compromised || b.compromised || slices.Contains(pins.BlockedKeys, p.AuthorID) || slices.Contains(pins.BlockedKeys, anchor.Root.ID()), b.count >= r.threshold, ordered, keyOK, dataOK, matches(a, want, m))
+	asOfPlusMax := pins.AsOf.Add(pins.MaxAge)
+	atPlusMax := at.Add(want.MaxAge)
+	cpAt := l.CheckpointAt()
+	flags, ferr := attestw5.TryEvalHistoricalFlags(attestw5.HistFlagsInput{
+		AsOfZero:        pins.AsOf.IsZero(),
+		AsOfSec:         pins.AsOf.Unix(),
+		AsOfNsec:        int64(pins.AsOf.Nanosecond()),
+		PinsMaxAgeNs:    int64(pins.MaxAge),
+		NowSec:          now.Unix(),
+		NowNsec:         int64(now.Nanosecond()),
+		BLoSec:          b.lo.Unix(),
+		BLoNsec:         int64(b.lo.Nanosecond()),
+		BHiSec:          b.hi.Unix(),
+		BHiNsec:         int64(b.hi.Nanosecond()),
+		CheckpointSec:   cpAt.Unix(),
+		CheckpointNsec:  int64(cpAt.Nanosecond()),
+		SpanNs:          int64(r.span),
+		BSpanLeRSpan:    b.hi.Sub(b.lo) <= r.span,
+		WinFromSec:      window.From.Unix(),
+		WinFromNsec:     int64(window.From.Nanosecond()),
+		WinUntilSec:     window.Until.Unix(),
+		WinUntilNsec:    int64(window.Until.Nanosecond()),
+		ExpSec:          expires.Unix(),
+		ExpNsec:         int64(expires.Nanosecond()),
+		AtPlusMaxSec:    atPlusMax.Unix(),
+		AtPlusMaxNsec:   int64(atPlusMax.Nanosecond()),
+		AsOfPlusMaxSec:  asOfPlusMax.Unix(),
+		AsOfPlusMaxNsec: int64(asOfPlusMax.Nanosecond()),
+	})
+	if ferr != nil {
+		return none, ferr
+	}
+	result, err := policy.History(flags.Fresh, window.Compromised || b.compromised || slices.Contains(pins.BlockedKeys, p.AuthorID) || slices.Contains(pins.BlockedKeys, anchor.Root.ID()), b.count >= r.threshold, flags.Ordered, flags.KeyOk, flags.DataOk, matches(a, want, m))
 	if err != nil {
 		return none, err
 	}

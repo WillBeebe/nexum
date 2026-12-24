@@ -6,11 +6,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/contract"
+	"github.com/WillBeebe/nexum/v3/contract/internal/trustw5"
 	"github.com/WillBeebe/nexum/v3/contract/internal/wire"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
@@ -85,8 +85,9 @@ func (f *FileKeyLog) readFloorLocked(domain, rootID string) (Head, bool, error) 
 		return Head{}, false, wire.Fail(contract.CodeMalformed, "floor_store")
 	}
 	seq, ok := wire.Number(rec.Floor.Sequence)
-	if rec.Schema != floorRecordSchema || rec.Domain != domain || rec.RootID != rootID || !ok || seq == 0 || seq > maxEvents || !wire.Digest.MatchString(rec.Floor.Hash) {
-		return Head{}, false, wire.Fail(contract.CodeFork, "floor_store")
+	dec, derr := trustw5.TryStoreReadFloorCheck(rec.Schema == floorRecordSchema, rec.Domain == domain, rec.RootID == rootID, ok, seq, wire.Digest.MatchString(rec.Floor.Hash))
+	if terr := mapTrustErr(dec, derr, contract.CodeFork, "floor_store"); terr != nil {
+		return Head{}, false, terr
 	}
 	return rec.Floor, true, nil
 }
@@ -149,15 +150,16 @@ func (f *FileKeyLog) SeedFloor(ctx context.Context, anchor Anchor) error {
 	}
 	rootID := anchor.Root.ID()
 	return f.withLock(anchor.Domain, rootID, func() error {
-		cur, exists, err := f.readFloorLocked(anchor.Domain, rootID)
-		if err != nil {
+		if cur, exists, err := f.readFloorLocked(anchor.Domain, rootID); err != nil {
 			return err
-		}
-		if exists {
-			if cur == anchor.Floor {
+		} else {
+			dec, derr := trustw5.TryStoreSeedFloorCheck(exists, exists && cur == anchor.Floor)
+			if terr := mapTrustErr(dec, derr, contract.CodeConflict, "floor"); terr != nil {
+				return terr
+			}
+			if dec.Action == "noop" {
 				return nil
 			}
-			return wire.Fail(contract.CodeConflict, "floor")
 		}
 		return f.writeFloorLocked(anchor.Domain, rootID, anchor.Floor)
 	})
@@ -208,48 +210,52 @@ func (f *FileKeyLog) Append(ctx context.Context, signer contract.Signer, e Event
 			return zero, err
 		}
 	}
-	if signer == nil || now.IsZero() {
-		return zero, wire.Fail(contract.CodeUntrusted, "signer")
-	}
-	pub, err := signer.Public()
-	if err != nil || pub.Validate() != nil {
-		return zero, wire.Fail(contract.CodeUntrusted, "signer")
+	var pub nex.Public
+	var pubErr error
+	if signer != nil {
+		pub, pubErr = signer.Public()
 	}
 	seq, ok := wire.Number(e.Sequence)
-	if e.Schema != EventSchema || !wire.Identifier.MatchString(e.Domain) || !ok || seq == 0 || seq > maxEvents || !wire.Digest.MatchString(e.Previous) {
-		return zero, wire.Fail(contract.CodeMalformed, "event")
+	var tupleOK, fromOK, untilOK, fromEqNow, untilGtNow, dKeyValid, dSigningEqPub, dIDEqPub bool
+	if e.Next != nil {
+		d := e.Next
+		tupleOK = wire.Identifier.MatchString(d.Principal) && wire.Identifier.MatchString(d.Role) && wire.Identifier.MatchString(d.Scope)
+		from, fok := wire.Time(d.NotBefore)
+		until, uok := wire.Time(d.NotAfter)
+		fromOK, untilOK = fok, uok
+		fromEqNow = fok && from.Equal(now)
+		untilGtNow = uok && until.After(now)
+		dKeyValid = d.Key.Validate() == nil
+		dSigningEqPub = bytes.Equal(d.Key.Signing, pub.Signing)
+		dIDEqPub = d.Key.ID() == pub.ID()
 	}
-	if seq == 1 && e.Previous != wire.Hash(nil) {
-		return zero, wire.Fail(contract.CodeMalformed, "previous")
-	}
-	bad := wire.Fail(contract.CodeMalformed, "transition")
-	switch e.Op {
-	case "delegate":
-		if e.Target != "" || e.Next == nil || e.Reason != "" {
-			return zero, bad
-		}
-	case "rotate":
-		if !wire.Digest.MatchString(e.Target) || e.Next == nil || e.Reason != "" {
-			return zero, bad
-		}
-	case "revoke":
-		if !wire.Digest.MatchString(e.Target) || e.Next != nil || !slices.Contains([]string{"compromise", "withdrawn", "superseded"}, e.Reason) {
-			return zero, bad
-		}
-	default:
-		return zero, bad
-	}
-	if d := e.Next; d != nil {
-		for _, s := range []string{d.Principal, d.Role, d.Scope} {
-			if !wire.Identifier.MatchString(s) {
-				return zero, bad
-			}
-		}
-		from, ok := wire.Time(d.NotBefore)
-		until, valid := wire.Time(d.NotAfter)
-		if !ok || !valid || !from.Equal(now) || !until.After(now) || d.Key.Validate() != nil || bytes.Equal(d.Key.Signing, pub.Signing) || d.Key.ID() == pub.ID() {
-			return zero, bad
-		}
+	dec, aerr := trustw5.TryStoreAppendCheck(trustw5.AppendEventSpec{
+		HasSigner:       signer != nil,
+		NowZero:         now.IsZero(),
+		PubOk:           signer != nil && pubErr == nil && pub.Validate() == nil,
+		SchemaEq:        e.Schema == EventSchema,
+		DomainOk:        wire.Identifier.MatchString(e.Domain),
+		SeqOk:           ok,
+		Seq:             seq,
+		PrevOk:          wire.Digest.MatchString(e.Previous),
+		PrevEqEmptySha:  e.Previous == wire.Hash(nil),
+		Op:              boundedTrustStr(e.Op, 32),
+		TargetEmpty:     e.Target == "",
+		TargetOk:        wire.Digest.MatchString(e.Target),
+		HasNext:         e.Next != nil,
+		ReasonEmpty:     e.Reason == "",
+		Reason:          boundedTrustStr(e.Reason, 32),
+		TupleOk:         tupleOK,
+		FromOk:          fromOK,
+		UntilOk:         untilOK,
+		FromEqNow:       fromEqNow,
+		UntilGtNow:      untilGtNow,
+		DKeyValid:       dKeyValid,
+		DSigningEqPub:   dSigningEqPub,
+		DIdEqPub:        dIDEqPub,
+	})
+	if terr := mapTrustErr(dec, aerr, contract.CodeMalformed, "transition"); terr != nil {
+		return zero, terr
 	}
 	body, err := wire.Encode(e)
 	if err != nil {
@@ -277,17 +283,27 @@ func (f *FileKeyLog) Seal(ctx context.Context, signer contract.Signer, cp Checkp
 			return zero, err
 		}
 	}
-	if signer == nil || now.IsZero() {
-		return zero, wire.Fail(contract.CodeUntrusted, "signer")
-	}
-	pub, err := signer.Public()
-	if err != nil || pub.Validate() != nil {
-		return zero, wire.Fail(contract.CodeUntrusted, "signer")
+	var pub nex.Public
+	var pubErr error
+	if signer != nil {
+		pub, pubErr = signer.Public()
 	}
 	seq, ok := wire.Number(cp.Head.Sequence)
 	exp, expOK := wire.Time(cp.Expires)
-	if cp.Schema != CheckpointSchema || !wire.Identifier.MatchString(cp.Domain) || !ok || seq == 0 || seq > maxEvents || !wire.Digest.MatchString(cp.Head.Hash) || !expOK || !now.Before(exp) {
-		return zero, wire.Fail(contract.CodeMalformed, "checkpoint")
+	dec, serr := trustw5.TryStoreSealCheck(
+		signer != nil,
+		now.IsZero(),
+		signer != nil && pubErr == nil && pub.Validate() == nil,
+		cp.Schema == CheckpointSchema,
+		wire.Identifier.MatchString(cp.Domain),
+		ok,
+		seq,
+		wire.Digest.MatchString(cp.Head.Hash),
+		expOK,
+		expOK && now.Before(exp),
+	)
+	if terr := mapTrustErr(dec, serr, contract.CodeMalformed, "checkpoint"); terr != nil {
+		return zero, terr
 	}
 	body, err := wire.Encode(cp)
 	if err != nil {
@@ -322,14 +338,10 @@ func (f *FileKeyLog) Verify(raw []byte, anchor Anchor, now time.Time) (Snapshot,
 		if err != nil {
 			return nil, err
 		}
-		if hasPersisted {
-			pSeq, _ := wire.Number(persisted.Sequence)
-			if pSeq > anchorSeq {
-				return nil, wire.Fail(contract.CodeRollback, "persisted_floor")
-			}
-			if pSeq == anchorSeq && persisted.Hash != anchor.Floor.Hash {
-				return nil, wire.Fail(contract.CodeFork, "persisted_floor")
-			}
+		pSeq, _ := wire.Number(persisted.Sequence)
+		pDec, pErr := trustw5.TryStoreVerifyPersistedCheck(hasPersisted, pSeq, anchorSeq, persisted.Hash == anchor.Floor.Hash)
+		if terr := mapTrustErr(pDec, pErr, contract.CodeFork, "persisted_floor"); terr != nil {
+			return nil, terr
 		}
 	}
 	l, err := ReplayAdvance(raw, anchor, now)
@@ -352,39 +364,34 @@ func (f *FileKeyLog) Advance(ctx context.Context, anchor Anchor, next Snapshot) 
 			return err
 		}
 	}
-	if f == nil || f.dir == "" {
-		return wire.Fail(contract.CodeUntrusted, "floor_dir")
-	}
-	anchorSeq, err := validateAnchor(anchor)
-	if err != nil {
-		return err
-	}
+	anchorSeq, ancErr := validateAnchor(anchor)
 	l, ok := next.(*Ledger)
-	if !ok || l == nil {
-		return wire.Fail(contract.CodeUntrusted, "snapshot")
-	}
 	rootID := anchor.Root.ID()
-	if l.domain != anchor.Domain || l.rootID != rootID || !l.HasAncestor(anchor.Floor) {
-		return wire.Fail(contract.CodeFork, "advance")
+	var domainEq, rootEq, hasAnc, nextSeqOK bool
+	var nextHead Head
+	var nextSeq uint64
+	if ok && l != nil {
+		domainEq = l.domain == anchor.Domain
+		rootEq = l.rootID == rootID
+		hasAnc = l.HasAncestor(anchor.Floor)
+		nextHead = l.Head()
+		nextSeq, nextSeqOK = wire.Number(nextHead.Sequence)
 	}
-	nextHead := l.Head()
-	nextSeq, ok := wire.Number(nextHead.Sequence)
-	if !ok || nextSeq < anchorSeq {
-		return wire.Fail(contract.CodeRollback, "advance")
+	preDec, preErr := trustw5.TryStoreAdvancePreCheck(f != nil && f.dir != "", ancErr == nil, ok && l != nil, domainEq, rootEq, hasAnc, nextSeqOK, nextSeq, anchorSeq)
+	if terr := mapTrustErr(preDec, preErr, contract.CodeUntrusted, "advance"); terr != nil {
+		return terr
 	}
 	return f.withLock(anchor.Domain, rootID, func() error {
 		cur, exists, err := f.readFloorLocked(anchor.Domain, rootID)
 		if err != nil {
 			return err
 		}
-		if !exists {
-			return wire.Fail(contract.CodeUntrusted, "floor_unseeded")
+		casDec, casErr := trustw5.TryStoreAdvanceCasCheck(exists, exists && cur == nextHead, anchor.Floor == nextHead, exists && cur == anchor.Floor)
+		if terr := mapTrustErr(casDec, casErr, contract.CodeConflict, "floor"); terr != nil {
+			return terr
 		}
-		if cur == nextHead && anchor.Floor == nextHead {
+		if casDec.Action == "noop" {
 			return nil
-		}
-		if cur != anchor.Floor {
-			return wire.Fail(contract.CodeConflict, "floor")
 		}
 		return f.writeFloorLocked(anchor.Domain, rootID, nextHead)
 	})
@@ -392,8 +399,8 @@ func (f *FileKeyLog) Advance(ctx context.Context, anchor Anchor, next Snapshot) 
 
 // BuildBundle canonically encodes a TrustBundle from signed events and checkpoint.
 func BuildBundle(events []nex.SignedPacket, checkpoint nex.SignedPacket) ([]byte, error) {
-	if len(events) == 0 || len(events) > maxEvents {
-		return nil, wire.Fail(contract.CodeMalformed, "bundle")
+	if preDec, preErr := trustw5.TryBuildBundleCheck(int64(len(events)), 0); preErr != nil || !preDec.Ok {
+		return nil, mapTrustErr(preDec, preErr, contract.CodeMalformed, "bundle")
 	}
 	b, err := wire.Encode(TrustBundle{
 		Schema:     BundleSchema,
@@ -403,8 +410,8 @@ func BuildBundle(events []nex.SignedPacket, checkpoint nex.SignedPacket) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	if len(b) > maxBundleBytes {
-		return nil, wire.Fail(contract.CodeLimit, "bundle")
+	if postDec, postErr := trustw5.TryBuildBundleCheck(int64(len(events)), int64(len(b))); postErr != nil || !postDec.Ok {
+		return nil, mapTrustErr(postDec, postErr, contract.CodeLimit, "bundle")
 	}
 	return b, nil
 }

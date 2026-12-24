@@ -2,11 +2,11 @@ package trust
 
 import (
 	"bytes"
-	"slices"
 	"strconv"
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/contract"
+	"github.com/WillBeebe/nexum/v3/contract/internal/trustw5"
 	"github.com/WillBeebe/nexum/v3/contract/internal/wire"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
@@ -40,23 +40,46 @@ type Ledger struct {
 	signing          map[string]bool
 }
 
+func mapTrustErr(dec trustw5.TrustDecision, ferr error, fallbackCode, fallbackField string) error {
+	if ferr != nil {
+		return wire.Fail(fallbackCode, fallbackField)
+	}
+	if dec.Ok {
+		return nil
+	}
+	return wire.Fail(dec.Code, dec.Field)
+}
+
+func boundedTrustStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return ""
+}
+
 func (l *Ledger) Head() Head                   { return l.head }
 func (l *Ledger) Domain() string               { return l.domain }
 func (l *Ledger) RootID() string               { return l.rootID }
 func (l *Ledger) CheckpointAt() time.Time      { return l.checked }
 func (l *Ledger) UsesSigningKey(k []byte) bool { return l.signing[string(k)] }
-func (l *Ledger) Fresh(now time.Time) bool     { return !now.Before(l.checked) && now.Before(l.expires) }
+func (l *Ledger) Fresh(now time.Time) bool {
+	ok, err := trustw5.TryLedgerFresh(now.Unix(), int64(now.Nanosecond()), l.checked.Unix(), int64(l.checked.Nanosecond()), l.expires.Unix(), int64(l.expires.Nanosecond()))
+	return err == nil && ok
+}
 
 // HasAncestor reports whether h is an exact authenticated prefix head in l.
 func (l *Ledger) HasAncestor(h Head) bool {
-	if l == nil {
-		return false
-	}
+	var hashesLen int64
+	var hashEq bool
 	idx, ok := wire.Number(h.Sequence)
-	if !ok || idx == 0 || idx >= uint64(len(l.hashes)) {
-		return false
+	if l != nil {
+		hashesLen = int64(len(l.hashes))
+		if ok && idx > 0 && idx < uint64(len(l.hashes)) {
+			hashEq = l.hashes[idx] == h.Hash
+		}
 	}
-	return l.hashes[idx] == h.Hash
+	res, err := trustw5.TryHasAncestorCheck(l != nil, ok, idx, hashesLen, hashEq)
+	return err == nil && res
 }
 
 // ReplayPinned requires the exact current durable head, never just a head
@@ -74,26 +97,25 @@ func ReplayAdvance(raw []byte, a Anchor, now time.Time) (*Ledger, error) {
 
 func validateAnchor(a Anchor) (uint64, error) {
 	n, ok := wire.Number(a.Floor.Sequence)
-	if !ok || n == 0 || n > maxEvents || a.Root.Validate() != nil || !wire.Identifier.MatchString(a.Domain) || !wire.Digest.MatchString(a.Floor.Hash) || a.MaxAge <= 0 {
-		return 0, wire.Fail(contract.CodeUntrusted, "anchor")
+	dec, err := trustw5.TryValidateAnchor(ok, n, a.Root.Validate() == nil, wire.Identifier.MatchString(a.Domain), wire.Digest.MatchString(a.Floor.Hash), int64(a.MaxAge))
+	if terr := mapTrustErr(dec, err, contract.CodeUntrusted, "anchor"); terr != nil {
+		return 0, terr
 	}
 	return n, nil
 }
 
 func replay(raw []byte, a Anchor, now time.Time, allowAdvance bool) (*Ledger, error) {
-	n, err := validateAnchor(a)
-	if err != nil || now.IsZero() {
+	n, ancErr := validateAnchor(a)
+	if ancErr != nil || now.IsZero() {
 		return nil, wire.Fail(contract.CodeUntrusted, "anchor")
 	}
 	var b TrustBundle
 	if err := wire.Decode(raw, maxBundleBytes, &b); err != nil {
 		return nil, err
 	}
-	if b.Schema != BundleSchema || len(b.Events) > maxEvents || len(b.Events) == 0 {
-		return nil, wire.Fail(contract.CodeMalformed, "bundle")
-	}
-	if uint64(len(b.Events)) < n {
-		return nil, wire.Fail(contract.CodeRollback, "floor")
+	preDec, preErr := trustw5.TryReplayPrecheck(true, false, b.Schema == BundleSchema, int64(len(b.Events)), n)
+	if terr := mapTrustErr(preDec, preErr, contract.CodeMalformed, "bundle"); terr != nil {
+		return nil, terr
 	}
 	l := &Ledger{
 		rootID:  a.Root.ID(),
@@ -115,35 +137,86 @@ func replay(raw []byte, a Anchor, now time.Time, allowAdvance bool) (*Ledger, er
 			return nil, err
 		}
 		seq := i + 1
-		if e.Schema != EventSchema || e.Domain != a.Domain || e.Sequence != strconv.Itoa(seq) || e.Previous != l.hashes[i] || at.Before(l.times[i]) || at.After(now) {
-			return nil, wire.Fail(contract.CodeFork, "event")
-		}
 		id, err := p.TryPacketHash()
 		if err != nil {
 			return nil, wire.Fail(contract.CodeBadPacket, "event")
 		}
-		if uint64(seq) == n && a.Floor.Hash != id {
-			return nil, wire.Fail(contract.CodeFork, "floor")
+		target := l.entries[e.Target]
+		var tUntilSec, tUntilNsec int64
+		var tTombstoned, tupleEqTarget bool
+		if target != nil {
+			tUntilSec, tUntilNsec = target.Until.Unix(), int64(target.Until.Nanosecond())
+			tTombstoned = target.tombstoned
+			if e.Next != nil {
+				tupleEqTarget = target.principal == e.Next.Principal && target.role == e.Next.Role && target.scope == e.Next.Scope
+			}
+		}
+		var tupleValid, fromOK, untilOK, dKeyValid, dSigningReused, dIDReused, hasPriorActive bool
+		var fromSec, fromNsec, untilSec, untilNsec, priorUntilSec, priorUntilNsec int64
+		if e.Next != nil {
+			d := e.Next
+			var from, until time.Time
+			from, fromOK = wire.Time(d.NotBefore)
+			until, untilOK = wire.Time(d.NotAfter)
+			fromSec, fromNsec = from.Unix(), int64(from.Nanosecond())
+			untilSec, untilNsec = until.Unix(), int64(until.Nanosecond())
+			tuple := [3]string{d.Principal, d.Role, d.Scope}
+			tupleValid = wire.Identifier.MatchString(tuple[0]) && wire.Identifier.MatchString(tuple[1]) && wire.Identifier.MatchString(tuple[2])
+			dKeyValid = d.Key.Validate() == nil
+			dSigningReused = l.signing[string(d.Key.Signing)]
+			dIDReused = l.entries[d.Key.ID()] != nil
+			if prior := active[tuple]; prior != nil && prior != target {
+				hasPriorActive = true
+				priorUntilSec, priorUntilNsec = prior.Until.Unix(), int64(prior.Until.Nanosecond())
+			}
+		}
+		stepDec, stepErr := trustw5.TryReplayEventStep(trustw5.ReplayEventStepSpec{
+			SchemaEq:         e.Schema == EventSchema,
+			DomainEq:         e.Domain == a.Domain,
+			SeqEq:            e.Sequence == strconv.Itoa(seq),
+			PrevHashEq:       e.Previous == l.hashes[i],
+			AtSec:            at.Unix(),
+			AtNsec:           int64(at.Nanosecond()),
+			PrevAtSec:        l.times[i].Unix(),
+			PrevAtNsec:       int64(l.times[i].Nanosecond()),
+			NowSec:           now.Unix(),
+			NowNsec:          int64(now.Nanosecond()),
+			Seq:              uint64(seq),
+			AnchorSeq:        n,
+			FloorHashEq:      a.Floor.Hash == id,
+			Op:               boundedTrustStr(e.Op, 32),
+			TargetEmpty:      e.Target == "",
+			HasTarget:        target != nil,
+			HasNext:          e.Next != nil,
+			ReasonEmpty:      e.Reason == "",
+			Reason:           boundedTrustStr(e.Reason, 32),
+			TargetUntilSec:   tUntilSec,
+			TargetUntilNsec:  tUntilNsec,
+			TargetTombstoned: tTombstoned,
+			TupleEqTarget:    tupleEqTarget,
+			TupleValid:       tupleValid,
+			FromOk:           fromOK,
+			UntilOk:          untilOK,
+			FromSec:          fromSec,
+			FromNsec:         fromNsec,
+			UntilSec:         untilSec,
+			UntilNsec:        untilNsec,
+			DKeyValid:        dKeyValid,
+			DSigningReused:   dSigningReused,
+			DIdReused:        dIDReused,
+			HasPriorActive:   hasPriorActive,
+			PriorUntilSec:    priorUntilSec,
+			PriorUntilNsec:   priorUntilNsec,
+		})
+		if terr := mapTrustErr(stepDec, stepErr, contract.CodeMalformed, "transition"); terr != nil {
+			return nil, terr
 		}
 		l.times = append(l.times, at)
 		l.hashes = append(l.hashes, id)
-		target := l.entries[e.Target]
-		bad := wire.Fail(contract.CodeMalformed, "transition")
-		switch e.Op {
-		case "delegate":
-			if e.Target != "" || e.Next == nil || e.Reason != "" {
-				return nil, bad
-			}
-		case "rotate":
-			if target == nil || e.Next == nil || e.Reason != "" || !at.Before(target.Until) || target.principal != e.Next.Principal || target.role != e.Next.Role || target.scope != e.Next.Scope {
-				return nil, bad
-			}
+		if stepDec.Action == "rotate" {
 			target.Until = at
 			target.stop = seq
-		case "revoke":
-			if target == nil || e.Next != nil || !slices.Contains([]string{"compromise", "withdrawn", "superseded"}, e.Reason) || target.tombstoned {
-				return nil, bad
-			}
+		} else if stepDec.Action == "revoke" {
 			target.Compromised = e.Reason == "compromise"
 			if at.Before(target.Until) {
 				target.Until = at
@@ -153,24 +226,10 @@ func replay(raw []byte, a Anchor, now time.Time, allowAdvance bool) (*Ledger, er
 			}
 			target.tombstoned = true
 			continue
-		default:
-			return nil, bad
 		}
 		d := e.Next
-		from, ok := wire.Time(d.NotBefore)
-		until, valid := wire.Time(d.NotAfter)
+		until, _ := wire.Time(d.NotAfter)
 		tuple := [3]string{d.Principal, d.Role, d.Scope}
-		for _, s := range tuple {
-			if !wire.Identifier.MatchString(s) {
-				return nil, bad
-			}
-		}
-		if !ok || !valid || !from.Equal(at) || !until.After(at) || d.Key.Validate() != nil || l.signing[string(d.Key.Signing)] || l.entries[d.Key.ID()] != nil {
-			return nil, bad
-		}
-		if prior := active[tuple]; prior != nil && at.Before(prior.Until) {
-			return nil, bad
-		}
 		w := &Window{Key: d.Key, From: at, Until: until, first: seq, principal: d.Principal, role: d.Role, scope: d.Scope}
 		l.entries[d.Key.ID()] = w
 		l.signing[string(d.Key.Signing)] = true
@@ -190,16 +249,17 @@ func replay(raw []byte, a Anchor, now time.Time, allowAdvance bool) (*Ledger, er
 		return nil, err
 	}
 	exp, ok := wire.Time(cp.Expires)
-	if !ok || cp.Schema != CheckpointSchema || cp.Domain != a.Domain || cp.Head != l.head || t.Before(l.times[tip]) {
-		return nil, wire.Fail(contract.CodeFork, "checkpoint")
+	cpDec, cpErr := trustw5.TryReplayCheckpointCheck(allowAdvance, int64(tip), n, ok, cp.Schema == CheckpointSchema, cp.Domain == a.Domain, cp.Head == l.head, t.Before(l.times[tip]))
+	if terr := mapTrustErr(cpDec, cpErr, contract.CodeFork, "checkpoint"); terr != nil {
+		return nil, terr
 	}
 	l.checked = t
 	l.expires = exp
 	if t.Add(a.MaxAge).Before(exp) {
 		l.expires = t.Add(a.MaxAge)
 	}
-	if !l.Fresh(now) {
-		return nil, wire.Fail(contract.CodeStaleHead, "checkpoint")
+	if fDec, fErr := trustw5.TryReplayFreshnessCheck(l.Fresh(now)); fErr != nil || !fDec.Ok {
+		return nil, mapTrustErr(fDec, fErr, contract.CodeStaleHead, "checkpoint")
 	}
 	return l, nil
 }
@@ -209,12 +269,19 @@ func replay(raw []byte, a Anchor, now time.Time, allowAdvance bool) (*Ledger, er
 func (l *Ledger) HistoryWindow(q Query) (Window, error) {
 	idx, ok := wire.Number(q.At.Sequence)
 	w := l.entries[q.KeyID]
-	if !l.Fresh(q.Now) || !ok || idx == 0 || idx >= uint64(len(l.hashes)) || l.hashes[idx] != q.At.Hash || w == nil || w.principal != q.Principal || w.role != q.Role || w.scope != q.Scope || int(idx) < w.first {
-		return Window{}, wire.Fail(contract.CodeUntrusted, "delegation")
+	var hashEq, tupleEq bool
+	var first, stop int64
+	if ok && idx > 0 && idx < uint64(len(l.hashes)) {
+		hashEq = l.hashes[idx] == q.At.Hash
 	}
-	stop := w.stop
-	if stop != 0 && int(idx) >= stop {
-		return Window{}, wire.Fail(contract.CodeInactiveKey, "head")
+	if w != nil {
+		tupleEq = w.principal == q.Principal && w.role == q.Role && w.scope == q.Scope
+		first = int64(w.first)
+		stop = int64(w.stop)
+	}
+	dec, err := trustw5.TryHistoryWindowCheck(l.Fresh(q.Now), ok, idx, int64(len(l.hashes)), hashEq, w != nil, tupleEq, first, stop)
+	if terr := mapTrustErr(dec, err, contract.CodeUntrusted, "delegation"); terr != nil {
+		return Window{}, terr
 	}
 	out := *w
 	out.Key = nex.Public{Signing: bytes.Clone(w.Key.Signing), Encryption: bytes.Clone(w.Key.Encryption)}
@@ -227,8 +294,15 @@ func (l *Ledger) Resolve(q Query) (nex.Public, error) {
 	if err != nil {
 		return nex.Public{}, err
 	}
-	if w.Compromised || q.SignedAt.Before(w.From) || q.SignedAt.After(q.Now) || !q.Now.Before(w.Until) {
-		return nex.Public{}, wire.Fail(contract.CodeInactiveKey, "current")
+	dec, rerr := trustw5.TryResolveCheck(
+		w.Compromised,
+		q.SignedAt.Unix(), int64(q.SignedAt.Nanosecond()),
+		w.From.Unix(), int64(w.From.Nanosecond()),
+		q.Now.Unix(), int64(q.Now.Nanosecond()),
+		w.Until.Unix(), int64(w.Until.Nanosecond()),
+	)
+	if terr := mapTrustErr(dec, rerr, contract.CodeInactiveKey, "current"); terr != nil {
+		return nex.Public{}, terr
 	}
 	return w.Key, nil
 }

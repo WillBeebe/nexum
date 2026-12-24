@@ -14,12 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
+	"github.com/WillBeebe/nexum/v3/event/internal/eventw5"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -78,102 +77,130 @@ func (e Envelope) clone() Envelope {
 	return e
 }
 
-func isLowerAlnum(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+func boundedStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return ""
 }
 
-func isTokenByte(b byte) bool {
-	return isLowerAlnum(b) || b == '_' || b == '.' || b == ':' || b == '/' || b == '-'
+func isLowerAlnum(b byte) bool {
+	ok, err := eventw5.TryIsLowerAlnum(b)
+	return err == nil && ok
 }
 
 func isToken(s string) bool {
-	if len(s) == 0 || len(s) > MaxTokenLen || !isLowerAlnum(s[0]) {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		if !isTokenByte(s[i]) {
-			return false
-		}
-	}
-	return true
+	ok, err := eventw5.TryIsToken(int64(len(s)), boundedStr(s, 128))
+	return err == nil && ok
 }
 
 func isDigest(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
-			return false
-		}
-	}
-	return true
+	ok, err := eventw5.TryIsDigest(int64(len(s)), boundedStr(s, 128))
+	return err == nil && ok
 }
 
 // Validate checks required tokens, optional tokens and digests, map cardinality
 // limits, attribute value encoding, and non-negative numeric fields.
 func (r Record) Validate() error {
-	if len(r.Attrs) > MaxAttrs {
-		return fmt.Errorf("event: attrs count %d exceeds %d", len(r.Attrs), MaxAttrs)
+	var attrEntries []eventw5.AttrCheckEntry
+	if len(r.Attrs) <= MaxAttrs {
+		attrEntries = make([]eventw5.AttrCheckEntry, 0, len(r.Attrs))
+		for _, k := range slices.Sorted(maps.Keys(r.Attrs)) {
+			v := r.Attrs[k]
+			var vb []uint8
+			if len(v) <= MaxValueLen {
+				vb = []byte(v)
+			}
+			attrEntries = append(attrEntries, eventw5.AttrCheckEntry{
+				KeyLen:   int64(len(k)),
+				Key:      boundedStr(k, 128),
+				ValLen:   int64(len(v)),
+				ValBytes: vb,
+			})
+		}
 	}
-	if len(r.Metrics) > MaxMetrics {
-		return fmt.Errorf("event: metrics count %d exceeds %d", len(r.Metrics), MaxMetrics)
+	var metricEntries []eventw5.MetricKeyEntry
+	if len(r.Metrics) <= MaxMetrics {
+		metricEntries = make([]eventw5.MetricKeyEntry, 0, len(r.Metrics))
+		for _, k := range slices.Sorted(maps.Keys(r.Metrics)) {
+			metricEntries = append(metricEntries, eventw5.MetricKeyEntry{
+				KeyLen: int64(len(k)),
+				Key:    boundedStr(k, 128),
+			})
+		}
 	}
-	if !isToken(r.Component) {
+	dec, err := eventw5.TryValidateRecord(eventw5.RecordValidationInput{
+		AttrsCount:       int64(len(r.Attrs)),
+		MetricsCount:     int64(len(r.Metrics)),
+		ComponentLen:     int64(len(r.Component)),
+		Component:        boundedStr(r.Component, 128),
+		KindLen:          int64(len(r.Kind)),
+		Kind:             boundedStr(r.Kind, 128),
+		ActionLen:        int64(len(r.Action)),
+		Action:           boundedStr(r.Action, 128),
+		OutcomeLen:       int64(len(r.Outcome)),
+		Outcome:          boundedStr(r.Outcome, 128),
+		CodifyTargetLen:  int64(len(r.CodifyTarget)),
+		CodifyTarget:     boundedStr(r.CodifyTarget, 128),
+		OriginLen:        int64(len(r.Origin)),
+		Origin:           boundedStr(r.Origin, 128),
+		SubjectDigestLen: int64(len(r.SubjectDigest)),
+		SubjectDigest:    boundedStr(r.SubjectDigest, 128),
+		PolicyDigestLen:  int64(len(r.PolicyDigest)),
+		PolicyDigest:     boundedStr(r.PolicyDigest, 128),
+		PrevDigestLen:    int64(len(r.PrevDigest)),
+		PrevDigest:       boundedStr(r.PrevDigest, 128),
+		ObservedAtUnixMs: r.ObservedAtUnixMs,
+		Count:            r.Count,
+		Attrs:            attrEntries,
+		Metrics:          metricEntries,
+	})
+	if err != nil {
+		return fmt.Errorf("event: validation failed: %w", err)
+	}
+	if dec.Ok {
+		return nil
+	}
+	switch dec.ErrCode {
+	case "too_many_attrs":
+		return fmt.Errorf("event: attrs count %d exceeds %d", dec.Actual, MaxAttrs)
+	case "too_many_metrics":
+		return fmt.Errorf("event: metrics count %d exceeds %d", dec.Actual, MaxMetrics)
+	case "invalid_component":
 		return errors.New("event: invalid component")
-	}
-	if !isToken(r.Kind) {
+	case "invalid_kind":
 		return errors.New("event: invalid kind")
-	}
-	if !isToken(r.Action) {
+	case "invalid_action":
 		return errors.New("event: invalid action")
-	}
-	if r.Outcome != "" && !isToken(r.Outcome) {
+	case "invalid_outcome":
 		return errors.New("event: invalid outcome")
-	}
-	if r.CodifyTarget != "" && !isToken(r.CodifyTarget) {
+	case "invalid_codify_target":
 		return errors.New("event: invalid codify_target")
-	}
-	if r.Origin != "" && !isToken(r.Origin) {
+	case "invalid_origin":
 		return errors.New("event: invalid origin")
-	}
-	if r.SubjectDigest != "" && !isDigest(r.SubjectDigest) {
+	case "invalid_subject_digest":
 		return errors.New("event: invalid subject_digest")
-	}
-	if r.PolicyDigest != "" && !isDigest(r.PolicyDigest) {
+	case "invalid_policy_digest":
 		return errors.New("event: invalid policy_digest")
-	}
-	if r.PrevDigest != "" && r.PrevDigest != GenesisPrev && !isDigest(r.PrevDigest) {
+	case "invalid_prev_digest":
 		return errors.New("event: invalid prev_digest")
-	}
-	if r.ObservedAtUnixMs < 0 {
+	case "neg_observed_at":
 		return errors.New("event: observed_at_unix_ms must be non-negative")
-	}
-	if r.Count < 0 {
+	case "neg_count":
 		return errors.New("event: count must be non-negative")
+	case "invalid_attr_key":
+		return errors.New("event: invalid attr key")
+	case "attr_too_long":
+		return fmt.Errorf("event: attr %q value length %d exceeds %d", dec.Key, dec.Actual, MaxValueLen)
+	case "attr_bad_utf8":
+		return fmt.Errorf("event: attr %q value is not valid UTF-8", dec.Key)
+	case "attr_control":
+		return fmt.Errorf("event: attr %q value contains disallowed control character", dec.Key)
+	case "invalid_metric_key":
+		return errors.New("event: invalid metric key")
+	default:
+		return errors.New("event: invalid record")
 	}
-	for _, k := range slices.Sorted(maps.Keys(r.Attrs)) {
-		if !isToken(k) {
-			return errors.New("event: invalid attr key")
-		}
-		v := r.Attrs[k]
-		if len(v) > MaxValueLen {
-			return fmt.Errorf("event: attr %q value length %d exceeds %d", k, len(v), MaxValueLen)
-		}
-		if !utf8.ValidString(v) {
-			return fmt.Errorf("event: attr %q value is not valid UTF-8", k)
-		}
-		if strings.ContainsAny(v, "\x00\r\n") {
-			return fmt.Errorf("event: attr %q value contains disallowed control character", k)
-		}
-	}
-	for _, k := range slices.Sorted(maps.Keys(r.Metrics)) {
-		if !isToken(k) {
-			return errors.New("event: invalid metric key")
-		}
-	}
-	return nil
 }
 
 // Sign validates r, signs it with id under Domain, verifies the resulting
@@ -192,14 +219,31 @@ func Sign(id nex.Identity, r Record) (Envelope, error) {
 // r, verifies the resulting envelope against pub and MaxEnvelopeBytes, and
 // returns a detached copy.
 func SignWith(pub nex.Public, sign func(domain string, v any) ([]byte, error), r Record) (Envelope, error) {
-	if sign == nil {
-		return Envelope{}, errors.New("event: nil signer")
+	pubOK := false
+	var pubErr error
+	if sign != nil {
+		pubErr = pub.Validate()
+		pubOK = pubErr == nil
 	}
-	if err := pub.Validate(); err != nil {
-		return Envelope{}, fmt.Errorf("event: invalid author: %w", err)
+	var recErr error
+	recOK := false
+	if sign != nil && pubOK {
+		recErr = r.Validate()
+		recOK = recErr == nil
 	}
-	if err := r.Validate(); err != nil {
+	pre, err := eventw5.TryValidateSignWithPre(sign != nil, pubOK, recOK)
+	if err != nil {
 		return Envelope{}, err
+	}
+	if !pre.Ok {
+		switch pre.ErrCode {
+		case "nil_signer":
+			return Envelope{}, errors.New("event: nil signer")
+		case "invalid_author":
+			return Envelope{}, fmt.Errorf("event: invalid author: %w", pubErr)
+		default:
+			return Envelope{}, recErr
+		}
 	}
 	author := nex.Public{
 		Signing:    slices.Clone(pub.Signing),
@@ -216,7 +260,11 @@ func SignWith(pub nex.Public, sign func(domain string, v any) ([]byte, error), r
 	if err != nil {
 		return Envelope{}, fmt.Errorf("event: marshal envelope: %w", err)
 	}
-	if len(raw) > MaxEnvelopeBytes {
+	szDec, err := eventw5.TryValidateSignWithSize(int64(len(raw)))
+	if err != nil {
+		return Envelope{}, err
+	}
+	if !szDec.Ok {
 		return Envelope{}, fmt.Errorf("event: envelope exceeds %d bytes (%d)", MaxEnvelopeBytes, len(raw))
 	}
 	sig, err := sign(Domain, rec.clone())
@@ -238,24 +286,40 @@ func SignWith(pub nex.Public, sign func(domain string, v any) ([]byte, error), r
 // Verify checks the schema version, record validity, marshaled envelope size,
 // and author signature over Record under Domain.
 func (e Envelope) Verify() error {
-	if e.Schema != Schema {
-		return errors.New("event: unsupported schema")
+	schemaOK := e.Schema == Schema
+	var recErr error
+	recOK := false
+	if schemaOK {
+		recErr = e.Record.Validate()
+		recOK = recErr == nil
 	}
-	if err := e.Record.Validate(); err != nil {
+	var rawLen int64
+	if schemaOK && recOK && len(e.Author.Signing) <= MaxEnvelopeBytes && len(e.Author.Encryption) <= MaxEnvelopeBytes && len(e.Signature) <= MaxEnvelopeBytes {
+		raw, err := json.Marshal(e)
+		if err != nil {
+			return fmt.Errorf("event: marshal envelope: %w", err)
+		}
+		rawLen = int64(len(raw))
+	}
+	dec, err := eventw5.TryValidateEnvelopeMeta(schemaOK, recOK, int64(len(e.Author.Signing)), int64(len(e.Author.Encryption)), int64(len(e.Signature)), rawLen)
+	if err != nil {
 		return err
 	}
-	if len(e.Author.Signing) > MaxEnvelopeBytes || len(e.Author.Encryption) > MaxEnvelopeBytes || len(e.Signature) > MaxEnvelopeBytes {
-		return fmt.Errorf("event: envelope exceeds %d bytes", MaxEnvelopeBytes)
-	}
-	raw, err := json.Marshal(e)
-	if err != nil {
-		return fmt.Errorf("event: marshal envelope: %w", err)
-	}
-	if len(raw) > MaxEnvelopeBytes {
-		return fmt.Errorf("event: envelope exceeds %d bytes (%d)", MaxEnvelopeBytes, len(raw))
-	}
-	if len(e.Signature) != ed25519.SignatureSize {
-		return errors.New("event: invalid signature length")
+	if !dec.Ok {
+		switch dec.ErrCode {
+		case "unsupported_schema":
+			return errors.New("event: unsupported schema")
+		case "invalid_record":
+			return recErr
+		case "envelope_exceeds_limit":
+			return fmt.Errorf("event: envelope exceeds %d bytes", MaxEnvelopeBytes)
+		case "envelope_exceeds_bytes":
+			return fmt.Errorf("event: envelope exceeds %d bytes (%d)", MaxEnvelopeBytes, dec.Actual)
+		case "invalid_sig_len":
+			return errors.New("event: invalid signature length")
+		default:
+			return errors.New("event: invalid envelope")
+		}
 	}
 	if err := nex.Verify(e.Author, Domain, e.Record, e.Signature); err != nil {
 		return fmt.Errorf("event: verify signature: %w", err)
@@ -276,28 +340,40 @@ func VerifyChain(envelopes []Envelope, pinAuthorID string) error {
 	var prevSeq uint64
 	var prevDigest string
 	for i, env := range envelopes {
-		if err := env.Verify(); err != nil {
+		verr := env.Verify()
+		authorMatch := pinAuthorID == "" || env.Author.ID() == pinAuthorID
+		dec, err := eventw5.TryValidateChainStep(eventw5.ChainStepInput{
+			Idx:                int64(i),
+			EnvOk:              verr == nil,
+			HasPin:             pinAuthorID != "",
+			AuthorMatches:      authorMatch,
+			Seq:                env.Record.Seq,
+			PrevDigestLen:      int64(len(env.Record.PrevDigest)),
+			PrevDigest:         boundedStr(env.Record.PrevDigest, 128),
+			PrevSeq:            prevSeq,
+			ExpectedPrevDigest: prevDigest,
+		})
+		if err != nil {
 			return fmt.Errorf("event: chain[%d]: %w", i, err)
 		}
-		if pinAuthorID != "" && env.Author.ID() != pinAuthorID {
-			return fmt.Errorf("event: chain[%d]: author mismatch", i)
-		}
-		if i == 0 {
-			if env.Record.Seq == 0 {
+		if !dec.Ok {
+			switch dec.ErrCode {
+			case "verify_failed":
+				return fmt.Errorf("event: chain[%d]: %w", i, verr)
+			case "author_mismatch":
+				return fmt.Errorf("event: chain[%d]: author mismatch", i)
+			case "chain0_seq_zero":
 				return errors.New("event: chain[0]: seq must be >= 1")
-			}
-			if (env.Record.PrevDigest != "" || env.Record.Seq == 1) && env.Record.PrevDigest != GenesisPrev {
+			case "chain0_prev_not_genesis":
 				return errors.New("event: chain[0]: prev_digest must be genesis")
-			}
-		} else {
-			if prevSeq == math.MaxUint64 {
+			case "seq_overflow":
 				return fmt.Errorf("event: chain[%d]: seq overflow after %d", i, prevSeq)
-			}
-			if env.Record.Seq != prevSeq+1 {
+			case "non_sequential_seq":
 				return fmt.Errorf("event: chain[%d]: non-sequential seq %d (want %d)", i, env.Record.Seq, prevSeq+1)
-			}
-			if env.Record.PrevDigest != prevDigest {
+			case "prev_digest_mismatch":
 				return fmt.Errorf("event: chain[%d]: prev_digest mismatch", i)
+			default:
+				return fmt.Errorf("event: chain[%d]: invalid chain", i)
 			}
 		}
 		digest, err := env.Digest()
@@ -314,55 +390,46 @@ func VerifyChain(envelopes []Envelope, pinAuthorID string) error {
 // ^[a-z0-9][a-z0-9_.:/-]{0,95}$, returning "other" if nothing remains.
 func SanitizeToken(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
+	if len(s) > 65536 {
+		// Advance past leading non-alphanumeric bytes safely before passing a bounded slice.
+		start := 0
+		for start < len(s) && !isLowerAlnum(s[start]) {
+			start++
+		}
+		s = s[start:min(len(s), start+1024)]
+	}
+	res, err := eventw5.TrySanitizeTokenBytes([]byte(s))
+	if err != nil || !res.Ok || len(res.Val) == 0 {
 		return "other"
 	}
-	buf := make([]byte, 0, min(len(s), MaxTokenLen))
-	started := false
-	for _, r := range s {
-		var b byte
-		if r < utf8.RuneSelf && isTokenByte(byte(r)) {
-			b = byte(r)
-		} else {
-			b = '_'
-		}
-		if !started {
-			if !isLowerAlnum(b) {
-				continue
-			}
-			started = true
-		}
-		buf = append(buf, b)
-		if len(buf) == MaxTokenLen {
-			break
-		}
-	}
-	if len(buf) == 0 {
-		return "other"
-	}
-	return string(buf)
+	return string(res.Val)
 }
 
 // SanitizeValue normalizes invalid UTF-8, replaces NUL, CR, and LF with spaces,
 // trims surrounding whitespace, and truncates on a UTF-8 rune boundary to at
 // most MaxValueLen bytes.
 func SanitizeValue(raw string) string {
-	s := strings.ToValidUTF8(raw, "\uFFFD")
-	s = strings.Map(func(r rune) rune {
-		if r == '\x00' || r == '\r' || r == '\n' {
-			return ' '
+	b := []byte(raw)
+	if len(b) > 65536 {
+		s := strings.ToValidUTF8(raw, "\uFFFD")
+		s = strings.Map(func(r rune) rune {
+			if r == '\x00' || r == '\r' || r == '\n' {
+				return ' '
+			}
+			return r
+		}, s)
+		s = strings.TrimSpace(s)
+		cut, err := eventw5.TryUtf8Cut256([]byte(s[:min(len(s), 512)]))
+		if err != nil {
+			return ""
 		}
-		return r
-	}, s)
-	s = strings.TrimSpace(s)
-	if len(s) > MaxValueLen {
-		cut := MaxValueLen
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = s[:cut]
+		return s[:cut]
 	}
-	return s
+	res, err := eventw5.TrySanitizeValueBytes(b)
+	if err != nil || !res.Ok {
+		return ""
+	}
+	return string(res.Val)
 }
 
 // Observer receives verified event envelopes.
@@ -470,20 +537,51 @@ func Emit(obs Observer, id nex.Identity, r Record) (Envelope, error) {
 // otherwise. Caller-supplied attrs and metrics are sanitized, copied, and
 // bounded to MaxAttrs and MaxMetrics without overwriting receipt metadata keys.
 func FromReceipt(component, action, outcome string, receipt nex.Receipt, observedAtUnixMs int64, attrs map[string]string, metrics map[string]int64) Record {
-	if observedAtUnixMs < 0 {
-		observedAtUnixMs = 0
+	trimmedAct := strings.TrimSpace(action)
+	trimmedOutcome := strings.TrimSpace(outcome)
+	var receiptSeq uint64
+	if receipt.Seq > 0 {
+		receiptSeq = uint64(receipt.Seq)
 	}
-	act := strings.TrimSpace(action)
-	if act == "" {
+	plan, err := eventw5.TryPlanFromReceiptMeta(eventw5.FromReceiptMetaInput{
+		ObservedAtUnixMs: observedAtUnixMs,
+		ActionLen:        int64(len(trimmedAct)),
+		ActionEmpty:      trimmedAct == "",
+		OutcomeEmpty:     trimmedOutcome == "",
+		HasValidSubject:  isDigest(receipt.Hash),
+		HasValidPrevHash: isDigest(receipt.PrevHash) || receipt.PrevHash == GenesisPrev,
+		ActorKeyLen:      int64(len(receipt.ActorKey)),
+		ActorSigLen:      int64(len(receipt.ActorSignature)),
+		ReceiptSeq:       receiptSeq,
+		ReceiptAtZero:    receipt.At.IsZero(),
+	})
+	if err != nil {
+		if observedAtUnixMs < 0 {
+			observedAtUnixMs = 0
+		}
+		plan = eventw5.FromReceiptMetaPlan{
+			ObservedAtUnixMs:      observedAtUnixMs,
+			UseReceiptAction:      trimmedAct == "",
+			IncludeOutcome:        trimmedOutcome != "",
+			UseReceiptSubject:     isDigest(receipt.Hash),
+			IncludePrevHash:       isDigest(receipt.PrevHash) || receipt.PrevHash == GenesisPrev,
+			IncludeActorKeyDigest: len(receipt.ActorKey) > 0,
+			IncludeReceiptSigned:  len(receipt.ActorKey) > 0 && len(receipt.ActorSignature) > 0,
+			IncludeReceiptSeq:     receipt.Seq > 0,
+			IncludeReceiptAt:      !receipt.At.IsZero(),
+		}
+	}
+	act := trimmedAct
+	if plan.UseReceiptAction {
 		act = receipt.Action
 	}
 	var outOutcome string
-	if strings.TrimSpace(outcome) != "" {
+	if plan.IncludeOutcome {
 		outOutcome = SanitizeToken(outcome)
 	}
 	subject := receipt.Hash
-	if !isDigest(subject) {
-		if d, err := nex.TryHash(receipt); err == nil {
+	if !plan.UseReceiptSubject {
+		if d, herr := nex.TryHash(receipt); herr == nil {
 			subject = d
 		} else {
 			subject = ""
@@ -497,14 +595,14 @@ func FromReceipt(component, action, outcome string, receipt nex.Receipt, observe
 	if strings.TrimSpace(string(receipt.Actor)) != "" {
 		outAttrs["receipt_actor"] = SanitizeValue(string(receipt.Actor))
 	}
-	if isDigest(receipt.PrevHash) || receipt.PrevHash == GenesisPrev {
+	if plan.IncludePrevHash {
 		outAttrs["receipt_prev_hash"] = receipt.PrevHash
 	}
-	if len(receipt.ActorKey) > 0 {
+	if plan.IncludeActorKeyDigest {
 		sum := sha256.Sum256(receipt.ActorKey)
 		outAttrs["receipt_actor_key_digest"] = hex.EncodeToString(sum[:])
 	}
-	if len(receipt.ActorKey) > 0 && len(receipt.ActorSignature) > 0 {
+	if plan.IncludeReceiptSigned {
 		outAttrs["receipt_signed"] = "true"
 	}
 	for _, k := range slices.Sorted(maps.Keys(attrs)) {
@@ -522,10 +620,10 @@ func FromReceipt(component, action, outcome string, receipt nex.Receipt, observe
 	}
 
 	outMetrics := make(map[string]int64)
-	if receipt.Seq > 0 {
+	if plan.IncludeReceiptSeq {
 		outMetrics["receipt_seq"] = int64(receipt.Seq)
 	}
-	if !receipt.At.IsZero() {
+	if plan.IncludeReceiptAt {
 		outMetrics["receipt_at_unix_ms"] = receipt.At.UTC().UnixMilli()
 	}
 	for _, k := range slices.Sorted(maps.Keys(metrics)) {
@@ -550,6 +648,6 @@ func FromReceipt(component, action, outcome string, receipt nex.Receipt, observe
 		Action:           SanitizeToken(act),
 		Outcome:          outOutcome,
 		SubjectDigest:    subject,
-		ObservedAtUnixMs: observedAtUnixMs,
+		ObservedAtUnixMs: plan.ObservedAtUnixMs,
 	}
 }
