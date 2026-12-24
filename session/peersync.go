@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/WillBeebe/nexum/v3/adapter"
+	"github.com/WillBeebe/nexum/v3/session/internal/sessioncore"
 )
 
 const peerSyncHeader = "COMLINKPEERSYNC1"
@@ -61,11 +62,16 @@ func (s *peerSyncStore) Read(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	hdrLen := len(peerSyncHeader)
 	ns := s.aead.NonceSize()
-	if len(raw) < hdrLen+ns+s.aead.Overhead() || string(raw[:hdrLen]) != peerSyncHeader {
-		return nil, errors.New("agreement: corrupt peer sync record")
+	hdr := raw
+	if len(hdr) > 16 {
+		hdr = hdr[:16]
 	}
+	res, ferr := sessioncore.TryValidatePeerSyncFrame(hdr, int64(len(raw)), int64(ns), int64(s.aead.Overhead()))
+	if ferr != nil || !res.Ok {
+		return nil, errCorruptPeerSync
+	}
+	hdrLen := len(peerSyncHeader)
 	nonce := raw[hdrLen : hdrLen+ns]
 	ct := raw[hdrLen+ns:]
 	return s.aead.Open(nil, nonce, ct, []byte(peerSyncHeader+"/"+name))

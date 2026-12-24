@@ -1,0 +1,1993 @@
+fari 5
+export application sessioncore
+
+profile
+  name "nex_sessioncore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 64
+  allow_float64 true
+  float_nan canonical
+  float_inf reject
+  float_rounding half_even
+end
+
+# ---------------------------------------------------------------------------
+# 1. Identifiers, Bounded Text, Hex, PeerSync Frame, Binary NXOR Magic
+# ---------------------------------------------------------------------------
+
+pure fn has_forbidden_id_byte(s: Utf8<0, 256>) -> Bool
+  let n: UInt64 = s.byte_len()
+  repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break false
+    end
+    let b: UInt8 = s.byte_at(idx).unwrap_or(0u8)
+    if b == 47u8 || b == 92u8 || b == 0u8 then
+      break true
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_adapter_id(id: Utf8<0, 256>) -> Result<Unit, Utf8<0, 32>>
+  let bl: UInt64 = id.byte_len()
+  if bl < 1u64 || bl > 128u64 then
+    return Err("ErrItem")
+  end
+  if !id.trim().eq(id) then
+    return Err("ErrItem")
+  end
+  if has_forbidden_id_byte(id) then
+    return Err("ErrItem")
+  end
+  Ok(())
+end
+
+export pure fn validate_bounded_text(s: Utf8<0, 4097>) -> Result<Unit, Utf8<0, 32>>
+  let bl: UInt64 = s.byte_len()
+  if bl < 1u64 || bl > 4096u64 then
+    return Err("ErrItem")
+  end
+  let ok_bytes: Bool = repeat max_iters 4100 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= bl then
+      break true
+    end
+    let b: UInt8 = s.byte_at(idx).unwrap_or(0u8)
+    if b < 32u8 || b == 127u8 then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+  if !ok_bytes then
+    return Err("ErrItem")
+  end
+  Ok(())
+end
+
+pure fn is_hex_byte(b: UInt8) -> Bool
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+export pure fn is_valid_64_hex(s: Utf8<0, 128>) -> Bool
+  let bl: UInt64 = s.byte_len()
+  if bl != 64u64 then
+    return false
+  end
+  repeat max_iters 70 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= bl then
+      break true
+    end
+    let b: UInt8 = s.byte_at(idx).unwrap_or(0u8)
+    if !is_hex_byte(b) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn is_binary_nxor_proof(head: Seq<UInt8, 0, 5>, total_len: Int64) -> Bool
+  if total_len <= 5i64 || head.len() != 5u64 then
+    return false
+  end
+  let b0: Bool = head.get(0u64).unwrap_or(0u8) == 78u8 && head.get(1u64).unwrap_or(0u8) == 88u8
+  let b1: Bool = head.get(2u64).unwrap_or(0u8) == 79u8 && head.get(3u64).unwrap_or(0u8) == 82u8 && head.get(4u64).unwrap_or(0u8) == 1u8
+  b0 && b1
+end
+
+export pure fn validate_peer_sync_frame(
+  header: Seq<UInt8, 0, 16>,
+  raw_len: Int64,
+  nonce_size: Int64,
+  overhead: Int64
+) -> Result<Unit, Utf8<0, 32>>
+  if nonce_size < 0i64 || overhead < 0i64 || nonce_size > 1073741824i64 || overhead > 1073741824i64 then
+    return Err("ErrCorruptPeerSync")
+  end
+  let min_len: Int64 = 16i64 + nonce_size + overhead
+  if raw_len < min_len || header.len() != 16u64 then
+    return Err("ErrCorruptPeerSync")
+  end
+  # "COMLINKPEERSYNC1"
+  let h0: Bool = header.get(0u64).unwrap_or(0u8) == 67u8 && header.get(1u64).unwrap_or(0u8) == 79u8 && header.get(2u64).unwrap_or(0u8) == 77u8 && header.get(3u64).unwrap_or(0u8) == 76u8
+  let h1: Bool = header.get(4u64).unwrap_or(0u8) == 73u8 && header.get(5u64).unwrap_or(0u8) == 78u8 && header.get(6u64).unwrap_or(0u8) == 75u8 && header.get(7u64).unwrap_or(0u8) == 80u8
+  let h2: Bool = header.get(8u64).unwrap_or(0u8) == 69u8 && header.get(9u64).unwrap_or(0u8) == 69u8 && header.get(10u64).unwrap_or(0u8) == 82u8 && header.get(11u64).unwrap_or(0u8) == 83u8
+  let h3: Bool = header.get(12u64).unwrap_or(0u8) == 89u8 && header.get(13u64).unwrap_or(0u8) == 78u8 && header.get(14u64).unwrap_or(0u8) == 67u8 && header.get(15u64).unwrap_or(0u8) == 49u8
+  let hdr_ok: Bool = h0 && h1 && h2 && h3
+  if !hdr_ok then
+    return Err("ErrCorruptPeerSync")
+  end
+  Ok(())
+end
+
+# ---------------------------------------------------------------------------
+# 2. Wire Envelope Prefix Classification & Strict Envelope Validation
+# ---------------------------------------------------------------------------
+
+pure fn has_comlink_agreement_v_stem(prefix: Seq<UInt8, 0, 32>) -> Bool
+  if prefix.len() < 21u64 then
+    return false
+  end
+  # "comlink-agreement-v" (19 bytes) followed by version char + '\n'
+  let s0: Bool = prefix.get(0u64).unwrap_or(0u8) == 99u8 && prefix.get(1u64).unwrap_or(0u8) == 111u8 && prefix.get(2u64).unwrap_or(0u8) == 109u8 && prefix.get(3u64).unwrap_or(0u8) == 108u8
+  let s1: Bool = prefix.get(4u64).unwrap_or(0u8) == 105u8 && prefix.get(5u64).unwrap_or(0u8) == 110u8 && prefix.get(6u64).unwrap_or(0u8) == 107u8 && prefix.get(7u64).unwrap_or(0u8) == 45u8
+  let s2: Bool = prefix.get(8u64).unwrap_or(0u8) == 97u8 && prefix.get(9u64).unwrap_or(0u8) == 103u8 && prefix.get(10u64).unwrap_or(0u8) == 114u8 && prefix.get(11u64).unwrap_or(0u8) == 101u8
+  let s3: Bool = prefix.get(12u64).unwrap_or(0u8) == 101u8 && prefix.get(13u64).unwrap_or(0u8) == 109u8 && prefix.get(14u64).unwrap_or(0u8) == 101u8 && prefix.get(15u64).unwrap_or(0u8) == 110u8
+  let s4: Bool = prefix.get(16u64).unwrap_or(0u8) == 116u8 && prefix.get(17u64).unwrap_or(0u8) == 45u8 && prefix.get(18u64).unwrap_or(0u8) == 118u8 && prefix.get(20u64).unwrap_or(0u8) == 10u8
+  s0 && s1 && s2 && s3 && s4
+end
+
+export pure fn classify_envelope_prefix(prefix: Seq<UInt8, 0, 32>) -> Utf8<0, 32>
+  if !has_comlink_agreement_v_stem(prefix) then
+    return "not_envelope"
+  end
+  let ver: UInt8 = prefix.get(19u64).unwrap_or(0u8)
+  if ver == 51u8 then
+    return "v3"
+  end
+  if ver == 49u8 || ver == 50u8 then
+    return "retired"
+  end
+  "not_envelope"
+end
+
+export record EnvelopeDecodeReq
+  version: Int64
+  kind: Utf8<0, 64>
+  sender_valid: Bool
+  protocol_id_nonempty: Bool
+  command_hash_nonempty: Bool
+  has_spec_v3: Bool
+  has_signed: Bool
+  has_ack_pair: Bool
+  has_handoff_pair: Bool
+  has_pub_spec: Bool
+  has_pub_proposal: Bool
+  has_pub_attest: Bool
+  has_pub_freeze: Bool
+  has_pub_ballot: Bool
+  has_pub_veto: Bool
+  has_accord_export: Bool
+  has_tp_spec: Bool
+  has_tp_proposal: Bool
+  has_tp_attest: Bool
+  has_tp_freeze: Bool
+  has_tp_ballot: Bool
+  has_tp_bundle: Bool
+  has_tp_threshold_bundle: Bool
+  has_tp_partial_pair: Bool
+  has_causal_sod: Bool
+  has_streaming_pair: Bool
+  payload_id_matches_proto: Bool
+  ack_complete: Bool
+  handoff_complete: Bool
+  tp_snap_present: Bool
+  tp_partial_present: Bool
+  tp_partial_matches_snap: Bool
+  streaming_complete: Bool
+end
+
+pure fn b2i(b: Bool) -> Int64
+  if b then 1i64 else 0i64 end
+end
+
+export pure fn validate_envelope_decode(req: EnvelopeDecodeReq) -> Result<Unit, Utf8<0, 32>>
+  if req.version != 3i64 || !req.sender_valid || !req.protocol_id_nonempty || !req.command_hash_nonempty then
+    return Err("ErrForeign")
+  end
+  let p0: Int64 = b2i(req.has_spec_v3) + b2i(req.has_signed) + b2i(req.has_ack_pair) + b2i(req.has_handoff_pair) + b2i(req.has_pub_spec)
+  let p1: Int64 = b2i(req.has_pub_proposal) + b2i(req.has_pub_attest) + b2i(req.has_pub_freeze) + b2i(req.has_pub_ballot) + b2i(req.has_pub_veto)
+  let p2: Int64 = b2i(req.has_accord_export) + b2i(req.has_tp_spec) + b2i(req.has_tp_proposal) + b2i(req.has_tp_attest) + b2i(req.has_tp_freeze)
+  let p3: Int64 = b2i(req.has_tp_ballot) + b2i(req.has_tp_bundle) + b2i(req.has_tp_threshold_bundle) + b2i(req.has_tp_partial_pair) + b2i(req.has_causal_sod) + b2i(req.has_streaming_pair)
+  let pop: Int64 = p0 + p1 + p2 + p3
+  if pop != 1i64 then
+    return Err("ErrForeign")
+  end
+  if req.kind.eq("open_v3") then
+    if !req.has_spec_v3 || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("apply_v3") then
+    if !req.has_signed then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("ack_v3") then
+    if !req.ack_complete then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("handoff_v3") then
+    if !req.handoff_complete then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("public_accord_open") then
+    if !req.has_pub_spec || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("public_accord_propose") then
+    if !req.has_pub_proposal || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("public_accord_attest") then
+    if !req.has_pub_attest || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("public_accord_freeze") then
+    if !req.has_pub_freeze || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("public_accord_ballot") then
+    if !req.has_pub_ballot || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("public_accord_veto") then
+    if !req.has_pub_veto || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("accord_export_v3") then
+    if !req.has_accord_export then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("twophase_open") then
+    if !req.has_tp_spec || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("twophase_propose") then
+    if !req.has_tp_proposal || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("twophase_attest") then
+    if !req.has_tp_attest || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("twophase_freeze") then
+    if !req.has_tp_freeze || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("twophase_ballot") then
+    if !req.has_tp_ballot || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("twophase_tally") then
+    if req.has_tp_bundle == req.has_tp_threshold_bundle then
+      return Err("ErrForeign")
+    end
+    if !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("twophase_threshold_partial") then
+    if !req.tp_snap_present || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    if req.tp_partial_present && !req.tp_partial_matches_snap then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("causal_sod") then
+    if !req.has_causal_sod then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if req.kind.eq("streaming_report") then
+    if !req.streaming_complete || !req.payload_id_matches_proto then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  Err("ErrForeign")
+end
+
+# ---------------------------------------------------------------------------
+# 3. Spec & Terms Policy (spec.go)
+# ---------------------------------------------------------------------------
+
+export record ParticipantEntry
+  id: Utf8<0, 256>
+  valid: Bool
+end
+
+export record TermsDefaultsReq
+  default_protocol_id: Utf8<0, 512>
+  has_terms: Bool
+  protocol_id: Utf8<0, 512>
+  stage_id: Utf8<0, 256>
+  stage_name: Utf8<0, 4096>
+  has_block_on_critical: Bool
+  block_on_critical: Bool
+  max_allowed_major: Int64
+  min_average_score: Float64
+  has_success_artifacts: Bool
+  has_failure_artifacts: Bool
+  witness_count: Int64
+  required_witnesses_m: Int64
+  required_families: Int64
+  require_strict_cross_family: Bool
+end
+
+export record TermsDefaultsOut
+  protocol_id: Utf8<0, 512>
+  stage_id: Utf8<0, 256>
+  stage_name: Utf8<0, 4096>
+  block_on_critical: Bool
+  max_allowed_major: Int64
+  min_average_score: Float64
+  use_default_success_artifacts: Bool
+  use_default_failure_artifacts: Bool
+  quorum_enabled: Bool
+  required_witnesses_m: Int64
+  required_families: Int64
+  require_strict_cross_family: Bool
+end
+
+export pure fn eval_terms_defaults(req: TermsDefaultsReq) -> TermsDefaultsOut
+  let pid: Utf8<0, 512> = if req.has_terms && !req.protocol_id.eq("") then req.protocol_id else req.default_protocol_id end
+  let sid: Utf8<0, 256> = if req.has_terms && !req.stage_id.eq("") then req.stage_id else "execute" end
+  let sname: Utf8<0, 4096> = if req.has_terms && !req.stage_name.eq("") then req.stage_name else "Execute work" end
+  let block_crit: Bool = if req.has_terms && req.has_block_on_critical then req.block_on_critical else true end
+  let max_major: Int64 = if req.has_terms then req.max_allowed_major else 0i64 end
+  let min_score: Float64 = if req.has_terms && req.min_average_score != 0.0 then req.min_average_score else 0.50 end
+  let def_succ: Bool = !(req.has_terms && req.has_success_artifacts)
+  let def_fail: Bool = !(req.has_terms && req.has_failure_artifacts)
+  let q_on: Bool = req.witness_count > 0i64
+  let raw_m: Int64 = if req.has_terms then req.required_witnesses_m else 0i64 end
+  let req_m: Int64 = if !q_on then 0i64 else if raw_m == 0i64 then req.witness_count else raw_m end end
+  let raw_f: Int64 = if req.has_terms then req.required_families else 0i64 end
+  let req_f: Int64 = if !q_on then 0i64 else if raw_f == 0i64 then 1i64 else raw_f end end
+  let strict_cf: Bool = req.has_terms && req.require_strict_cross_family
+  TermsDefaultsOut {
+    protocol_id: pid,
+    stage_id: sid,
+    stage_name: sname,
+    block_on_critical: block_crit,
+    max_allowed_major: max_major,
+    min_average_score: min_score,
+    use_default_success_artifacts: def_succ,
+    use_default_failure_artifacts: def_fail,
+    quorum_enabled: q_on,
+    required_witnesses_m: req_m,
+    required_families: req_f,
+    require_strict_cross_family: strict_cf
+  }
+end
+
+pure fn seq_has_id(xs: Seq<Utf8<0, 256>, 0, 256>, target: Utf8<0, 256>) -> Bool
+  let n: UInt64 = xs.len()
+  repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break false
+    end
+    if xs.get(idx).unwrap_or("").eq(target) then
+      break true
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_multiparty_spec_inputs(
+  witness_count: Int64,
+  nonce_nonempty: Bool,
+  initiator: ParticipantEntry,
+  worker: ParticipantEntry,
+  witnesses: Seq<ParticipantEntry, 0, 16>
+) -> Result<Unit, Utf8<0, 32>>
+  if witness_count < 0i64 || witness_count > 8i64 || !nonce_nonempty then
+    return Err("ErrProtocolV3Spec")
+  end
+  if witnesses.len() != (witness_count as UInt64) then
+    return Err("ErrProtocolV3Spec")
+  end
+  if !initiator.valid || !worker.valid || initiator.id.eq("") || worker.id.eq("") || initiator.id.eq(worker.id) then
+    return Err("ErrProtocolV3Spec")
+  end
+  let wn: UInt64 = witnesses.len()
+  let dup_or_bad: Bool = repeat max_iters 20 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= wn then
+      break false
+    end
+    let w: ParticipantEntry = witnesses.get(idx).unwrap_or(ParticipantEntry { id: "", valid: false })
+    if !w.valid || w.id.eq("") || w.id.eq(initiator.id) || w.id.eq(worker.id) then
+      break true
+    end
+    let seen_prior: Bool = repeat max_iters 20 with j: UInt64 = 0u64
+      let jdx: UInt64 = j
+      if jdx >= idx then
+        break false
+      end
+      let prior: ParticipantEntry = witnesses.get(jdx).unwrap_or(ParticipantEntry { id: "", valid: false })
+      if prior.id.eq(w.id) then
+        break true
+      end
+      continue(jdx + 1u64)
+    end
+    if seen_prior then
+      break true
+    end
+    continue(idx + 1u64)
+  end
+  if dup_or_bad then
+    return Err("ErrProtocolV3Spec")
+  end
+  Ok(())
+end
+
+# ---------------------------------------------------------------------------
+# 4. Session Lifecycle, Apply/Stage/Finalize/Finish Transitions (session.go)
+# ---------------------------------------------------------------------------
+
+export pure fn expected_adapter_action(action: Utf8<0, 64>) -> Result<Utf8<0, 32>, Utf8<0, 32>>
+  if action.eq("report") || action.eq("review") || action.eq("transcript") then
+    return Ok("transcript")
+  end
+  if action.eq("finalize") then
+    return Ok("finalize")
+  end
+  Err("ErrUnknownAction")
+end
+
+export pure fn derived_protocol_head(
+  terminal_head: Utf8<0, 512>,
+  transcript_digest: Utf8<0, 512>,
+  spec_digest: Utf8<0, 512>
+) -> Utf8<0, 512>
+  if !terminal_head.eq("") then
+    return terminal_head
+  end
+  if !transcript_digest.eq("") then
+    return transcript_digest
+  end
+  spec_digest
+end
+
+export pure fn validate_open_spec_v3(
+  version: Int64,
+  self_participant: Bool,
+  sealed: Bool,
+  view_found: Bool,
+  create_exists: Bool,
+  existing_matches_canonical: Bool,
+  created_id_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if version != 3i64 then
+    return Err("ErrProtocolV3Spec")
+  end
+  if !self_participant then
+    return Err("ErrForeign")
+  end
+  if sealed && !view_found then
+    return Err("ErrAdmissionStopped")
+  end
+  if create_exists then
+    if !existing_matches_canonical then
+      return Err("ErrConflict")
+    end
+    return Ok(())
+  end
+  if !created_id_matches then
+    return Err("ErrForeign")
+  end
+  Ok(())
+end
+
+export pure fn validate_apply_reopen(
+  decode_ok: Bool,
+  has_protocol: Bool,
+  existing_agreement_id: Utf8<0, 256>,
+  req_protocol_id: Utf8<0, 256>,
+  existing_action: Utf8<0, 32>,
+  req_action: Utf8<0, 64>
+) -> Result<Unit, Utf8<0, 32>>
+  if !decode_ok || !has_protocol || !existing_agreement_id.eq(req_protocol_id) then
+    return Err("ErrConflict")
+  end
+  let exp_res: Result<Utf8<0, 32>, Utf8<0, 32>> = expected_adapter_action(req_action)
+  match exp_res
+    Ok(want_act) -> do
+      if !existing_action.eq(want_act) then
+        return Err("ErrConflict")
+      end
+      Ok(())
+    end
+    Err(_) -> Err("ErrConflict")
+  end
+end
+
+export pure fn validate_incoming_open_v3(
+  has_spec: Bool,
+  version: Int64,
+  spec_valid: Bool,
+  digest_matches: Bool,
+  id_matches: Bool,
+  self_participant: Bool,
+  sender_participant: Bool,
+  create_exists: Bool,
+  existing_matches_canonical: Bool,
+  created_id_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !has_spec || version != 3i64 || !spec_valid || !digest_matches || !id_matches then
+    return Err("ErrForeign")
+  end
+  if !self_participant || !sender_participant then
+    return Err("ErrForeign")
+  end
+  if create_exists then
+    if !existing_matches_canonical then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if !created_id_matches then
+    return Err("ErrForeign")
+  end
+  Ok(())
+end
+
+export pure fn validate_incoming_apply_v3(
+  decode_ok: Bool,
+  is_protocol_kind: Bool,
+  has_protocol: Bool,
+  req_id_valid: Bool,
+  hash_matches: Bool,
+  proto_matches: Bool,
+  state_loaded: Bool,
+  self_participant: Bool,
+  sender_participant: Bool,
+  signer_ok: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !decode_ok || !is_protocol_kind || !has_protocol then
+    return Err("ErrForeign")
+  end
+  if !req_id_valid || !hash_matches || !proto_matches || !state_loaded then
+    return Err("ErrForeign")
+  end
+  if !self_participant || !sender_participant || !signer_ok then
+    return Err("ErrForeign")
+  end
+  Ok(())
+end
+
+export record StageReportPlanReq
+  worker_allowed: Bool
+  in_summary: Utf8<0, 4097>
+  in_reason: Utf8<0, 4097>
+  in_digest: Utf8<0, 512>
+  first_artifact_digest: Utf8<0, 512>
+  in_model_family: Utf8<0, 256>
+  has_quorum: Bool
+end
+
+export record StageReportPlanOut
+  summary: Utf8<0, 4097>
+  digest: Utf8<0, 512>
+  use_hash_fallback: Bool
+  model_family: Utf8<0, 256>
+  quorum_status: Utf8<0, 32>
+end
+
+export pure fn eval_stage_report_plan(req: StageReportPlanReq) -> Result<StageReportPlanOut, Utf8<0, 32>>
+  if !req.worker_allowed then
+    return Err("ErrForeign")
+  end
+  let summary: Utf8<0, 4097> = if !req.in_summary.eq("") then req.in_summary else req.in_reason end
+  if summary.eq("") then
+    return Err("ErrProtocolEvidence")
+  end
+  let digest: Utf8<0, 512> = if !req.in_digest.eq("") then req.in_digest else req.first_artifact_digest end
+  let use_hash: Bool = digest.eq("")
+  let fam: Utf8<0, 256> = if !req.in_model_family.eq("") then req.in_model_family else "nexum-v3" end
+  let st: Utf8<0, 32> = if req.has_quorum then "pending" else "accepted" end
+  Ok(StageReportPlanOut {
+    summary: summary,
+    digest: digest,
+    use_hash_fallback: use_hash,
+    model_family: fam,
+    quorum_status: st
+  })
+end
+
+export record StageReviewPlanReq
+  witness_allowed: Bool
+  assessment_nonempty: Bool
+  stage_has_report: Bool
+  is_self_worker: Bool
+  dissent: Bool
+  in_severity: Utf8<0, 64>
+  score_is_zero: Bool
+  in_model_family: Utf8<0, 256>
+end
+
+export record StageReviewPlanOut
+  approve: Bool
+  severity: Utf8<0, 64>
+  use_default_score: Bool
+  default_score: Float64
+  model_family: Utf8<0, 256>
+end
+
+export pure fn eval_stage_review_plan(req: StageReviewPlanReq) -> Result<StageReviewPlanOut, Utf8<0, 32>>
+  if !req.witness_allowed then
+    return Err("ErrForeign")
+  end
+  if !req.assessment_nonempty || !req.stage_has_report then
+    return Err("ErrProtocolEvidence")
+  end
+  if req.is_self_worker then
+    return Err("ErrProtocolV3SoD")
+  end
+  let approve: Bool = !req.dissent
+  let sev: Utf8<0, 64> = if !req.in_severity.eq("") then
+    req.in_severity
+  else
+    if approve then "advisory" else "critical" end
+  end
+  let def_score: Float64 = if approve then 0.95 else 0.15 end
+  let fam: Utf8<0, 256> = if !req.in_model_family.eq("") then req.in_model_family else "nexum-witness" end
+  Ok(StageReviewPlanOut {
+    approve: approve,
+    severity: sev,
+    use_default_score: req.score_is_zero,
+    default_score: def_score,
+    model_family: fam
+  })
+end
+
+export record AcceptedFinalizeStageReq
+  stage_id_nonempty: Bool
+  stage_spec_found: Bool
+  stage_exec_found: Bool
+  has_report: Bool
+  has_winner: Bool
+  report_work_outcome_valid: Bool
+  has_quorum_or_reviews: Bool
+  recorded_status: Utf8<0, 64>
+  evaluated_status: Utf8<0, 64>
+end
+
+export pure fn validate_accepted_finalize_stage(req: AcceptedFinalizeStageReq) -> Result<Unit, Utf8<0, 64>>
+  if !req.stage_id_nonempty then
+    return Err("missing_selected_stage_id")
+  end
+  if !req.stage_spec_found then
+    return Err("stage_spec_not_found")
+  end
+  if !req.stage_exec_found then
+    return Err("stage_not_executed")
+  end
+  if !req.has_report && !req.has_winner then
+    return Err("missing_report_or_winner")
+  end
+  if req.has_report && !req.report_work_outcome_valid then
+    return Err("invalid_report_work_outcome")
+  end
+  if req.has_quorum_or_reviews then
+    if !req.recorded_status.eq("") && !req.recorded_status.eq(req.evaluated_status) then
+      return Err("recorded_status_mismatch")
+    end
+    if !req.evaluated_status.eq("accepted") then
+      return Err("quorum_not_accepted")
+    end
+    return Ok(())
+  end
+  if req.recorded_status.eq("rejected") then
+    return Err("quorum_rejected")
+  end
+  Ok(())
+end
+
+export record FinalizePlanReq
+  decider_allowed: Bool
+  in_outcome: Utf8<0, 64>
+  in_work_outcome: Utf8<0, 64>
+  in_disposition: Utf8<0, 64>
+  in_generation: UInt64
+  in_artifacts_len: Int64
+  accepted_stage_ok: Bool
+end
+
+export record FinalizePlanOut
+  outcome: Utf8<0, 64>
+  protocol_phase: Utf8<0, 32>
+  resolution_outcome: Utf8<0, 32>
+  work_outcome: Utf8<0, 64>
+  disposition: Utf8<0, 64>
+  generation: UInt64
+  use_incomplete_artifacts: Bool
+end
+
+export pure fn eval_finalize_plan(req: FinalizePlanReq) -> Result<FinalizePlanOut, Utf8<0, 32>>
+  if !req.decider_allowed then
+    return Err("ErrForeign")
+  end
+  let outcome: Utf8<0, 64> = if !req.in_outcome.eq("") then req.in_outcome else "accepted" end
+  let gen: UInt64 = if req.in_generation == 0u64 then 1u64 else req.in_generation end
+  if outcome.eq("accepted") then
+    if req.in_artifacts_len <= 0i64 then
+      return Err("ErrProtocolEvidence")
+    end
+    if !req.accepted_stage_ok then
+      return Err("ErrTerminalBindingMismatch")
+    end
+    let wo: Utf8<0, 64> = if !req.in_work_outcome.eq("") then req.in_work_outcome else "completed" end
+    let disp: Utf8<0, 64> = if !req.in_disposition.eq("") then req.in_disposition else "continue" end
+    return Ok(FinalizePlanOut {
+      outcome: outcome,
+      protocol_phase: "complete",
+      resolution_outcome: "accept",
+      work_outcome: wo,
+      disposition: disp,
+      generation: gen,
+      use_incomplete_artifacts: false
+    })
+  end
+  if outcome.eq("rejected") then
+    let wo: Utf8<0, 64> = if !req.in_work_outcome.eq("") then req.in_work_outcome else "rejected" end
+    let disp: Utf8<0, 64> = if !req.in_disposition.eq("") then req.in_disposition else "retry" end
+    return Ok(FinalizePlanOut {
+      outcome: outcome,
+      protocol_phase: "complete",
+      resolution_outcome: "reject",
+      work_outcome: wo,
+      disposition: disp,
+      generation: gen,
+      use_incomplete_artifacts: false
+    })
+  end
+  if outcome.eq("incomplete") then
+    let wo: Utf8<0, 64> = if !req.in_work_outcome.eq("") then req.in_work_outcome else "attempted" end
+    return Ok(FinalizePlanOut {
+      outcome: outcome,
+      protocol_phase: "incomplete",
+      resolution_outcome: "incomplete",
+      work_outcome: wo,
+      disposition: "",
+      generation: gen,
+      use_incomplete_artifacts: true
+    })
+  end
+  Err("ErrProtocolEvidence")
+end
+
+export record FinishDecisionReq
+  is_not_due: Bool
+  has_get_err: Bool
+  has_reconcile_err: Bool
+  payload_valid: Bool
+  sig_valid: Bool
+  encode_ok: Bool
+  status_resolved: Bool
+  resp_kind_empty: Bool
+  has_original: Bool
+  record_flag: Bool
+  resp_is_agreement: Bool
+end
+
+export record FinishDecisionOut
+  outcome: Utf8<0, 32>
+  use_original_resp: Bool
+  should_record: Bool
+end
+
+export pure fn classify_finish_decision(req: FinishDecisionReq) -> FinishDecisionOut
+  if req.is_not_due then
+    return FinishDecisionOut { outcome: "return_err_not_due", use_original_resp: false, should_record: false }
+  end
+  if req.has_get_err then
+    return FinishDecisionOut { outcome: "return_get_or_rec_err", use_original_resp: false, should_record: false }
+  end
+  if !req.payload_valid || !req.sig_valid then
+    return FinishDecisionOut { outcome: "return_foreign", use_original_resp: false, should_record: false }
+  end
+  if req.has_reconcile_err then
+    return FinishDecisionOut {
+      outcome: "return_reconcile_err",
+      use_original_resp: req.resp_kind_empty && req.has_original,
+      should_record: false
+    }
+  end
+  if !req.encode_ok then
+    return FinishDecisionOut { outcome: "return_encode_err", use_original_resp: false, should_record: false }
+  end
+  if req.status_resolved then
+    return FinishDecisionOut { outcome: "ok_resolved", use_original_resp: req.has_original, should_record: false }
+  end
+  FinishDecisionOut {
+    outcome: "ok_live",
+    use_original_resp: false,
+    should_record: req.record_flag && req.resp_is_agreement
+  }
+end
+
+# ---------------------------------------------------------------------------
+# 5. Peer Sync, Step Upsert, Ack Progression & Convergence (sync_protocol, accord_handoff, v3)
+# ---------------------------------------------------------------------------
+
+export record SyncStepMeta
+  request_id: Utf8<0, 256>
+  command_hash: Utf8<0, 256>
+  result_head: Utf8<0, 256>
+  result_phase: Utf8<0, 64>
+end
+
+export record SyncStepUpsertOut
+  action: Utf8<0, 32>
+  step_index: Int64
+end
+
+export pure fn plan_sync_step_upsert(
+  steps: Seq<SyncStepMeta, 0, 1024>,
+  cmd_hash: Utf8<0, 256>,
+  result_head: Utf8<0, 256>,
+  allow_backfill: Bool
+) -> SyncStepUpsertOut
+  let n: UInt64 = steps.len()
+  repeat max_iters 1026 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break SyncStepUpsertOut { action: "append", step_index: (n as Int64) }
+    end
+    let st: SyncStepMeta = steps.get(idx).unwrap_or(SyncStepMeta { request_id: "", command_hash: "", result_head: "", result_phase: "" })
+    if st.command_hash.eq(cmd_hash) then
+      if allow_backfill && st.result_head.eq("") && !result_head.eq("") then
+        break SyncStepUpsertOut { action: "backfill", step_index: (idx as Int64) }
+      end
+      break SyncStepUpsertOut { action: "noop", step_index: (idx as Int64) }
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn eval_valid_ack_head_and_phase(
+  steps: Seq<SyncStepMeta, 0, 1024>,
+  step_idx: Int64,
+  head: Utf8<0, 256>,
+  phase: Utf8<0, 64>,
+  spec_digest: Utf8<0, 256>,
+  current_head: Utf8<0, 256>,
+  current_phase: Utf8<0, 64>,
+  is_protocol: Bool,
+  has_finalized: Bool
+) -> Bool
+  if head.eq("") || phase.eq("") || step_idx < 0i64 then
+    return false
+  end
+  if is_protocol && step_idx > 0i64 && head.eq(spec_digest) && phase.eq("open") then
+    return false
+  end
+  let n: UInt64 = steps.len()
+  let start: UInt64 = step_idx as UInt64
+  let found_step: Bool = repeat max_iters 1026 with j: UInt64 = start
+    let jdx: UInt64 = j
+    if jdx >= n then
+      break false
+    end
+    let st: SyncStepMeta = steps.get(jdx).unwrap_or(SyncStepMeta { request_id: "", command_hash: "", result_head: "", result_phase: "" })
+    if !st.result_head.eq("") && st.result_head.eq(head) && st.result_phase.eq(phase) then
+      break true
+    end
+    continue(jdx + 1u64)
+  end
+  if found_step then
+    return true
+  end
+  if (is_protocol || has_finalized) && head.eq(current_head) && phase.eq(current_phase) then
+    return true
+  end
+  false
+end
+
+export record MarkAckOut
+  ignore: Bool
+  step_index: Int64
+  backfill_upto: Int64
+end
+
+export pure fn plan_mark_peer_ack(
+  mode: Utf8<0, 32>,
+  self_id: Utf8<0, 256>,
+  target_id: Utf8<0, 256>,
+  peer_id: Utf8<0, 256>,
+  participants: Seq<Utf8<0, 256>, 0, 256>,
+  steps: Seq<SyncStepMeta, 0, 1024>,
+  ack_proto: Utf8<0, 256>,
+  ack_cmd: Utf8<0, 256>,
+  ack_head: Utf8<0, 256>,
+  ack_phase: Utf8<0, 64>,
+  spec_digest: Utf8<0, 256>,
+  cur_head: Utf8<0, 256>,
+  cur_phase: Utf8<0, 64>,
+  has_finalized: Bool
+) -> Result<MarkAckOut, Utf8<0, 32>>
+  if peer_id.eq(self_id) then
+    return Ok(MarkAckOut { ignore: true, step_index: -1i64, backfill_upto: -1i64 })
+  end
+  let is_v3: Bool = mode.eq("v3")
+  if !is_v3 then
+    if !ack_proto.eq(target_id) || ack_cmd.eq("") || ack_head.eq("") || ack_phase.eq("") then
+      return Err("ErrForeign")
+    end
+  end
+  if !seq_has_id(participants, peer_id) then
+    return Err("ErrForeign")
+  end
+  let n: UInt64 = steps.len()
+  let step_idx: Int64 = repeat max_iters 1026 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break -1i64
+    end
+    let st: SyncStepMeta = steps.get(idx).unwrap_or(SyncStepMeta { request_id: "", command_hash: "", result_head: "", result_phase: "" })
+    if st.command_hash.eq(ack_cmd) then
+      break (idx as Int64)
+    end
+    continue(idx + 1u64)
+  end
+  if step_idx < 0i64 then
+    return Err("ErrForeign")
+  end
+  if !is_v3 then
+    let is_proto: Bool = mode.eq("protocol")
+    if !eval_valid_ack_head_and_phase(steps, step_idx, ack_head, ack_phase, spec_digest, cur_head, cur_phase, is_proto, has_finalized) then
+      return Err("ErrForeign")
+    end
+    return Ok(MarkAckOut { ignore: false, step_index: step_idx, backfill_upto: step_idx })
+  end
+  Ok(MarkAckOut { ignore: false, step_index: step_idx, backfill_upto: -1i64 })
+end
+
+export record PeerStepAck
+  acked: Bool
+  receipt_head: Utf8<0, 256>
+  phase: Utf8<0, 64>
+end
+
+export record PeerSummaryOut
+  confirmed_head: Utf8<0, 256>
+  confirmed_phase: Utf8<0, 64>
+  pending_steps: Int64
+  converged: Bool
+end
+
+export pure fn summarize_peer_convergence(step_acks: Seq<PeerStepAck, 0, 1024>) -> PeerSummaryOut
+  let n: UInt64 = step_acks.len()
+  let agg: (Int64, Utf8<0, 256>, Utf8<0, 64>) = repeat max_iters 1026 with i: UInt64 = 0u64, pending: Int64 = 0i64, head: Utf8<0, 256> = "", ph: Utf8<0, 64> = ""
+    let idx: UInt64 = i
+    let cur_p: Int64 = pending
+    let cur_h: Utf8<0, 256> = head
+    let cur_ph: Utf8<0, 64> = ph
+    if idx >= n then
+      break (cur_p, cur_h, cur_ph)
+    end
+    let entry: PeerStepAck = step_acks.get(idx).unwrap_or(PeerStepAck { acked: false, receipt_head: "", phase: "" })
+    if entry.acked then
+      continue(idx + 1u64, cur_p, entry.receipt_head, entry.phase)
+    else
+      continue(idx + 1u64, cur_p + 1i64, cur_h, cur_ph)
+    end
+  end
+  PeerSummaryOut {
+    confirmed_head: agg.1,
+    confirmed_phase: agg.2,
+    pending_steps: agg.0,
+    converged: n > 0u64 && agg.0 == 0i64
+  }
+end
+
+export record PendingStepIn
+  request_id: Utf8<0, 256>
+  acked: Bool
+end
+
+pure fn seq_append_i64_1024(xs: Seq<Int64, 0, 1024>, x: Int64) -> Result<Seq<Int64, 0, 1024>, Utf8<0, 32>>
+  let r: Result<Seq<Int64, 0, 1024>, Unit> = xs.append(x)
+  match r
+    Ok(v) -> Ok(v)
+    Err(_) -> Err("ErrCapacity")
+  end
+end
+
+export pure fn select_pending_step_indices(
+  is_participant: Bool,
+  request_filter: Utf8<0, 256>,
+  steps: Seq<PendingStepIn, 0, 1024>
+) -> Result<Seq<Int64, 0, 1024>, Utf8<0, 32>>
+  let empty: Seq<Int64, 0, 1024> = []
+  if !is_participant then
+    return Ok(empty)
+  end
+  let n: UInt64 = steps.len()
+  let has_filter: Bool = !request_filter.eq("")
+  if has_filter then
+    let has_req: Bool = repeat max_iters 1026 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= n then
+        break false
+      end
+      if steps.get(idx).unwrap_or(PendingStepIn { request_id: "", acked: false }).request_id.eq(request_filter) then
+        break true
+      end
+      continue(idx + 1u64)
+    end
+    if !has_req then
+      return Ok(empty)
+    end
+  end
+  repeat max_iters 1026 with i: UInt64 = 0u64, out: Seq<Int64, 0, 1024> = empty
+    let idx: UInt64 = i
+    let cur: Seq<Int64, 0, 1024> = out
+    if idx >= n then
+      break Ok(cur)
+    end
+    let st: PendingStepIn = steps.get(idx).unwrap_or(PendingStepIn { request_id: "", acked: false })
+    let next_pair: (Bool, Seq<Int64, 0, 1024>) = if !st.acked then
+      match seq_append_i64_1024(cur, (idx as Int64))
+        Ok(v) -> (true, v)
+        Err(_) -> (false, cur)
+      end
+    else
+      (true, cur)
+    end
+    if !next_pair.0 then
+      break Err("ErrCapacity")
+    end
+    let next: Seq<Int64, 0, 1024> = next_pair.1
+    if has_filter && st.request_id.eq(request_filter) then
+      break Ok(next)
+    end
+    continue(idx + 1u64, next)
+  end
+end
+
+export pure fn check_nonce_binding(has_prior: Bool, prior_id: Utf8<0, 256>, target_id: Utf8<0, 256>) -> Result<Unit, Utf8<0, 32>>
+  if has_prior && !prior_id.eq(target_id) then
+    return Err("ErrConflict")
+  end
+  Ok(())
+end
+
+# ---------------------------------------------------------------------------
+# 6. Accord, Handoff, Two-Phase Sealed, Threshold & V3 State Machines (accord_handoff.go, v3.go)
+# ---------------------------------------------------------------------------
+
+export pure fn eval_handoff_sod_pin_inherit(session_require_sod: Bool, pin_require_sod: Bool) -> Bool
+  session_require_sod && !pin_require_sod
+end
+
+export pure fn validate_incoming_handoff_shape(
+  has_handoff: Bool,
+  has_pins: Bool,
+  expected_task_id: Utf8<0, 256>,
+  expected_result_hash: Utf8<0, 256>,
+  env_protocol_id: Utf8<0, 256>,
+  env_command_hash: Utf8<0, 256>,
+  self_participant: Bool,
+  sender_participant: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !has_handoff || !has_pins || expected_task_id.eq("") || expected_result_hash.eq("") then
+    return Err("ErrForeign")
+  end
+  if !env_protocol_id.eq(expected_task_id) || !env_command_hash.eq(expected_result_hash) then
+    return Err("ErrForeign")
+  end
+  if !self_participant || !sender_participant then
+    return Err("ErrForeign")
+  end
+  Ok(())
+end
+
+export pure fn validate_handoff_ack(
+  has_ack: Bool,
+  self_participant: Bool,
+  sender_participant: Bool,
+  ack_proto: Utf8<0, 256>,
+  env_proto: Utf8<0, 256>,
+  ack_cmd: Utf8<0, 256>,
+  expected_cmd: Utf8<0, 256>,
+  ack_head: Utf8<0, 256>,
+  expected_head: Utf8<0, 256>,
+  ack_phase: Utf8<0, 64>,
+  expected_phase: Utf8<0, 64>
+) -> Result<Unit, Utf8<0, 32>>
+  if !self_participant || !sender_participant || !has_ack then
+    return Err("ErrForeign")
+  end
+  if !ack_proto.eq(env_proto) || !ack_cmd.eq(expected_cmd) || !ack_head.eq(expected_head) || !ack_phase.eq(expected_phase) then
+    return Err("ErrForeign")
+  end
+  Ok(())
+end
+
+export pure fn eval_v3_timestamp(
+  mode: Utf8<0, 32>,
+  requested: Int64,
+  now_ts: Int64,
+  freeze_ts: Int64,
+  max_ballot_ts: Int64
+) -> Int64
+  if mode.eq("vote") then
+    if requested > 0i64 then
+      return requested
+    end
+    return if now_ts < freeze_ts then freeze_ts else now_ts end
+  end
+  if mode.eq("tally") then
+    if requested > 0i64 then
+      return requested
+    end
+    let base: Int64 = if max_ballot_ts > freeze_ts then max_ballot_ts else freeze_ts end
+    return if now_ts > base then now_ts else base end
+  end
+  if mode.eq("partial") then
+    if requested > 0i64 then
+      return requested
+    end
+    let base: Int64 = if freeze_ts > now_ts then freeze_ts else now_ts end
+    return if max_ballot_ts > base then max_ballot_ts else base end
+  end
+  if requested > 0i64 then requested else now_ts end
+end
+
+export pure fn validate_v3_two_phase_open(
+  is_incoming: Bool,
+  self_participant: Bool,
+  sender_participant: Bool,
+  id_matches: Bool,
+  hash_matches: Bool,
+  sealed: Bool,
+  existing_found: Bool,
+  existing_digest: Utf8<0, 256>,
+  spec_digest: Utf8<0, 256>
+) -> Result<Bool, Utf8<0, 32>>
+  if !self_participant then
+    return Err("ErrForeign")
+  end
+  if is_incoming && (!sender_participant || !id_matches || !hash_matches) then
+    return Err("ErrForeign")
+  end
+  if !is_incoming && sealed && !existing_found then
+    return Err("ErrAdmissionStopped")
+  end
+  if existing_found then
+    if !existing_digest.eq(spec_digest) then
+      if is_incoming then
+        return Err("ErrForeign")
+      end
+      return Err("ErrConflict")
+    end
+    return Ok(true)
+  end
+  Ok(false)
+end
+
+export pure fn can_edit_v3_pre_freeze(has_freeze: Bool, phase: Utf8<0, 64>) -> Result<Unit, Utf8<0, 32>>
+  if has_freeze || !phase.eq("open_proposals") then
+    return Err("ErrTwoPhasePhase")
+  end
+  Ok(())
+end
+
+export pure fn check_v3_attester_allowed(
+  is_participant: Bool,
+  authorized_attesters: Seq<Utf8<0, 256>, 0, 256>,
+  id: Utf8<0, 256>
+) -> Bool
+  if !is_participant then
+    return false
+  end
+  if authorized_attesters.len() == 0u64 then
+    return true
+  end
+  seq_has_id(authorized_attesters, id)
+end
+
+export record V3AttestBrief
+  evidence_id: Utf8<0, 256>
+  height: UInt64
+  attester_id: Utf8<0, 256>
+  sig_tag: Utf8<0, 260>
+end
+
+export record V3AttestReq
+  is_incoming: Bool
+  sender_participant: Bool
+  cmd_hash_matches: Bool
+  phase: Utf8<0, 64>
+  at_accord_id: Utf8<0, 256>
+  spec_accord_id: Utf8<0, 256>
+  at_spec_digest: Utf8<0, 256>
+  st_spec_digest: Utf8<0, 256>
+  at_height: UInt64
+  attester_allowed: Bool
+  at_attester_id: Utf8<0, 256>
+  slot_found: Bool
+  slot_req_attester: Utf8<0, 256>
+  in_evidence_id: Utf8<0, 256>
+  in_sig_tag: Utf8<0, 260>
+  sig_ok: Bool
+  existing_attests: Seq<V3AttestBrief, 0, 256>
+end
+
+export pure fn validate_v3_attest(req: V3AttestReq) -> Result<Bool, Utf8<0, 32>>
+  if req.is_incoming then
+    if !req.cmd_hash_matches || !req.sender_participant then
+      return Err("ErrForeign")
+    end
+    if req.phase.eq("tallied") then
+      return Err("ErrTwoPhasePhase")
+    end
+    if !req.at_accord_id.eq(req.spec_accord_id) || !req.at_spec_digest.eq(req.st_spec_digest) || req.at_height == 0u64 then
+      return Err("ErrAccordEvidence")
+    end
+    if !req.attester_allowed then
+      return Err("ErrTwoPhaseAuthority")
+    end
+    if !req.sig_ok then
+      return Err("ErrTwoPhaseSignature")
+    end
+    if !req.slot_found then
+      return Err("ErrAccordEvidence")
+    end
+    if !req.slot_req_attester.eq("") && !req.at_attester_id.eq(req.slot_req_attester) then
+      return Err("ErrTwoPhaseAuthority")
+    end
+    let n: UInt64 = req.existing_attests.len()
+    let dup_res: Int64 = repeat max_iters 260 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= n then
+        break 0i64
+      end
+      let ex: V3AttestBrief = req.existing_attests.get(idx).unwrap_or(V3AttestBrief { evidence_id: "", height: 0u64, attester_id: "", sig_tag: "" })
+      if ex.evidence_id.eq(req.in_evidence_id) then
+        if ex.sig_tag.eq(req.in_sig_tag) && ex.height == req.at_height then
+          break 1i64
+        end
+        break 2i64
+      end
+      continue(idx + 1u64)
+    end
+    if dup_res == 2i64 then
+      return Err("ErrAccordEvidence")
+    end
+    return Ok(dup_res == 1i64)
+  end
+  if !req.phase.eq("open_proposals") && !req.phase.eq("sealed_voting") then
+    return Err("ErrTwoPhasePhase")
+  end
+  let n: UInt64 = req.existing_attests.len()
+  let dup: Bool = repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break false
+    end
+    if req.existing_attests.get(idx).unwrap_or(V3AttestBrief { evidence_id: "", height: 0u64, attester_id: "", sig_tag: "" }).evidence_id.eq(req.in_evidence_id) then
+      break true
+    end
+    continue(idx + 1u64)
+  end
+  if dup then
+    return Err("ErrTwoPhasePhase")
+  end
+  Ok(false)
+end
+
+export record V3FreezeValidateReq
+  f_accord_id: Utf8<0, 256>
+  spec_accord_id: Utf8<0, 256>
+  f_spec_digest: Utf8<0, 256>
+  st_spec_digest: Utf8<0, 256>
+  f_authority: Utf8<0, 256>
+  spec_freeze_authority: Utf8<0, 256>
+  sender_id: Utf8<0, 256>
+  env_cmd_hash: Utf8<0, 256>
+  f_commitment_digest: Utf8<0, 256>
+  freeze_ts: Int64
+  f_proposal_count: Int64
+  stored_proposals_count: Int64
+  min_proposals: Int64
+  max_proposal_ts: Int64
+  authority_is_participant: Bool
+  options_match: Bool
+  commitment_matches: Bool
+  sig_ok: Bool
+  existing_freeze_present: Bool
+  existing_freeze_matches: Bool
+end
+
+export pure fn validate_v3_incoming_freeze(req: V3FreezeValidateReq) -> Result<Bool, Utf8<0, 32>>
+  let id_ok: Bool = req.f_accord_id.eq(req.spec_accord_id) && req.f_spec_digest.eq(req.st_spec_digest)
+  let auth_ok: Bool = req.f_authority.eq(req.spec_freeze_authority) && req.sender_id.eq(req.spec_freeze_authority) && req.env_cmd_hash.eq(req.f_commitment_digest)
+  if !id_ok || !auth_ok then
+    return Err("ErrForeign")
+  end
+  if req.freeze_ts <= 0i64 || req.f_proposal_count != req.stored_proposals_count || req.stored_proposals_count < req.min_proposals || req.max_proposal_ts > req.freeze_ts then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  if !req.authority_is_participant then
+    return Err("ErrTwoPhaseAuthority")
+  end
+  if !req.options_match || !req.commitment_matches then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  if !req.sig_ok then
+    return Err("ErrTwoPhaseSignature")
+  end
+  if req.existing_freeze_present then
+    if req.existing_freeze_matches then
+      return Ok(true)
+    end
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  Ok(false)
+end
+
+export record V3BallotMeta
+  voter_id: Utf8<0, 256>
+  cast_at: Int64
+  sig_tag: Utf8<0, 260>
+end
+
+export record V3BallotOptMeta
+  expected_id: Utf8<0, 256>
+  got_id: Utf8<0, 256>
+  dissent_rand_empty: Bool
+  approve_proof_ok: Bool
+  dissent_proof_ok: Bool
+  exclusive_proof_ok: Bool
+end
+
+export record V3BallotValidateReq
+  has_freeze: Bool
+  phase: Utf8<0, 64>
+  accord_id: Utf8<0, 256>
+  spec_accord_id: Utf8<0, 256>
+  voter_id: Utf8<0, 256>
+  cast_at: Int64
+  sig_tag: Utf8<0, 260>
+  freeze_ts: Int64
+  rationale_hash: Utf8<0, 128>
+  spec_digest: Utf8<0, 256>
+  st_spec_digest: Utf8<0, 256>
+  freeze_commitment_digest: Utf8<0, 256>
+  st_freeze_commitment_digest: Utf8<0, 256>
+  ctx_digest: Utf8<0, 256>
+  expected_ctx_digest: Utf8<0, 256>
+  voter_allowed: Bool
+  voter_participant: Bool
+  sig_ok: Bool
+  ballot_mode: Utf8<0, 32>
+  single_choice_proof_len: Int64
+  single_choice_proof_nxor: Bool
+  freeze_options_count: Int64
+  existing_ballots: Seq<V3BallotMeta, 0, 256>
+  options: Seq<V3BallotOptMeta, 0, 64>
+end
+
+export pure fn validate_v3_apply_ballot(req: V3BallotValidateReq) -> Result<Bool, Utf8<0, 32>>
+  if !req.has_freeze || !req.phase.eq("sealed_voting") then
+    return Err("ErrTwoPhasePhase")
+  end
+  if !req.accord_id.eq(req.spec_accord_id) || req.cast_at <= 0i64 || req.cast_at < req.freeze_ts || !is_valid_64_hex(req.rationale_hash) then
+    return Err("ErrTwoPhaseBallot")
+  end
+  if !req.spec_digest.eq(req.st_spec_digest) || !req.freeze_commitment_digest.eq(req.st_freeze_commitment_digest) || !req.ctx_digest.eq(req.expected_ctx_digest) then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  if !req.voter_allowed || !req.voter_participant then
+    return Err("ErrTwoPhaseAuthority")
+  end
+  if !req.sig_ok then
+    return Err("ErrTwoPhaseSignature")
+  end
+  if req.freeze_options_count < 0i64 || req.options.len() != (req.freeze_options_count as UInt64) then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  let on: UInt64 = req.options.len()
+  let opt_err: Int64 = repeat max_iters 70 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= on then
+      break 0i64
+    end
+    let ob: V3BallotOptMeta = req.options.get(idx).unwrap_or(V3BallotOptMeta {
+      expected_id: "", got_id: "", dissent_rand_empty: false,
+      approve_proof_ok: false, dissent_proof_ok: false, exclusive_proof_ok: false
+    })
+    if !ob.got_id.eq(ob.expected_id) then
+      break 1i64
+    end
+    if !ob.dissent_rand_empty || !ob.approve_proof_ok || !ob.dissent_proof_ok || !ob.exclusive_proof_ok then
+      break 2i64
+    end
+    continue(idx + 1u64)
+  end
+  if opt_err == 1i64 then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  if opt_err == 2i64 then
+    return Err("ErrTwoPhaseBallot")
+  end
+  if !req.ballot_mode.eq("single_choice") && req.single_choice_proof_len != 0i64 then
+    return Err("ErrTwoPhaseBallot")
+  end
+  if req.ballot_mode.eq("single_choice") && !req.single_choice_proof_nxor then
+    return Err("ErrTwoPhaseBallot")
+  end
+  let bn: UInt64 = req.existing_ballots.len()
+  let dup_code: Int64 = repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= bn then
+      break 0i64
+    end
+    let ex: V3BallotMeta = req.existing_ballots.get(idx).unwrap_or(V3BallotMeta { voter_id: "", cast_at: 0i64, sig_tag: "" })
+    if ex.voter_id.eq(req.voter_id) then
+      if ex.cast_at == req.cast_at && ex.sig_tag.eq(req.sig_tag) then
+        break 1i64
+      end
+      break 2i64
+    end
+    continue(idx + 1u64)
+  end
+  if dup_code == 1i64 then
+    return Ok(true)
+  end
+  if dup_code == 2i64 then
+    return Err("ErrTwoPhaseEquivocation")
+  end
+  Ok(false)
+end
+
+export record V3PartialMeta
+  authority_index: Int64
+  authority_actor: Utf8<0, 256>
+  aggregate_digest: Utf8<0, 128>
+  sig_tag: Utf8<0, 260>
+end
+
+export record V3ThresholdPartialValidateReq
+  has_threshold_pk: Bool
+  has_freeze: Bool
+  snap_accord_id: Utf8<0, 256>
+  spec_accord_id: Utf8<0, 256>
+  snap_spec_digest: Utf8<0, 256>
+  st_spec_digest: Utf8<0, 256>
+  snap_freeze_digest: Utf8<0, 256>
+  st_freeze_digest: Utf8<0, 256>
+  snap_agg_digest: Utf8<0, 128>
+  snap_agg_count: Int64
+  freeze_opt_count: Int64
+  has_existing_snap: Bool
+  existing_snap_agg_digest: Utf8<0, 128>
+  phase: Utf8<0, 64>
+  has_partial: Bool
+  partial_auth_index: Int64
+  partial_auth_actor: Utf8<0, 256>
+  partial_agg_digest: Utf8<0, 128>
+  partial_sig_tag: Utf8<0, 260>
+  partial_verify_ok: Bool
+  existing_partials: Seq<V3PartialMeta, 0, 128>
+end
+
+# scan_partial_dup returns 0=none, 1=exact_idempotent, 2=duplicate_conflict
+pure fn scan_partial_dup(
+  existing: Seq<V3PartialMeta, 0, 128>,
+  auth_idx: Int64,
+  auth_actor: Utf8<0, 256>,
+  agg_digest: Utf8<0, 128>,
+  sig_tag: Utf8<0, 260>
+) -> Int64
+  let n: UInt64 = existing.len()
+  repeat max_iters 130 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break 0i64
+    end
+    let ex: V3PartialMeta = existing.get(idx).unwrap_or(V3PartialMeta { authority_index: -1i64, authority_actor: "", aggregate_digest: "", sig_tag: "" })
+    if ex.authority_index == auth_idx || ex.authority_actor.eq(auth_actor) then
+      if ex.authority_index == auth_idx && ex.authority_actor.eq(auth_actor) && ex.aggregate_digest.eq(agg_digest) && ex.sig_tag.eq(sig_tag) then
+        break 1i64
+      end
+      break 2i64
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_v3_apply_threshold_partial(req: V3ThresholdPartialValidateReq) -> Result<Utf8<0, 32>, Utf8<0, 32>>
+  if !req.has_threshold_pk then
+    return Err("ErrTwoPhaseSpec")
+  end
+  if !req.has_freeze then
+    return Err("ErrTwoPhasePhase")
+  end
+  let snap_ok: Bool = req.snap_accord_id.eq(req.spec_accord_id) && req.snap_spec_digest.eq(req.st_spec_digest) && req.snap_freeze_digest.eq(req.st_freeze_digest)
+  if !snap_ok || !is_valid_64_hex(req.snap_agg_digest) || req.snap_agg_count != req.freeze_opt_count then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  if req.has_existing_snap && !req.existing_snap_agg_digest.eq(req.snap_agg_digest) then
+    return Err("ErrTwoPhaseTally")
+  end
+  if req.phase.eq("tallied") then
+    if req.has_partial then
+      if !req.partial_verify_ok then
+        return Err("ErrThresholdPartialProof")
+      end
+      let dup: Int64 = scan_partial_dup(req.existing_partials, req.partial_auth_index, req.partial_auth_actor, req.partial_agg_digest, req.partial_sig_tag)
+      if dup == 1i64 then
+        return Ok("noop")
+      end
+      if dup == 2i64 then
+        return Err("ErrThresholdDuplicateShare")
+      end
+      return Err("ErrTwoPhasePhase")
+    end
+    if req.has_existing_snap && req.existing_snap_agg_digest.eq(req.snap_agg_digest) then
+      return Ok("noop")
+    end
+    return Err("ErrTwoPhasePhase")
+  end
+  if !req.has_partial then
+    return Ok("snap_only")
+  end
+  if !req.partial_verify_ok then
+    return Err("ErrThresholdPartialProof")
+  end
+  let dup2: Int64 = scan_partial_dup(req.existing_partials, req.partial_auth_index, req.partial_auth_actor, req.partial_agg_digest, req.partial_sig_tag)
+  if dup2 == 1i64 then
+    return Ok("noop")
+  end
+  if dup2 == 2i64 then
+    return Err("ErrThresholdDuplicateShare")
+  end
+  Ok("append")
+end
+
+export record V3ProposalBrief
+  proposal_seq: UInt64
+  proposer_id: Utf8<0, 256>
+  option_id: Utf8<0, 256>
+  proposed_at: Int64
+  sig_tag: Utf8<0, 260>
+end
+
+export record V3TallyExistingReq
+  existing_spec_digest: Utf8<0, 256>
+  spec_digest: Utf8<0, 256>
+  existing_phase: Utf8<0, 64>
+  existing_has_tally: Bool
+  existing_has_threshold_tally: Bool
+  incoming_has_threshold_tally: Bool
+  threshold_tally_digest_match: Bool
+  threshold_tally_bytes_match: Bool
+  tally_hash_match: Bool
+  tally_sig_equal: Bool
+  tally_bytes_match: Bool
+  existing_has_freeze: Bool
+  incoming_freeze_matches: Bool
+  existing_has_snap: Bool
+  snap_agg_digest_match: Bool
+  existing_proposals: Seq<V3ProposalBrief, 0, 256>
+  incoming_proposals: Seq<V3ProposalBrief, 0, 256>
+  existing_attests: Seq<V3AttestBrief, 0, 256>
+  incoming_attests: Seq<V3AttestBrief, 0, 256>
+  existing_ballots: Seq<V3BallotMeta, 0, 256>
+  incoming_ballots: Seq<V3BallotMeta, 0, 256>
+  existing_partials: Seq<V3PartialMeta, 0, 128>
+  incoming_partials: Seq<V3PartialMeta, 0, 128>
+end
+
+pure fn check_tally_proposals_prefix(existing_p: Seq<V3ProposalBrief, 0, 256>, incoming_p: Seq<V3ProposalBrief, 0, 256>, existing_has_freeze: Bool) -> Bool
+  let en: UInt64 = existing_p.len()
+  let inc_n: UInt64 = incoming_p.len()
+  if inc_n < en || (existing_has_freeze && inc_n != en) then
+    return false
+  end
+  let def_p: V3ProposalBrief = V3ProposalBrief { proposal_seq: 0u64, proposer_id: "", option_id: "", proposed_at: 0i64, sig_tag: "" }
+  repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= en then
+      break true
+    end
+    let ep: V3ProposalBrief = existing_p.get(idx).unwrap_or(def_p)
+    let ip: V3ProposalBrief = incoming_p.get(idx).unwrap_or(def_p)
+    if ip.proposal_seq != ep.proposal_seq || !ip.proposer_id.eq(ep.proposer_id) || !ip.option_id.eq(ep.option_id) || ip.proposed_at != ep.proposed_at || !ip.sig_tag.eq(ep.sig_tag) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn check_tally_attests_preserved(existing_a: Seq<V3AttestBrief, 0, 256>, incoming_a: Seq<V3AttestBrief, 0, 256>) -> Bool
+  let en: UInt64 = existing_a.len()
+  let inc_n: UInt64 = incoming_a.len()
+  let def_a: V3AttestBrief = V3AttestBrief { evidence_id: "", height: 0u64, attester_id: "", sig_tag: "" }
+  repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= en then
+      break true
+    end
+    let ea: V3AttestBrief = existing_a.get(idx).unwrap_or(def_a)
+    let matched: Bool = repeat max_iters 260 with j: UInt64 = 0u64
+      let jdx: UInt64 = j
+      if jdx >= inc_n then
+        break false
+      end
+      let ia: V3AttestBrief = incoming_a.get(jdx).unwrap_or(def_a)
+      if ia.evidence_id.eq(ea.evidence_id) then
+        if ia.height == ea.height && ia.attester_id.eq(ea.attester_id) && ia.sig_tag.eq(ea.sig_tag) then
+          break true
+        end
+        break false
+      end
+      continue(jdx + 1u64)
+    end
+    if !matched then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+# 0=ok, 1=missing(ErrTwoPhaseTally), 2=equivocation(ErrTwoPhaseEquivocation)
+pure fn check_tally_ballots(existing_b: Seq<V3BallotMeta, 0, 256>, incoming_b: Seq<V3BallotMeta, 0, 256>) -> Int64
+  let en: UInt64 = existing_b.len()
+  let inc_n: UInt64 = incoming_b.len()
+  let def_b: V3BallotMeta = V3BallotMeta { voter_id: "", cast_at: 0i64, sig_tag: "" }
+  repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= en then
+      break 0i64
+    end
+    let eb: V3BallotMeta = existing_b.get(idx).unwrap_or(def_b)
+    let res: Int64 = repeat max_iters 260 with j: UInt64 = 0u64
+      let jdx: UInt64 = j
+      if jdx >= inc_n then
+        break 1i64
+      end
+      let ib: V3BallotMeta = incoming_b.get(jdx).unwrap_or(def_b)
+      if ib.voter_id.eq(eb.voter_id) then
+        if ib.cast_at == eb.cast_at && ib.sig_tag.eq(eb.sig_tag) then
+          break 0i64
+        end
+        break 2i64
+      end
+      continue(jdx + 1u64)
+    end
+    if res != 0i64 then
+      break res
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn check_tally_partials(existing_p: Seq<V3PartialMeta, 0, 128>, incoming_p: Seq<V3PartialMeta, 0, 128>) -> Bool
+  let en: UInt64 = existing_p.len()
+  let inc_n: UInt64 = incoming_p.len()
+  let def_pm: V3PartialMeta = V3PartialMeta { authority_index: -1i64, authority_actor: "", aggregate_digest: "", sig_tag: "" }
+  repeat max_iters 130 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= en then
+      break true
+    end
+    let ep: V3PartialMeta = existing_p.get(idx).unwrap_or(def_pm)
+    let ok_p: Bool = repeat max_iters 130 with j: UInt64 = 0u64
+      let jdx: UInt64 = j
+      if jdx >= inc_n then
+        break true
+      end
+      let ip: V3PartialMeta = incoming_p.get(jdx).unwrap_or(def_pm)
+      if ip.authority_index == ep.authority_index then
+        if ip.authority_actor.eq(ep.authority_actor) && ip.aggregate_digest.eq(ep.aggregate_digest) && ip.sig_tag.eq(ep.sig_tag) then
+          break true
+        end
+        break false
+      end
+      continue(jdx + 1u64)
+    end
+    if !ok_p then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_v3_incoming_tally_against_existing(req: V3TallyExistingReq) -> Result<Bool, Utf8<0, 32>>
+  if !req.existing_spec_digest.eq(req.spec_digest) then
+    return Err("ErrForeign")
+  end
+  if req.existing_phase.eq("tallied") || req.existing_has_tally || req.existing_has_threshold_tally then
+    if req.incoming_has_threshold_tally then
+      if req.existing_has_tally || !req.existing_has_threshold_tally || !req.threshold_tally_digest_match || !req.threshold_tally_bytes_match then
+        return Err("ErrTwoPhaseTally")
+      end
+      return Ok(true)
+    end
+    if req.existing_has_threshold_tally || !req.existing_has_tally then
+      return Err("ErrTwoPhaseTally")
+    end
+    if !req.tally_hash_match || !req.tally_sig_equal || !req.tally_bytes_match then
+      return Err("ErrTwoPhaseTally")
+    end
+    return Ok(true)
+  end
+  if req.existing_has_freeze && !req.incoming_freeze_matches then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  if !check_tally_proposals_prefix(req.existing_proposals, req.incoming_proposals, req.existing_has_freeze) then
+    return Err("ErrTwoPhaseFreezeMismatch")
+  end
+  if !check_tally_attests_preserved(req.existing_attests, req.incoming_attests) then
+    return Err("ErrAccordEvidence")
+  end
+  let bal_res: Int64 = check_tally_ballots(req.existing_ballots, req.incoming_ballots)
+  if bal_res == 1i64 then
+    return Err("ErrTwoPhaseTally")
+  end
+  if bal_res == 2i64 then
+    return Err("ErrTwoPhaseEquivocation")
+  end
+  if !req.incoming_has_threshold_tally then
+    if req.existing_has_snap || req.existing_partials.len() > 0u64 then
+      return Err("ErrTwoPhaseTally")
+    end
+  else
+    if req.existing_has_snap && !req.snap_agg_digest_match then
+      return Err("ErrTwoPhaseTally")
+    end
+    if !check_tally_partials(req.existing_partials, req.incoming_partials) then
+      return Err("ErrThresholdDuplicateShare")
+    end
+  end
+  Ok(false)
+end
+
+export pure fn validate_v3_record_upsert(
+  existing_found: Bool,
+  existing_digest: Utf8<0, 256>,
+  digest: Utf8<0, 256>
+) -> Result<Bool, Utf8<0, 32>>
+  if existing_found then
+    if !existing_digest.eq(digest) then
+      return Err("ErrConflict")
+    end
+    return Ok(true)
+  end
+  Ok(false)
+end
+
+export pure fn validate_public_accord_live_bundle(
+  outcome_present: Bool,
+  proposals_len: Int64,
+  attests_len: Int64,
+  freeze_present: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if outcome_present || proposals_len > 0i64 || attests_len > 0i64 || freeze_present then
+    return Err("ErrPublicAccordV3Phase")
+  end
+  Ok(())
+end
+
+export pure fn check_handoff_bytes_match(existing_found: Bool, bytes_equal: Bool) -> Result<Bool, Utf8<0, 32>>
+  if existing_found then
+    if !bytes_equal then
+      return Err("ErrConflict")
+    end
+    return Ok(false)
+  end
+  Ok(true)
+end
+
+export record TwoPhaseViewMetaReq
+  has_tpk: Bool
+  tp_threshold: Int64
+  has_freeze: Bool
+  freeze_commit: Utf8<0, 256>
+  has_tally: Bool
+  tally_win: Utf8<0, 256>
+  tally_dl: Utf8<0, 128>
+  has_th_tally: Bool
+  th_win: Utf8<0, 256>
+  th_dl: Utf8<0, 128>
+end
+
+export record TwoPhaseViewMetaOut
+  threshold_required: Int64
+  freeze_commitment: Utf8<0, 256>
+  winning_option_id: Utf8<0, 256>
+  deadlock_reason: Utf8<0, 128>
+end
+
+export pure fn eval_two_phase_view_meta(req: TwoPhaseViewMetaReq) -> TwoPhaseViewMetaOut
+  let thr: Int64 = if req.has_tpk then req.tp_threshold else 0i64 end
+  let fc: Utf8<0, 256> = if req.has_freeze then req.freeze_commit else "" end
+  let w1: Utf8<0, 256> = if req.has_tally then req.tally_win else "" end
+  let d1: Utf8<0, 128> = if req.has_tally then req.tally_dl else "" end
+  let w2: Utf8<0, 256> = if req.has_th_tally then req.th_win else w1 end
+  let d2: Utf8<0, 128> = if req.has_th_tally then req.th_dl else d1 end
+  TwoPhaseViewMetaOut {
+    threshold_required: thr,
+    freeze_commitment: fc,
+    winning_option_id: w2,
+    deadlock_reason: d2
+  }
+end
+
+# ---------------------------------------------------------------------------
+# 7. Spec Property & Boundary Test Helpers (for sessioncore_spec.fari)
+# ---------------------------------------------------------------------------
+
+export pure fn prop_bounded_text_rejects_empty_and_ctrl(len_kind: Int64) -> Bool
+  let r_empty: Bool = match validate_bounded_text("") Ok(_) -> false Err(_) -> true end
+  let r_ok: Bool = match validate_bounded_text("hello αβγ") Ok(_) -> true Err(_) -> false end
+  let r_ctrl: Bool = match validate_bounded_text("ab\nc") Ok(_) -> false Err(_) -> true end
+  let r_nul: Bool = match validate_bounded_text("ab\x00c") Ok(_) -> false Err(_) -> true end
+  let id_ok: Bool = match validate_adapter_id("tenant-αβγ_1") Ok(_) -> true Err(_) -> false end
+  let id_slash: Bool = match validate_adapter_id("bad/id") Ok(_) -> false Err(_) -> true end
+  let id_space: Bool = match validate_adapter_id(" lead") Ok(_) -> false Err(_) -> true end
+  if len_kind <= 0i64 then r_empty else r_ok && r_ctrl && r_nul && id_ok && id_slash && id_space end
+end
+
+export pure fn prop_v3_timestamp_monotonic(ts: Int64) -> Bool
+  let freeze_ts: Int64 = 500i64
+  let max_b: Int64 = 700i64
+  let v0: Int64 = eval_v3_timestamp("vote", 0i64, ts, freeze_ts, max_b)
+  let tl0: Int64 = eval_v3_timestamp("tally", 0i64, ts, freeze_ts, max_b)
+  let p0: Int64 = eval_v3_timestamp("partial", 0i64, ts, freeze_ts, max_b)
+  let req_pos: Int64 = ts + 1i64
+  let v1: Int64 = eval_v3_timestamp("vote", req_pos, 10i64, freeze_ts, max_b)
+  v0 >= freeze_ts && tl0 >= freeze_ts && tl0 >= max_b && p0 >= freeze_ts && p0 >= max_b && v1 == req_pos
+end
+
+export pure fn prop_terms_quorum_defaults(w: Int64) -> Bool
+  let td: TermsDefaultsOut = eval_terms_defaults(TermsDefaultsReq {
+    default_protocol_id: "v3-default",
+    has_terms: false,
+    protocol_id: "",
+    stage_id: "",
+    stage_name: "",
+    has_block_on_critical: false,
+    block_on_critical: false,
+    max_allowed_major: 0i64,
+    min_average_score: 0.0,
+    has_success_artifacts: false,
+    has_failure_artifacts: false,
+    witness_count: w,
+    required_witnesses_m: 0i64,
+    required_families: 0i64,
+    require_strict_cross_family: false
+  })
+  let base_ok: Bool = td.protocol_id.eq("v3-default") && td.stage_id.eq("execute") && td.block_on_critical && td.min_average_score == 0.50
+  if w > 0i64 then
+    base_ok && td.quorum_enabled && td.required_witnesses_m == w && td.required_families == 1i64
+  else
+    base_ok && !td.quorum_enabled && td.required_witnesses_m == 0i64 && td.required_families == 0i64
+  end
+end
+
+export pure fn sample_sessioncore_lifecycle(_tick: Int64) -> Bool
+  # Envelope prefix checks preserving '\n' vs retired V1/V2
+  let v3_pfx: Seq<UInt8, 0, 32> = [99u8,111u8,109u8,108u8,105u8,110u8,107u8,45u8,97u8,103u8,114u8,101u8,101u8,109u8,101u8,110u8,116u8,45u8,118u8,51u8,10u8]
+  let v2_pfx: Seq<UInt8, 0, 32> = [99u8,111u8,109u8,108u8,105u8,110u8,107u8,45u8,97u8,103u8,114u8,101u8,101u8,109u8,101u8,110u8,116u8,45u8,118u8,50u8,10u8]
+  let v1_pfx: Seq<UInt8, 0, 32> = [99u8,111u8,109u8,108u8,105u8,110u8,107u8,45u8,97u8,103u8,114u8,101u8,101u8,109u8,101u8,110u8,116u8,45u8,118u8,49u8,10u8]
+  let pfx_ok: Bool = classify_envelope_prefix(v3_pfx).eq("v3") && classify_envelope_prefix(v2_pfx).eq("retired") && classify_envelope_prefix(v1_pfx).eq("retired")
+  # Ack progression checks
+  let steps: Seq<SyncStepMeta, 0, 1024> = [
+    SyncStepMeta { request_id: "__open__", command_hash: "h0", result_head: "spec_h", result_phase: "open" },
+    SyncStepMeta { request_id: "r1", command_hash: "h1", result_head: "tr_h", result_phase: "executed" }
+  ]
+  let ack_step1_stale: Bool = eval_valid_ack_head_and_phase(steps, 1i64, "spec_h", "open", "spec_h", "tr_h", "executed", true, false)
+  let ack_step1_ok: Bool = eval_valid_ack_head_and_phase(steps, 1i64, "tr_h", "executed", "spec_h", "tr_h", "executed", true, false)
+  let nxor_ok: Bool = is_binary_nxor_proof([78u8, 88u8, 79u8, 82u8, 1u8], 6i64) && !is_binary_nxor_proof([78u8, 88u8, 79u8, 82u8, 1u8], 5i64)
+  let vm: TwoPhaseViewMetaOut = eval_two_phase_view_meta(TwoPhaseViewMetaReq {
+    has_tpk: true, tp_threshold: 2i64, has_freeze: true, freeze_commit: "fc1",
+    has_tally: true, tally_win: "opt-a", tally_dl: "",
+    has_th_tally: true, th_win: "opt-b", th_dl: "tie"
+  })
+  let pub_live_err: Bool = match validate_public_accord_live_bundle(false, 1i64, 0i64, false) Ok(_) -> false Err(_) -> true end
+  let ho_new: Bool = match check_handoff_bytes_match(false, false) Ok(w) -> w Err(_) -> false end
+  let hex64: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let hex64_upper: Utf8<0, 128> = "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef0123"
+  let hex_lower_ok: Bool = is_valid_64_hex(hex64) && !is_valid_64_hex(hex64_upper)
+  let bal_upper_hex_rej: Bool = match validate_v3_apply_ballot(V3BallotValidateReq {
+    has_freeze: true, phase: "sealed_voting", accord_id: "a1", spec_accord_id: "a1",
+    voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1", freeze_ts: 120i64,
+    rationale_hash: hex64_upper, spec_digest: hex64, st_spec_digest: hex64,
+    freeze_commitment_digest: hex64, st_freeze_commitment_digest: hex64,
+    ctx_digest: hex64, expected_ctx_digest: hex64,
+    voter_allowed: true, voter_participant: true, sig_ok: true,
+    ballot_mode: "single_choice", single_choice_proof_len: 8i64, single_choice_proof_nxor: true,
+    freeze_options_count: 1i64,
+    existing_ballots: [],
+    options: [V3BallotOptMeta {
+      expected_id: "opt-a", got_id: "opt-a", dissent_rand_empty: true,
+      approve_proof_ok: true, dissent_proof_ok: true, exclusive_proof_ok: true
+    }]
+  }) Ok(_) -> false Err(code) -> code.eq("ErrTwoPhaseBallot") end
+  let bal_forged_sig: Bool = match validate_v3_apply_ballot(V3BallotValidateReq {
+    has_freeze: true, phase: "sealed_voting", accord_id: "a1", spec_accord_id: "a1",
+    voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1", freeze_ts: 120i64,
+    rationale_hash: hex64, spec_digest: hex64, st_spec_digest: hex64,
+    freeze_commitment_digest: hex64, st_freeze_commitment_digest: hex64,
+    ctx_digest: hex64, expected_ctx_digest: hex64,
+    voter_allowed: true, voter_participant: true, sig_ok: false,
+    ballot_mode: "single_choice", single_choice_proof_len: 8i64, single_choice_proof_nxor: true,
+    freeze_options_count: 1i64,
+    existing_ballots: [V3BallotMeta { voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1" }],
+    options: [V3BallotOptMeta {
+      expected_id: "opt-a", got_id: "opt-a", dissent_rand_empty: true,
+      approve_proof_ok: true, dissent_proof_ok: true, exclusive_proof_ok: true
+    }]
+  }) Ok(_) -> false Err(code) -> code.eq("ErrTwoPhaseSignature") end
+  let bal_replay_ok: Bool = match validate_v3_apply_ballot(V3BallotValidateReq {
+    has_freeze: true, phase: "sealed_voting", accord_id: "a1", spec_accord_id: "a1",
+    voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1", freeze_ts: 120i64,
+    rationale_hash: hex64, spec_digest: hex64, st_spec_digest: hex64,
+    freeze_commitment_digest: hex64, st_freeze_commitment_digest: hex64,
+    ctx_digest: hex64, expected_ctx_digest: hex64,
+    voter_allowed: true, voter_participant: true, sig_ok: true,
+    ballot_mode: "single_choice", single_choice_proof_len: 8i64, single_choice_proof_nxor: true,
+    freeze_options_count: 1i64,
+    existing_ballots: [V3BallotMeta { voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1" }],
+    options: [V3BallotOptMeta {
+      expected_id: "opt-a", got_id: "opt-a", dissent_rand_empty: true,
+      approve_proof_ok: true, dissent_proof_ok: true, exclusive_proof_ok: true
+    }]
+  }) Ok(idem) -> idem Err(_) -> false end
+  pfx_ok && !ack_step1_stale && ack_step1_ok && nxor_ok && vm.threshold_required == 2i64 && vm.winning_option_id.eq("opt-b") && pub_live_err && ho_new && hex_lower_ok && bal_upper_hex_rej && bal_forged_sig && bal_replay_ok
+end

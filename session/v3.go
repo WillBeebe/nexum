@@ -16,6 +16,7 @@ import (
 
 	"github.com/WillBeebe/nexum/v3/adapter"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/session/internal/sessioncore"
 )
 
 const (
@@ -23,7 +24,6 @@ const (
 	v3CausalSoDListKey  = "__causalsod_list__"
 	v3StreamingListKey  = "__streaming_list__"
 	v3SyncListKey       = "__v3sync_list__"
-	v3NXORBinaryMagic   = "NXOR\x01"
 	v3SealedSlotApprove = "approve"
 	v3SealedSlotDissent = "dissent"
 )
@@ -149,11 +149,8 @@ func hashV3Object(domain string, v any) (string, error) {
 }
 
 func isValid64Hex(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	_, err := hex.DecodeString(s)
-	return err == nil
+	ok, err := sessioncore.TryIsValid64Hex(s)
+	return err == nil && ok
 }
 
 func twoPhaseParticipant(spec nex.TwoPhaseSealedAccordSpec, id string) (nex.Public, bool) {
@@ -166,13 +163,12 @@ func twoPhaseParticipant(spec nex.TwoPhaseSealedAccordSpec, id string) (nex.Publ
 }
 
 func twoPhaseAttesterAllowed(spec nex.TwoPhaseSealedAccordSpec, id string) bool {
-	if _, ok := twoPhaseParticipant(spec, id); !ok {
+	_, isPart := twoPhaseParticipant(spec, id)
+	if len(spec.AuthorizedAttesters) > maxSyncParticipantsCap {
 		return false
 	}
-	if len(spec.AuthorizedAttesters) == 0 {
-		return true
-	}
-	return slices.Contains(spec.AuthorizedAttesters, id)
+	ok, err := sessioncore.TryCheckV3AttesterAllowed(isPart, spec.AuthorizedAttesters, id)
+	return err == nil && ok
 }
 
 func twoPhaseVoterAllowed(spec nex.TwoPhaseSealedAccordSpec, id string) bool {
@@ -184,20 +180,29 @@ func twoPhaseVoterAllowed(spec nex.TwoPhaseSealedAccordSpec, id string) bool {
 	return false
 }
 
+func (s *Session) reconcileV3ListLocked(listKey, itemPrefix string, check func(string) error, expected map[string]bool) error {
+	ids, err := readStringListIndex(s.v3, listKey)
+	if err != nil {
+		return err
+	}
+	if len(ids) > 0 {
+		expected[filepath.Base(s.v3.fileForKey(listKey))] = true
+	}
+	for _, id := range ids {
+		expected[filepath.Base(s.v3.fileForKey(itemPrefix+id))] = true
+		if err := check(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Session) reconcileV3Locked() error {
 	if s.v3 == nil {
 		return nil
 	}
 	expected := map[string]bool{}
-	tpIDs, err := s.listV3IndexLocked(v3TwoPhaseListKey)
-	if err != nil {
-		return err
-	}
-	if len(tpIDs) > 0 {
-		expected[filepath.Base(s.v3.fileForKey(v3TwoPhaseListKey))] = true
-	}
-	for _, id := range tpIDs {
-		expected[filepath.Base(s.v3.fileForKey("twophase_"+id))] = true
+	if err := s.reconcileV3ListLocked(v3TwoPhaseListKey, "twophase_", func(id string) error {
 		st, err := s.loadTwoPhaseStateLocked(id)
 		if err != nil {
 			return err
@@ -230,48 +235,27 @@ func (s *Session) reconcileV3Locked() error {
 			}
 			expected[keyFile] = true
 		}
-	}
-
-	sodIDs, err := s.listV3IndexLocked(v3CausalSoDListKey)
-	if err != nil {
+		return nil
+	}, expected); err != nil {
 		return err
 	}
-	if len(sodIDs) > 0 {
-		expected[filepath.Base(s.v3.fileForKey(v3CausalSoDListKey))] = true
-	}
-	for _, id := range sodIDs {
-		expected[filepath.Base(s.v3.fileForKey("causalsod_"+id))] = true
-		if _, err := s.loadCausalSoDLocked(id); err != nil {
-			return err
-		}
-	}
-
-	streamIDs, err := s.listV3IndexLocked(v3StreamingListKey)
-	if err != nil {
+	if err := s.reconcileV3ListLocked(v3CausalSoDListKey, "causalsod_", func(id string) error {
+		_, err := s.loadCausalSoDLocked(id)
+		return err
+	}, expected); err != nil {
 		return err
 	}
-	if len(streamIDs) > 0 {
-		expected[filepath.Base(s.v3.fileForKey(v3StreamingListKey))] = true
-	}
-	for _, id := range streamIDs {
-		expected[filepath.Base(s.v3.fileForKey("streaming_"+id))] = true
-		if _, err := s.loadStreamingReportLocked(id); err != nil {
-			return err
-		}
-	}
-
-	syncIDs, err := s.listV3IndexLocked(v3SyncListKey)
-	if err != nil {
+	if err := s.reconcileV3ListLocked(v3StreamingListKey, "streaming_", func(id string) error {
+		_, err := s.loadStreamingReportLocked(id)
+		return err
+	}, expected); err != nil {
 		return err
 	}
-	if len(syncIDs) > 0 {
-		expected[filepath.Base(s.v3.fileForKey(v3SyncListKey))] = true
-	}
-	for _, id := range syncIDs {
-		expected[filepath.Base(s.v3.fileForKey("v3sync_"+id))] = true
-		if _, err := s.loadV3SyncLocked(id); err != nil {
-			return err
-		}
+	if err := s.reconcileV3ListLocked(v3SyncListKey, "v3sync_", func(id string) error {
+		_, err := s.loadV3SyncLocked(id)
+		return err
+	}, expected); err != nil {
+		return err
 	}
 
 	entries, err := os.ReadDir(s.v3.dir)
@@ -291,37 +275,11 @@ func (s *Session) reconcileV3Locked() error {
 }
 
 func (s *Session) listV3IndexLocked(key string) ([]string, error) {
-	if s.v3 == nil {
-		return nil, nil
-	}
-	raw, err := s.v3.Read(key)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var list []string
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, err
-	}
-	return list, nil
+	return readStringListIndex(s.v3, key)
 }
 
 func (s *Session) addV3IndexLocked(key, item string) error {
-	list, err := s.listV3IndexLocked(key)
-	if err != nil {
-		return err
-	}
-	if slices.Contains(list, item) {
-		return nil
-	}
-	list = append(list, item)
-	raw, err := json.Marshal(list)
-	if err != nil {
-		return err
-	}
-	return s.v3.Write(key, raw)
+	return addStringListIndex(s.v3, key, item)
 }
 
 func (s *Session) loadTwoPhaseStateLocked(accordID string) (TwoPhaseAccordState, error) {
@@ -432,35 +390,24 @@ func (s *Session) recordV3StepLocked(id string, participants []nex.Public, reqID
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	pids := participantIDs(participants, true)
 	if errors.Is(err, os.ErrNotExist) {
-		pids := make([]string, 0, len(participants))
-		for _, p := range participants {
-			if pid := p.ID(); pid != "" && !slices.Contains(pids, pid) {
-				pids = append(pids, pid)
-			}
-		}
 		ps = v3PeerSync{
 			ID:           id,
 			Participants: pids,
 			Acked:        make(map[string]map[string]AckPayload),
 		}
 	} else {
-		for _, p := range participants {
-			if pid := p.ID(); pid != "" && !slices.Contains(ps.Participants, pid) {
+		for _, pid := range pids {
+			if !slices.Contains(ps.Participants, pid) {
 				ps.Participants = append(ps.Participants, pid)
 			}
 		}
 	}
-	for _, st := range ps.Steps {
-		if st.CommandHash == cmdHash {
-			return nil
-		}
+	changed, err := recordSyncStepCore(&ps.Steps, reqID, cmdHash, envBytes, "", "", false)
+	if err != nil || !changed {
+		return err
 	}
-	ps.Steps = append(ps.Steps, peerEnvelopeStep{
-		RequestID:   reqID,
-		CommandHash: cmdHash,
-		Envelope:    bytes.Clone(envBytes),
-	})
 	return s.saveV3SyncLocked(ps)
 }
 
@@ -472,27 +419,28 @@ func (s *Session) markV3PeerAckLocked(id, peerID string, ack AckPayload) (bool, 
 	if err != nil {
 		return true, err
 	}
-	if peerID == s.self.ID() {
-		return true, nil
+	return true, s.markV3PeerAckLoadedLocked(ps, id, peerID, ack)
+}
+
+func (s *Session) markV3PeerAckLoadedLocked(ps v3PeerSync, id, peerID string, ack AckPayload) error {
+	changed, err := markPeerAckCore(
+		"v3", s.self.ID(), id, peerID,
+		ps.Participants, ps.Steps, ps.Acked, ack,
+		"", "", "", false,
+	)
+	if err != nil || !changed {
+		return err
 	}
-	if !slices.Contains(ps.Participants, peerID) {
-		return true, adapter.ErrForeign
-	}
-	stepIdx := -1
-	for i, st := range ps.Steps {
-		if st.CommandHash == ack.CommandHash {
-			stepIdx = i
-			break
+	return s.saveV3SyncLocked(ps)
+}
+
+func hasSyncStep(steps []peerEnvelopeStep, cmdHash string) bool {
+	for _, st := range steps {
+		if st.CommandHash == cmdHash {
+			return true
 		}
 	}
-	if stepIdx < 0 {
-		return true, adapter.ErrForeign
-	}
-	if ps.Acked[peerID] == nil {
-		ps.Acked[peerID] = make(map[string]AckPayload)
-	}
-	ps.Acked[peerID][ack.CommandHash] = ack
-	return true, s.saveV3SyncLocked(ps)
+	return false
 }
 
 func (s *Session) v3ConvergenceLocked(id string) (map[string]PeerSyncSummary, error) {
@@ -503,31 +451,7 @@ func (s *Session) v3ConvergenceLocked(id string) (map[string]PeerSyncSummary, er
 		}
 		return nil, err
 	}
-	res := make(map[string]PeerSyncSummary)
-	for _, pid := range ps.Participants {
-		if pid == s.self.ID() {
-			continue
-		}
-		acks := ps.Acked[pid]
-		pending := 0
-		var lastHead, lastPhase string
-		for _, st := range ps.Steps {
-			if ack, ok := acks[st.CommandHash]; ok {
-				lastHead = ack.ReceiptHead
-				lastPhase = ack.Phase
-			} else {
-				pending++
-			}
-		}
-		res[pid] = PeerSyncSummary{
-			PeerID:         pid,
-			ConfirmedHead:  lastHead,
-			ConfirmedPhase: lastPhase,
-			PendingSteps:   pending,
-			Converged:      len(ps.Steps) > 0 && pending == 0,
-		}
-	}
-	return res, nil
+	return summarizeConvergenceCore(s.self.ID(), ps.Participants, ps.Steps, ps.Acked)
 }
 
 // PendingV3Envelopes returns comlink-agreement-v3 wire envelopes for targetID
@@ -555,15 +479,11 @@ func (s *Session) PendingV3Envelopes(peerPublicID, targetID string) ([][]byte, e
 			}
 			return nil, err
 		}
-		if !slices.Contains(ps.Participants, peerPublicID) {
-			continue
+		pending, err := filterPendingEnvelopesCore(ps.Participants, ps.Steps, ps.Acked, peerPublicID, "")
+		if err != nil {
+			return nil, err
 		}
-		acks := ps.Acked[peerPublicID]
-		for _, st := range ps.Steps {
-			if _, ok := acks[st.CommandHash]; !ok {
-				out = append(out, bytes.Clone(st.Envelope))
-			}
-		}
+		out = append(out, pending...)
 	}
 	return out, nil
 }
@@ -573,40 +493,64 @@ func (s *Session) twoPhaseViewLocked(st TwoPhaseAccordState) (TwoPhaseAccordView
 	if err != nil {
 		return TwoPhaseAccordView{}, err
 	}
-	v := TwoPhaseAccordView{
+	var tpThr int64
+	if st.Bundle.Spec.ThresholdPublicKey != nil {
+		tpThr = int64(st.Bundle.Spec.ThresholdPublicKey.Threshold)
+	}
+	var freezeCommit, tallyWin, tallyDL, thWin, thDL string
+	if st.Bundle.Freeze != nil {
+		freezeCommit = st.Bundle.Freeze.CommitmentDigest
+	}
+	if st.Bundle.Tally != nil {
+		tallyWin = st.Bundle.Tally.WinningOptionID
+		tallyDL = string(st.Bundle.Tally.DeadlockReason)
+	}
+	if st.ThresholdTally != nil {
+		thWin = st.ThresholdTally.WinningOptionID
+		thDL = string(st.ThresholdTally.DeadlockReason)
+	}
+	vm, ferr := sessioncore.TryEvalTwoPhaseViewMeta(sessioncore.TwoPhaseViewMetaReq{
+		HasTpk:       st.Bundle.Spec.ThresholdPublicKey != nil,
+		TpThreshold:  tpThr,
+		HasFreeze:    st.Bundle.Freeze != nil,
+		FreezeCommit: freezeCommit,
+		HasTally:     st.Bundle.Tally != nil,
+		TallyWin:     tallyWin,
+		TallyDl:      tallyDL,
+		HasThTally:   st.ThresholdTally != nil,
+		ThWin:        thWin,
+		ThDl:         thDL,
+	})
+	if ferr != nil {
+		return TwoPhaseAccordView{}, fmt.Errorf("agreement: two-phase view meta failed: %w", ferr)
+	}
+	return TwoPhaseAccordView{
 		AccordID:              st.Bundle.Spec.AccordID,
 		SpecDigest:            st.SpecDigest,
 		Phase:                 st.Phase,
 		ProposalCount:         len(st.Bundle.Proposals),
 		AttestCount:           len(st.Bundle.Attests),
+		FreezeCommitment:      vm.FreezeCommitment,
 		BallotCount:           len(st.Bundle.Ballots),
+		ThresholdRequired:     int(vm.ThresholdRequired),
 		ThresholdPartialCount: len(st.ThresholdPartials),
+		WinningOptionID:       vm.WinningOptionId,
+		DeadlockReason:        nex.DeadlockReason(vm.DeadlockReason),
 		Peers:                 peers,
 		State:                 st,
-	}
-	if st.Bundle.Spec.ThresholdPublicKey != nil {
-		v.ThresholdRequired = st.Bundle.Spec.ThresholdPublicKey.Threshold
-	}
-	if st.Bundle.Freeze != nil {
-		v.FreezeCommitment = st.Bundle.Freeze.CommitmentDigest
-	}
-	if st.Bundle.Tally != nil {
-		v.WinningOptionID = st.Bundle.Tally.WinningOptionID
-		v.DeadlockReason = st.Bundle.Tally.DeadlockReason
-	}
-	if st.ThresholdTally != nil {
-		v.WinningOptionID = st.ThresholdTally.WinningOptionID
-		v.DeadlockReason = st.ThresholdTally.DeadlockReason
-	}
-	return v, nil
+	}, nil
 }
 
 func (s *Session) ensureLivePreFreezeLocked(st TwoPhaseAccordState) (*nex.TwoPhaseSealedAccord, error) {
 	id := st.Bundle.Spec.AccordID
 	// A peer can freeze proposals while this process has an open accord cached.
 	// The persisted phase takes precedence, including after a session restart.
-	if st.Bundle.Freeze != nil || st.Phase != nex.TwoPhaseOpenProposals {
+	pfRes, ferr := sessioncore.TryCanEditV3PreFreeze(st.Bundle.Freeze != nil, string(st.Phase))
+	if ferr != nil {
 		return nil, nex.ErrTwoPhasePhase
+	}
+	if !pfRes.Ok {
+		return nil, mapSessionErr(pfRes.Err, nex.ErrTwoPhasePhase)
 	}
 	if acc, ok := s.twoPhaseLive[id]; ok {
 		acc.SetTrustedSoDContext(s.accordAuth.SoDContext)
@@ -671,9 +615,7 @@ func (s *Session) OpenTwoPhaseAccord(spec nex.TwoPhaseSealedAccordSpec) (TwoPhas
 	if err := spec.Validate(); err != nil {
 		return TwoPhaseAccordView{}, nil, err
 	}
-	if _, ok := twoPhaseParticipant(spec, s.self.ID()); !ok {
-		return TwoPhaseAccordView{}, nil, adapter.ErrForeign
-	}
+	_, selfPart := twoPhaseParticipant(spec, s.self.ID())
 	specDigestBytes, err := spec.SpecDigest()
 	if err != nil {
 		return TwoPhaseAccordView{}, nil, err
@@ -687,13 +629,17 @@ func (s *Session) OpenTwoPhaseAccord(spec nex.TwoPhaseSealedAccordSpec) (TwoPhas
 	if loadErr != nil && !errors.Is(loadErr, nex.ErrNotFound) {
 		return TwoPhaseAccordView{}, nil, loadErr
 	}
-	if sealed && errors.Is(loadErr, nex.ErrNotFound) {
-		return TwoPhaseAccordView{}, nil, adapter.ErrAdmissionStopped
+	res, ferr := sessioncore.TryValidateV3TwoPhaseOpen(
+		false, selfPart, false, true, true, sealed,
+		loadErr == nil, existing.SpecDigest, specDigest,
+	)
+	if ferr != nil {
+		return TwoPhaseAccordView{}, nil, adapter.ErrForeign
 	}
-	if loadErr == nil {
-		if existing.SpecDigest != specDigest {
-			return TwoPhaseAccordView{}, nil, adapter.ErrConflict
-		}
+	if !res.Ok {
+		return TwoPhaseAccordView{}, nil, mapSessionErr(res.Err, adapter.ErrConflict)
+	}
+	if res.Val {
 		raw, err := encode(Envelope{
 			Kind:         kindTwoPhaseOpen,
 			ProtocolID:   spec.AccordID,
@@ -748,8 +694,10 @@ func (s *Session) OpenTwoPhaseAccord(spec nex.TwoPhaseSealedAccordSpec) (TwoPhas
 func (s *Session) ProposeTwoPhaseOption(accordID string, opt nex.AccordOption, proposedAt int64) (TwoPhaseAccordView, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if proposedAt <= 0 {
-		proposedAt = time.Now().Unix()
+	var err error
+	proposedAt, err = evalV3TimestampCore("propose", proposedAt, time.Now().Unix(), 0, 0)
+	if err != nil {
+		return TwoPhaseAccordView{}, nil, err
 	}
 	st, err := s.loadTwoPhaseStateLocked(accordID)
 	if err != nil {
@@ -798,13 +746,21 @@ func (s *Session) AttestTwoPhaseEvidence(accordID string, payload nex.AttestPayl
 	if err != nil {
 		return TwoPhaseAccordView{}, nil, err
 	}
-	if st.Phase != nex.TwoPhaseOpenProposals && st.Phase != nex.TwoPhaseSealedVoting {
+	existingBriefs, err := toV3AttestBriefs(st.Bundle.Attests)
+	if err != nil {
+		return TwoPhaseAccordView{}, nil, err
+	}
+	attRes, ferr := sessioncore.TryValidateV3Attest(sessioncore.V3AttestReq{
+		IsIncoming:      false,
+		Phase:           string(st.Phase),
+		InEvidenceId:    payload.EvidenceID,
+		ExistingAttests: existingBriefs,
+	})
+	if ferr != nil {
 		return TwoPhaseAccordView{}, nil, nex.ErrTwoPhasePhase
 	}
-	for _, prior := range st.Bundle.Attests {
-		if prior.Payload.EvidenceID == payload.EvidenceID {
-			return TwoPhaseAccordView{}, nil, nex.ErrTwoPhasePhase
-		}
+	if !attRes.Ok {
+		return TwoPhaseAccordView{}, nil, mapSessionErr(attRes.Err, nex.ErrTwoPhasePhase)
 	}
 	acc := s.twoPhaseLive[accordID]
 	if st.Phase == nex.TwoPhaseSealedVoting && (acc == nil || acc.Phase() != st.Phase) {
@@ -857,8 +813,10 @@ func (s *Session) AttestTwoPhaseEvidence(accordID string, payload nex.AttestPayl
 func (s *Session) FreezeTwoPhaseProposals(accordID string, freezeTimestamp int64) (TwoPhaseAccordView, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if freezeTimestamp <= 0 {
-		freezeTimestamp = time.Now().Unix()
+	var err error
+	freezeTimestamp, err = evalV3TimestampCore("freeze", freezeTimestamp, time.Now().Unix(), 0, 0)
+	if err != nil {
+		return TwoPhaseAccordView{}, nil, err
 	}
 	st, err := s.loadTwoPhaseStateLocked(accordID)
 	if err != nil {
@@ -906,11 +864,9 @@ func (s *Session) VoteTwoPhaseSealed(accordID string, choices map[string]nex.Bal
 	if st.Bundle.Freeze == nil || st.Phase != nex.TwoPhaseSealedVoting {
 		return TwoPhaseAccordView{}, nil, nex.ErrTwoPhasePhase
 	}
-	if castAt <= 0 {
-		castAt = time.Now().Unix()
-		if castAt < st.Bundle.Freeze.FreezeTimestamp {
-			castAt = st.Bundle.Freeze.FreezeTimestamp
-		}
+	castAt, err = evalV3TimestampCore("vote", castAt, time.Now().Unix(), st.Bundle.Freeze.FreezeTimestamp, 0)
+	if err != nil {
+		return TwoPhaseAccordView{}, nil, err
 	}
 	if !twoPhaseVoterAllowed(st.Bundle.Spec, s.self.ID()) {
 		return TwoPhaseAccordView{}, nil, nex.ErrTwoPhaseAuthority
@@ -970,16 +926,9 @@ func (s *Session) TallyTwoPhaseAccord(accordID string, tallyKey *nex.SealedTally
 	if !ok || acc.Phase() != nex.TwoPhaseSealedVoting {
 		return TwoPhaseAccordView{}, nil, nex.ErrTwoPhasePhase
 	}
-	if talliedAt <= 0 {
-		talliedAt = st.Bundle.Freeze.FreezeTimestamp
-		for _, b := range st.Bundle.Ballots {
-			if b.CastAt > talliedAt {
-				talliedAt = b.CastAt
-			}
-		}
-		if now := time.Now().Unix(); now > talliedAt {
-			talliedAt = now
-		}
+	talliedAt, err = evalV3TimestampCore("tally", talliedAt, time.Now().Unix(), st.Bundle.Freeze.FreezeTimestamp, maxBallotCastAt(st.Bundle.Ballots))
+	if err != nil {
+		return TwoPhaseAccordView{}, nil, err
 	}
 	if _, err := acc.Tally(s.identity, tallyKey, talliedAt); err != nil {
 		return TwoPhaseAccordView{}, nil, err
@@ -1075,16 +1024,13 @@ func (s *Session) ComputeTwoPhaseThresholdPartial(accordID string, snap nex.TwoP
 		return nex.TwoPhaseThresholdPartialDecryption{}, TwoPhaseAccordView{}, nil, nex.ErrTwoPhaseAuthority
 	}
 	defer share.Wipe()
-	if createdAt <= 0 {
-		createdAt = time.Now().Unix()
-		if st.Bundle.Freeze != nil && createdAt < st.Bundle.Freeze.FreezeTimestamp {
-			createdAt = st.Bundle.Freeze.FreezeTimestamp
-		}
-		for _, b := range st.Bundle.Ballots {
-			if b.CastAt > createdAt {
-				createdAt = b.CastAt
-			}
-		}
+	var freezeTS int64
+	if st.Bundle.Freeze != nil {
+		freezeTS = st.Bundle.Freeze.FreezeTimestamp
+	}
+	createdAt, err = evalV3TimestampCore("partial", createdAt, time.Now().Unix(), freezeTS, maxBallotCastAt(st.Bundle.Ballots))
+	if err != nil {
+		return nex.TwoPhaseThresholdPartialDecryption{}, TwoPhaseAccordView{}, nil, err
 	}
 	partial, err := nex.ComputeTwoPhaseThresholdPartial(
 		st.Bundle.Spec.ThresholdPublicKey,
@@ -1255,11 +1201,18 @@ func (s *Session) VerifyAndStoreCausalSoD(proofID string, bundle nex.CausalSoDPr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, lerr := s.loadCausalSoDLocked(proofID); lerr == nil {
-		if existing.Digest != digest {
-			return VerifiedCausalSoDRecord{}, nil, adapter.ErrConflict
+	if existing, lerr := s.loadCausalSoDLocked(proofID); lerr == nil || !errors.Is(lerr, nex.ErrNotFound) {
+		if lerr != nil {
+			return VerifiedCausalSoDRecord{}, nil, lerr
 		}
-		existing.Peers, _ = s.v3ConvergenceLocked(proofID)
+		if _, uerr := validateV3RecordUpsertCore(true, existing.Digest, digest); uerr != nil {
+			return VerifiedCausalSoDRecord{}, nil, uerr
+		}
+		peers, err := s.v3ConvergenceLocked(proofID)
+		if err != nil {
+			return VerifiedCausalSoDRecord{}, nil, err
+		}
+		existing.Peers = peers
 		raw, err := encode(Envelope{
 			Kind:        kindCausalSoD,
 			ProtocolID:  proofID,
@@ -1268,26 +1221,10 @@ func (s *Session) VerifyAndStoreCausalSoD(proofID string, bundle nex.CausalSoDPr
 			CommandHash: digest,
 		})
 		return existing, raw, err
-	} else if !errors.Is(lerr, nex.ErrNotFound) {
-		return VerifiedCausalSoDRecord{}, nil, lerr
 	}
 
-	rec := VerifiedCausalSoDRecord{
-		ProofID:    proofID,
-		Digest:     digest,
-		VerifiedAt: time.Now().Unix(),
-		StageCount: len(bundle.Stages),
-		ActorCount: len(bundle.Actors),
-		Bundle:     bundle,
-	}
-	rawRec, err := json.Marshal(rec)
+	rec, err := s.saveCausalSoDRecordLocked(proofID, digest, bundle)
 	if err != nil {
-		return VerifiedCausalSoDRecord{}, nil, err
-	}
-	if err := s.v3.Write("causalsod_"+proofID, rawRec); err != nil {
-		return VerifiedCausalSoDRecord{}, nil, err
-	}
-	if err := s.addV3IndexLocked(v3CausalSoDListKey, proofID); err != nil {
 		return VerifiedCausalSoDRecord{}, nil, err
 	}
 	raw, err := encode(Envelope{
@@ -1305,7 +1242,10 @@ func (s *Session) VerifyAndStoreCausalSoD(proofID string, bundle nex.CausalSoDPr
 			return VerifiedCausalSoDRecord{}, nil, err
 		}
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(proofID)
+	rec.Peers, err = s.v3ConvergenceLocked(proofID)
+	if err != nil {
+		return VerifiedCausalSoDRecord{}, nil, err
+	}
 	return rec, raw, nil
 }
 
@@ -1317,7 +1257,10 @@ func (s *Session) GetCausalSoD(proofID string) (VerifiedCausalSoDRecord, error) 
 	if err != nil {
 		return VerifiedCausalSoDRecord{}, err
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(proofID)
+	rec.Peers, err = s.v3ConvergenceLocked(proofID)
+	if err != nil {
+		return VerifiedCausalSoDRecord{}, err
+	}
 	return rec, nil
 }
 
@@ -1333,11 +1276,18 @@ func (s *Session) VerifyAndStoreStreamingReport(workerPub nex.Public, report nex
 	cmdHash := report.SealedRootDigest
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, lerr := s.loadStreamingReportLocked(report.TaskID); lerr == nil {
-		if existing.SealedRootDigest != cmdHash {
-			return VerifiedStreamingReportRecord{}, nil, adapter.ErrConflict
+	if existing, lerr := s.loadStreamingReportLocked(report.TaskID); lerr == nil || !errors.Is(lerr, nex.ErrNotFound) {
+		if lerr != nil {
+			return VerifiedStreamingReportRecord{}, nil, lerr
 		}
-		existing.Peers, _ = s.v3ConvergenceLocked(report.TaskID)
+		if _, uerr := validateV3RecordUpsertCore(true, existing.SealedRootDigest, cmdHash); uerr != nil {
+			return VerifiedStreamingReportRecord{}, nil, uerr
+		}
+		peers, err := s.v3ConvergenceLocked(report.TaskID)
+		if err != nil {
+			return VerifiedStreamingReportRecord{}, nil, err
+		}
+		existing.Peers = peers
 		raw, err := encode(Envelope{
 			Kind:            kindStreamingReport,
 			ProtocolID:      report.TaskID,
@@ -1347,29 +1297,10 @@ func (s *Session) VerifyAndStoreStreamingReport(workerPub nex.Public, report nex
 			CommandHash:     cmdHash,
 		})
 		return existing, raw, err
-	} else if !errors.Is(lerr, nex.ErrNotFound) {
-		return VerifiedStreamingReportRecord{}, nil, lerr
 	}
 
-	rec := VerifiedStreamingReportRecord{
-		TaskID:           report.TaskID,
-		Generation:       report.Generation,
-		WorkerID:         report.WorkerID,
-		SealedRootDigest: cmdHash,
-		CheckpointCount:  len(report.Checkpoints),
-		FinalSummary:     report.FinalSummary,
-		VerifiedAt:       time.Now().Unix(),
-		WorkerPub:        workerPub,
-		Report:           report,
-	}
-	rawRec, err := json.Marshal(rec)
+	rec, err := s.saveStreamingReportRecordLocked(workerPub, report)
 	if err != nil {
-		return VerifiedStreamingReportRecord{}, nil, err
-	}
-	if err := s.v3.Write("streaming_"+report.TaskID, rawRec); err != nil {
-		return VerifiedStreamingReportRecord{}, nil, err
-	}
-	if err := s.addV3IndexLocked(v3StreamingListKey, report.TaskID); err != nil {
 		return VerifiedStreamingReportRecord{}, nil, err
 	}
 	raw, err := encode(Envelope{
@@ -1388,7 +1319,10 @@ func (s *Session) VerifyAndStoreStreamingReport(workerPub nex.Public, report nex
 			return VerifiedStreamingReportRecord{}, nil, err
 		}
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(report.TaskID)
+	rec.Peers, err = s.v3ConvergenceLocked(report.TaskID)
+	if err != nil {
+		return VerifiedStreamingReportRecord{}, nil, err
+	}
 	return rec, raw, nil
 }
 
@@ -1400,7 +1334,10 @@ func (s *Session) GetStreamingReport(taskID string) (VerifiedStreamingReportReco
 	if err != nil {
 		return VerifiedStreamingReportRecord{}, err
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(taskID)
+	rec.Peers, err = s.v3ConvergenceLocked(taskID)
+	if err != nil {
+		return VerifiedStreamingReportRecord{}, err
+	}
 	return rec, nil
 }
 
@@ -1429,36 +1366,95 @@ func (s *Session) incomingV3Locked(env Envelope, rawPlain []byte) ([]byte, error
 	}
 }
 
+func (s *Session) ackAndSignV3Locked(id, senderID, cmdHash, receiptHead, phase string) ([]byte, error) {
+	ack := AckPayload{ProtocolID: id, CommandHash: cmdHash, ReceiptHead: receiptHead, Phase: phase}
+	ps, err := s.loadV3SyncLocked(id)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil && (len(ps.Steps) > maxSyncStepsCap || len(ps.Participants) > maxSyncParticipantsCap || hasSyncStep(ps.Steps, cmdHash)) {
+		if merr := s.markV3PeerAckLoadedLocked(ps, id, senderID, ack); merr != nil {
+			return nil, merr
+		}
+	}
+	return s.signAckEnvelopeLocked(ack)
+}
+
+func (s *Session) saveCausalSoDRecordLocked(proofID, digest string, bundle nex.CausalSoDProofBundle) (VerifiedCausalSoDRecord, error) {
+	rec := VerifiedCausalSoDRecord{
+		ProofID:    proofID,
+		Digest:     digest,
+		VerifiedAt: time.Now().Unix(),
+		StageCount: len(bundle.Stages),
+		ActorCount: len(bundle.Actors),
+		Bundle:     bundle,
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		return VerifiedCausalSoDRecord{}, err
+	}
+	if err := s.v3.Write("causalsod_"+proofID, rawRec); err != nil {
+		return VerifiedCausalSoDRecord{}, err
+	}
+	if err := s.addV3IndexLocked(v3CausalSoDListKey, proofID); err != nil {
+		return VerifiedCausalSoDRecord{}, err
+	}
+	return rec, nil
+}
+
+func (s *Session) saveStreamingReportRecordLocked(workerPub nex.Public, report nex.StreamingWorkReport) (VerifiedStreamingReportRecord, error) {
+	rec := VerifiedStreamingReportRecord{
+		TaskID:           report.TaskID,
+		Generation:       report.Generation,
+		WorkerID:         report.WorkerID,
+		SealedRootDigest: report.SealedRootDigest,
+		CheckpointCount:  len(report.Checkpoints),
+		FinalSummary:     report.FinalSummary,
+		VerifiedAt:       time.Now().Unix(),
+		WorkerPub:        workerPub,
+		Report:           report,
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		return VerifiedStreamingReportRecord{}, err
+	}
+	if err := s.v3.Write("streaming_"+report.TaskID, rawRec); err != nil {
+		return VerifiedStreamingReportRecord{}, err
+	}
+	if err := s.addV3IndexLocked(v3StreamingListKey, report.TaskID); err != nil {
+		return VerifiedStreamingReportRecord{}, err
+	}
+	return rec, nil
+}
+
 func (s *Session) incomingTwoPhaseOpenLocked(env Envelope, rawPlain []byte) ([]byte, error) {
 	spec := *env.TwoPhaseSpec
 	if err := spec.Validate(); err != nil {
 		return nil, adapter.ErrForeign
 	}
-	if _, ok := twoPhaseParticipant(spec, s.self.ID()); !ok {
-		return nil, adapter.ErrForeign
-	}
-	if _, ok := twoPhaseParticipant(spec, env.Sender.ID()); !ok {
-		return nil, adapter.ErrForeign
-	}
+	_, selfPart := twoPhaseParticipant(spec, s.self.ID())
+	_, senderPart := twoPhaseParticipant(spec, env.Sender.ID())
 	specDigestBytes, err := spec.SpecDigest()
 	if err != nil {
 		return nil, adapter.ErrForeign
 	}
 	specDigest := hex.EncodeToString(specDigestBytes[:])
-	if env.CommandHash != specDigest || spec.AccordID != env.ProtocolID {
-		return nil, adapter.ErrForeign
-	}
 	existing, lerr := s.loadTwoPhaseStateLocked(spec.AccordID)
 	if lerr != nil && !errors.Is(lerr, nex.ErrNotFound) {
 		return nil, lerr
 	}
-	if lerr == nil {
-		if existing.SpecDigest != specDigest {
-			return nil, adapter.ErrForeign
-		}
-		ack := AckPayload{ProtocolID: spec.AccordID, CommandHash: env.CommandHash, ReceiptHead: specDigest, Phase: string(existing.Phase)}
-		_, _ = s.markV3PeerAckLocked(spec.AccordID, env.Sender.ID(), ack)
-		return s.signAckEnvelopeLocked(ack)
+	res, ferr := sessioncore.TryValidateV3TwoPhaseOpen(
+		true, selfPart, senderPart, spec.AccordID == env.ProtocolID, env.CommandHash == specDigest,
+		false, lerr == nil, existing.SpecDigest, specDigest,
+	)
+	if ferr != nil {
+		return nil, adapter.ErrForeign
+	}
+	if !res.Ok {
+		return nil, mapSessionErr(res.Err, adapter.ErrForeign)
+	}
+	if res.Val {
+		return s.ackAndSignV3Locked(spec.AccordID, env.Sender.ID(), env.CommandHash, specDigest, string(existing.Phase))
 	}
 	acc, err := nex.NewTwoPhaseSealedAccord(spec)
 	if err != nil {
@@ -1474,9 +1470,7 @@ func (s *Session) incomingTwoPhaseOpenLocked(env Envelope, rawPlain []byte) ([]b
 		return nil, err
 	}
 	s.twoPhaseLive[spec.AccordID] = acc
-	ack := AckPayload{ProtocolID: spec.AccordID, CommandHash: env.CommandHash, ReceiptHead: specDigest, Phase: string(st.Phase)}
-	_, _ = s.markV3PeerAckLocked(spec.AccordID, env.Sender.ID(), ack)
-	return s.signAckEnvelopeLocked(ack)
+	return s.ackAndSignV3Locked(spec.AccordID, env.Sender.ID(), env.CommandHash, specDigest, string(st.Phase))
 }
 
 func (s *Session) incomingTwoPhaseProposeLocked(env Envelope, rawPlain []byte) ([]byte, error) {
@@ -1487,16 +1481,17 @@ func (s *Session) incomingTwoPhaseProposeLocked(env Envelope, rawPlain []byte) (
 	}
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	if _, ok := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID()); !ok {
 		return nil, adapter.ErrForeign
 	}
 	for _, existing := range st.Bundle.Proposals {
-		if existing.ProposalSeq == prop.ProposalSeq && existing.Option.ID == prop.Option.ID && bytes.Equal(existing.Signature, prop.Signature) {
-			ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: cmdHash, Phase: string(st.Phase)}
-			_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-			return s.signAckEnvelopeLocked(ack)
+		if exHash, herr := hashV3Object(nex.TwoPhaseProposalSignDomain, existing); herr == nil && exHash == cmdHash {
+			return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, cmdHash, string(st.Phase))
 		}
 	}
 	acc, err := s.ensureLivePreFreezeLocked(st)
@@ -1511,9 +1506,7 @@ func (s *Session) incomingTwoPhaseProposeLocked(env Envelope, rawPlain []byte) (
 	if err := s.saveTwoPhaseStateLocked(st); err != nil {
 		return nil, err
 	}
-	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: cmdHash, Phase: string(st.Phase)}
-	_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-	return s.signAckEnvelopeLocked(ack)
+	return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, cmdHash, string(st.Phase))
 }
 
 func verifyAttestPayloadForSlot(spec nex.TwoPhaseSealedAccordSpec, slot nex.EvidenceSlot, at nex.TwoPhaseSignedAttest, sodCtx nex.TrustedSoDContextV3) error {
@@ -1536,60 +1529,69 @@ func verifyAttestPayloadForSlot(spec nex.TwoPhaseSealedAccordSpec, slot nex.Evid
 func (s *Session) incomingTwoPhaseAttestLocked(env Envelope, rawPlain []byte) ([]byte, error) {
 	at := *env.TwoPhaseAttest
 	cmdHash, err := hashV3Object(nex.TwoPhaseAttestSignDomain, at)
-	if err != nil || cmdHash != env.CommandHash {
-		return nil, adapter.ErrForeign
+	st, serr := s.loadTwoPhaseStateLocked(env.ProtocolID)
+	if serr != nil {
+		if errors.Is(serr, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, serr
 	}
-	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
-	if err != nil {
-		return nil, adapter.ErrForeign
-	}
-	if _, ok := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID()); !ok {
-		return nil, adapter.ErrForeign
-	}
-	if st.Phase == nex.TwoPhaseTallied {
-		return nil, nex.ErrTwoPhasePhase
-	}
-	if at.AccordID != st.Bundle.Spec.AccordID || at.SpecDigest != st.SpecDigest || at.Height == 0 {
-		return nil, nex.ErrAccordEvidence
-	}
-	if !twoPhaseAttesterAllowed(st.Bundle.Spec, at.AttesterID) {
-		return nil, nex.ErrTwoPhaseAuthority
-	}
-	aPub, ok := twoPhaseParticipant(st.Bundle.Spec, at.AttesterID)
-	if !ok {
-		return nil, nex.ErrTwoPhaseAuthority
-	}
-	if err := twoPhaseVerifyJSON(aPub, nex.TwoPhaseAttestSignDomain, tpAttestSignPayload{
-		AccordID:   at.AccordID,
-		SpecDigest: at.SpecDigest,
-		AttesterID: at.AttesterID,
-		Height:     at.Height,
-		Payload:    at.Payload,
-	}, at.Signature); err != nil {
-		return nil, err
+	_, senderPart := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID())
+	attAllowed := twoPhaseAttesterAllowed(st.Bundle.Spec, at.AttesterID)
+	aPub, aPubOK := twoPhaseParticipant(st.Bundle.Spec, at.AttesterID)
+	var verifyErr error
+	if attAllowed && aPubOK {
+		verifyErr = twoPhaseVerifyJSON(aPub, nex.TwoPhaseAttestSignDomain, tpAttestSignPayload{
+			AccordID:   at.AccordID,
+			SpecDigest: at.SpecDigest,
+			AttesterID: at.AttesterID,
+			Height:     at.Height,
+			Payload:    at.Payload,
+		}, at.Signature)
 	}
 	var slot *nex.EvidenceSlot
+	var slotReqAttester string
 	for i := range st.Bundle.Spec.Evidence {
 		if st.Bundle.Spec.Evidence[i].ID == at.Payload.EvidenceID {
 			slot = &st.Bundle.Spec.Evidence[i]
+			slotReqAttester = slot.RequiredAttester
 			break
 		}
 	}
-	if slot == nil {
-		return nil, nex.ErrAccordEvidence
+	existingBriefs, berr := toV3AttestBriefs(st.Bundle.Attests)
+	if berr != nil {
+		return nil, berr
 	}
-	if slot.RequiredAttester != "" && at.AttesterID != slot.RequiredAttester {
-		return nil, nex.ErrTwoPhaseAuthority
+	res, ferr := sessioncore.TryValidateV3Attest(sessioncore.V3AttestReq{
+		IsIncoming:        true,
+		SenderParticipant: senderPart,
+		CmdHashMatches:    err == nil && cmdHash == env.CommandHash,
+		Phase:             string(st.Phase),
+		AtAccordId:        at.AccordID,
+		SpecAccordId:      st.Bundle.Spec.AccordID,
+		AtSpecDigest:      at.SpecDigest,
+		StSpecDigest:      st.SpecDigest,
+		AtHeight:          at.Height,
+		AttesterAllowed:   attAllowed && aPubOK,
+		AtAttesterId:      at.AttesterID,
+		SlotFound:         slot != nil,
+		SlotReqAttester:   slotReqAttester,
+		InEvidenceId:      at.Payload.EvidenceID,
+		InSigTag:          sigTag(at.Signature),
+		SigOk:             verifyErr == nil,
+		ExistingAttests:   existingBriefs,
+	})
+	if ferr != nil {
+		return nil, adapter.ErrForeign
 	}
-	for _, existing := range st.Bundle.Attests {
-		if existing.Payload.EvidenceID == at.Payload.EvidenceID {
-			if bytes.Equal(existing.Signature, at.Signature) && existing.Height == at.Height {
-				ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: cmdHash, Phase: string(st.Phase)}
-				_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-				return s.signAckEnvelopeLocked(ack)
-			}
-			return nil, nex.ErrAccordEvidence
+	if !res.Ok {
+		if res.Err == "ErrTwoPhaseSignature" && verifyErr != nil {
+			return nil, verifyErr
 		}
+		return nil, mapSessionErr(res.Err, adapter.ErrForeign)
+	}
+	if res.Val {
+		return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, cmdHash, string(st.Phase))
 	}
 	if err := verifyAttestPayloadForSlot(st.Bundle.Spec, *slot, at, s.accordAuth.SoDContext); err != nil {
 		return nil, err
@@ -1598,34 +1600,26 @@ func (s *Session) incomingTwoPhaseAttestLocked(env Envelope, rawPlain []byte) ([
 	if err := s.saveTwoPhaseStateLocked(st); err != nil {
 		return nil, err
 	}
-	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: cmdHash, Phase: string(st.Phase)}
-	_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-	return s.signAckEnvelopeLocked(ack)
+	return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, cmdHash, string(st.Phase))
 }
 
 func (s *Session) incomingTwoPhaseFreezeLocked(env Envelope, _ []byte) ([]byte, error) {
 	f := *env.TwoPhaseFreeze
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	spec := st.Bundle.Spec
-	if f.AccordID != spec.AccordID || f.SpecDigest != st.SpecDigest || f.FreezeAuthority != spec.FreezeAuthority ||
-		env.Sender.ID() != spec.FreezeAuthority || env.CommandHash != f.CommitmentDigest {
-		return nil, adapter.ErrForeign
-	}
-	if f.FreezeTimestamp <= 0 || f.ProposalCount != len(st.Bundle.Proposals) || len(st.Bundle.Proposals) < spec.MinProposals {
-		return nil, nex.ErrTwoPhaseFreezeMismatch
-	}
+	var maxPropTS int64
 	for _, prop := range st.Bundle.Proposals {
-		if prop.ProposedAt > f.FreezeTimestamp {
-			return nil, nex.ErrTwoPhaseFreezeMismatch
+		if prop.ProposedAt > maxPropTS {
+			maxPropTS = prop.ProposedAt
 		}
 	}
-	fPub, ok := twoPhaseParticipant(spec, f.FreezeAuthority)
-	if !ok {
-		return nil, nex.ErrTwoPhaseAuthority
-	}
+	fPub, fPubOK := twoPhaseParticipant(spec, f.FreezeAuthority)
 	specDigestBytes, err := spec.SpecDigest()
 	if err != nil {
 		return nil, err
@@ -1638,37 +1632,62 @@ func (s *Session) incomingTwoPhaseFreezeLocked(env Envelope, _ []byte) ([]byte, 
 	slices.SortFunc(accumulated, func(a, b nex.AccordOption) int {
 		return strings.Compare(a.ID, b.ID)
 	})
-	if len(f.Options) != len(accumulated) {
-		return nil, nex.ErrTwoPhaseFreezeMismatch
-	}
-	for i := range accumulated {
-		b1, err1 := json.Marshal(accumulated[i])
-		b2, err2 := json.Marshal(f.Options[i])
-		if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
-			return nil, nex.ErrTwoPhaseFreezeMismatch
+	optionsMatch := len(f.Options) == len(accumulated)
+	if optionsMatch {
+		for i := range accumulated {
+			b1, err1 := json.Marshal(accumulated[i])
+			b2, err2 := json.Marshal(f.Options[i])
+			if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
+				optionsMatch = false
+				break
+			}
 		}
 	}
-	expectedDigest, err := nex.ComputeFreezeOptionsCommitment(spec.AccordID, specDigestBytes, accumulated, len(st.Bundle.Proposals), f.FreezeTimestamp)
-	if err != nil || expectedDigest != f.CommitmentDigest {
-		return nil, nex.ErrTwoPhaseFreezeMismatch
+	expectedDigest, derr := nex.ComputeFreezeOptionsCommitment(spec.AccordID, specDigestBytes, accumulated, len(st.Bundle.Proposals), f.FreezeTimestamp)
+	var verifyErr error
+	if fPubOK {
+		verifyErr = twoPhaseVerifyJSON(fPub, nex.TwoPhaseFreezeSignDomain, tpFreezeSignPayload{
+			AccordID:         f.AccordID,
+			SpecDigest:       f.SpecDigest,
+			FreezeAuthority:  f.FreezeAuthority,
+			ProposalCount:    f.ProposalCount,
+			FreezeTimestamp:  f.FreezeTimestamp,
+			CommitmentDigest: f.CommitmentDigest,
+		}, f.Signature)
 	}
-	if err := twoPhaseVerifyJSON(fPub, nex.TwoPhaseFreezeSignDomain, tpFreezeSignPayload{
-		AccordID:         f.AccordID,
-		SpecDigest:       f.SpecDigest,
-		FreezeAuthority:  f.FreezeAuthority,
-		ProposalCount:    f.ProposalCount,
-		FreezeTimestamp:  f.FreezeTimestamp,
-		CommitmentDigest: f.CommitmentDigest,
-	}, f.Signature); err != nil {
-		return nil, err
+	res, ferr := sessioncore.TryValidateV3IncomingFreeze(sessioncore.V3FreezeValidateReq{
+		FAccordId:              f.AccordID,
+		SpecAccordId:           spec.AccordID,
+		FSpecDigest:            f.SpecDigest,
+		StSpecDigest:           st.SpecDigest,
+		FAuthority:             f.FreezeAuthority,
+		SpecFreezeAuthority:    spec.FreezeAuthority,
+		SenderId:               env.Sender.ID(),
+		EnvCmdHash:             env.CommandHash,
+		FCommitmentDigest:      f.CommitmentDigest,
+		FreezeTs:               f.FreezeTimestamp,
+		FProposalCount:         int64(f.ProposalCount),
+		StoredProposalsCount:   int64(len(st.Bundle.Proposals)),
+		MinProposals:           int64(spec.MinProposals),
+		MaxProposalTs:          maxPropTS,
+		AuthorityIsParticipant: fPubOK,
+		OptionsMatch:           optionsMatch,
+		CommitmentMatches:      derr == nil && expectedDigest == f.CommitmentDigest,
+		SigOk:                  verifyErr == nil,
+		ExistingFreezePresent:  st.Bundle.Freeze != nil,
+		ExistingFreezeMatches:  st.Bundle.Freeze != nil && st.Bundle.Freeze.CommitmentDigest == f.CommitmentDigest && bytes.Equal(st.Bundle.Freeze.Signature, f.Signature),
+	})
+	if ferr != nil {
+		return nil, adapter.ErrForeign
 	}
-	if st.Bundle.Freeze != nil {
-		if st.Bundle.Freeze.CommitmentDigest == f.CommitmentDigest && bytes.Equal(st.Bundle.Freeze.Signature, f.Signature) {
-			ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: f.CommitmentDigest, Phase: string(st.Phase)}
-			_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-			return s.signAckEnvelopeLocked(ack)
+	if !res.Ok {
+		if res.Err == "ErrTwoPhaseSignature" && verifyErr != nil {
+			return nil, verifyErr
 		}
-		return nil, nex.ErrTwoPhaseFreezeMismatch
+		return nil, mapSessionErr(res.Err, nex.ErrTwoPhaseFreezeMismatch)
+	}
+	if res.Val {
+		return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, f.CommitmentDigest, string(st.Phase))
 	}
 	fc := f
 	st.Bundle.Freeze = &fc
@@ -1678,13 +1697,12 @@ func (s *Session) incomingTwoPhaseFreezeLocked(env Envelope, _ []byte) ([]byte, 
 	}
 	// The pre-freeze cache can no longer represent the persisted state.
 	delete(s.twoPhaseLive, spec.AccordID)
-	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: f.CommitmentDigest, Phase: string(st.Phase)}
-	_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-	return s.signAckEnvelopeLocked(ack)
+	return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, f.CommitmentDigest, string(st.Phase))
 }
 
-func isBinaryNXORProofBytes(proof []byte) bool {
-	return len(proof) > len(v3NXORBinaryMagic) && string(proof[:len(v3NXORBinaryMagic)]) == v3NXORBinaryMagic
+func isBinaryNXORProofBool(proof []byte) bool {
+	ok, err := sessioncore.TryIsBinaryNxorProof(headUpTo5(proof), int64(len(proof)))
+	return err == nil && ok
 }
 
 func (s *Session) applyVerifiedBallotLocked(st *TwoPhaseAccordState, ballot nex.TwoPhaseSealedBallot) error {
@@ -1693,63 +1711,84 @@ func (s *Session) applyVerifiedBallotLocked(st *TwoPhaseAccordState, ballot nex.
 	}
 	spec := st.Bundle.Spec
 	freeze := *st.Bundle.Freeze
-	for _, existing := range st.Bundle.Ballots {
-		if existing.VoterID == ballot.VoterID {
-			if existing.CastAt == ballot.CastAt && bytes.Equal(existing.Signature, ballot.Signature) {
-				return nil
-			}
-			return nex.ErrTwoPhaseEquivocation
-		}
-	}
 	specDigestBytes, err := spec.SpecDigest()
 	if err != nil {
 		return err
 	}
 	expectedCtx := nex.TwoPhaseBallotContextDigest(spec.AccordID, specDigestBytes, freeze.CommitmentDigest)
-	if ballot.AccordID != spec.AccordID || ballot.CastAt <= 0 || ballot.CastAt < freeze.FreezeTimestamp || !isValid64Hex(ballot.Ballot.RationaleHash) {
+	voterAllowed := twoPhaseVoterAllowed(spec, ballot.VoterID)
+	vPub, vPubOK := twoPhaseParticipant(spec, ballot.VoterID)
+	var verifyErr error
+	if voterAllowed && vPubOK {
+		verifyErr = twoPhaseVerifyJSON(vPub, nex.TwoPhaseBallotSignDomain, tpBallotSignPayload{
+			AccordID:               ballot.AccordID,
+			SpecDigest:             ballot.SpecDigest,
+			FreezeCommitmentDigest: ballot.FreezeCommitmentDigest,
+			ContextDigest:          ballot.ContextDigest,
+			VoterID:                ballot.VoterID,
+			Ballot:                 ballot.Ballot,
+			CastAt:                 ballot.CastAt,
+		}, ballot.Signature)
+	}
+	existingBallots, berr := toV3BallotMetas(st.Bundle.Ballots)
+	if berr != nil {
+		return berr
+	}
+	if len(ballot.Ballot.Options) > 64 {
 		return nex.ErrTwoPhaseBallot
 	}
-	if ballot.SpecDigest != st.SpecDigest || ballot.FreezeCommitmentDigest != freeze.CommitmentDigest || ballot.ContextDigest != expectedCtx {
-		return nex.ErrTwoPhaseFreezeMismatch
-	}
-	if !twoPhaseVoterAllowed(spec, ballot.VoterID) {
-		return nex.ErrTwoPhaseAuthority
-	}
-	vPub, ok := twoPhaseParticipant(spec, ballot.VoterID)
-	if !ok {
-		return nex.ErrTwoPhaseAuthority
-	}
-	if err := twoPhaseVerifyJSON(vPub, nex.TwoPhaseBallotSignDomain, tpBallotSignPayload{
-		AccordID:               ballot.AccordID,
-		SpecDigest:             ballot.SpecDigest,
-		FreezeCommitmentDigest: ballot.FreezeCommitmentDigest,
-		ContextDigest:          ballot.ContextDigest,
-		VoterID:                ballot.VoterID,
-		Ballot:                 ballot.Ballot,
-		CastAt:                 ballot.CastAt,
-	}, ballot.Signature); err != nil {
-		return err
-	}
-	if len(ballot.Ballot.Options) != len(freeze.Options) {
-		return nex.ErrTwoPhaseFreezeMismatch
-	}
-	for i, opt := range freeze.Options {
-		ob := ballot.Ballot.Options[i]
-		if ob.OptionID != opt.ID {
-			return nex.ErrTwoPhaseFreezeMismatch
+	optMetas := make([]sessioncore.V3BallotOptMeta, len(ballot.Ballot.Options))
+	for i, ob := range ballot.Ballot.Options {
+		var expID string
+		if i < len(freeze.Options) {
+			expID = freeze.Options[i].ID
 		}
-		if len(ob.DissentRandomness) != 0 ||
-			!isBinaryNXORProofBytes(ob.ApproveProof) ||
-			!isBinaryNXORProofBytes(ob.DissentProof) ||
-			!isBinaryNXORProofBytes(ob.ExclusiveProof) {
-			return nex.ErrTwoPhaseBallot
+		optMetas[i] = sessioncore.V3BallotOptMeta{
+			ExpectedId:       expID,
+			GotId:            ob.OptionID,
+			DissentRandEmpty: len(ob.DissentRandomness) == 0,
+			ApproveProofOk:   isBinaryNXORProofBool(ob.ApproveProof),
+			DissentProofOk:   isBinaryNXORProofBool(ob.DissentProof),
+			ExclusiveProofOk: isBinaryNXORProofBool(ob.ExclusiveProof),
 		}
 	}
-	if spec.BallotMode != nex.BallotSingleChoice && len(ballot.Ballot.SingleChoiceProof) != 0 {
+	res, ferr := sessioncore.TryValidateV3ApplyBallot(sessioncore.V3BallotValidateReq{
+		HasFreeze:               st.Bundle.Freeze != nil,
+		Phase:                   string(st.Phase),
+		AccordId:                ballot.AccordID,
+		SpecAccordId:            spec.AccordID,
+		VoterId:                 ballot.VoterID,
+		CastAt:                  ballot.CastAt,
+		SigTag:                  sigTag(ballot.Signature),
+		FreezeTs:                freeze.FreezeTimestamp,
+		RationaleHash:           ballot.Ballot.RationaleHash,
+		SpecDigest:              ballot.SpecDigest,
+		StSpecDigest:            st.SpecDigest,
+		FreezeCommitmentDigest:  ballot.FreezeCommitmentDigest,
+		StFreezeCommitmentDigest: freeze.CommitmentDigest,
+		CtxDigest:               ballot.ContextDigest,
+		ExpectedCtxDigest:       expectedCtx,
+		VoterAllowed:            voterAllowed,
+		VoterParticipant:        vPubOK,
+		SigOk:                   verifyErr == nil,
+		BallotMode:              string(spec.BallotMode),
+		SingleChoiceProofLen:    int64(len(ballot.Ballot.SingleChoiceProof)),
+		SingleChoiceProofNxor:   isBinaryNXORProofBool(ballot.Ballot.SingleChoiceProof),
+		FreezeOptionsCount:      int64(len(freeze.Options)),
+		ExistingBallots:         existingBallots,
+		Options:                 optMetas,
+	})
+	if ferr != nil {
 		return nex.ErrTwoPhaseBallot
 	}
-	if spec.BallotMode == nex.BallotSingleChoice && !isBinaryNXORProofBytes(ballot.Ballot.SingleChoiceProof) {
-		return nex.ErrTwoPhaseBallot
+	if !res.Ok {
+		if res.Err == "ErrTwoPhaseSignature" && verifyErr != nil {
+			return verifyErr
+		}
+		return mapSessionErr(res.Err, nex.ErrTwoPhaseBallot)
+	}
+	if res.Val {
+		return nil
 	}
 	if acc, liveOK := s.twoPhaseLive[spec.AccordID]; liveOK && acc.Phase() == nex.TwoPhaseSealedVoting {
 		if err := acc.CastSealedBallot(ballot); err != nil {
@@ -1771,7 +1810,10 @@ func (s *Session) incomingTwoPhaseBallotLocked(env Envelope, rawPlain []byte) ([
 	}
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	if _, ok := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID()); !ok {
 		return nil, adapter.ErrForeign
@@ -1782,70 +1824,78 @@ func (s *Session) incomingTwoPhaseBallotLocked(env Envelope, rawPlain []byte) ([
 	if err := s.saveTwoPhaseStateLocked(st); err != nil {
 		return nil, err
 	}
-	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: cmdHash, Phase: string(st.Phase)}
-	_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-	return s.signAckEnvelopeLocked(ack)
+	return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, cmdHash, string(st.Phase))
 }
 
 func (s *Session) applyVerifiedThresholdPartialLocked(st *TwoPhaseAccordState, snap nex.TwoPhaseThresholdSnapshot, partial *nex.TwoPhaseThresholdPartialDecryption) error {
 	spec := st.Bundle.Spec
-	if spec.ThresholdPublicKey == nil {
-		return nex.ErrTwoPhaseSpec
+	existingMetas, perr := toV3PartialMetas(st.ThresholdPartials)
+	if perr != nil {
+		return perr
 	}
-	if st.Bundle.Freeze == nil {
-		return nex.ErrTwoPhasePhase
+	var pAuthIdx int64
+	var pAuthActor, pAggDigest, pSigTag string
+	var verifyErr error
+	if partial != nil {
+		pAuthIdx = int64(partial.AuthorityIndex)
+		pAuthActor = partial.AuthorityActor
+		pAggDigest = partial.AggregateDigest
+		pSigTag = sigTag(partial.Signature)
+		if spec.ThresholdPublicKey != nil && st.Bundle.Freeze != nil {
+			verifyErr = nex.VerifyTwoPhaseThresholdPartial(spec.ThresholdPublicKey, spec.ThresholdAuthorities, snap, *partial)
+		}
 	}
-	if snap.AccordID != spec.AccordID || snap.SpecDigest != st.SpecDigest ||
-		snap.FreezeCommitmentDigest != st.Bundle.Freeze.CommitmentDigest ||
-		!isValid64Hex(snap.AggregateDigest) ||
-		len(snap.Aggregates) != len(st.Bundle.Freeze.Options) {
-		return nex.ErrTwoPhaseFreezeMismatch
+	var freezeDigest string
+	var freezeOptCount int64
+	if st.Bundle.Freeze != nil {
+		freezeDigest = st.Bundle.Freeze.CommitmentDigest
+		freezeOptCount = int64(len(st.Bundle.Freeze.Options))
 	}
-	if st.ThresholdSnapshot != nil && st.ThresholdSnapshot.AggregateDigest != snap.AggregateDigest {
+	var existingSnapDigest string
+	if st.ThresholdSnapshot != nil {
+		existingSnapDigest = st.ThresholdSnapshot.AggregateDigest
+	}
+	res, ferr := sessioncore.TryValidateV3ApplyThresholdPartial(sessioncore.V3ThresholdPartialValidateReq{
+		HasThresholdPk:         spec.ThresholdPublicKey != nil,
+		HasFreeze:              st.Bundle.Freeze != nil,
+		SnapAccordId:           snap.AccordID,
+		SpecAccordId:           spec.AccordID,
+		SnapSpecDigest:         snap.SpecDigest,
+		StSpecDigest:           st.SpecDigest,
+		SnapFreezeDigest:       snap.FreezeCommitmentDigest,
+		StFreezeDigest:         freezeDigest,
+		SnapAggDigest:          snap.AggregateDigest,
+		SnapAggCount:           int64(len(snap.Aggregates)),
+		FreezeOptCount:         freezeOptCount,
+		HasExistingSnap:        st.ThresholdSnapshot != nil,
+		ExistingSnapAggDigest:  existingSnapDigest,
+		Phase:                  string(st.Phase),
+		HasPartial:             partial != nil,
+		PartialAuthIndex:       pAuthIdx,
+		PartialAuthActor:       pAuthActor,
+		PartialAggDigest:       pAggDigest,
+		PartialSigTag:          pSigTag,
+		PartialVerifyOk:        verifyErr == nil,
+		ExistingPartials:       existingMetas,
+	})
+	if ferr != nil {
 		return nex.ErrTwoPhaseTally
 	}
-	if st.Phase == nex.TwoPhaseTallied {
-		if partial != nil {
-			for _, existing := range st.ThresholdPartials {
-				if existing.AuthorityIndex == partial.AuthorityIndex &&
-					existing.AuthorityActor == partial.AuthorityActor &&
-					existing.AggregateDigest == partial.AggregateDigest &&
-					bytes.Equal(existing.Signature, partial.Signature) {
-					return nil
-				}
-			}
-			for _, existing := range st.ThresholdPartials {
-				if existing.AuthorityIndex == partial.AuthorityIndex || existing.AuthorityActor == partial.AuthorityActor {
-					return nex.ErrThresholdDuplicateShare
-				}
-			}
-			return nex.ErrTwoPhasePhase
+	if !res.Ok {
+		if res.Err == "ErrThresholdPartialProof" && verifyErr != nil {
+			return verifyErr
 		}
-		if st.ThresholdSnapshot != nil && st.ThresholdSnapshot.AggregateDigest == snap.AggregateDigest {
-			return nil
-		}
-		return nex.ErrTwoPhasePhase
+		return mapSessionErr(res.Err, nex.ErrTwoPhaseTally)
+	}
+	if res.Val == "noop" {
+		return nil
 	}
 	if st.ThresholdSnapshot == nil {
 		snapCopy := snap
 		st.ThresholdSnapshot = &snapCopy
 	}
-	if partial == nil {
+	if res.Val == "snap_only" {
 		return nil
-	}
-	if err := nex.VerifyTwoPhaseThresholdPartial(spec.ThresholdPublicKey, spec.ThresholdAuthorities, snap, *partial); err != nil {
-		return err
-	}
-	for _, existing := range st.ThresholdPartials {
-		if existing.AuthorityIndex == partial.AuthorityIndex || existing.AuthorityActor == partial.AuthorityActor {
-			if existing.AuthorityIndex == partial.AuthorityIndex &&
-				existing.AuthorityActor == partial.AuthorityActor &&
-				existing.AggregateDigest == partial.AggregateDigest &&
-				bytes.Equal(existing.Signature, partial.Signature) {
-				return nil
-			}
-			return nex.ErrThresholdDuplicateShare
-		}
 	}
 	st.ThresholdPartials = append(st.ThresholdPartials, *partial)
 	slices.SortFunc(st.ThresholdPartials, func(a, b nex.TwoPhaseThresholdPartialDecryption) int {
@@ -1863,7 +1913,10 @@ func (s *Session) applyVerifiedThresholdPartialLocked(st *TwoPhaseAccordState, s
 func (s *Session) incomingTwoPhaseThresholdPartialLocked(env Envelope, rawPlain []byte) ([]byte, error) {
 	st, err := s.loadTwoPhaseStateLocked(env.ProtocolID)
 	if err != nil {
-		return nil, adapter.ErrForeign
+		if errors.Is(err, nex.ErrNotFound) {
+			return nil, adapter.ErrForeign
+		}
+		return nil, err
 	}
 	if _, ok := twoPhaseParticipant(st.Bundle.Spec, env.Sender.ID()); !ok {
 		return nil, adapter.ErrForeign
@@ -1885,9 +1938,7 @@ func (s *Session) incomingTwoPhaseThresholdPartialLocked(env Envelope, rawPlain 
 	if err := s.saveTwoPhaseStateLocked(st); err != nil {
 		return nil, err
 	}
-	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: env.CommandHash, Phase: string(st.Phase)}
-	_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-	return s.signAckEnvelopeLocked(ack)
+	return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, env.CommandHash, string(st.Phase))
 }
 
 func validateIncomingTallyAgainstExistingLocked(
@@ -1897,104 +1948,99 @@ func validateIncomingTallyAgainstExistingLocked(
 	incomingThreshold *nex.TwoPhaseThresholdTallyResult,
 	cmdHash string,
 ) (idempotent bool, err error) {
-	if existing.SpecDigest != specDigest {
-		return false, adapter.ErrForeign
+	exProps, err := toV3ProposalBriefs(existing.Bundle.Proposals)
+	if err != nil {
+		return false, err
 	}
-	if existing.Phase == nex.TwoPhaseTallied || existing.Bundle.Tally != nil || existing.ThresholdTally != nil {
-		if incomingThreshold != nil {
-			if existing.Bundle.Tally != nil || existing.ThresholdTally == nil || existing.ThresholdTally.TallyDigest != incomingThreshold.TallyDigest {
-				return false, nex.ErrTwoPhaseTally
-			}
-			b1, err1 := json.Marshal(existing.ThresholdTally)
-			b2, err2 := json.Marshal(incomingThreshold)
-			if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
-				return false, nex.ErrTwoPhaseTally
-			}
-			return true, nil
+	incProps, err := toV3ProposalBriefs(incomingBundle.Proposals)
+	if err != nil {
+		return false, err
+	}
+	exAttests, err := toV3AttestBriefs(existing.Bundle.Attests)
+	if err != nil {
+		return false, err
+	}
+	incAttests, err := toV3AttestBriefs(incomingBundle.Attests)
+	if err != nil {
+		return false, err
+	}
+	exBallots, err := toV3BallotMetas(existing.Bundle.Ballots)
+	if err != nil {
+		return false, err
+	}
+	incBallots, err := toV3BallotMetas(incomingBundle.Ballots)
+	if err != nil {
+		return false, err
+	}
+	exPartials, err := toV3PartialMetas(existing.ThresholdPartials)
+	if err != nil {
+		return false, err
+	}
+	var incPartials []sessioncore.V3PartialMeta
+	if incomingThreshold != nil {
+		incPartials, err = toV3PartialMetas(incomingThreshold.PartialDecryptions)
+		if err != nil {
+			return false, err
 		}
-		if existing.ThresholdTally != nil || existing.Bundle.Tally == nil {
-			return false, nex.ErrTwoPhaseTally
-		}
+	}
+
+	var thDigestMatch, thBytesMatch bool
+	if existing.ThresholdTally != nil && incomingThreshold != nil {
+		thDigestMatch = existing.ThresholdTally.TallyDigest == incomingThreshold.TallyDigest
+		b1, err1 := json.Marshal(existing.ThresholdTally)
+		b2, err2 := json.Marshal(incomingThreshold)
+		thBytesMatch = err1 == nil && err2 == nil && bytes.Equal(b1, b2)
+	}
+	var tallyHashMatch, tallySigEq, tallyBytesMatch bool
+	if existing.Bundle.Tally != nil && incomingBundle.Tally != nil {
 		existingHash, herr := hashV3Object(nex.TwoPhaseTallySignDomain, existing.Bundle.Tally)
-		if herr != nil || existingHash != cmdHash || !bytes.Equal(existing.Bundle.Tally.Signature, incomingBundle.Tally.Signature) {
-			return false, nex.ErrTwoPhaseTally
-		}
+		tallyHashMatch = herr == nil && existingHash == cmdHash
+		tallySigEq = bytes.Equal(existing.Bundle.Tally.Signature, incomingBundle.Tally.Signature)
 		b1, err1 := json.Marshal(existing.Bundle.Tally)
 		b2, err2 := json.Marshal(incomingBundle.Tally)
-		if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
-			return false, nex.ErrTwoPhaseTally
-		}
-		return true, nil
+		tallyBytesMatch = err1 == nil && err2 == nil && bytes.Equal(b1, b2)
 	}
+	freezeMatches := false
+	if existing.Bundle.Freeze != nil && incomingBundle.Freeze != nil {
+		freezeMatches = incomingBundle.Freeze.CommitmentDigest == existing.Bundle.Freeze.CommitmentDigest &&
+			incomingBundle.Freeze.FreezeTimestamp == existing.Bundle.Freeze.FreezeTimestamp &&
+			bytes.Equal(incomingBundle.Freeze.Signature, existing.Bundle.Freeze.Signature)
+	}
+	snapMatch := existing.ThresholdSnapshot != nil && incomingThreshold != nil &&
+		incomingThreshold.Snapshot.AggregateDigest == existing.ThresholdSnapshot.AggregateDigest
 
-	if existing.Bundle.Freeze != nil {
-		if incomingBundle.Freeze == nil ||
-			incomingBundle.Freeze.CommitmentDigest != existing.Bundle.Freeze.CommitmentDigest ||
-			incomingBundle.Freeze.FreezeTimestamp != existing.Bundle.Freeze.FreezeTimestamp ||
-			!bytes.Equal(incomingBundle.Freeze.Signature, existing.Bundle.Freeze.Signature) {
-			return false, nex.ErrTwoPhaseFreezeMismatch
-		}
+	res, ferr := sessioncore.TryValidateV3IncomingTallyAgainstExisting(sessioncore.V3TallyExistingReq{
+		ExistingSpecDigest:         existing.SpecDigest,
+		SpecDigest:                 specDigest,
+		ExistingPhase:              string(existing.Phase),
+		ExistingHasTally:           existing.Bundle.Tally != nil,
+		ExistingHasThresholdTally:  existing.ThresholdTally != nil,
+		IncomingHasThresholdTally:  incomingThreshold != nil,
+		ThresholdTallyDigestMatch:  thDigestMatch,
+		ThresholdTallyBytesMatch:   thBytesMatch,
+		TallyHashMatch:             tallyHashMatch,
+		TallySigEqual:              tallySigEq,
+		TallyBytesMatch:            tallyBytesMatch,
+		ExistingHasFreeze:          existing.Bundle.Freeze != nil,
+		IncomingFreezeMatches:      freezeMatches,
+		ExistingHasSnap:            existing.ThresholdSnapshot != nil,
+		SnapAggDigestMatch:         snapMatch,
+		ExistingProposals:          exProps,
+		IncomingProposals:          incProps,
+		ExistingAttests:            exAttests,
+		IncomingAttests:            incAttests,
+		ExistingBallots:            exBallots,
+		IncomingBallots:            incBallots,
+		ExistingPartials:           exPartials,
+		IncomingPartials:           incPartials,
+	})
+	if ferr != nil {
+		return false, nex.ErrTwoPhaseTally
 	}
-
-	if len(incomingBundle.Proposals) < len(existing.Bundle.Proposals) ||
-		(existing.Bundle.Freeze != nil && len(incomingBundle.Proposals) != len(existing.Bundle.Proposals)) {
-		return false, nex.ErrTwoPhaseFreezeMismatch
+	if !res.Ok {
+		return false, mapSessionErr(res.Err, nex.ErrTwoPhaseTally)
 	}
-	for i, ep := range existing.Bundle.Proposals {
-		ip := incomingBundle.Proposals[i]
-		if ip.ProposalSeq != ep.ProposalSeq || ip.ProposerID != ep.ProposerID ||
-			ip.Option.ID != ep.Option.ID || ip.ProposedAt != ep.ProposedAt ||
-			!bytes.Equal(ip.Signature, ep.Signature) {
-			return false, nex.ErrTwoPhaseFreezeMismatch
-		}
-	}
-
-	incomingAttests := make(map[string]nex.TwoPhaseSignedAttest, len(incomingBundle.Attests))
-	for _, ia := range incomingBundle.Attests {
-		incomingAttests[ia.Payload.EvidenceID] = ia
-	}
-	for _, ea := range existing.Bundle.Attests {
-		ia, ok := incomingAttests[ea.Payload.EvidenceID]
-		if !ok || ia.Height != ea.Height || ia.AttesterID != ea.AttesterID || !bytes.Equal(ia.Signature, ea.Signature) {
-			return false, nex.ErrAccordEvidence
-		}
-	}
-
-	incomingBallots := make(map[string]nex.TwoPhaseSealedBallot, len(incomingBundle.Ballots))
-	for _, ib := range incomingBundle.Ballots {
-		incomingBallots[ib.VoterID] = ib
-	}
-	for _, eb := range existing.Bundle.Ballots {
-		ib, ok := incomingBallots[eb.VoterID]
-		if !ok {
-			return false, nex.ErrTwoPhaseTally
-		}
-		if ib.CastAt != eb.CastAt || !bytes.Equal(ib.Signature, eb.Signature) {
-			return false, nex.ErrTwoPhaseEquivocation
-		}
-	}
-
-	if incomingThreshold == nil {
-		if existing.ThresholdSnapshot != nil || len(existing.ThresholdPartials) > 0 {
-			return false, nex.ErrTwoPhaseTally
-		}
-	} else {
-		if existing.ThresholdSnapshot != nil && incomingThreshold.Snapshot.AggregateDigest != existing.ThresholdSnapshot.AggregateDigest {
-			return false, nex.ErrTwoPhaseTally
-		}
-		incomingPartials := make(map[int]nex.TwoPhaseThresholdPartialDecryption, len(incomingThreshold.PartialDecryptions))
-		for _, ip := range incomingThreshold.PartialDecryptions {
-			incomingPartials[ip.AuthorityIndex] = ip
-		}
-		for _, ep := range existing.ThresholdPartials {
-			if ip, ok := incomingPartials[ep.AuthorityIndex]; ok {
-				if ip.AuthorityActor != ep.AuthorityActor || ip.AggregateDigest != ep.AggregateDigest || !bytes.Equal(ip.Signature, ep.Signature) {
-					return false, nex.ErrThresholdDuplicateShare
-				}
-			}
-		}
-	}
-	return false, nil
+	return res.Val, nil
 }
 
 func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, error) {
@@ -2043,9 +2089,7 @@ func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, e
 			}
 			delete(s.twoPhaseLive, tb.Accord.Spec.AccordID)
 		}
-		ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: env.CommandHash, Phase: string(nex.TwoPhaseTallied)}
-		_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-		return s.signAckEnvelopeLocked(ack)
+		return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, env.CommandHash, string(nex.TwoPhaseTallied))
 	}
 
 	b := *env.TwoPhaseBundle
@@ -2089,9 +2133,7 @@ func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, e
 		}
 		delete(s.twoPhaseLive, b.Spec.AccordID)
 	}
-	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: env.CommandHash, Phase: string(nex.TwoPhaseTallied)}
-	_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
-	return s.signAckEnvelopeLocked(ack)
+	return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, env.CommandHash, string(nex.TwoPhaseTallied))
 }
 
 func (s *Session) incomingCausalSoDLocked(env Envelope, _ []byte) ([]byte, error) {
@@ -2106,9 +2148,12 @@ func (s *Session) incomingCausalSoDLocked(env Envelope, _ []byte) ([]byte, error
 	if err != nil || digest != env.CommandHash {
 		return nil, adapter.ErrForeign
 	}
-	if existing, lerr := s.loadCausalSoDLocked(env.ProtocolID); lerr == nil {
-		if existing.Digest != digest {
-			return nil, adapter.ErrConflict
+	if existing, lerr := s.loadCausalSoDLocked(env.ProtocolID); lerr == nil || !errors.Is(lerr, nex.ErrNotFound) {
+		if lerr != nil {
+			return nil, lerr
+		}
+		if _, uerr := validateV3RecordUpsertCore(true, existing.Digest, digest); uerr != nil {
+			return nil, uerr
 		}
 		return s.signAckEnvelopeLocked(AckPayload{
 			ProtocolID:  env.ProtocolID,
@@ -2116,25 +2161,8 @@ func (s *Session) incomingCausalSoDLocked(env Envelope, _ []byte) ([]byte, error
 			ReceiptHead: digest,
 			Phase:       "causal_sod_verified",
 		})
-	} else if !errors.Is(lerr, nex.ErrNotFound) {
-		return nil, lerr
 	}
-	rec := VerifiedCausalSoDRecord{
-		ProofID:    env.ProtocolID,
-		Digest:     digest,
-		VerifiedAt: time.Now().Unix(),
-		StageCount: len(bundle.Stages),
-		ActorCount: len(bundle.Actors),
-		Bundle:     bundle,
-	}
-	rawRec, err := json.Marshal(rec)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.v3.Write("causalsod_"+env.ProtocolID, rawRec); err != nil {
-		return nil, err
-	}
-	if err := s.addV3IndexLocked(v3CausalSoDListKey, env.ProtocolID); err != nil {
+	if _, err := s.saveCausalSoDRecordLocked(env.ProtocolID, digest, bundle); err != nil {
 		return nil, err
 	}
 	return s.signAckEnvelopeLocked(AckPayload{
@@ -2157,9 +2185,12 @@ func (s *Session) incomingStreamingReportLocked(env Envelope, _ []byte) ([]byte,
 	if report.SealedRootDigest != env.CommandHash {
 		return nil, adapter.ErrForeign
 	}
-	if existing, lerr := s.loadStreamingReportLocked(report.TaskID); lerr == nil {
-		if existing.SealedRootDigest != report.SealedRootDigest {
-			return nil, adapter.ErrConflict
+	if existing, lerr := s.loadStreamingReportLocked(report.TaskID); lerr == nil || !errors.Is(lerr, nex.ErrNotFound) {
+		if lerr != nil {
+			return nil, lerr
+		}
+		if _, uerr := validateV3RecordUpsertCore(true, existing.SealedRootDigest, report.SealedRootDigest); uerr != nil {
+			return nil, uerr
 		}
 		return s.signAckEnvelopeLocked(AckPayload{
 			ProtocolID:  report.TaskID,
@@ -2167,28 +2198,8 @@ func (s *Session) incomingStreamingReportLocked(env Envelope, _ []byte) ([]byte,
 			ReceiptHead: report.SealedRootDigest,
 			Phase:       "streaming_report_verified",
 		})
-	} else if !errors.Is(lerr, nex.ErrNotFound) {
-		return nil, lerr
 	}
-	rec := VerifiedStreamingReportRecord{
-		TaskID:           report.TaskID,
-		Generation:       report.Generation,
-		WorkerID:         report.WorkerID,
-		SealedRootDigest: report.SealedRootDigest,
-		CheckpointCount:  len(report.Checkpoints),
-		FinalSummary:     report.FinalSummary,
-		VerifiedAt:       time.Now().Unix(),
-		WorkerPub:        workerPub,
-		Report:           report,
-	}
-	rawRec, err := json.Marshal(rec)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.v3.Write("streaming_"+report.TaskID, rawRec); err != nil {
-		return nil, err
-	}
-	if err := s.addV3IndexLocked(v3StreamingListKey, report.TaskID); err != nil {
+	if _, err := s.saveStreamingReportRecordLocked(workerPub, report); err != nil {
 		return nil, err
 	}
 	return s.signAckEnvelopeLocked(AckPayload{
