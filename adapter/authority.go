@@ -88,7 +88,7 @@ func prepareAuthority(selfNil bool, item OutboundItem, tenant string, wantKind K
 }
 
 var (
-	baseDefinitiveErrs = []error{nexum.ErrTakeback, nex.ErrProtocolStale}
+	baseDefinitiveErrs     = []error{nexum.ErrTakeback, nex.ErrProtocolStale}
 	wireOrStoreRefusalErrs = []error{
 		nex.ErrWireDecode, nex.ErrWirePayloadTooLarge, nex.ErrWireInvalidUTF8,
 		nex.ErrWireDuplicateKey, nex.ErrWireUnknownField, nex.ErrWireTrailingData,

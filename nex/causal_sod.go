@@ -1757,10 +1757,10 @@ func (g *CausalSoDGraph) RecordLatentTaint(actorA, actorB, taintID string) error
 	plan, ferr := sodcore.TryPlanLatentTaint(sodcore.LatentTaintReq{
 		TaintIdValid: validCausalID(taintID),
 		HasActorA:    okA, HasActorB: okB, SameActor: actorA == actorB,
-		AHasTaint:    okA && slices.Contains(a.LatentTaintIDs, taintID),
-		BHasTaint:    okB && slices.Contains(b.LatentTaintIDs, taintID),
-		ATaintCount:  int64(len(a.LatentTaintIDs)),
-		BTaintCount:  int64(len(b.LatentTaintIDs)),
+		AHasTaint:   okA && slices.Contains(a.LatentTaintIDs, taintID),
+		BHasTaint:   okB && slices.Contains(b.LatentTaintIDs, taintID),
+		ATaintCount: int64(len(a.LatentTaintIDs)),
+		BTaintCount: int64(len(b.LatentTaintIDs)),
 	})
 	if err := mapSoDCoreErr(plan.Res, ferr, "", actorA, "", ErrCausalSoDViolation, ErrLatentTaintViolation); err != nil {
 		return err

@@ -934,7 +934,7 @@ func VerifyTaskHandoffV3(h TaskHandoffV3, pins TaskHandoffV3Pins) (TaskResult, V
 	sodConflict := h.Claim.SoDPolicyDigest != "" && policyDigestPin != "" && policyDigestPin != h.Claim.SoDPolicyDigest
 	if res, ferr := speccore.TryVerifyHandoffPins(speccore.HandoffPinsReq{
 		Mode: 1, ClaimTaskGoalMatch: h.Claim.GoalID == h.Task.GoalID && h.Claim.TaskID == pins.ExpectedTaskID,
-		MinGenOk: pins.MinGeneration == 0 || h.Claim.Generation >= pins.MinGeneration,
+		MinGenOk:       pins.MinGeneration == 0 || h.Claim.Generation >= pins.MinGeneration,
 		SpecProtoMatch: h.Spec.ProtocolID == h.Claim.ProtocolID, SodDigestsConflict: sodConflict,
 	}); mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3) != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3)
@@ -1011,7 +1011,7 @@ func VerifyProtocolV3EvidenceBundle(b ProtocolV3EvidenceBundle, pins ProtocolV3E
 		Mode: 3, RequiredPinsValid: validAccordID(pins.ExpectedProtocolID) && protocolHash(pins.ExpectedAuthority),
 		AuthorityPinOk: b.Authority.Validate() == nil && b.Authority.ID() == pins.ExpectedAuthority,
 		SpecProtoMatch: b.Spec.ProtocolID == pins.ExpectedProtocolID && b.Terminal.ProtocolID == pins.ExpectedProtocolID,
-		HeadPinOk: true, ExpectedSpecDigestOk: true,
+		HeadPinOk:      true, ExpectedSpecDigestOk: true,
 	}
 	if res, ferr := speccore.TryVerifyHandoffPins(preReq); mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence) != nil {
 		return VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence)

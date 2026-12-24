@@ -347,12 +347,12 @@ func VerifyBoundaryProofClaim(claim BoundaryProofClaim, policy CustodyPolicy, no
 	for i, rev := range claim.Reviews {
 		pw, pinned := policy.PinnedWitnesses[rev.ReviewerID]
 		entry := streamcore.CustodyReviewEntry{
-			Pinned:        pinned,
-			MatchesAuthor: rev.ReviewerID == authorID,
-			MatchesBroker: claim.BrokerID != "" && rev.ReviewerID == claim.BrokerID,
-			Approve:       rev.Approve,
-			ScopeMatch:    rev.ProtocolID == claim.SwarmID && rev.StageID == claim.Namespace,
-			TargetDigestMatch: subtle.ConstantTimeCompare([]byte(rev.TargetDigest), []byte(claim.PayloadSHA256)) == 1,
+			Pinned:               pinned,
+			MatchesAuthor:        rev.ReviewerID == authorID,
+			MatchesBroker:        claim.BrokerID != "" && rev.ReviewerID == claim.BrokerID,
+			Approve:              rev.Approve,
+			ScopeMatch:           rev.ProtocolID == claim.SwarmID && rev.StageID == claim.Namespace,
+			TargetDigestMatch:    subtle.ConstantTimeCompare([]byte(rev.TargetDigest), []byte(claim.PayloadSHA256)) == 1,
 			ChallengeDigestMatch: subtle.ConstantTimeCompare([]byte(rev.ChallengeDigest), []byte(expectedReviewBind)) == 1,
 		}
 		if pinned {

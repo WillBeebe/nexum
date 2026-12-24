@@ -129,7 +129,7 @@ func (s TwoPhaseSealedAccordSpec) validateWithPublic() (*he.Paillier, error) {
 		NonceEmpty: s.Nonce == "", NonceOk: validAccordID(s.Nonce), PolicyHash: s.PolicyHash,
 		HasPromotion: s.Promotion != nil, PromotionValid: promoValid, PromotionPolicyMatches: promoPolicyMatches,
 		PaillierPubValid: pubErr == nil,
-		HasThresholdPk: s.ThresholdPublicKey != nil, HasThresholdAuthorities: len(s.ThresholdAuthorities) > 0,
+		HasThresholdPk:   s.ThresholdPublicKey != nil, HasThresholdAuthorities: len(s.ThresholdAuthorities) > 0,
 		ThresholdPkValid: thrPKValid, ThresholdNMatches: thrNMatches, ThresholdRosterValid: thrRosterValid,
 		Participants: toAccordParticipants(s.Participants), AuthorizedProposers: s.AuthorizedProposers,
 		FreezeAuthority: s.FreezeAuthority, TallyAuthority: s.TallyAuthority, AuthorizedAttesters: s.AuthorizedAttesters,
@@ -1248,7 +1248,7 @@ func verifyTwoPhaseBallotWithPub(
 		ExpectedCtxDigest: expectedCtx, GotCtxDigest: ballot.ContextDigest,
 		IsVoter: true, IsParticipant: true, BallotMode: string(spec.BallotMode),
 		HasSingleChoiceProof: len(ballot.Ballot.SingleChoiceProof) != 0,
-		ExpectedOptions: expOpts, GotOptions: gotOpts, AnyDissentRandomness: anyDisRand,
+		ExpectedOptions:      expOpts, GotOptions: gotOpts, AnyDissentRandomness: anyDisRand,
 	})
 	if err != nil {
 		return ErrTwoPhaseFreezeMismatch

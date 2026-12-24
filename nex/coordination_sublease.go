@@ -195,7 +195,7 @@ func NarrowAttenuatedEnvelope(parent *AttenuatedEnvelope, pathPrefixes []string,
 	return &AttenuatedEnvelope{
 		PathPrefixes: cloneNonEmptyStrings(v.PathPrefixes), MaxBudgetUnits: v.MaxBudgetUnits,
 		MaxDepth: int(v.MaxDepth), CurrentDepth: int(v.CurrentDepth),
-		ParentPathPrefixes: cloneNonEmptyStrings(v.ParentPathPrefixes),
+		ParentPathPrefixes:   cloneNonEmptyStrings(v.ParentPathPrefixes),
 		ParentMaxBudgetUnits: v.ParentMaxBudgetUnits, ParentMaxDepth: int(v.ParentMaxDepth),
 	}, nil
 }

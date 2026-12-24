@@ -33,7 +33,7 @@ func VerifyEvidenceAttestationV3(
 		SlotRequireCausalSod: slot.RequireCausalSoD, CtxRequireCausalSod: sodCtx.RequireCausalSoD,
 		SlotSodPolicyEmpty: slot.ExpectedSoDPolicyHash == "", CtxSodPolicyEmpty: sodCtx.ExpectedPolicyDigest == "",
 		SodPoliciesEqual: sodCtx.ExpectedPolicyDigest == slot.ExpectedSoDPolicyHash,
-		SlotKind: slotKind, HasHandoffV3: payload.HandoffV3 != nil, HasProtocolV3: payload.ProtocolV3 != nil,
+		SlotKind:         slotKind, HasHandoffV3: payload.HandoffV3 != nil, HasProtocolV3: payload.ProtocolV3 != nil,
 	})
 	if err != nil {
 		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: evidence attestation validation failed", ErrAccordEvidence)

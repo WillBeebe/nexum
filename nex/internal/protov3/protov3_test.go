@@ -24,13 +24,13 @@ func TestQuorumAndSeverityAndEval(t *testing.T) {
 	revs := []protov3.GradedReviewSpec{
 		{
 			ProtocolId: "p1", StageId: "s1",
-			ReviewerId: "1111111111111111111111111111111111111111111111111111111111111111",
+			ReviewerId:  "1111111111111111111111111111111111111111111111111111111111111111",
 			ModelFamily: "gemini", Severity: "advisory", Approve: true, Score: 0.9, AssessmentValid: true,
 			ChallengeDigest: "2222222222222222222222222222222222222222222222222222222222222222",
 		},
 		{
 			ProtocolId: "p1", StageId: "s1",
-			ReviewerId: "3333333333333333333333333333333333333333333333333333333333333333",
+			ReviewerId:  "3333333333333333333333333333333333333333333333333333333333333333",
 			ModelFamily: "gemini", Severity: "advisory", Approve: true, Score: 0.9, AssessmentValid: true,
 			ChallengeDigest: "2222222222222222222222222222222222222222222222222222222222222222",
 		},

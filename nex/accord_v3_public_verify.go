@@ -603,7 +603,7 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 
 	view := PublicAccordV3View{
 		AccordID: spec.AccordID, SpecDigest: specDigest, ProposalStateDigest: proposalStateDigest,
-		Head: computePublicAccordV3Head(specDigest, proposalStateDigest, bundle.Ballots, bundle.Vetoes, bundle.Attests, ""),
+		Head:  computePublicAccordV3Head(specDigest, proposalStateDigest, bundle.Ballots, bundle.Vetoes, bundle.Attests, ""),
 		Phase: AccordPhaseOpen, ProposalsOpen: proposalsOpen, Options: activeOptions,
 		Evidence: cloneEvidenceSummary(verFactsSlice), VerifiedFacts: factSet, Decision: decision,
 	}
