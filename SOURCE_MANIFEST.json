@@ -29,7 +29,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "3d230d2a3c2bf4edcc9aa754dceb725acb97526ca7a27d9104248db21c4dbad9"
+    "sha256": "da2067a34023772da1ff288b7676ed38ba947fdad2d14e1c8c79cbc9ba07726a"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -2056,6 +2056,10 @@
     "sha256": "4bae3e308dacd7c7e4f4f46d10ed4bb812d67d13f6a16d155b264d4d8e684853"
   },
   {
+    "path": "session/incoming_store_err_test.go",
+    "sha256": "3f5506d0915a6d0d8759f40d76e5f1989fb42c66ef7ce7eea39a404a70937b59"
+  },
+  {
     "path": "session/internal/sessioncore/sessioncore.fari",
     "sha256": "f9b59c8de29767350402282108ebb396efbc07c0dd48542d7232bff7a796f835"
   },
@@ -2077,7 +2081,7 @@
   },
   {
     "path": "session/session.go",
-    "sha256": "befb37b8ac168f3809952f9e0bf27a4144f0b78ab4f9d1cc75cf56adc302eb41"
+    "sha256": "cb966cd68a141eebeba51ffce4877cf3f92393e0364f38e52ad22870ff90cabf"
   },
   {
     "path": "session/session_test.go",
@@ -2113,7 +2117,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "706a81e816ca5d9e3ad971b83f5c4970aa861455873a3c1a2f0fe15647ee3825"
+    "sha256": "ca86c4cfe530ded56d1dfbd5857e1b41f950c355159d78bf96e5741eb2831a38"
   },
   {
     "path": "site/blueprint.css",
@@ -2137,7 +2141,7 @@
   },
   {
     "path": "site/engineering.html",
-    "sha256": "38c48f52ced5262640aa26b996a504087dcafeb658b9e68b1ec5ae877707b0e7"
+    "sha256": "fd51698511eded56980b90c3ae2bca918b81e3198e86008d5a3ce17ca7451e98"
   },
   {
     "path": "site/favicon.ico",
@@ -2201,7 +2205,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "6ab46a1250545d3f72314d20a9633f8029416c39508c9e1cbe2fa4d4e2b2a949"
+    "sha256": "b19ccabbe3591004ad16a7ec58bf4b364d8a1a542aa36b5082b64a37cbe68cfe"
   },
   {
     "path": "site/main.go",
@@ -2209,7 +2213,7 @@
   },
   {
     "path": "site/main_test.go",
-    "sha256": "73ca1a4195c1ce4a2e1c163acf5535de87d42b1b432771fdb01eec7f0c4267f8"
+    "sha256": "d90aed6cb9a30e1899b839461f50655c01fdcbc9551cc4b71c0f0c50d908b547"
   },
   {
     "path": "site/shell.css",
@@ -2221,7 +2225,7 @@
   },
   {
     "path": "site/site.js",
-    "sha256": "7a77fb4d194f4427f642d96f090a3f90020423d275cb70404b4495b3ee258198"
+    "sha256": "58abae93f237ea3f925309791d3c7bf7a5c92b22e15f6d048b0b7cfefed52efe"
   },
   {
     "path": "site/style.css",

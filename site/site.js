@@ -98,7 +98,7 @@
       one("#loop-why").textContent = res.text;
       const src = one("#loop-meta");
       src.textContent = res.file.split("/").pop() + ", line " + res.line;
-      src.href = "https://github.com/WillBeebe/nectere/blob/v2.0.0/internal/turnloop/" + res.file + "#L" + res.line;
+      src.href = "https://github.com/WillBeebe/nectere/blob/v2.5.2/internal/turnloop/" + res.file + "#L" + res.line;
 
       const gates = {
         epoch: epoch ? "Yes" : "No",
