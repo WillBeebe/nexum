@@ -121,7 +121,7 @@ func (s *ReviewSlotSession) ApplyTransition(tr AssignmentTransition) error {
 		CurDigest: s.slotCurrentDigest[tr.SlotID], CurPrincipalId: existing.PrincipalID,
 		TrNextEpoch: tr.NextEpoch, TrPriorEpoch: tr.PriorEpoch, TrPriorDigest: tr.PriorAssignmentDigest,
 		TrPriorPrincipalId: tr.PriorPrincipalID, TrPrincipalId: tr.PrincipalID, TrReasonCode: string(tr.ReasonCode),
-		PrincipalDisqualified: s.disqualified[tr.PrincipalID],
+		PrincipalDisqualified:   s.disqualified[tr.PrincipalID],
 		PrincipalVotedOtherSlot: votedOther && otherSlot != tr.SlotID, PrincipalActiveOtherSlot: activeOther,
 	})
 	if ferr != nil {

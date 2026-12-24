@@ -64,7 +64,7 @@ func (r sqlLeaseRow) toLeaseState() (adaptercore.LeaseState, bool) {
 		State: st, Generation: r.generation, OwnerId: ow, Admission: ad,
 		CheckpointSet: r.checkpointSet, CheckpointGen: r.checkpointGen,
 		CheckpointHeadNonblank: strings.TrimSpace(r.checkpointHead) != "",
-		FenceProof: r.fenceProof, HasToken: len(r.tokenSHA256) == 32,
+		FenceProof:             r.fenceProof, HasToken: len(r.tokenSHA256) == 32,
 	}, true
 }
 

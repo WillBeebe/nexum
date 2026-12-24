@@ -1592,10 +1592,10 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 		att, okAtt := attemptByID[r.AttemptID]
 		deciderPub, okPub := participants[r.DeciderID]
 		res, ferr := speccore.TryCheckSpeculativeSnapPrune(speccore.SpeculativeSnapPruneReq{
-			MetaMatch:           r.ProtocolID == snap.ProtocolID && r.SpecDigest == snap.SpecDigest && r.StageID == snap.StageID,
-			AttemptIdStatus:     aidSt, AttemptIdLen: aidLen, DeciderIdValid: protocolHash(r.DeciderID),
-			PrunedAt:            r.PrunedAt, ReasonUtf8Ok: validUTF8NoNUL(r.Reason), ReasonLen: int64(len(r.Reason)),
-			DupPruned:           prunedIDs[r.AttemptID], IsStageWorker: stageWorkers[r.DeciderID],
+			MetaMatch:       r.ProtocolID == snap.ProtocolID && r.SpecDigest == snap.SpecDigest && r.StageID == snap.StageID,
+			AttemptIdStatus: aidSt, AttemptIdLen: aidLen, DeciderIdValid: protocolHash(r.DeciderID),
+			PrunedAt: r.PrunedAt, ReasonUtf8Ok: validUTF8NoNUL(r.Reason), ReasonLen: int64(len(r.Reason)),
+			DupPruned: prunedIDs[r.AttemptID], IsStageWorker: stageWorkers[r.DeciderID],
 			AttemptIsPruned:     okAtt && att.Status == AttemptPruned,
 			WinningAttemptValid: r.WinningAttempt == "" || (snap.Winner != nil && r.WinningAttempt == snap.Winner.AttemptID),
 			DeciderPubFound:     okPub,

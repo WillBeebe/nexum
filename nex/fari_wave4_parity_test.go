@@ -179,8 +179,8 @@ func TestFariWave4FloatUTF8AndBoundaryCases(t *testing.T) {
 		{"over_256_ascii", strings.Repeat("x", 257), false, false, true},
 		{"exact_512_ascii", strings.Repeat("x", 512), false, false, true},
 		{"over_512_ascii", strings.Repeat("x", 513), false, false, false},
-		{"exact_128_multibyte", strings.Repeat("é", 64), true, true, true},  // 64*2 = 128 bytes
-		{"over_128_multibyte", strings.Repeat("é", 65), false, true, true},  // 130 bytes
+		{"exact_128_multibyte", strings.Repeat("é", 64), true, true, true},   // 64*2 = 128 bytes
+		{"over_128_multibyte", strings.Repeat("é", 65), false, true, true},   // 130 bytes
 		{"exact_256_multibyte", strings.Repeat("é", 128), false, true, true}, // 256 bytes
 		{"over_256_multibyte", strings.Repeat("é", 129), false, false, true}, // 258 bytes
 	}

@@ -363,7 +363,7 @@ func (v *CausalSoDValidator) AdmitGradedReview(spec ProtocolSpecV3, rev GradedRe
 	res, ferr := sodcore.TryCheckBridgeAdmit(sodcore.BridgeAdmitReq{
 		Mode: 0, ProtoMatch: rev.ProtocolID == spec.ProtocolID, StageFound: stSpec != nil,
 		ActorAllowed: stSpec == nil || len(stSpec.AllowedWitnesses) == 0 || slices.Contains(stSpec.AllowedWitnesses, rev.ReviewerID),
-		PubFound: foundPub, TargetHashValid: targetOK, ChallengeMatch: targetOK && cErr == nil && rev.ChallengeDigest == expectedChallenge,
+		PubFound:     foundPub, TargetHashValid: targetOK, ChallengeMatch: targetOK && cErr == nil && rev.ChallengeDigest == expectedChallenge,
 	})
 	if err := mapSoDCoreErr(res, ferr, rev.StageID, rev.ReviewerID, StageRoleReviewer, ErrProtocolV3Review); err != nil {
 		return err

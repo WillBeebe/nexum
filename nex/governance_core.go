@@ -422,14 +422,14 @@ func toGovRules(rules GovernanceRules) govcore.GovRules {
 		mandatory[i] = govcore.RoleReq{Role: r.Role, MinApprovals: r.MinApprovals, MinWeight: r.MinWeight}
 	}
 	return govcore.GovRules{
-		BallotMode:             string(rules.BallotMode),
-		Privacy:                string(rules.Privacy),
-		MinParticipationCount:  rules.MinParticipationCount,
-		MinParticipationWeight: rules.MinParticipationWeight,
-		MinApprovalCount:       rules.MinApprovalCount,
-		MinApprovalWeight:      rules.MinApprovalWeight,
+		BallotMode:              string(rules.BallotMode),
+		Privacy:                 string(rules.Privacy),
+		MinParticipationCount:   rules.MinParticipationCount,
+		MinParticipationWeight:  rules.MinParticipationWeight,
+		MinApprovalCount:        rules.MinApprovalCount,
+		MinApprovalWeight:       rules.MinApprovalWeight,
 		MinApprovalMarginWeight: rules.MinApprovalMarginWeight,
-		MandatoryRoles:         mandatory,
+		MandatoryRoles:          mandatory,
 		Veto: govcore.VetoPolicySpec{
 			Mode:               string(rules.Veto.Mode),
 			MaxVetoesPerActor:  rules.Veto.MaxVetoesPerActor,

@@ -22,7 +22,7 @@ func TestWireW5BoundaryAndChunkedDepthParity(t *testing.T) {
 	if !wire.EnvName.MatchString("A" + strings.Repeat("1", 63)) {
 		t.Fatal("64-byte EnvName should pass")
 	}
-	if wire.EnvName.MatchString("A" + strings.Repeat("1", 64)) || wire.EnvName.MatchString("1ABC") {
+	if wire.EnvName.MatchString("A"+strings.Repeat("1", 64)) || wire.EnvName.MatchString("1ABC") {
 		t.Fatal("invalid EnvName should fail")
 	}
 

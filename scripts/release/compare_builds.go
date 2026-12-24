@@ -719,10 +719,17 @@ func resolvePathLoose(p string) string {
 	if err != nil {
 		return filepath.Clean(p)
 	}
-	if eval, err := filepath.EvalSymlinks(abs); err == nil {
-		return eval
+	// The path may not exist yet, so resolve its nearest existing parent.
+	for dir, rest := abs, ""; ; {
+		if eval, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(eval, rest)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return abs
+		}
+		dir, rest = parent, filepath.Join(filepath.Base(dir), rest)
 	}
-	return abs
 }
 
 func isPathWithin(root, target string) bool {

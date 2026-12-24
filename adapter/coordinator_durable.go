@@ -54,7 +54,7 @@ func (r coordinatorRecord) toLeaseState() (adaptercore.LeaseState, bool) {
 		State: st, Generation: r.Generation, OwnerId: ow, Admission: ad,
 		CheckpointSet: r.Checkpoint.Set, CheckpointGen: r.Checkpoint.Generation,
 		CheckpointHeadNonblank: strings.TrimSpace(r.Checkpoint.Head) != "",
-		FenceProof: r.FenceProof, HasToken: len(r.Token) > 0,
+		FenceProof:             r.FenceProof, HasToken: len(r.Token) > 0,
 	}, true
 }
 
