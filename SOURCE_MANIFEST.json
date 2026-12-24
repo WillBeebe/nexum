@@ -1,5 +1,7 @@
-Wrote 500 entries to /usr/local/google/home/wbeebe/repos/Catena/nexum/SOURCE_MANIFEST.json
-54d1f3c5e9ef83fadfc15955f4cf68fe89"
+[
+  {
+    "path": ".github/workflows/ci.yml",
+    "sha256": "48ece0d6c0e953f75a3db0b8533f2754d1f3c5e9ef83fadfc15955f4cf68fe89"
   },
   {
     "path": "AGENTS.md",
@@ -542,10 +544,6 @@ Wrote 500 entries to /usr/local/google/home/wbeebe/repos/Catena/nexum/SOURCE_MAN
     "sha256": "3e025c4b8c990c3a87fc99cc4b373a787d49bc7a33623c24b0d4afcca416f9e1"
   },
   {
-    "path": "docs/ECOSYSTEM_ROADMAP.md",
-    "sha256": "555e56c14a105327df1a160742e7229522b3a35f2845c6d72a074af0849c3e54"
-  },
-  {
     "path": "docs/INSTALL.md",
     "sha256": "c1982137f1a12532f19dfb2d1c0ea436eb01a36b5fdf7b9e57c9eb595c34102d"
   },
@@ -558,16 +556,16 @@ Wrote 500 entries to /usr/local/google/home/wbeebe/repos/Catena/nexum/SOURCE_MAN
     "sha256": "ad1b037244ffe86c26542caf773b06b20c343b52db6c7aeea52684a9a3a55e72"
   },
   {
+    "path": "docs/README.md",
+    "sha256": "6703204e2c8733757b711c75f9d3e03c1adc0d7e54d076430716919eae4be751"
+  },
+  {
     "path": "docs/REQUIRED_METHODS.md",
     "sha256": "3def6fe31a873a27dda3b49a52e58f04c00b0188133df4f3124b66785146c643"
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
     "sha256": "648f1679b3a8cfa09168acec855b7cd200b46588c4063d37ba2e10391521fcc6"
-  },
-  {
-    "path": "docs/wire-contract.md",
-    "sha256": "c3ece58f9fa714f8273d1d8176394bcc0bc0e8e7e75e73b0f4512eb793b944f1"
   },
   {
     "path": "event/event.go",
