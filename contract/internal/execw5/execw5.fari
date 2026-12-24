@@ -556,7 +556,7 @@ export pure fn review_run_controls_shape(controls: Seq<ControlCheckItem, 0, 16>,
   if clen != rlen then
     return err_edec("control_mismatch", "controls_count")
   end
-  repeat max_iters 15 with i: UInt64 = 0u64
+  repeat max_iters 18 with i: UInt64 = 0u64
     if i >= clen then
       break ok_edec()
     end
@@ -609,7 +609,7 @@ export pure fn review_run_outcome_eval(inp: ReviewOutcomeInput, controls: Seq<Co
       return err_edec("wrong_context", "manifest_result")
     end
     let clen: UInt64 = controls.len()
-    return repeat max_iters 15 with i: UInt64 = 0u64
+    return repeat max_iters 18 with i: UInt64 = 0u64
       if i >= clen then
         break ok_edec()
       end

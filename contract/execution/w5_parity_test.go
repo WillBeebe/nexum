@@ -66,4 +66,39 @@ func TestExecW5MountAndGrantBoundaries(t *testing.T) {
 		Required: []string{"budget"},
 	})
 	assertCode(t, err, contract.CodeLimit)
+
+	// Direct Fari boundary check: review_run_outcome_eval and review_run_controls_shape
+	// must handle max Seq<ControlCheckItem, 0, 16> capacity (15-16 controls) without F5-BOUND.
+	ctrls16 := make([]execw5.ControlCheckItem, 16)
+	for i := range ctrls16 {
+		ctrls16[i] = execw5.ControlCheckItem{
+			Name:           "budget",
+			State:          "applied",
+			HasProof:       true,
+			ProofDigestOk:  true,
+			ProofSizeOk:    true,
+			ProofSize:      64,
+			ProofMediaType: "application/json",
+		}
+	}
+	outDec, outErr := execw5.TryReviewRunOutcomeEval(execw5.ReviewOutcomeInput{
+		Outcome:       "complete",
+		StartedOk:     true,
+		StartedSec:    100,
+		EndedSec:      105,
+		NotBeforeSec:  90,
+		ExpiresSec:    200,
+		TimeoutSec:    60,
+		MaxTimeoutSec: 3600,
+		HasResult:     true,
+		JournalHeadOk: true,
+		ResultMatched: true,
+	}, ctrls16)
+	if outErr != nil || !outDec.Ok {
+		t.Fatalf("TryReviewRunOutcomeEval(16 controls) = dec=%+v err=%v, want ok", outDec, outErr)
+	}
+	shapeDec, shapeErr := execw5.TryReviewRunControlsShape(ctrls16, []string{"budget"})
+	if shapeErr != nil || shapeDec.Ok || shapeDec.Code != contract.CodeControlMismatch {
+		t.Fatalf("TryReviewRunControlsShape(16 controls) = dec=%+v err=%v, want control_mismatch", shapeDec, shapeErr)
+	}
 }

@@ -17,9 +17,9 @@ const (
 	FariTarget          = "go_app"
 	FariSchemaVersion   = "1"
 	FariCompilerProfile = "nex_execw5_v1"
-	FariSourceDigest    = "16e3e65568badf95396b51f9fe29358681cb29fc50958cb9188f7d9ec11caa7e"
+	FariSourceDigest    = "b57981ccaecf5f3b9506563575098f5ece5bbe71a736f45b7e7830d53d839b14"
 	FariInterfaceDigest = "d47bcac65041082cc7c41b86de141947902ee093a1cea1dd4aa8bdf5d53b8133"
-	FariPlanDigest      = "81af233811201851f995baf1a53c64567286caa387e6d80f6cae2921f56cd7d5"
+	FariPlanDigest      = "5a772f12cafe81caf9c81016faa8f6903a163f62f6ed2b342f43f385ba0b6714"
 )
 
 type F5TrapError struct {
@@ -3603,7 +3603,7 @@ func f5Impl_review_run_controls_shape(f5Depth int, v_controls_682 []ControlCheck
 			var _repRes_695 ExecDecision = (*new(ExecDecision))
 			_repBrk_696 := false
 		f5Loop_694:
-			for _rIter_697 := uint64(0); _rIter_697 < uint64(15); _rIter_697++ {
+			for _rIter_697 := uint64(0); _rIter_697 < uint64(18); _rIter_697++ {
 				var _tmp_698 F5Unit
 				_ = _tmp_698
 				{
@@ -4076,7 +4076,7 @@ func f5Impl_review_run_outcome_eval(f5Depth int, v_inp_713 ReviewOutcomeInput, v
 				var _repRes_820 ExecDecision = (*new(ExecDecision))
 				_repBrk_821 := false
 			f5Loop_819:
-				for _rIter_822 := uint64(0); _rIter_822 < uint64(15); _rIter_822++ {
+				for _rIter_822 := uint64(0); _rIter_822 < uint64(18); _rIter_822++ {
 					var _tmp_823 F5Unit
 					_ = _tmp_823
 					{

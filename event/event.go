@@ -398,11 +398,11 @@ func SanitizeToken(raw string) string {
 		}
 		s = s[start:min(len(s), start+1024)]
 	}
-	out, err := eventw5.TrySanitizeTokenBytes([]byte(s))
-	if err != nil || len(out) == 0 {
+	res, err := eventw5.TrySanitizeTokenBytes([]byte(s))
+	if err != nil || !res.Ok || len(res.Val) == 0 {
 		return "other"
 	}
-	return string(out)
+	return string(res.Val)
 }
 
 // SanitizeValue normalizes invalid UTF-8, replaces NUL, CR, and LF with spaces,
@@ -425,11 +425,11 @@ func SanitizeValue(raw string) string {
 		}
 		return s[:cut]
 	}
-	out, err := eventw5.TrySanitizeValueBytes(b)
-	if err != nil {
+	res, err := eventw5.TrySanitizeValueBytes(b)
+	if err != nil || !res.Ok {
 		return ""
 	}
-	return string(out)
+	return string(res.Val)
 }
 
 // Observer receives verified event envelopes.

@@ -230,10 +230,10 @@ pure fn empty_attr_entry() -> AttrCheckEntry
 end
 
 export pure fn validate_record(inp: RecordValidationInput) -> EventDecision
-  if inp.attrs_count < 0i64 || inp.attrs_count > 16i64 then
+  if inp.attrs_count < 0i64 || inp.attrs_count > 16i64 || inp.attrs.len() > 16u64 then
     return err_dec("too_many_attrs", "", inp.attrs_count, 16i64)
   end
-  if inp.metrics_count < 0i64 || inp.metrics_count > 16i64 then
+  if inp.metrics_count < 0i64 || inp.metrics_count > 16i64 || inp.metrics.len() > 16u64 then
     return err_dec("too_many_metrics", "", inp.metrics_count, 16i64)
   end
   if !is_token(inp.component_len, inp.component) then
@@ -274,7 +274,7 @@ export pure fn validate_record(inp: RecordValidationInput) -> EventDecision
   end
 
   let acnt: UInt64 = inp.attrs.len()
-  let attr_err: EventDecision = repeat max_iters 18 with i: UInt64 = 0u64
+  let attr_err: EventDecision = repeat max_iters 20 with i: UInt64 = 0u64
     if i >= acnt then
       break ok_dec()
     end
@@ -293,7 +293,7 @@ export pure fn validate_record(inp: RecordValidationInput) -> EventDecision
   end
 
   let mcnt: UInt64 = inp.metrics.len()
-  repeat max_iters 18 with i: UInt64 = 0u64
+  repeat max_iters 20 with i: UInt64 = 0u64
     if i >= mcnt then
       break ok_dec()
     end
@@ -367,48 +367,60 @@ pure fn utf8_step_65537(b: Seq<UInt8, 0, 65537>, i: UInt64, n: UInt64) -> (Bool,
   (false, 0xFFFDu32, i + 1u64)
 end
 
-pure fn seq_append_u8_128(xs: Seq<UInt8, 0, 128>, v: UInt8) -> Seq<UInt8, 0, 128>
+pure fn seq_append_u8_128_opt(xs: Seq<UInt8, 0, 128>, v: UInt8) -> Option<Seq<UInt8, 0, 128>>
   let r: Result<Seq<UInt8, 0, 128>, Unit> = xs.append(v)
   match r
-    Ok(out) -> out
-    Err(_) -> xs
+    Ok(out) -> Some(out)
+    Err(_) -> None<Seq<UInt8, 0, 128>>
   end
 end
 
-pure fn seq_append_u8_260(xs: Seq<UInt8, 0, 260>, v: UInt8) -> Seq<UInt8, 0, 260>
+pure fn seq_append_u8_260_opt(xs: Seq<UInt8, 0, 260>, v: UInt8) -> Option<Seq<UInt8, 0, 260>>
   let r: Result<Seq<UInt8, 0, 260>, Unit> = xs.append(v)
   match r
-    Ok(out) -> out
-    Err(_) -> xs
+    Ok(out) -> Some(out)
+    Err(_) -> None<Seq<UInt8, 0, 260>>
   end
+end
+
+pure fn seq_append_fffd_260_opt(xs: Seq<UInt8, 0, 260>) -> Option<Seq<UInt8, 0, 260>>
+  let r1: Option<Seq<UInt8, 0, 260>> = seq_append_u8_260_opt(xs, 0xEFu8)
+  if !r1.is_some() then
+    return None<Seq<UInt8, 0, 260>>
+  end
+  let r2: Option<Seq<UInt8, 0, 260>> = seq_append_u8_260_opt(r1.unwrap_or(xs), 0xBFu8)
+  if !r2.is_some() then
+    return None<Seq<UInt8, 0, 260>>
+  end
+  seq_append_u8_260_opt(r2.unwrap_or(xs), 0xBDu8)
 end
 
 # sanitize_token_bytes takes pre-trimmed, lowercased UTF-8 bytes and enforces
 # ^[a-z0-9][a-z0-9_.:/-]{0,95}$, returning "other" if nothing remains.
-export pure fn sanitize_token_bytes(raw: Seq<UInt8, 0, 65537>) -> Seq<UInt8, 0, 128>
+export pure fn sanitize_token_bytes(raw: Seq<UInt8, 0, 65537>) -> Result<Seq<UInt8, 0, 128>, Utf8<0, 32>>
   let n: UInt64 = raw.len()
   if n == 0u64 then
-    return [111u8, 116u8, 104u8, 101u8, 114u8]
+    return Ok([111u8, 116u8, 104u8, 101u8, 114u8])
   end
-  let out: Seq<UInt8, 0, 128> = repeat max_iters 65539 with i: UInt64 = 0u64, started: Bool = false, acc: Seq<UInt8, 0, 128> = []
+  let res: Result<Seq<UInt8, 0, 128>, Utf8<0, 32>> = repeat max_iters 65539 with i: UInt64 = 0u64, started: Bool = false, acc: Seq<UInt8, 0, 128> = []
     if i >= n || acc.len() >= 96u64 then
-      break acc
+      break Ok(acc)
     end
     let step: (Bool, UInt32, UInt64) = utf8_step_65537(raw, i, n)
     let cp: UInt32 = step.1
     let b: UInt8 = if step.0 && cp < 128u32 && is_token_byte((cp as UInt8)) then (cp as UInt8) else 95u8 end
-    if !started then
-      if !is_lower_alnum(b) then
-        continue(step.2, false, acc)
-      end
-      continue(step.2, true, seq_append_u8_128(acc, b))
+    if !started && !is_lower_alnum(b) then
+      continue(step.2, false, acc)
     end
-    continue(step.2, true, seq_append_u8_128(acc, b))
+    let next_opt: Option<Seq<UInt8, 0, 128>> = seq_append_u8_128_opt(acc, b)
+    if !next_opt.is_some() then
+      break Err("token_buf_overflow")
+    end
+    continue(step.2, true, next_opt.unwrap_or(acc))
   end
-  if out.len() == 0u64 then
-    [111u8, 116u8, 104u8, 101u8, 114u8]
-  else
-    out
+  match res
+    Err(e) -> Err(e)
+    Ok(out) -> if out.len() == 0u64 then Ok([111u8, 116u8, 104u8, 101u8, 114u8]) else Ok(out) end
   end
 end
 
@@ -418,7 +430,7 @@ export pure fn utf8_cut_256(b: Seq<UInt8, 0, 513>) -> UInt64
   if n <= 256u64 then
     return n
   end
-  repeat max_iters 5 with cut: UInt64 = 256u64
+  repeat max_iters 258 with cut: UInt64 = 256u64
     if cut == 0u64 then
       break 0u64
     end
@@ -433,10 +445,10 @@ end
 
 # sanitize_value_bytes replaces invalid UTF-8 runs with U+FFFD, maps \x00/\r/\n to ' ',
 # trims surrounding Unicode whitespace, and truncates on a UTF-8 rune boundary <= 256 bytes.
-export pure fn sanitize_value_bytes(raw: Seq<UInt8, 0, 65537>) -> Seq<UInt8, 0, 260>
+export pure fn sanitize_value_bytes(raw: Seq<UInt8, 0, 65537>) -> Result<Seq<UInt8, 0, 260>, Utf8<0, 32>>
   let n: UInt64 = raw.len()
   if n == 0u64 then
-    return []
+    return Ok([])
   end
   # Step 1: scan all runes to locate first & last non-whitespace byte offsets,
   # while normalizing invalid UTF-8 runs to U+FFFD and \x00/\r/\n to ' '.
@@ -461,13 +473,13 @@ export pure fn sanitize_value_bytes(raw: Seq<UInt8, 0, 65537>) -> Seq<UInt8, 0, 
     continue(step.2, true, nf, step.2, false)
   end
   if !bounds.0 then
-    return []
+    return Ok([])
   end
   let start_i: UInt64 = bounds.1
   let end_i: UInt64 = bounds.2
-  repeat max_iters 262 with i: UInt64 = start_i, acc: Seq<UInt8, 0, 260> = [], in_bad: Bool = false
+  repeat max_iters 65539 with i: UInt64 = start_i, acc: Seq<UInt8, 0, 260> = [], in_bad: Bool = false
     if i >= end_i then
-      break acc
+      break Ok(acc)
     end
     let step: (Bool, UInt32, UInt64) = utf8_step_65537(raw, i, end_i)
     if !step.0 then
@@ -475,32 +487,44 @@ export pure fn sanitize_value_bytes(raw: Seq<UInt8, 0, 65537>) -> Seq<UInt8, 0, 
         continue(step.2, acc, true)
       end
       if acc.len() + 3u64 > 256u64 then
-        break acc
+        break Ok(acc)
       end
-      let r1: Seq<UInt8, 0, 260> = seq_append_u8_260(acc, 0xEFu8)
-      let r2: Seq<UInt8, 0, 260> = seq_append_u8_260(r1, 0xBFu8)
-      let r3: Seq<UInt8, 0, 260> = seq_append_u8_260(r2, 0xBDu8)
-      continue(step.2, r3, true)
+      let r3_opt: Option<Seq<UInt8, 0, 260>> = seq_append_fffd_260_opt(acc)
+      if !r3_opt.is_some() then
+        break Err("value_buf_overflow")
+      end
+      continue(step.2, r3_opt.unwrap_or(acc), true)
     end
     let cp: UInt32 = step.1
     if cp == 0u32 || cp == 13u32 || cp == 10u32 then
       if acc.len() + 1u64 > 256u64 then
-        break acc
+        break Ok(acc)
       end
-      continue(step.2, seq_append_u8_260(acc, 32u8), false)
+      let sp_opt: Option<Seq<UInt8, 0, 260>> = seq_append_u8_260_opt(acc, 32u8)
+      if !sp_opt.is_some() then
+        break Err("value_buf_overflow")
+      end
+      continue(step.2, sp_opt.unwrap_or(acc), false)
     end
     let width: UInt64 = step.2 - i
     if acc.len() + width > 256u64 then
-      break acc
+      break Ok(acc)
     end
-    let next_acc: Seq<UInt8, 0, 260> = repeat max_iters 6 with k: UInt64 = 0u64, cur: Seq<UInt8, 0, 260> = acc
+    let copy_opt: Option<Seq<UInt8, 0, 260>> = repeat max_iters 6 with k: UInt64 = 0u64, cur: Seq<UInt8, 0, 260> = acc
       if k >= width then
-        break cur
+        break Some(cur)
       end
       let byte: UInt8 = raw.get(i + k).unwrap_or(0u8)
-      continue(k + 1u64, seq_append_u8_260(cur, byte))
+      let ncur_opt: Option<Seq<UInt8, 0, 260>> = seq_append_u8_260_opt(cur, byte)
+      if !ncur_opt.is_some() then
+        break None<Seq<UInt8, 0, 260>>
+      end
+      continue(k + 1u64, ncur_opt.unwrap_or(cur))
     end
-    continue(step.2, next_acc, false)
+    if !copy_opt.is_some() then
+      break Err("value_buf_overflow")
+    end
+    continue(step.2, copy_opt.unwrap_or(acc), false)
   end
 end
 
@@ -642,8 +666,18 @@ export pure fn sample_eventw5_lifecycle(_seed: Int64) -> Bool
     attrs: [AttrCheckEntry { key_len: 1i64, key: "k", val_len: 3i64, val_bytes: [97u8, 0u8, 98u8] }],
     metrics: []
   }).ok
-  let tok_san: Seq<UInt8, 0, 128> = sanitize_token_bytes([95u8, 33u8, 97u8, 98u8])
-  let val_san: Seq<UInt8, 0, 260> = sanitize_value_bytes([32u8, 97u8, 0u8, 98u8, 10u8])
+  let tok_san_ok: Bool = match sanitize_token_bytes([95u8, 33u8, 97u8, 98u8])
+    Ok(out) -> out.len() == 2u64
+    Err(_) -> false
+  end
+  let val_san_ok: Bool = match sanitize_value_bytes([32u8, 97u8, 0u8, 98u8, 10u8])
+    Ok(out) -> out.len() == 3u64
+    Err(_) -> false
+  end
+  let val_bad_ok: Bool = match sanitize_value_bytes([255u8, 254u8, 253u8, 97u8])
+    Ok(out) -> out.len() == 4u64
+    Err(_) -> false
+  end
   let chain_ok: Bool = validate_chain_step(ChainStepInput {
     idx: 0i64, env_ok: true, has_pin: false, author_matches: true,
     seq: 1u64, prev_digest_len: 7i64, prev_digest: "genesis", prev_seq: 0u64, expected_prev_digest: ""
@@ -652,5 +686,5 @@ export pure fn sample_eventw5_lifecycle(_seed: Int64) -> Bool
     idx: 1i64, env_ok: true, has_pin: false, author_matches: true,
     seq: 0u64, prev_digest_len: 64i64, prev_digest: h64, prev_seq: 18446744073709551615u64, expected_prev_digest: h64
   }).ok
-  rec_ok && rec_nul && tok_san.len() == 2u64 && val_san.len() == 3u64 && chain_ok && chain_bad
+  rec_ok && rec_nul && tok_san_ok && val_san_ok && val_bad_ok && chain_ok && chain_bad
 end
