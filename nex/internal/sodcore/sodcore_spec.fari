@@ -1,0 +1,20 @@
+generator gen_gens
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 64
+end
+
+property prop_stage_gen_seize_is_safe
+  forall g: Int64 from gen_gens
+  invariant prop_stage_gen_seize_safe(g)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario sodcore_lifecycle
+  entry sample_sodcore_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_sodcore_lifecycle(0) "sodcore_lifecycle_ok"
+end

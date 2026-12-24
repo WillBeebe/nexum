@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/streamcore"
 )
 
 const (
@@ -131,57 +133,39 @@ func (r *StreamingWorkReport) AppendCheckpoint(worker Identity, chunkBytes []byt
 	if r == nil {
 		return WorkCheckpoint{}, ErrStreamingReport
 	}
-	if r.Sealed || r.SealedRootDigest != "" || len(r.SealSignature) > 0 || r.FinalSummary != "" {
-		return WorkCheckpoint{}, ErrStreamingReportSealed
-	}
-	if !validStreamingID(r.TaskID) || !validStreamingID(r.WorkerID) {
-		return WorkCheckpoint{}, ErrStreamingReport
-	}
-	if len(r.Checkpoints) >= maxStreamingCheckpoints || len(chunkBytes) > maxStreamingChunkBytes {
-		return WorkCheckpoint{}, ErrStreamingReport
-	}
-	if len(summary) > maxStreamingSummaryLen || !validUTF8NoControl(summary) {
-		return WorkCheckpoint{}, ErrStreamingReport
-	}
-	if now.IsZero() {
-		return WorkCheckpoint{}, ErrStreamingReport
-	}
 	pub, err := worker.Public()
-	if err != nil || pub.Validate() != nil || len(worker.Signing) != ed25519.PrivateKeySize {
-		return WorkCheckpoint{}, ErrStreamingSignature
-	}
-	if pub.ID() != r.WorkerID {
-		return WorkCheckpoint{}, ErrStreamingSignature
-	}
-
+	signerOK := err == nil && pub.Validate() == nil && len(worker.Signing) == ed25519.PrivateKeySize
 	tsUTC := now.UTC()
-	if n := len(r.Checkpoints); n > 0 {
+	timeRegressed := false
+	if n := len(r.Checkpoints); n > 0 && !now.IsZero() {
 		prevTime, perr := parseStreamingTimestampUTC(r.Checkpoints[n-1].TimestampUTC)
-		if perr != nil {
-			return WorkCheckpoint{}, perr
-		}
-		if tsUTC.Before(prevTime) {
-			return WorkCheckpoint{}, ErrStreamingReport
-		}
+		timeRegressed = perr != nil || tsUTC.Before(prevTime)
 	}
-
+	res, ferr := streamcore.TryCheckStreamingAppend(streamcore.StreamingAppendReq{
+		Mode:          0,
+		IsSealedAny:   r.Sealed || r.SealedRootDigest != "" || len(r.SealSignature) > 0 || r.FinalSummary != "",
+		IdsValid:      validStreamingID(r.TaskID) && validStreamingID(r.WorkerID),
+		CpCount:       int64(len(r.Checkpoints)),
+		ChunkLen:      int64(len(chunkBytes)),
+		SummaryValid:  len(summary) <= maxStreamingSummaryLen && validUTF8NoControl(summary),
+		NowZero:       now.IsZero(),
+		SignerValid:   signerOK,
+		WorkerMatch:   signerOK && pub.ID() == r.WorkerID,
+		TimeRegressed: timeRegressed,
+	})
+	if err := mapStreamCoreErr(res, ferr, ErrStreamingReport); err != nil {
+		return WorkCheckpoint{}, err
+	}
 	seq := uint64(len(r.Checkpoints) + 1)
 	prevHash := genesisCheckpointHash(r.TaskID, r.Generation, r.WorkerID)
 	if seq > 1 {
 		prevHash = r.Checkpoints[len(r.Checkpoints)-1].CheckpointHash()
 	}
-
 	chunkSum := sha256.Sum256(chunkBytes)
 	cp := WorkCheckpoint{
-		TaskID:             r.TaskID,
-		Generation:         r.Generation,
-		Seq:                seq,
-		PrevCheckpointHash: prevHash,
-		ChunkSHA256:        hex.EncodeToString(chunkSum[:]),
-		ChunkBytes:         slices.Clone(chunkBytes),
-		Summary:            summary,
-		TimestampUTC:       tsUTC.Format(time.RFC3339Nano),
-		WorkerID:           r.WorkerID,
+		TaskID: r.TaskID, Generation: r.Generation, Seq: seq, PrevCheckpointHash: prevHash,
+		ChunkSHA256: hex.EncodeToString(chunkSum[:]), ChunkBytes: slices.Clone(chunkBytes),
+		Summary: summary, TimestampUTC: tsUTC.Format(time.RFC3339Nano), WorkerID: r.WorkerID,
 	}
 	msg, err := streamingCheckpointSigningBytes(cp)
 	if err != nil {
@@ -198,16 +182,16 @@ func (r *StreamingWorkReport) Seal(finalSummary string) (string, error) {
 	if r == nil {
 		return "", ErrStreamingReport
 	}
-	if r.Sealed || r.SealedRootDigest != "" || len(r.SealSignature) > 0 {
-		return "", ErrStreamingReportSealed
+	res, ferr := streamcore.TryCheckStreamingAppend(streamcore.StreamingAppendReq{
+		Mode:         1,
+		IsSealedAny:  r.Sealed || r.SealedRootDigest != "" || len(r.SealSignature) > 0,
+		IdsValid:     validStreamingID(r.TaskID) && validStreamingID(r.WorkerID),
+		CpCount:      int64(len(r.Checkpoints)),
+		SummaryValid: len(finalSummary) <= maxStreamingSummaryLen && validUTF8NoControl(finalSummary),
+	})
+	if err := mapStreamCoreErr(res, ferr, ErrStreamingReport); err != nil {
+		return "", err
 	}
-	if len(r.Checkpoints) == 0 || !validStreamingID(r.TaskID) || !validStreamingID(r.WorkerID) {
-		return "", ErrStreamingReport
-	}
-	if len(finalSummary) > maxStreamingSummaryLen || !validUTF8NoControl(finalSummary) {
-		return "", ErrStreamingReport
-	}
-
 	leaves := make([][32]byte, len(r.Checkpoints))
 	for i, cp := range r.Checkpoints {
 		leaves[i] = checkpointHashBytes(cp)
@@ -294,41 +278,32 @@ func (v *StreamingReportVerifier) VerifyNext(cp WorkCheckpoint) error {
 	if v == nil {
 		return ErrStreamingReport
 	}
-	if v.sealed {
-		return ErrStreamingSealIntegrity
-	}
-	if uint64(len(v.leaves)) >= maxStreamingCheckpoints || len(cp.ChunkBytes) > maxStreamingChunkBytes {
-		return ErrStreamingReport
-	}
-	if cp.TaskID != v.taskID || cp.Generation != v.gen || cp.WorkerID != v.workerID {
-		return ErrStreamingReport
-	}
-	if len(cp.Summary) > maxStreamingSummaryLen || !validUTF8NoControl(cp.Summary) {
-		return ErrStreamingReport
-	}
-	if cp.Seq != v.nextSeq {
-		return ErrStreamingSeq
-	}
-	if !protocolHash(cp.PrevCheckpointHash) || subtle.ConstantTimeCompare([]byte(cp.PrevCheckpointHash), []byte(v.prevHash)) != 1 {
-		return ErrStreamingPrevHash
-	}
-	if !protocolHash(cp.ChunkSHA256) {
-		return ErrStreamingChunkDigest
-	}
-	sum := sha256.Sum256(cp.ChunkBytes)
-	gotHex := hex.EncodeToString(sum[:])
-	if subtle.ConstantTimeCompare([]byte(gotHex), []byte(cp.ChunkSHA256)) != 1 {
-		return ErrStreamingChunkDigest
-	}
-	ts, err := parseStreamingTimestampUTC(cp.TimestampUTC)
-	if err != nil {
+	res, ferr := streamcore.TryCheckStreamingVerify(streamcore.StreamingVerifyReq{
+		Mode:          0,
+		Sealed:        v.sealed,
+		Count:         uint64(len(v.leaves)),
+		ChunkLen:      int64(len(cp.ChunkBytes)),
+		MetaMatch:     cp.TaskID == v.taskID && cp.Generation == v.gen && cp.WorkerID == v.workerID,
+		SummaryValid:  len(cp.Summary) <= maxStreamingSummaryLen && validUTF8NoControl(cp.Summary),
+		Seq:           cp.Seq,
+		NextSeq:       v.nextSeq,
+		PrevHashOk:    protocolHash(cp.PrevCheckpointHash) && subtle.ConstantTimeCompare([]byte(cp.PrevCheckpointHash), []byte(v.prevHash)) == 1,
+		ChunkShaValid: protocolHash(cp.ChunkSHA256),
+	})
+	if err := mapStreamCoreErr(res, ferr, ErrStreamingReport); err != nil {
 		return err
 	}
-	if !v.prevTime.IsZero() && ts.Before(v.prevTime) {
-		return ErrStreamingReport
-	}
-	if len(cp.Signature) != ed25519.SignatureSize {
-		return ErrStreamingSignature
+	sum := sha256.Sum256(cp.ChunkBytes)
+	ts, tsErr := parseStreamingTimestampUTC(cp.TimestampUTC)
+	res2, ferr2 := streamcore.TryCheckStreamingVerify(streamcore.StreamingVerifyReq{
+		Mode:          1,
+		ChunkShaMatch: subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(cp.ChunkSHA256)) == 1,
+		TsValid:       tsErr == nil,
+		TimeRegressed: tsErr == nil && !v.prevTime.IsZero() && ts.Before(v.prevTime),
+		SigLen:        int64(len(cp.Signature)),
+	})
+	if err := mapStreamCoreErr(res2, ferr2, ErrStreamingReport); err != nil {
+		return err
 	}
 	msg, err := streamingCheckpointSigningBytes(cp)
 	if err != nil {
@@ -337,7 +312,6 @@ func (v *StreamingReportVerifier) VerifyNext(cp WorkCheckpoint) error {
 	if !ed25519.Verify(v.workerPub.Signing, msg, cp.Signature) {
 		return ErrStreamingSignature
 	}
-
 	v.leaves = append(v.leaves, checkpointHashBytes(cp))
 	v.prevHash = cp.CheckpointHash()
 	v.prevTime = ts
@@ -361,23 +335,24 @@ func (v *StreamingReportVerifier) VerifySealStrict(finalSummary, sealedRootDiges
 }
 
 func (v *StreamingReportVerifier) verifySeal(finalSummary, sealedRootDigest string, sealSig []byte, requireSignature bool) error {
-	if v == nil || len(v.leaves) == 0 {
+	if v == nil {
 		return ErrStreamingSealIntegrity
 	}
-	if v.sealed {
-		return ErrStreamingSealIntegrity
+	summaryOK := len(finalSummary) <= maxStreamingSummaryLen && validUTF8NoControl(finalSummary)
+	rootValid := protocolHash(sealedRootDigest)
+	rootMatch := false
+	if len(v.leaves) > 0 && !v.sealed && summaryOK && rootValid {
+		expectedRoot := computeStreamingSealedRoot(v.taskID, v.gen, v.workerID, v.leaves, finalSummary)
+		rootMatch = subtle.ConstantTimeCompare([]byte(expectedRoot), []byte(sealedRootDigest)) == 1
 	}
-	if len(finalSummary) > maxStreamingSummaryLen || !validUTF8NoControl(finalSummary) || !protocolHash(sealedRootDigest) {
-		return ErrStreamingSealIntegrity
-	}
-	expectedRoot := computeStreamingSealedRoot(v.taskID, v.gen, v.workerID, v.leaves, finalSummary)
-	if subtle.ConstantTimeCompare([]byte(expectedRoot), []byte(sealedRootDigest)) != 1 {
-		return ErrStreamingSealIntegrity
+	res, ferr := streamcore.TryCheckStreamingVerify(streamcore.StreamingVerifyReq{
+		Mode: 2, Sealed: v.sealed, Count: uint64(len(v.leaves)), SummaryValid: summaryOK,
+		RootValid: rootValid, RootMatch: rootMatch, RequireSig: requireSignature, SigLen: int64(len(sealSig)),
+	})
+	if err := mapStreamCoreErr(res, ferr, ErrStreamingSealIntegrity); err != nil {
+		return err
 	}
 	if requireSignature || len(sealSig) > 0 {
-		if len(sealSig) != ed25519.SignatureSize {
-			return ErrStreamingSealIntegrity
-		}
 		msg, err := streamingSealSigningBytes(sealedRootDigest, v.taskID, v.gen, v.workerID, uint64(len(v.leaves)))
 		if err != nil {
 			return err
@@ -420,26 +395,25 @@ func verifyStreamingWorkReport(workerPub Public, report *StreamingWorkReport, re
 			return err
 		}
 	}
+	hasSealArtifact := report.Sealed || report.SealedRootDigest != "" || len(report.SealSignature) > 0 || report.FinalSummary != ""
+	res, ferr := streamcore.TryCheckStreamingVerify(streamcore.StreamingVerifyReq{
+		Mode: 3, RequireSig: requireSignedSeal, ReportSealed: report.Sealed, HasSealArtifact: hasSealArtifact,
+	})
+	if err := mapStreamCoreErr(res, ferr, ErrStreamingSealIntegrity); err != nil {
+		return err
+	}
 	if requireSignedSeal {
-		if !report.Sealed {
-			return ErrStreamingSealIntegrity
-		}
 		return v.VerifySealStrict(report.FinalSummary, report.SealedRootDigest, report.SealSignature)
 	}
-	hasSealArtifact := report.Sealed || report.SealedRootDigest != "" || len(report.SealSignature) > 0 || report.FinalSummary != ""
 	if hasSealArtifact {
-		if !report.Sealed {
-			return ErrStreamingSealIntegrity
-		}
-		if err := v.VerifySeal(report.FinalSummary, report.SealedRootDigest, report.SealSignature); err != nil {
-			return err
-		}
+		return v.VerifySeal(report.FinalSummary, report.SealedRootDigest, report.SealSignature)
 	}
 	return nil
 }
 
 func validStreamingID(id string) bool {
-	return len(id) > 0 && len(id) <= 256 && strings.TrimSpace(id) == id && validUTF8NoControl(id)
+	ok, err := streamcore.TryValidStreamingId(id)
+	return err == nil && ok
 }
 
 func parseStreamingTimestampUTC(ts string) (time.Time, error) {

@@ -11,11 +11,10 @@ import (
 	"sync"
 
 	"github.com/WillBeebe/mater/effect"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
 )
 
 const (
-	// Legacy effect statuses. Version 0 records use these strings.
-	// Attempts is audit metadata and never selects a phase.
 	EffectPending   = "pending"
 	EffectConfirmed = "confirmed"
 	EffectUnknown   = "effect_unknown"
@@ -29,11 +28,6 @@ const (
 	EffectPhaseQuarantined = "quarantined"
 )
 
-// EffectRecordVersion is the effect-vault format written by this package.
-// Version 0 is the legacy pending / confirmed / effect_unknown shape and is
-// only accepted through migration. A version 0 writer must not share a vault
-// with a version 1 writer: it can treat a dispatching record as fresh work.
-// Higher versions fail closed and are not rewritten.
 const EffectRecordVersion = 1
 
 type DestinationOutcome string
@@ -44,9 +38,6 @@ const (
 	OutcomeUnknown       DestinationOutcome = "unknown"
 )
 
-// ErrEffectRejected is a typed destination refusal. It does not by itself
-// prove the effect never ran. Pair it with OutcomeNotDispatched only when
-// the destination contract guarantees that.
 var ErrEffectRejected = errors.New("adapter: effect rejected")
 
 type EffectIntent struct {
@@ -56,9 +47,6 @@ type EffectIntent struct {
 	Evidence    string
 }
 
-// EffectRef is the tenant-scoped identity presented to a destination.
-// The digest covers the immutable intent. Namespace is the destination's,
-// not a second effect id. The same EffectID in two tenants must not collide.
 type EffectRef struct {
 	Tenant      string
 	EffectID    string
@@ -72,42 +60,28 @@ func (r EffectRef) slot() string {
 }
 
 type EffectRecord struct {
-	Version   int
-	Intent    EffectIntent
-	Digest    string
-	Namespace string
-	Phase     string
-	// Status mirrors Phase on version 1 records. Version 0 load still reads
-	// the legacy status strings above; it is not a second source of truth.
-	Status   string
-	Attempts int
-	// Confirmed is a compatibility projection: true if and only if Phase is
-	// confirmed. A contradictory legacy boolean is quarantined, not executed.
-	Confirmed bool
-	// ConfirmEvidence is required when Phase is confirmed. Phase alone is
-	// not confirmation.
+	Version         int
+	Intent          EffectIntent
+	Digest          string
+	Namespace       string
+	Phase           string
+	Status          string
+	Attempts        int
+	Confirmed       bool
 	ConfirmEvidence string
-	// Legacy is set when the record was migrated from a pre-phase vault.
-	// Those rows are not fresh: Attempts==0 does not prove no dispatch.
-	Legacy bool
-	// Reconcile is operator-visible. Dispatching, unknown, and quarantined
-	// records must be reconciled; they are not automatically fresh work.
-	Reconcile bool
+	Legacy          bool
+	Reconcile       bool
 }
 
 type EffectDestination interface {
 	Namespace() string
-	// DurableIdempotent reports whether the destination durably dedupes the
-	// full stable intent key (tenant, namespace, effect, agreement, digest).
 	DurableIdempotent() bool
 	Execute(intent EffectIntent, ref EffectRef, fence Fence) (DestinationOutcome, error)
 	Query(ref EffectRef, fence Fence) (DestinationOutcome, error)
 }
 
 type EffectAdapter struct {
-	vault *vault
-	// beforeExecute, if set, runs after the dispatching record is durable and
-	// before Execute. Tests use it as a crash seam. Production leaves it nil.
+	vault         *vault
 	beforeExecute func() error
 }
 
@@ -135,12 +109,6 @@ func (e *EffectAdapter) writeEffect(id string, rec EffectRecord) error {
 	return e.vault.writeNamed(effectFilename(id), effectAAD(id), rec)
 }
 
-// Intend records an effect intent in this vault. It does not apply an agreement.
-// Store.Apply and Intend are separate calls and are not atomic. A host that
-// needs both to commit together must use its own durable transaction, or a
-// durable idempotent dispatcher that rebuilds intents only from committed
-// operations. There is no lost-intent window inside this method; there is
-// one between it and any separate Store.Apply the caller also makes.
 func (e *EffectAdapter) Intend(intent EffectIntent) error {
 	if err := validateEffectIntent(intent); err != nil {
 		return err
@@ -183,19 +151,6 @@ func (e *EffectAdapter) Get(tenant, effectID string) (EffectRecord, error) {
 	return rec, err
 }
 
-// Apply delivers one intended effect or reconciles an uncertain one.
-// Store.Apply and Apply are not atomic; see Intend.
-//
-// The vault lock is held across the durable dispatching write and Execute so
-// two handles cannot both dispatch. Lock order: this vault lock, then
-// Coordinator.mu if the destination's guard takes it. Callbacks must not call
-// back into EffectAdapter or Coordinator.
-//
-// A storage error after Execute is returned as a storage failure. Execute
-// returning confirmed is not success until the confirmation record is durable.
-// ErrFenced is an unknown outcome, not proof the destination did not run.
-// Query "not found" is OutcomeUnknown unless the destination itself returns
-// OutcomeNotDispatched under its contract.
 func (e *EffectAdapter) Apply(tenant, effectID string, dest EffectDestination, fence Fence) error {
 	if dest == nil || dest.Namespace() == "" {
 		return ErrItem
@@ -222,11 +177,8 @@ func (e *EffectAdapter) Apply(tenant, effectID string, dest EffectDestination, f
 			return ErrConflict
 		}
 		ref := EffectRef{
-			Tenant:      rec.Intent.Tenant,
-			EffectID:    rec.Intent.EffectID,
-			AgreementID: rec.Intent.AgreementID,
-			Digest:      rec.Digest,
-			Namespace:   dest.Namespace(),
+			Tenant: rec.Intent.Tenant, EffectID: rec.Intent.EffectID,
+			AgreementID: rec.Intent.AgreementID, Digest: rec.Digest, Namespace: dest.Namespace(),
 		}
 		dispatch := rec.Phase == EffectPhaseIntended && !rec.Legacy
 		if rec.Phase == EffectPhaseDispatching || rec.Phase == EffectPhaseUnknown || rec.Legacy {
@@ -245,14 +197,7 @@ func (e *EffectAdapter) Apply(tenant, effectID string, dest EffectDestination, f
 		if rec.Phase != EffectPhaseIntended && rec.Phase != EffectPhaseDispatching && rec.Phase != EffectPhaseUnknown {
 			return ErrCorrupt
 		}
-		// If an earlier attempt reached dispatching/unknown and Query did not
-		// prove OutcomeNotDispatched (moving rec back to intended), a subsequent
-		// OutcomeNotDispatched only proves this retry did not dispatch, NOT that
-		// the earlier attempt did not execute.
 		priorUncertain := rec.Phase != EffectPhaseIntended
-		// Idempotent replay may dispatch again from unknown. Proven
-		// not-dispatched has already been returned to intended. Either way
-		// the dispatching record is durable before Execute.
 		rec.Phase = EffectPhaseDispatching
 		rec.Attempts++
 		rec.Namespace = dest.Namespace()
@@ -272,138 +217,134 @@ func (e *EffectAdapter) Apply(tenant, effectID string, dest EffectDestination, f
 	})
 }
 
-// ClassifyEffectRecovery classifies a verified Nexum effect recovery lookup
-// against Mater's pure effect.Recover contract.
 func ClassifyEffectRecovery(lookup effect.Lookup, replay effect.Replay) effect.Disposition {
 	return effect.Recover(lookup, replay)
 }
 
-func mapQueryToMaterEffect(outcome DestinationOutcome, qerr error) (effect.Lookup, bool) {
-	// ErrFenced and admission refusal do not prove the effect never ran,
-	// even if a destination also claims OutcomeNotDispatched.
-	if qerr != nil {
-		if outcome == OutcomeNotDispatched && !errors.Is(qerr, ErrFenced) && !errors.Is(qerr, ErrAdmissionStopped) {
-			return effect.ProvenAbsent, true
-		}
-		return effect.Uncertain, false
+func classifyEffectQueryCore(outcome DestinationOutcome, qerr error, legacy, durableIdempotent bool) adaptercore.EffectQueryClass {
+	oc, ok := boundUTF8(string(outcome), 32)
+	if !ok {
+		oc = "unknown"
 	}
-	switch outcome {
-	case OutcomeConfirmed:
-		return effect.Applied, true
-	case OutcomeNotDispatched:
-		return effect.ProvenAbsent, true
+	fenced := errors.Is(qerr, ErrFenced) || errors.Is(qerr, ErrAdmissionStopped)
+	res, err := adaptercore.TryEffectClassifyQuery(oc, qerr != nil, fenced, legacy, durableIdempotent)
+	if err != nil {
+		return adaptercore.EffectQueryClass{Lookup: "uncertain", GateCurrent: false, HostDisposition: "hold"}
+	}
+	return res
+}
+
+func mapMaterLookup(s string) effect.Lookup {
+	switch s {
+	case "applied":
+		return effect.Applied
+	case "proven_absent":
+		return effect.ProvenAbsent
 	default:
-		return effect.Uncertain, true
+		return effect.Uncertain
 	}
 }
 
-func hostEffectDisposition(outcome DestinationOutcome, qerr error, legacy, durableIdempotent bool) effect.Disposition {
-	if qerr != nil && (outcome != OutcomeNotDispatched || errors.Is(qerr, ErrFenced) || errors.Is(qerr, ErrAdmissionStopped)) {
+func mapMaterDisp(s string) effect.Disposition {
+	switch s {
+	case "record_applied":
+		return effect.RecordApplied
+	case "retry_same":
+		return effect.RetrySame
+	default:
 		return effect.Hold
 	}
-	switch outcome {
-	case OutcomeConfirmed:
-		if qerr != nil {
-			return effect.Hold
-		}
-		return effect.RecordApplied
-	case OutcomeNotDispatched:
-		return effect.RetrySame
+}
+
+func materDispName(d effect.Disposition) string {
+	switch d {
+	case effect.RecordApplied:
+		return "record_applied"
+	case effect.RetrySame:
+		return "retry_same"
 	default:
-		if legacy || !durableIdempotent {
-			return effect.Hold
-		}
-		return effect.RetrySame
+		return "hold"
 	}
 }
 
-// CompareEffectQueryParity shadow-compares Nexum's native destination query
-// disposition against Mater's pure effect.Recover classification.
 func CompareEffectQueryParity(outcome DestinationOutcome, qerr error, legacy, durableIdempotent bool, reason string) effect.Comparison {
-	lookup, gateCurrent := mapQueryToMaterEffect(outcome, qerr)
-	replay := effect.Replay{
-		GateCurrent:          gateCurrent,
-		DurableDeduplication: !legacy && durableIdempotent,
-	}
-	hostDisp := hostEffectDisposition(outcome, qerr, legacy, durableIdempotent)
-	return effect.CompareRecovery(hostDisp, lookup, replay, reason)
+	cls := classifyEffectQueryCore(outcome, qerr, legacy, durableIdempotent)
+	replay := effect.Replay{GateCurrent: cls.GateCurrent, DurableDeduplication: !legacy && durableIdempotent}
+	return effect.CompareRecovery(mapMaterDisp(cls.HostDisposition), mapMaterLookup(cls.Lookup), replay, reason)
 }
 
 func (e *EffectAdapter) reconcile(rec *EffectRecord, id string, ref EffectRef, dest EffectDestination, fence Fence) (bool, error) {
 	outcome, qerr := dest.Query(ref, fence)
 	durableIdempotent := dest.DurableIdempotent()
-	lookup, gateCurrent := mapQueryToMaterEffect(outcome, qerr)
-	replay := effect.Replay{
-		GateCurrent:          gateCurrent,
-		DurableDeduplication: !rec.Legacy && durableIdempotent,
-	}
-	disposition := ClassifyEffectRecovery(lookup, replay)
-	hostDisp := hostEffectDisposition(outcome, qerr, rec.Legacy, durableIdempotent)
-	if cmp := effect.Compare(hostDisp, disposition, "nexum_effect_reconcile"); !cmp.Match {
-		// Fail closed on any shadow parity disagreement.
+	cls := classifyEffectQueryCore(outcome, qerr, rec.Legacy, durableIdempotent)
+	replay := effect.Replay{GateCurrent: cls.GateCurrent, DurableDeduplication: !rec.Legacy && durableIdempotent}
+	disposition := ClassifyEffectRecovery(mapMaterLookup(cls.Lookup), replay)
+	if cmp := effect.Compare(mapMaterDisp(cls.HostDisposition), disposition, "nexum_effect_reconcile"); !cmp.Match {
 		disposition = effect.Hold
 	}
-	switch disposition {
-	case effect.RecordApplied:
-		if qerr != nil {
-			if err := e.markUnknown(rec, id); err != nil {
-				return false, err
-			}
-			return false, qerr
-		}
-		if err := e.markConfirmed(rec, id, "query:"+rec.Digest); err != nil {
-			return false, err
-		}
-		return false, nil
-	case effect.RetrySame:
-		if lookup == effect.ProvenAbsent {
-			if err := e.markIntended(rec, id); err != nil {
-				return false, err
-			}
-		}
-		return true, nil
-	default: // effect.Hold and any unexpected disposition fail closed.
-		if err := e.markUnknown(rec, id); err != nil {
-			return false, err
-		}
-		if qerr != nil {
-			return false, qerr
+	dig, ok := boundUTF8(rec.Digest, 128)
+	if !ok {
+		return false, ErrCorrupt
+	}
+	act, err := adaptercore.TryEffectReconcileAction(materDispName(disposition), cls.Lookup, qerr != nil, dig)
+	if err != nil {
+		if mErr := e.markUnknown(rec, id); mErr != nil {
+			return false, mErr
 		}
 		return false, ErrEffectReexecute
 	}
+	if err := e.applyEffectAction(rec, id, act); err != nil {
+		return false, err
+	}
+	if act.ErrCode == "qerr" {
+		return false, qerr
+	}
+	if act.ErrCode != "" {
+		return false, mapAdapterErr(act.ErrCode, ErrEffectReexecute)
+	}
+	return act.RetryDispatch, nil
 }
 
 func (e *EffectAdapter) persistOutcome(rec *EffectRecord, id string, outcome DestinationOutcome, execErr error, priorUncertain bool) error {
-	fenceErr := errors.Is(execErr, ErrFenced) || errors.Is(execErr, ErrAdmissionStopped)
-	ambiguous := fenceErr || (outcome == OutcomeConfirmed && execErr != nil) || (outcome != OutcomeConfirmed && outcome != OutcomeNotDispatched)
-	if ambiguous {
-		if err := e.markUnknown(rec, id); err != nil {
-			return err
-		}
-		if errors.Is(execErr, ErrLostResponse) || execErr == nil {
-			return ErrEffectUnknown
-		}
-		return execErr
+	oc, ok1 := boundUTF8(string(outcome), 32)
+	dig, ok2 := boundUTF8(rec.Digest, 128)
+	if !ok1 {
+		oc = "unknown"
 	}
-	if outcome == OutcomeNotDispatched {
-		if priorUncertain {
-			if err := e.markUnknown(rec, id); err != nil {
-				return err
-			}
-		} else {
-			if err := e.markIntended(rec, id); err != nil {
-				return err
-			}
-		}
-		if execErr != nil {
-			return execErr
+	if !ok2 {
+		return ErrCorrupt
+	}
+	fenced := errors.Is(execErr, ErrFenced) || errors.Is(execErr, ErrAdmissionStopped)
+	act, err := adaptercore.TryEffectPersistOutcome(oc, execErr != nil, fenced, errors.Is(execErr, ErrLostResponse), priorUncertain, dig)
+	if err != nil {
+		if mErr := e.markUnknown(rec, id); mErr != nil {
+			return mErr
 		}
 		return ErrEffectUnknown
 	}
-	if err := e.markConfirmed(rec, id, "execute:"+rec.Digest); err != nil {
+	if err := e.applyEffectAction(rec, id, act); err != nil {
 		return err
 	}
+	if act.ErrCode == "exec_err" {
+		return execErr
+	}
+	if act.ErrCode != "" {
+		return mapAdapterErr(act.ErrCode, ErrEffectUnknown)
+	}
 	return nil
+}
+
+func (e *EffectAdapter) applyEffectAction(rec *EffectRecord, id string, act adaptercore.EffectActionOut) error {
+	switch act.Action {
+	case "mark_unknown":
+		return e.markUnknown(rec, id)
+	case "mark_intended":
+		return e.markIntended(rec, id)
+	case "mark_confirmed":
+		return e.markConfirmed(rec, id, act.Evidence)
+	default:
+		return nil
+	}
 }
 
 func (e *EffectAdapter) markUnknown(rec *EffectRecord, id string) error {
@@ -435,25 +376,57 @@ func (e *EffectAdapter) markConfirmed(rec *EffectRecord, id string, evidence str
 }
 
 func newIntentRecord(intent EffectIntent) EffectRecord {
-	rec := EffectRecord{
-		Version: EffectRecordVersion,
-		Intent:  intent,
-		Digest:  effectDigest(intent),
-		Phase:   EffectPhaseIntended,
-	}
+	rec := EffectRecord{Version: EffectRecordVersion, Intent: intent, Digest: effectDigest(intent), Phase: EffectPhaseIntended}
 	sealEffect(&rec)
 	return rec
 }
 
-func sealEffect(rec *EffectRecord) {
-	rec.Version = EffectRecordVersion
-	rec.Confirmed = rec.Phase == EffectPhaseConfirmed
-	rec.Status = rec.Phase
-	rec.Reconcile = rec.Phase == EffectPhaseDispatching || rec.Phase == EffectPhaseUnknown || rec.Phase == EffectPhaseQuarantined
-	if rec.Phase != EffectPhaseConfirmed {
-		rec.ConfirmEvidence = ""
-		rec.Confirmed = false
+func toEffectMeta(rec EffectRecord) adaptercore.EffectMeta {
+	boundOrBad := func(s string, max int) string {
+		if v, ok := boundUTF8(s, max); ok {
+			return v
+		}
+		return "/"
 	}
+	ph, _ := boundUTF8(rec.Phase, 32)
+	st, _ := boundUTF8(rec.Status, 32)
+	dig, _ := boundUTF8(rec.Digest, 128)
+	return adaptercore.EffectMeta{
+		Version: int64(rec.Version), Tenant: boundOrBad(rec.Intent.Tenant, 256),
+		EffectId: boundOrBad(rec.Intent.EffectID, 256), AgreementId: boundOrBad(rec.Intent.AgreementID, 256),
+		Digest: dig, Phase: ph, Status: st, Attempts: int64(rec.Attempts),
+		Confirmed: rec.Confirmed, HasConfirmEvidence: rec.ConfirmEvidence != "",
+		Legacy: rec.Legacy, Reconcile: rec.Reconcile,
+	}
+}
+
+func applyEffectMeta(rec *EffectRecord, m adaptercore.EffectMeta) {
+	rec.Version = int(m.Version)
+	rec.Digest = m.Digest
+	rec.Phase = m.Phase
+	rec.Status = m.Status
+	rec.Confirmed = m.Confirmed
+	rec.Legacy = m.Legacy
+	rec.Reconcile = m.Reconcile
+	if m.SetLegacyEvidence {
+		rec.ConfirmEvidence = "legacy-confirmed"
+	} else if m.ClearConfirmEvidence {
+		rec.ConfirmEvidence = ""
+	}
+}
+
+func sealEffect(rec *EffectRecord) {
+	m, err := adaptercore.TryEffectSeal(toEffectMeta(*rec))
+	if err != nil {
+		rec.Version = EffectRecordVersion
+		rec.Phase = EffectPhaseQuarantined
+		rec.Status = EffectPhaseQuarantined
+		rec.Confirmed = false
+		rec.ConfirmEvidence = ""
+		rec.Reconcile = true
+		return
+	}
+	applyEffectMeta(rec, m)
 }
 
 func isOutboxRecordJSON(plain []byte) bool {
@@ -502,104 +475,34 @@ func (e *EffectAdapter) readEffect(id, tenant, effectID string) (EffectRecord, e
 }
 
 func normalizeEffect(stored EffectRecord, tenant, effectID string) (EffectRecord, bool, error) {
-	if stored.Version > EffectRecordVersion || stored.Version < 0 {
-		return EffectRecord{}, false, ErrVersion
-	}
-	if err := validateEffectIntent(stored.Intent); err != nil {
-		rec := quarantineEffect(stored)
-		return rec, !effectProjectionEqual(stored, rec), nil
-	}
-	if stored.Intent.Tenant != tenant {
-		return EffectRecord{}, false, ErrTenant
-	}
-	if stored.Intent.EffectID != effectID {
-		rec := quarantineEffect(stored)
-		return rec, !effectProjectionEqual(stored, rec), nil
-	}
-	if stored.Version == 0 {
-		return migrateLegacyEffect(stored), true, nil
-	}
-	if stored.Version != EffectRecordVersion {
-		return EffectRecord{}, false, ErrVersion
+	tStr, ok1 := boundUTF8(tenant, 256)
+	eStr, ok2 := boundUTF8(effectID, 256)
+	if !ok1 || !ok2 {
+		return EffectRecord{}, false, ErrItem
 	}
 	digest := effectDigest(stored.Intent)
-	contradiction := stored.Digest != digest || stored.Attempts < 0 || !validPhase(stored.Phase)
-	contradiction = contradiction || stored.Confirmed != (stored.Phase == EffectPhaseConfirmed)
-	contradiction = contradiction || (stored.Phase == EffectPhaseConfirmed && stored.ConfirmEvidence == "")
-	contradiction = contradiction || (stored.Phase == EffectPhaseIntended && stored.Legacy)
-	contradiction = contradiction || (stored.Phase != EffectPhaseConfirmed && stored.ConfirmEvidence != "")
-	if contradiction {
-		rec := quarantineEffect(stored)
-		rec.Digest = digest
-		return rec, !effectProjectionEqual(stored, rec), nil
+	res, err := adaptercore.TryEffectNormalize(toEffectMeta(stored), tStr, eStr, digest)
+	if err != nil {
+		return EffectRecord{}, false, ErrCorrupt
 	}
-	sealed := stored
-	sealEffect(&sealed)
-	return sealed, !effectProjectionEqual(stored, sealed), nil
-}
-
-func effectProjectionEqual(before, after EffectRecord) bool {
-	return before.Version == after.Version && before.Phase == after.Phase && before.Status == after.Status && before.Confirmed == after.Confirmed && before.ConfirmEvidence == after.ConfirmEvidence && before.Reconcile == after.Reconcile && before.Legacy == after.Legacy && before.Digest == after.Digest && before.Namespace == after.Namespace && before.Attempts == after.Attempts
-}
-
-func migrateLegacyEffect(stored EffectRecord) EffectRecord {
-	rec := stored
-	rec.Digest = effectDigest(stored.Intent)
-	rec.Legacy = true
-	rec.ConfirmEvidence = ""
-	switch {
-	case stored.Status == EffectConfirmed && stored.Confirmed && stored.Phase == "":
-		rec.Phase = EffectPhaseConfirmed
-		rec.ConfirmEvidence = "legacy-confirmed"
-		rec.Legacy = true
-	case stored.Status == EffectPending && !stored.Confirmed && stored.Phase == "":
-		// The old writer incremented attempts only in memory and stored them
-		// after Execute. Attempts==0 does not prove the effect never ran.
-		rec.Phase = EffectPhaseUnknown
-	case stored.Status == EffectUnknown && !stored.Confirmed && stored.Phase == "":
-		rec.Phase = EffectPhaseUnknown
-	default:
-		rec.Phase = EffectPhaseQuarantined
-		rec.ConfirmEvidence = ""
+	if !res.Ok {
+		return EffectRecord{}, false, mapAdapterErr(res.Err, ErrCorrupt)
 	}
-	sealEffect(&rec)
-	if rec.Phase == EffectPhaseConfirmed {
-		rec.ConfirmEvidence = "legacy-confirmed"
-		rec.Confirmed = true
-	}
-	return rec
-}
-
-func quarantineEffect(stored EffectRecord) EffectRecord {
-	rec := stored
-	if rec.Digest == "" && rec.Intent.EffectID != "" {
-		rec.Digest = effectDigest(rec.Intent)
-	}
-	rec.Phase = EffectPhaseQuarantined
-	rec.ConfirmEvidence = ""
-	rec.Legacy = rec.Legacy || rec.Version == 0
-	sealEffect(&rec)
-	return rec
-}
-
-func validPhase(phase string) bool {
-	switch phase {
-	case EffectPhaseIntended, EffectPhaseDispatching, EffectPhaseUnknown, EffectPhaseConfirmed, EffectPhaseQuarantined:
-		return true
-	default:
-		return false
-	}
+	out := stored
+	applyEffectMeta(&out, res.Val.Rec)
+	return out, res.Val.Rewrite, nil
 }
 
 func validateEffectIntent(intent EffectIntent) error {
-	if err := validateID(intent.Tenant); err != nil {
-		return err
+	tStr, ok1 := boundUTF8(intent.Tenant, 256)
+	eStr, ok2 := boundUTF8(intent.EffectID, 256)
+	aStr, ok3 := boundUTF8(intent.AgreementID, 256)
+	if !ok1 || !ok2 || !ok3 {
+		return ErrItem
 	}
-	if err := validateID(intent.EffectID); err != nil {
-		return err
-	}
-	if err := validateID(intent.AgreementID); err != nil {
-		return err
+	res, err := adaptercore.TryEffectValidateIntent(tStr, eStr, aStr)
+	if err != nil || !res.Ok {
+		return ErrItem
 	}
 	return nil
 }
@@ -615,11 +518,6 @@ func effectDigest(intent EffectIntent) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// MemoryDestination is a synthetic effect sink for tests and the local example.
-// It is not a remote system. When Guard is set, the fence is checked at the
-// mutation under the coordinator lock. A refusal before that callback runs is
-// OutcomeNotDispatched for this process only. EffectAdapter still treats a
-// returned ErrFenced as unknown and will not infer not-dispatched from it.
 type MemoryDestination struct {
 	mu         sync.Mutex
 	Guard      AuthorityGuard
@@ -629,10 +527,8 @@ type MemoryDestination struct {
 	Restarted  bool
 	Space      string
 	exec       map[string]memEffect
-	// entered and hold are test seams. hold is received while the mutation
-	// lock is held. Production leaves both nil.
-	entered chan struct{}
-	hold    <-chan struct{}
+	entered    chan struct{}
+	hold       <-chan struct{}
 }
 
 type memEffect struct {
@@ -660,10 +556,7 @@ func (d *MemoryDestination) DurableIdempotent() bool {
 }
 
 func (d *MemoryDestination) check(fence Fence) error {
-	if d.Fence.Generation == 0 || len(d.Fence.Token) == 0 {
-		return ErrFenced
-	}
-	if fence.Generation != d.Fence.Generation || !bytes.Equal(fence.Token, d.Fence.Token) {
+	if d.Fence.Generation == 0 || len(d.Fence.Token) == 0 || fence.Generation != d.Fence.Generation || !bytes.Equal(fence.Token, d.Fence.Token) {
 		return ErrFenced
 	}
 	return nil
@@ -680,8 +573,6 @@ func (d *MemoryDestination) Execute(intent EffectIntent, ref EffectRef, fence Fe
 			return nil
 		})
 		if err != nil {
-			// Authorize did not enter the callback, so this process did not
-			// mutate. That is this sink's contract, not an adapter guess from ErrFenced.
 			if errors.Is(err, ErrFenced) || errors.Is(err, ErrAdmissionStopped) {
 				return OutcomeNotDispatched, nil
 			}
@@ -725,31 +616,27 @@ func (d *MemoryDestination) mutate(_ EffectIntent, ref EffectRef) (DestinationOu
 		d.exec = map[string]memEffect{}
 	}
 	cur, ok := d.exec[ref.slot()]
-	if ok && !sameEffect(cur.ref, ref) {
-		return OutcomeUnknown, ErrConflict
+	step, err := adaptercore.TryMemDestMutateStep(ok, ok && sameEffect(cur.ref, ref), d.Idempotent, cur.confirmed, int64(cur.count), cur.known, d.LoseNext)
+	if err != nil {
+		return OutcomeUnknown, ErrCorrupt
 	}
-	if d.Idempotent && ok && cur.confirmed {
-		return OutcomeConfirmed, nil
+	if step.Arm {
+		d.arm()
 	}
-	if !d.Idempotent && ok && cur.count > 0 && !cur.known {
-		return OutcomeUnknown, ErrEffectReexecute
-	}
-	d.arm()
-	cur.count++
-	cur.ref = ref
-	if d.LoseNext {
+	if step.ClearLoseNext {
 		d.LoseNext = false
-		if d.Idempotent {
-			cur.confirmed = true
-			cur.known = true
-		}
-		d.exec[ref.slot()] = cur
-		return OutcomeUnknown, ErrLostResponse
 	}
-	cur.confirmed = true
-	cur.known = true
-	d.exec[ref.slot()] = cur
-	return OutcomeConfirmed, nil
+	if step.StoreEntry {
+		cur.count = int(step.NextCount)
+		cur.ref = ref
+		cur.confirmed = step.NextConfirmed
+		cur.known = step.NextKnown
+		d.exec[ref.slot()] = cur
+	}
+	if step.ErrCode != "" {
+		return DestinationOutcome(step.Outcome), mapAdapterErr(step.ErrCode, ErrEffectUnknown)
+	}
+	return DestinationOutcome(step.Outcome), nil
 }
 
 func (d *MemoryDestination) arm() {
@@ -764,23 +651,19 @@ func (d *MemoryDestination) arm() {
 }
 
 func (d *MemoryDestination) queryLocked(ref EffectRef) (DestinationOutcome, error) {
-	if d.Restarted && !d.Idempotent {
-		return OutcomeUnknown, nil
+	var cur memEffect
+	var ok bool
+	if d.exec != nil {
+		cur, ok = d.exec[ref.slot()]
 	}
-	if d.exec == nil {
-		return OutcomeUnknown, nil
+	res, err := adaptercore.TryMemDestQueryStep(d.Restarted, d.Idempotent, ok, ok && sameEffect(cur.ref, ref), cur.confirmed, cur.known)
+	if err != nil {
+		return OutcomeUnknown, ErrCorrupt
 	}
-	cur, ok := d.exec[ref.slot()]
-	if !ok {
-		return OutcomeUnknown, nil
+	if res.F1 != "" {
+		return DestinationOutcome(res.F0), mapAdapterErr(res.F1, ErrConflict)
 	}
-	if !sameEffect(cur.ref, ref) {
-		return OutcomeUnknown, ErrConflict
-	}
-	if cur.confirmed && cur.known {
-		return OutcomeConfirmed, nil
-	}
-	return OutcomeUnknown, nil
+	return DestinationOutcome(res.F0), nil
 }
 
 func sameEffect(a, b EffectRef) bool {

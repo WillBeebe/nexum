@@ -14,6 +14,7 @@ import (
 
 	"github.com/WillBeebe/nexum/v3/nex/internal/nexpolicy"
 	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
+	"github.com/WillBeebe/nexum/v3/nex/internal/reviewcore"
 )
 
 // ReviewSlotProfile identifies the single active P2A assignment-bound review-slot
@@ -60,17 +61,108 @@ var (
 	ErrReviewSlotStaleSubject            = errors.New("nex: valid historical review bundle does not match current subject")
 )
 
+var reviewErrSentinels = [...]error{
+	1:  ErrWireUnsupportedGeneration,
+	2:  ErrWireUnsupportedSchema,
+	3:  ErrWireKindMismatch,
+	4:  ErrReviewSlotProfile,
+	5:  ErrReviewSlotSubject,
+	6:  ErrReviewSlotSubjectMismatch,
+	7:  ErrReviewSlotTransition,
+	8:  ErrReviewSlotFork,
+	9:  ErrReviewSlotSkippedEpoch,
+	10: ErrReviewSlotStaleEpoch,
+	11: ErrReviewSlotTransitionAfterVerdict,
+	12: ErrReviewSlotDuplicatePrincipal,
+	13: ErrReviewSlotUnauthorizedEligibility,
+	14: ErrReviewSlotEligibilityExhausted,
+	15: ErrReviewSlotGuidedPin,
+	16: ErrReviewSlotVerdict,
+	17: ErrReviewSlotVerdictConflict,
+	18: ErrReviewSlotMissingDissent,
+	19: ErrReviewSlotLateBlockingConcern,
+	20: ErrReviewSlotSettlement,
+	21: ErrReviewSlotDecisionMismatch,
+	22: ErrReviewSlotStaleSubject,
+	23: ErrProtocolV3SoD,
+	24: ErrWireUnsafeNumber,
+}
+
+func reviewSentinel(code int64, fallback error) error {
+	if code > 0 && int(code) < len(reviewErrSentinels) && reviewErrSentinels[code] != nil {
+		return reviewErrSentinels[code]
+	}
+	return fallback
+}
+
+func mapReviewErr(re reviewcore.ReviewErr, fallback error) error {
+	p := reviewSentinel(re.Primary, fallback)
+	if re.Secondary == 0 {
+		return p
+	}
+	return fmt.Errorf("%w: %w", p, reviewSentinel(re.Secondary, fallback))
+}
+
+func toReviewSlotItems(slots []ReviewSlotSpec) []reviewcore.ReviewSlotItem {
+	out := make([]reviewcore.ReviewSlotItem, len(slots))
+	for i, sl := range slots {
+		out[i] = reviewcore.ReviewSlotItem{SlotId: sl.SlotID, PinnedPrincipalId: sl.PinnedPrincipalID, RequiredModelFamily: sl.RequiredModelFamily}
+	}
+	return out
+}
+
+func toEligiblePrincipalItems(eps []ReviewEligiblePrincipal) []reviewcore.EligiblePrincipalItem {
+	out := make([]reviewcore.EligiblePrincipalItem, len(eps))
+	for i, ep := range eps {
+		out[i] = reviewcore.EligiblePrincipalItem{
+			PrincipalId: ep.Principal.ID(), SigningKeyHex: hex.EncodeToString(ep.Principal.Signing),
+			PrincipalValid: ep.Principal.Validate() == nil, ModelFamily: ep.ModelFamily,
+		}
+	}
+	return out
+}
+
+func toReviewSubjectMeta(s ReviewSubject, subjectDigest string) reviewcore.ReviewSubjectMeta {
+	return reviewcore.ReviewSubjectMeta{
+		AuthorityId: s.AuthorityID, SubjectDigest: subjectDigest, ProtocolId: s.ProtocolID, StageId: s.StageID,
+		WorkerId: s.WorkerID, SelectedReportDigest: s.SelectedReportDigest, MaxSlotEpoch: int64(s.MaxSlotEpoch),
+		Slots: toReviewSlotItems(s.Slots), EligiblePrincipals: toEligiblePrincipalItems(s.EligiblePrincipals),
+	}
+}
+
+func toTransitionSpec(t AssignmentTransition) reviewcore.AssignmentTransitionSpec {
+	return reviewcore.AssignmentTransitionSpec{
+		WireGeneration: int64(t.WireGeneration), WireSchema: t.WireSchema, WireProfile: t.WireProfile, WireKind: string(t.WireKind),
+		SubjectDigest: t.SubjectDigest, SlotId: t.SlotID, PriorAssignmentDigest: t.PriorAssignmentDigest,
+		PriorEpoch: t.PriorEpoch, NextEpoch: t.NextEpoch, PriorPrincipalId: t.PriorPrincipalID,
+		PrincipalId: t.PrincipalID, AuthorityId: t.AuthorityID, ReasonCode: string(t.ReasonCode), Reason: t.Reason,
+		HasEvidenceRef: t.EvidenceRef != nil, EvidenceRefValid: t.EvidenceRef != nil && t.EvidenceRef.Validate() == nil,
+	}
+}
+
+func toVerdictSpec(v ReviewSlotVerdict) reviewcore.ReviewSlotVerdictSpec {
+	isNaN, isInf := math.IsNaN(v.Score), math.IsInf(v.Score, 0)
+	isNegZero := !isNaN && !isInf && math.Signbit(v.Score) && v.Score == 0
+	score := v.Score
+	if isNaN || isInf || isNegZero {
+		score = 0
+	}
+	return reviewcore.ReviewSlotVerdictSpec{
+		WireGeneration: int64(v.WireGeneration), WireSchema: v.WireSchema, WireProfile: v.WireProfile, WireKind: string(v.WireKind),
+		SubjectDigest: v.SubjectDigest, SlotId: v.SlotID, AssignmentDigest: v.AssignmentDigest, AssignmentEpoch: v.AssignmentEpoch,
+		ProtocolId: v.ProtocolID, StageId: v.StageID, TargetDigest: v.TargetDigest, ReviewerId: v.ReviewerID,
+		ModelFamily: v.ModelFamily, Severity: string(v.Severity), Approve: v.Approve,
+		ScoreIsNan: isNaN, ScoreIsInf: isInf, ScoreIsNegZero: isNegZero, Score: score,
+		Assessment: v.Assessment, AssessmentDigest: v.AssessmentDigest, AssessmentStreamId: v.AssessmentStreamID, ChallengeDigest: v.ChallengeDigest,
+	}
+}
+
 func validateReviewSlotWireHeader(gen int, schema, profile string, kind, expectedKind WireKind) error {
 	if err := ValidateWireHeaderV3(gen, schema, kind, expectedKind); err != nil {
 		return err
 	}
 	if profile != ReviewSlotProfile {
-		return newValidationError(
-			ErrReviewSlotProfile,
-			"wire_profile",
-			fmt.Sprintf("got %q, want %q", profile, ReviewSlotProfile),
-			"use active P2A profile ReviewSlotProfile",
-		)
+		return ErrReviewSlotProfile
 	}
 	return nil
 }
@@ -295,74 +387,24 @@ func validateSortedEvidenceManifest(sentinel error, field string, m EvidenceMani
 	if err := m.Validate(); err != nil {
 		return fmt.Errorf("%w: %s: %w", sentinel, field, err)
 	}
-	for i := 1; i < len(m.Inputs); i++ {
-		if m.Inputs[i-1].Name >= m.Inputs[i].Name {
-			return newValidationError(sentinel, field+".Inputs", "inputs must be unique and canonically sorted by name", "sort manifest inputs by Name")
-		}
+	ins := make([]string, len(m.Inputs))
+	for i, a := range m.Inputs {
+		ins[i] = a.Name
 	}
-	for i := 1; i < len(m.Outputs); i++ {
-		if m.Outputs[i-1].Name >= m.Outputs[i].Name {
-			return newValidationError(sentinel, field+".Outputs", "outputs must be unique and canonically sorted by name", "sort manifest outputs by Name")
-		}
+	outs := make([]string, len(m.Outputs))
+	for i, a := range m.Outputs {
+		outs[i] = a.Name
 	}
-	for i := 1; i < len(m.Claims); i++ {
-		if m.Claims[i-1] >= m.Claims[i] {
-			return newValidationError(sentinel, field+".Claims", "claims must be unique and canonically sorted", "sort manifest claims ascending")
-		}
+	ok, err := reviewcore.TryValidateSortedManifestNames(ins, outs, m.Claims)
+	if err != nil || !ok {
+		return fmt.Errorf("%w: %s entries must be canonically sorted", sentinel, field)
 	}
 	return nil
 }
 
 func validateReviewSubjectShape(s ReviewSubject) error {
-	if err := validateReviewSlotWireHeader(s.WireGeneration, s.WireSchema, s.WireProfile, s.WireKind, WireKindReviewSubject); err != nil {
-		return fmt.Errorf("%w: %w", ErrReviewSlotSubject, err)
-	}
-	if s.GoalID != "" {
-		if err := validateProtocolHashField(ErrReviewSlotSubject, "goal_id", s.GoalID, "set goal_id to a 64-char hex SHA-256 or leave empty"); err != nil {
-			return err
-		}
-	}
-	for _, f := range []struct{ name, val string }{
-		{"task_id", s.TaskID},
-		{"authority_id", s.AuthorityID},
-		{"spec_digest", s.SpecDigest},
-		{"worker_id", s.WorkerID},
-		{"selected_report_digest", s.SelectedReportDigest},
-		{"policy_digest", s.PolicyDigest},
-		{"eligibility_digest", s.EligibilityDigest},
-	} {
-		if err := validateProtocolHashField(ErrReviewSlotSubject, f.name, f.val, "provide a 64-char lowercase hex SHA-256 digest"); err != nil {
-			return err
-		}
-	}
-	if s.WorkGeneration == 0 || s.WorkGeneration > MaxSafeJSONUint {
-		return newBoundValidationError(ErrReviewSlotSubject, "work_generation", int64(s.WorkGeneration), int64(MaxSafeJSONUint), "work_generation must be in [1, 2^53-1]", "set work_generation >= 1")
-	}
-	if err := validateAccordIDField(ErrReviewSlotSubject, "protocol_id", s.ProtocolID, "provide a valid protocol_id"); err != nil {
-		return err
-	}
-	if err := validateAccordIDField(ErrReviewSlotSubject, "stage_id", s.StageID, "provide a valid stage_id"); err != nil {
-		return err
-	}
-	if err := validateModelFamilyField(ErrReviewSlotSubject, "worker_model_family", s.WorkerModelFamily); err != nil {
-		return err
-	}
 	if err := validateSortedEvidenceManifest(ErrReviewSlotSubject, "review_input_manifest", s.ReviewInputManifest); err != nil {
 		return err
-	}
-	if len(s.ResolvedDependencies) > 64 {
-		return newBoundValidationError(ErrReviewSlotSubject, "resolved_dependencies", int64(len(s.ResolvedDependencies)), 64, "exceeds max resolved dependencies", "keep resolved_dependencies <= 64")
-	}
-	for i, dep := range s.ResolvedDependencies {
-		if !coordinationName(dep.Input) || !coordinationName(dep.Slot) ||
-			!protocolHash(dep.TaskID) || !validAccordID(dep.ProtocolID) ||
-			!protocolHash(dep.Head) || !protocolHash(dep.Digest) ||
-			(dep.Outcome != TaskAccepted && dep.Outcome != TaskRejected && dep.Outcome != TaskIncomplete) {
-			return newValidationError(ErrReviewSlotSubject, fmt.Sprintf("resolved_dependencies[%d]", i), "invalid resolved dependency", "provide valid TaskDependency identifiers and outcome")
-		}
-		if i > 0 && s.ResolvedDependencies[i-1].Input >= dep.Input {
-			return newValidationError(ErrReviewSlotSubject, fmt.Sprintf("resolved_dependencies[%d].Input", i), "resolved_dependencies must be unique and canonically sorted by Input", "sort resolved_dependencies by Input")
-		}
 	}
 	if err := s.Quorum.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrReviewSlotSubject, err)
@@ -370,89 +412,33 @@ func validateReviewSubjectShape(s ReviewSubject) error {
 	if err := s.ReviewPolicy.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrReviewSlotSubject, err)
 	}
-	if math.Signbit(s.ReviewPolicy.MinAverageScore) && s.ReviewPolicy.MinAverageScore == 0 {
-		return fmt.Errorf("%w: %w: negative zero min_average_score", ErrReviewSlotSubject, ErrWireUnsafeNumber)
-	}
-	if s.MaxSlotEpoch < 0 || s.MaxSlotEpoch > MaxReviewSlotEpoch {
-		return newBoundValidationError(ErrReviewSlotSubject, "max_slot_epoch", int64(s.MaxSlotEpoch), MaxReviewSlotEpoch, "max_slot_epoch must be in [0, 64]", "set max_slot_epoch <= 64")
-	}
-	if s.SoDPolicyDigest != "" {
-		if err := validateProtocolHashField(ErrReviewSlotSubject, "sod_policy_digest", s.SoDPolicyDigest, "compute sod_policy_digest via ComputeSoDPolicyDigest"); err != nil {
-			return err
-		}
-	}
-	if len(s.Slots) == 0 || len(s.Slots) > MaxReviewSlots {
-		return newBoundValidationError(ErrReviewSlotSubject, "slots", int64(len(s.Slots)), MaxReviewSlots, "must declare 1..64 review slots", "declare logical review slots matching quorum.total_n")
-	}
-	if len(s.Slots) != s.Quorum.TotalN {
-		return newBoundValidationError(ErrReviewSlotSubject, "slots", int64(len(s.Slots)), int64(s.Quorum.TotalN), "slot count must equal quorum.total_n", "align declared review slots with quorum.total_n")
-	}
-	if len(s.EligiblePrincipals) < len(s.Slots) || len(s.EligiblePrincipals) > MaxReviewEligiblePrincipals {
-		return newBoundValidationError(ErrReviewSlotSubject, "eligible_principals", int64(len(s.EligiblePrincipals)), MaxReviewEligiblePrincipals, "eligible_principals must be in [len(slots), 256]", "include at least quorum.total_n preauthorized principals")
-	}
-
-	eligibleByID := make(map[string]ReviewEligiblePrincipal, len(s.EligiblePrincipals))
-	signingKeys := make(map[string]bool, len(s.EligiblePrincipals))
-	for i, ep := range s.EligiblePrincipals {
-		if err := ep.Principal.Validate(); err != nil {
-			return newValidationError(ErrReviewSlotSubject, fmt.Sprintf("eligible_principals[%d].principal", i), err.Error(), "provide a valid Ed25519 Public identity")
-		}
-		pid := ep.Principal.ID()
-		if pid == s.WorkerID {
-			return fmt.Errorf("%w: %w", ErrProtocolV3SoD, newValidationError(ErrReviewSlotSubject, fmt.Sprintf("eligible_principals[%d].principal", i), fmt.Sprintf("worker %s cannot appear in eligible_principals", pid), "enforce worker/reviewer separation of duties"))
-		}
-		if _, dup := eligibleByID[pid]; dup {
-			return newValidationError(ErrReviewSlotDuplicatePrincipal, fmt.Sprintf("eligible_principals[%d]", i), fmt.Sprintf("duplicate eligible principal %s", pid), "deduplicate eligible_principals")
-		}
-		if signingKeys[string(ep.Principal.Signing)] {
-			return newValidationError(ErrReviewSlotDuplicatePrincipal, fmt.Sprintf("eligible_principals[%d].principal", i), "duplicate signing key in eligible_principals", "assign unique signing keys")
-		}
-		if err := validateModelFamilyField(ErrReviewSlotSubject, fmt.Sprintf("eligible_principals[%d].model_family", i), ep.ModelFamily); err != nil {
-			return err
-		}
-		if i > 0 && s.EligiblePrincipals[i-1].Principal.ID() >= pid {
-			return newValidationError(ErrReviewSlotSubject, fmt.Sprintf("eligible_principals[%d]", i), "eligible_principals must be canonically sorted by principal ID", "sort eligible_principals by Principal.ID()")
-		}
-		eligibleByID[pid] = ep
-		signingKeys[string(ep.Principal.Signing)] = true
-	}
-
-	pinnedUsed := make(map[string]bool, len(s.Slots))
-	for i, slot := range s.Slots {
-		if err := validateAccordIDField(ErrReviewSlotSubject, fmt.Sprintf("slots[%d].slot_id", i), slot.SlotID, "provide a valid slot_id"); err != nil {
-			return err
-		}
-		if i > 0 && s.Slots[i-1].SlotID >= slot.SlotID {
-			return newValidationError(ErrReviewSlotSubject, fmt.Sprintf("slots[%d].slot_id", i), "slots must be unique and canonically sorted by slot_id", "sort slots by SlotID")
-		}
-		if err := validateModelFamilyField(ErrReviewSlotSubject, fmt.Sprintf("slots[%d].required_model_family", i), slot.RequiredModelFamily); err != nil {
-			return err
-		}
-		if slot.PinnedPrincipalID != "" {
-			if err := validateProtocolHashField(ErrReviewSlotSubject, fmt.Sprintf("slots[%d].pinned_principal_id", i), slot.PinnedPrincipalID, "set pinned_principal_id to a valid Public.ID()"); err != nil {
-				return err
-			}
-			ep, ok := eligibleByID[slot.PinnedPrincipalID]
-			if !ok {
-				return newValidationError(ErrReviewSlotUnauthorizedEligibility, fmt.Sprintf("slots[%d].pinned_principal_id", i), fmt.Sprintf("pinned principal %s is not in eligible_principals", slot.PinnedPrincipalID), "include pinned principal in eligible_principals")
-			}
-			if pinnedUsed[slot.PinnedPrincipalID] {
-				return newValidationError(ErrReviewSlotDuplicatePrincipal, fmt.Sprintf("slots[%d].pinned_principal_id", i), fmt.Sprintf("principal %s pinned to multiple slots", slot.PinnedPrincipalID), "pin distinct principals per slot")
-			}
-			pinnedUsed[slot.PinnedPrincipalID] = true
-			if slot.RequiredModelFamily != "" && ep.ModelFamily != slot.RequiredModelFamily {
-				return newValidationError(ErrReviewSlotSubject, fmt.Sprintf("slots[%d].required_model_family", i), "pinned principal model_family does not match required_model_family", "align pinned principal model_family with slot policy")
-			}
-		}
-	}
-
 	wantPolicy, err := ComputeReviewSubjectPolicyDigest(s)
-	if err != nil || s.PolicyDigest != wantPolicy {
-		return newValidationError(ErrReviewSlotSubject, "policy_digest", "policy_digest does not match canonical policy fields", "compute policy_digest via ComputeReviewSubjectPolicyDigest")
+	if err != nil {
+		return ErrReviewSlotSubject
 	}
 	wantElig, err := ComputeReviewSubjectEligibilityDigest(s.EligiblePrincipals)
-	if err != nil || s.EligibilityDigest != wantElig {
-		return newValidationError(ErrReviewSlotSubject, "eligibility_digest", "eligibility_digest does not match canonical eligible_principals", "compute eligibility_digest via ComputeReviewSubjectEligibilityDigest")
+	if err != nil {
+		return ErrReviewSlotSubject
+	}
+	deps := make([]reviewcore.ResolvedDepItem, len(s.ResolvedDependencies))
+	for i, d := range s.ResolvedDependencies {
+		deps[i] = reviewcore.ResolvedDepItem{Input: d.Input, TaskId: d.TaskID, ProtocolId: d.ProtocolID, Head: d.Head, Slot: d.Slot, Digest: d.Digest, Outcome: string(d.Outcome)}
+	}
+	res, ferr := reviewcore.TryValidateReviewSubjectShape(reviewcore.ReviewSubjectSpec{
+		WireGeneration: int64(s.WireGeneration), WireSchema: s.WireSchema, WireProfile: s.WireProfile, WireKind: string(s.WireKind),
+		GoalId: s.GoalID, TaskId: s.TaskID, AuthorityId: s.AuthorityID, WorkGeneration: s.WorkGeneration,
+		ProtocolId: s.ProtocolID, SpecDigest: s.SpecDigest, StageId: s.StageID, WorkerId: s.WorkerID,
+		WorkerModelFamily: s.WorkerModelFamily, SelectedReportDigest: s.SelectedReportDigest, ResolvedDeps: deps,
+		QuorumTotalN: int64(s.Quorum.TotalN), MinAvgScoreNegZero: math.Signbit(s.ReviewPolicy.MinAverageScore) && s.ReviewPolicy.MinAverageScore == 0,
+		MaxSlotEpoch: int64(s.MaxSlotEpoch), SodPolicyDigest: s.SoDPolicyDigest, PolicyDigest: s.PolicyDigest,
+		WantPolicyDigest: wantPolicy, EligibilityDigest: s.EligibilityDigest, WantEligibilityDigest: wantElig,
+		Slots: toReviewSlotItems(s.Slots), EligiblePrincipals: toEligiblePrincipalItems(s.EligiblePrincipals),
+	})
+	if ferr != nil {
+		return ErrReviewSlotSubject
+	}
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotSubject)
 	}
 	return nil
 }
@@ -683,59 +669,12 @@ func cloneAssignmentTransition(t AssignmentTransition) AssignmentTransition {
 }
 
 func validateAssignmentTransitionShape(t AssignmentTransition) error {
-	if err := validateReviewSlotWireHeader(t.WireGeneration, t.WireSchema, t.WireProfile, t.WireKind, WireKindAssignmentTransition); err != nil {
-		return fmt.Errorf("%w: %w", ErrReviewSlotTransition, err)
+	res, err := reviewcore.TryValidateAssignmentTransitionShape(toTransitionSpec(t))
+	if err != nil {
+		return ErrReviewSlotTransition
 	}
-	if err := validateProtocolHashField(ErrReviewSlotTransition, "subject_digest", t.SubjectDigest, "bind subject_digest to subject.Digest()"); err != nil {
-		return err
-	}
-	if err := validateAccordIDField(ErrReviewSlotTransition, "slot_id", t.SlotID, "provide a valid slot_id"); err != nil {
-		return err
-	}
-	if err := validateProtocolHashField(ErrReviewSlotTransition, "principal_id", t.PrincipalID, "set principal_id to eligible reviewer's Public.ID()"); err != nil {
-		return err
-	}
-	if err := validateProtocolHashField(ErrReviewSlotTransition, "authority_id", t.AuthorityID, "set authority_id to subject authority Public.ID()"); err != nil {
-		return err
-	}
-	if t.NextEpoch == 0 || t.NextEpoch > MaxReviewSlotEpoch || t.PriorEpoch > MaxReviewSlotEpoch || t.NextEpoch != t.PriorEpoch+1 {
-		sentinel := ErrReviewSlotTransition
-		if t.NextEpoch > t.PriorEpoch+1 {
-			sentinel = ErrReviewSlotSkippedEpoch
-		}
-		return newBoundValidationError(sentinel, "next_epoch", int64(t.NextEpoch), MaxReviewSlotEpoch, "next_epoch must equal prior_epoch+1 in [1, 64]", "increment assignment epoch strictly by 1")
-	}
-	if t.NextEpoch == 1 {
-		if t.PriorAssignmentDigest != "" || t.PriorPrincipalID != "" || t.PriorEpoch != 0 {
-			return newValidationError(ErrReviewSlotTransition, "prior_assignment_digest", "initial assignment (epoch 1) must have empty prior fields", "clear prior_assignment_digest and prior_principal_id for initial assignment")
-		}
-		if t.EvidenceRef != nil {
-			if err := t.EvidenceRef.Validate(); err != nil {
-				return fmt.Errorf("%w: %w", ErrReviewSlotTransition, err)
-			}
-		}
-	} else {
-		if err := validateProtocolHashField(ErrReviewSlotTransition, "prior_assignment_digest", t.PriorAssignmentDigest, "bind prior_assignment_digest to prior AssignmentTransition.Digest()"); err != nil {
-			return err
-		}
-		if err := validateProtocolHashField(ErrReviewSlotTransition, "prior_principal_id", t.PriorPrincipalID, "bind prior_principal_id to prior principal ID"); err != nil {
-			return err
-		}
-		if t.PrincipalID == t.PriorPrincipalID {
-			return newValidationError(ErrReviewSlotDuplicatePrincipal, "principal_id", "replacement transition must assign a new eligible principal", "assign an eligible alternate distinct from prior_principal_id")
-		}
-		if t.EvidenceRef == nil {
-			return newValidationError(ErrReviewSlotTransition, "evidence_ref", "replacement transition requires objective evidence_ref of release or loss", "attach validated ArtifactRef evidence of release or terminal loss")
-		}
-		if err := t.EvidenceRef.Validate(); err != nil {
-			return fmt.Errorf("%w: %w", ErrReviewSlotTransition, err)
-		}
-	}
-	if !t.ReasonCode.validForEpoch(t.NextEpoch) {
-		return newValidationError(ErrReviewSlotTransition, "reason_code", fmt.Sprintf("invalid reason_code %q for epoch %d", t.ReasonCode, t.NextEpoch), "use initial_assignment for epoch 1 and confirmed_terminal_loss/explicit_release/authorized_revocation for replacements")
-	}
-	if err := validateAccordTextField(ErrReviewSlotTransition, "reason", t.Reason, "provide a non-empty trimmed reason <= 4096 bytes"); err != nil {
-		return err
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotTransition)
 	}
 	return nil
 }
@@ -813,36 +752,12 @@ func VerifyAssignmentTransition(authorityPub Public, subject ReviewSubject, tr A
 }
 
 func verifyAssignmentTransitionWithSubjectDigest(authorityPub Public, subject ReviewSubject, subjectDigest string, tr AssignmentTransition) error {
-	if err := validateAssignmentTransitionShape(tr); err != nil {
-		return err
+	res, err := reviewcore.TryVerifyAssignmentTransitionAgainstSubject(authorityPub.ID(), toReviewSubjectMeta(subject, subjectDigest), toTransitionSpec(tr))
+	if err != nil {
+		return ErrReviewSlotTransition
 	}
-	if tr.AuthorityID != authorityPub.ID() || tr.AuthorityID != subject.AuthorityID {
-		return newValidationError(ErrReviewSlotTransition, "authority_id", "transition authority_id does not match subject authority", "sign transition with subject authority")
-	}
-	if tr.SubjectDigest != subjectDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "subject_digest", "transition subject_digest does not match subject", "bind transition to subject.Digest()")
-	}
-	if int(tr.NextEpoch) > effectiveMaxSlotEpoch(subject) {
-		return newBoundValidationError(ErrReviewSlotTransition, "next_epoch", int64(tr.NextEpoch), int64(effectiveMaxSlotEpoch(subject)), "exceeds subject max_slot_epoch", "keep assignment epoch within subject limit")
-	}
-	slotIdx := slices.IndexFunc(subject.Slots, func(sl ReviewSlotSpec) bool { return sl.SlotID == tr.SlotID })
-	if slotIdx < 0 {
-		return newValidationError(ErrReviewSlotTransition, "slot_id", fmt.Sprintf("unknown logical slot %q", tr.SlotID), "target a slot declared in subject.slots")
-	}
-	slotSpec := subject.Slots[slotIdx]
-	if tr.PrincipalID == subject.WorkerID {
-		return fmt.Errorf("%w: %w", ErrProtocolV3SoD, newValidationError(ErrReviewSlotTransition, "principal_id", "worker cannot be assigned to review own report", "assign an independent eligible reviewer"))
-	}
-	eligIdx := slices.IndexFunc(subject.EligiblePrincipals, func(ep ReviewEligiblePrincipal) bool { return ep.Principal.ID() == tr.PrincipalID })
-	if eligIdx < 0 {
-		return newValidationError(ErrReviewSlotUnauthorizedEligibility, "principal_id", fmt.Sprintf("principal %s is not in subject.eligible_principals", tr.PrincipalID), "assign only preauthorized principals from subject.eligible_principals")
-	}
-	ep := subject.EligiblePrincipals[eligIdx]
-	if slotSpec.PinnedPrincipalID != "" && tr.PrincipalID != slotSpec.PinnedPrincipalID {
-		return newValidationError(ErrReviewSlotGuidedPin, "principal_id", fmt.Sprintf("slot %q is pinned to principal %s, cannot assign %s", tr.SlotID, slotSpec.PinnedPrincipalID, tr.PrincipalID), "respect guided slot principal pin")
-	}
-	if slotSpec.RequiredModelFamily != "" && ep.ModelFamily != slotSpec.RequiredModelFamily {
-		return newValidationError(ErrReviewSlotTransition, "principal_id", fmt.Sprintf("principal %s model_family %q does not match slot required_model_family %q", tr.PrincipalID, ep.ModelFamily, slotSpec.RequiredModelFamily), "assign a principal matching slot required_model_family")
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotTransition)
 	}
 	return protocolV3VerifyValidatedPub(authorityPub, AssignmentTransitionSignDomain, assignmentTransitionPayload(tr), tr.Signature)
 }
@@ -1067,59 +982,12 @@ func computeReviewSlotVerdictChallengeRaw(subjectDigest, slotID, assignmentDiges
 }
 
 func validateReviewSlotVerdictShape(v ReviewSlotVerdict) error {
-	if err := validateReviewSlotWireHeader(v.WireGeneration, v.WireSchema, v.WireProfile, v.WireKind, WireKindReviewSlotVerdict); err != nil {
-		return fmt.Errorf("%w: %w", ErrReviewSlotVerdict, err)
+	res, err := reviewcore.TryValidateReviewSlotVerdictShape(toVerdictSpec(v))
+	if err != nil {
+		return ErrReviewSlotVerdict
 	}
-	for _, f := range []struct{ name, val string }{
-		{"subject_digest", v.SubjectDigest},
-		{"assignment_digest", v.AssignmentDigest},
-		{"target_digest", v.TargetDigest},
-		{"reviewer_id", v.ReviewerID},
-		{"challenge_digest", v.ChallengeDigest},
-	} {
-		if err := validateProtocolHashField(ErrReviewSlotVerdict, f.name, f.val, "provide a 64-char lowercase hex SHA-256 digest"); err != nil {
-			return err
-		}
-	}
-	if err := validateAccordIDField(ErrReviewSlotVerdict, "slot_id", v.SlotID, "provide a valid slot_id"); err != nil {
-		return err
-	}
-	if v.AssignmentEpoch == 0 || v.AssignmentEpoch > MaxReviewSlotEpoch {
-		return newBoundValidationError(ErrReviewSlotVerdict, "assignment_epoch", int64(v.AssignmentEpoch), MaxReviewSlotEpoch, "assignment_epoch must be in [1, 64]", "bind verdict to a valid assignment epoch")
-	}
-	if err := validateAccordIDField(ErrReviewSlotVerdict, "protocol_id", v.ProtocolID, "provide a valid protocol_id"); err != nil {
-		return err
-	}
-	if err := validateAccordIDField(ErrReviewSlotVerdict, "stage_id", v.StageID, "provide a valid stage_id"); err != nil {
-		return err
-	}
-	if err := validateModelFamilyField(ErrReviewSlotVerdict, "model_family", v.ModelFamily); err != nil {
-		return err
-	}
-	if !v.Severity.Valid() {
-		return newValidationError(ErrReviewSlotVerdict, "severity", fmt.Sprintf("invalid review severity %q", v.Severity), "use advisory, minor, major, critical, or blocking")
-	}
-	if v.Severity == SeverityBlocking && v.Approve {
-		return newValidationError(ErrReviewSlotVerdict, "approve", "blocking severity cannot set approve=true", "set approve=false for blocking severity")
-	}
-	if err := validateScoreField(ErrReviewSlotVerdict, "score", v.Score); err != nil {
-		return err
-	}
-	if math.Signbit(v.Score) && v.Score == 0 {
-		return fmt.Errorf("%w: %w: negative zero score", ErrReviewSlotVerdict, ErrWireUnsafeNumber)
-	}
-	if err := validateUTF8TextField(ErrReviewSlotVerdict, "assessment", v.Assessment, false, maxProtocolV3TextBytes, "provide a non-empty assessment <= 4096 bytes", "keep assessment <= 4096 bytes"); err != nil {
-		return err
-	}
-	if v.AssessmentDigest != "" {
-		if err := validateProtocolHashField(ErrReviewSlotVerdict, "assessment_digest", v.AssessmentDigest, "provide a 64-char SHA-256 digest"); err != nil {
-			return err
-		}
-	}
-	if v.AssessmentStreamID != "" {
-		if err := validateAccordIDField(ErrReviewSlotVerdict, "assessment_stream_id", v.AssessmentStreamID, "provide a valid stream ID"); err != nil {
-			return err
-		}
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotVerdict)
 	}
 	return nil
 }
@@ -1215,30 +1083,12 @@ func bindOrCheckStringField(sentinel error, field string, dst *string, want stri
 }
 
 func checkVerdictAgainstSubjectSlot(subject ReviewSubject, assignment AssignmentTransition, v ReviewSlotVerdict) error {
-	slotIdx := slices.IndexFunc(subject.Slots, func(sl ReviewSlotSpec) bool { return sl.SlotID == assignment.SlotID })
-	if slotIdx < 0 {
-		return newValidationError(ErrReviewSlotVerdict, "slot_id", fmt.Sprintf("unknown slot %q", assignment.SlotID), "target a declared subject slot")
+	res, err := reviewcore.TryCheckVerdictAgainstSubjectSlot(toReviewSubjectMeta(subject, v.SubjectDigest), assignment.SlotID, toVerdictSpec(v))
+	if err != nil {
+		return ErrReviewSlotVerdict
 	}
-	slotSpec := subject.Slots[slotIdx]
-	if v.ReviewerID == subject.WorkerID {
-		return fmt.Errorf("%w: %w", ErrProtocolV3SoD, newValidationError(ErrReviewSlotVerdict, "reviewer_id", "worker cannot submit review verdict", "enforce worker/reviewer separation of duties"))
-	}
-	eligIdx := slices.IndexFunc(subject.EligiblePrincipals, func(ep ReviewEligiblePrincipal) bool { return ep.Principal.ID() == v.ReviewerID })
-	if eligIdx < 0 {
-		return newValidationError(ErrReviewSlotUnauthorizedEligibility, "reviewer_id", fmt.Sprintf("reviewer %s is not in subject.eligible_principals", v.ReviewerID), "only preauthorized eligible principals may submit verdicts")
-	}
-	ep := subject.EligiblePrincipals[eligIdx]
-	if ep.ModelFamily != "" && v.ModelFamily != ep.ModelFamily {
-		return newValidationError(ErrReviewSlotVerdict, "model_family", fmt.Sprintf("verdict model_family %q does not match pinned eligible principal model_family %q", v.ModelFamily, ep.ModelFamily), "preserve pinned model_family")
-	}
-	if slotSpec.PinnedPrincipalID != "" && v.ReviewerID != slotSpec.PinnedPrincipalID {
-		return newValidationError(ErrReviewSlotGuidedPin, "reviewer_id", fmt.Sprintf("slot %q is pinned to %s", assignment.SlotID, slotSpec.PinnedPrincipalID), "respect guided slot principal pin")
-	}
-	if slotSpec.RequiredModelFamily != "" && ep.ModelFamily != slotSpec.RequiredModelFamily {
-		return newValidationError(ErrReviewSlotVerdict, "model_family", fmt.Sprintf("eligible principal %s model_family %q does not match slot required_model_family %q", v.ReviewerID, ep.ModelFamily, slotSpec.RequiredModelFamily), "assign a principal matching slot required_model_family")
-	}
-	if slotSpec.RequiredModelFamily != "" && v.ModelFamily != slotSpec.RequiredModelFamily {
-		return newValidationError(ErrReviewSlotVerdict, "model_family", fmt.Sprintf("verdict model_family %q does not match slot required_model_family %q", v.ModelFamily, slotSpec.RequiredModelFamily), "match slot required_model_family")
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotVerdict)
 	}
 	return nil
 }
@@ -1273,36 +1123,16 @@ func verifyReviewSlotVerdictPrecomputed(
 	assignmentDigest string,
 	verdict ReviewSlotVerdict,
 ) error {
-	if err := validateReviewSlotVerdictShape(verdict); err != nil {
-		return err
-	}
-	if verdict.SubjectDigest != subjectDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "subject_digest", "verdict subject_digest does not match subject", "bind verdict to subject.Digest()")
-	}
-	if verdict.SlotID != assignment.SlotID {
-		return newValidationError(ErrReviewSlotVerdict, "slot_id", fmt.Sprintf("verdict slot_id %q does not match assignment slot %q", verdict.SlotID, assignment.SlotID), "bind verdict to assigned slot")
-	}
-	if verdict.AssignmentEpoch != assignment.NextEpoch {
-		if verdict.AssignmentEpoch < assignment.NextEpoch {
-			return newValidationError(ErrReviewSlotStaleEpoch, "assignment_epoch", fmt.Sprintf("verdict epoch %d is stale (current assignment epoch %d)", verdict.AssignmentEpoch, assignment.NextEpoch), "submit verdict against current assignment epoch")
-		}
-		return newValidationError(ErrReviewSlotSkippedEpoch, "assignment_epoch", fmt.Sprintf("verdict epoch %d exceeds assignment epoch %d", verdict.AssignmentEpoch, assignment.NextEpoch), "bind verdict to active assignment epoch")
-	}
-	if verdict.AssignmentDigest != assignmentDigest {
-		return newValidationError(ErrReviewSlotFork, "assignment_digest", "verdict assignment_digest does not match assignment", "bind verdict to exact AssignmentTransition.Digest()")
-	}
-	if verdict.ReviewerID != reviewerPub.ID() || verdict.ReviewerID != assignment.PrincipalID {
-		return newValidationError(ErrReviewSlotVerdict, "reviewer_id", "verdict reviewer_id does not match assignment principal or signer key", "sign verdict with assigned principal identity")
-	}
-	if verdict.ProtocolID != subject.ProtocolID || verdict.StageID != subject.StageID || verdict.TargetDigest != subject.SelectedReportDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "target_digest", "verdict protocol/stage/target_digest does not match subject", "bind verdict to subject protocol, stage, and selected report")
-	}
 	expectedChallenge := computeReviewSlotVerdictChallengeRaw(subjectDigest, assignment.SlotID, assignmentDigest, assignment.NextEpoch, assignment.PrincipalID, subject.SelectedReportDigest)
-	if verdict.ChallengeDigest != expectedChallenge {
-		return newValidationError(ErrReviewSlotVerdict, "challenge_digest", "verdict challenge_digest does not match subject and assignment", "compute challenge via ComputeReviewSlotVerdictChallenge")
+	res, err := reviewcore.TryVerifyVerdictPrecomputed(
+		reviewerPub.ID(), toReviewSubjectMeta(subject, subjectDigest),
+		assignment.SlotID, assignment.NextEpoch, assignmentDigest, assignment.PrincipalID, expectedChallenge, toVerdictSpec(verdict),
+	)
+	if err != nil {
+		return ErrReviewSlotVerdict
 	}
-	if err := checkVerdictAgainstSubjectSlot(subject, assignment, verdict); err != nil {
-		return err
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotVerdict)
 	}
 	return protocolV3VerifyValidatedPub(reviewerPub, ReviewSlotVerdictSignDomain, reviewSlotVerdictPayload(verdict), verdict.Signature)
 }

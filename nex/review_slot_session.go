@@ -2,10 +2,11 @@ package nex
 
 import (
 	"bytes"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/reviewcore"
 )
 
 // --- Stateful ReviewSlotSession ---
@@ -94,59 +95,51 @@ func (s *ReviewSlotSession) ApplyTransition(tr AssignmentTransition) error {
 	if err != nil {
 		return err
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	if err := verifyAssignmentTransitionWithSubjectDigest(s.authorityPub, s.subject, s.subjectDigest, tr); err != nil {
 		return err
 	}
-	if _, voted := s.verdictsBySlot[tr.SlotID]; voted {
-		return newValidationError(ErrReviewSlotTransitionAfterVerdict, "slot_id", fmt.Sprintf("slot %q already has a counted verdict; assignment transition forbidden", tr.SlotID), "cannot replace or reassign a slot after its counted verdict")
-	}
-	if existing, hasCur := s.slotCurrent[tr.SlotID]; hasCur {
-		if tr.NextEpoch == existing.NextEpoch {
-			existingRaw, err := EncodeAssignmentTransitionCanonical(existing)
-			if err == nil && bytes.Equal(existingRaw, rawTr) {
-				return nil // Idempotent exact retry of current assignment transition.
-			}
-			return newValidationError(ErrReviewSlotFork, "next_epoch", fmt.Sprintf("forked transition at slot %q epoch %d", tr.SlotID, tr.NextEpoch), "only one transition may exist per (slot_id, next_epoch)")
-		}
-		if tr.NextEpoch < existing.NextEpoch {
-			return newValidationError(ErrReviewSlotStaleEpoch, "next_epoch", fmt.Sprintf("stale epoch %d (current %d) on slot %q", tr.NextEpoch, existing.NextEpoch, tr.SlotID), "advance monotonically from current epoch")
-		}
-		if tr.NextEpoch != existing.NextEpoch+1 {
-			return newValidationError(ErrReviewSlotSkippedEpoch, "next_epoch", fmt.Sprintf("skipped epoch on slot %q: got %d, want %d", tr.SlotID, tr.NextEpoch, existing.NextEpoch+1), "do not skip assignment epochs")
-		}
-		curDigest := s.slotCurrentDigest[tr.SlotID]
-		if tr.PriorAssignmentDigest != curDigest || tr.PriorEpoch != existing.NextEpoch || tr.PriorPrincipalID != existing.PrincipalID {
-			return newValidationError(ErrReviewSlotFork, "prior_assignment_digest", fmt.Sprintf("transition on slot %q epoch %d forks from current head", tr.SlotID, tr.NextEpoch), "chain from current slot assignment digest")
-		}
-	} else if tr.NextEpoch != 1 {
-		return newValidationError(ErrReviewSlotSkippedEpoch, "next_epoch", fmt.Sprintf("initial transition on slot %q must have epoch 1, got %d", tr.SlotID, tr.NextEpoch), "record initial assignment at epoch 1 first")
-	}
-
-	if s.disqualified[tr.PrincipalID] {
-		return newValidationError(ErrReviewSlotDuplicatePrincipal, "principal_id", fmt.Sprintf("principal %s was previously lost or revoked", tr.PrincipalID), "assign a remaining eligible alternate")
-	}
-	if otherSlot, used := s.verdictSlotByPrincipal[tr.PrincipalID]; used && otherSlot != tr.SlotID {
-		return newValidationError(ErrReviewSlotDuplicatePrincipal, "principal_id", fmt.Sprintf("principal %s already submitted a verdict on slot %q", tr.PrincipalID, otherSlot), "assign distinct principals per slot")
-	}
-	for otherSlot, cur := range s.slotCurrent {
-		if otherSlot != tr.SlotID && cur.PrincipalID == tr.PrincipalID {
-			return newValidationError(ErrReviewSlotDuplicatePrincipal, "principal_id", fmt.Sprintf("principal %s is currently assigned to slot %q", tr.PrincipalID, otherSlot), "assign distinct principals across logical slots")
+	_, voted := s.verdictsBySlot[tr.SlotID]
+	existing, hasCur := s.slotCurrent[tr.SlotID]
+	curRawEqual := false
+	if hasCur && tr.NextEpoch == existing.NextEpoch {
+		if existingRaw, rerr := EncodeAssignmentTransitionCanonical(existing); rerr == nil && bytes.Equal(existingRaw, rawTr) {
+			curRawEqual = true
 		}
 	}
-
+	otherSlot, votedOther := s.verdictSlotByPrincipal[tr.PrincipalID]
+	activeOther := false
+	for os, cur := range s.slotCurrent {
+		if os != tr.SlotID && cur.PrincipalID == tr.PrincipalID {
+			activeOther = true
+			break
+		}
+	}
+	res, ferr := reviewcore.TrySessionCheckApplyTransition(reviewcore.SessionApplyTransitionInput{
+		SlotVoted: voted, HasCur: hasCur, CurNextEpoch: existing.NextEpoch, CurRawEqual: curRawEqual,
+		CurDigest: s.slotCurrentDigest[tr.SlotID], CurPrincipalId: existing.PrincipalID,
+		TrNextEpoch: tr.NextEpoch, TrPriorEpoch: tr.PriorEpoch, TrPriorDigest: tr.PriorAssignmentDigest,
+		TrPriorPrincipalId: tr.PriorPrincipalID, TrPrincipalId: tr.PrincipalID, TrReasonCode: string(tr.ReasonCode),
+		PrincipalDisqualified: s.disqualified[tr.PrincipalID],
+		PrincipalVotedOtherSlot: votedOther && otherSlot != tr.SlotID, PrincipalActiveOtherSlot: activeOther,
+	})
+	if ferr != nil {
+		return ErrReviewSlotTransition
+	}
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotTransition)
+	}
+	if res.Val.Idempotent {
+		return nil
+	}
 	nextDigest, err := tr.Digest()
 	if err != nil {
 		return err
 	}
 	cloned := cloneAssignmentTransition(tr)
-	if existing, hasCur := s.slotCurrent[tr.SlotID]; hasCur {
-		if tr.ReasonCode == TransitionReasonConfirmedTerminalLoss || tr.ReasonCode == TransitionReasonAuthorizedRevocation {
-			s.disqualified[existing.PrincipalID] = true
-		}
+	if res.Val.DisqualifyPrior {
+		s.disqualified[existing.PrincipalID] = true
 	}
 	s.transitions = append(s.transitions, cloned)
 	s.slotHistory[tr.SlotID] = append(s.slotHistory[tr.SlotID], cloned)
@@ -155,163 +148,116 @@ func (s *ReviewSlotSession) ApplyTransition(tr AssignmentTransition) error {
 	return nil
 }
 
-// ValidateReplacementAvailable checks whether slotID can currently accept a
-// replacement transition (neither voted, guided-pinned, epoch-capped, nor
-// exhausted of eligible alternates).
 func (s *ReviewSlotSession) ValidateReplacementAvailable(slotID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	slotSpec, ok := s.slotSpecs[slotID]
-	if !ok {
-		return newValidationError(ErrReviewSlotTransition, "slot_id", fmt.Sprintf("unknown slot %q", slotID), "use a slot declared in subject")
-	}
-	if _, voted := s.verdictsBySlot[slotID]; voted {
-		return newValidationError(ErrReviewSlotTransitionAfterVerdict, "slot_id", fmt.Sprintf("slot %q already has a counted verdict", slotID), "cannot replace slot after counted verdict")
-	}
-	if slotSpec.PinnedPrincipalID != "" {
-		return newValidationError(ErrReviewSlotGuidedPin, "slot_id", fmt.Sprintf("slot %q is guided-pinned to %s", slotID, slotSpec.PinnedPrincipalID), "cannot substitute a guided pin")
-	}
+	_, voted := s.verdictsBySlot[slotID]
 	cur, hasCur := s.slotCurrent[slotID]
-	if !hasCur {
-		return newValidationError(ErrReviewSlotTransition, "slot_id", fmt.Sprintf("slot %q has no initial assignment", slotID), "record initial assignment first")
+	disq := make([]string, 0, len(s.disqualified))
+	for pid := range s.disqualified {
+		disq = append(disq, pid)
 	}
-	if int(cur.NextEpoch) >= effectiveMaxSlotEpoch(s.subject) {
-		return newBoundValidationError(ErrReviewSlotTransition, "next_epoch", int64(cur.NextEpoch), int64(effectiveMaxSlotEpoch(s.subject)), "slot epoch budget exhausted", "block slot after reaching max_slot_epoch")
-	}
-
-	activeOther := make(map[string]bool, len(s.slotCurrent))
-	for otherSlot, c := range s.slotCurrent {
-		if otherSlot != slotID {
-			activeOther[c.PrincipalID] = true
+	otherActive := make([]string, 0, len(s.slotCurrent))
+	for os, c := range s.slotCurrent {
+		if os != slotID {
+			otherActive = append(otherActive, c.PrincipalID)
 		}
 	}
-	for _, ep := range s.subject.EligiblePrincipals {
-		pid := ep.Principal.ID()
-		if pid == cur.PrincipalID || s.disqualified[pid] || activeOther[pid] {
-			continue
+	otherVoted := make([]string, 0, len(s.verdictSlotByPrincipal))
+	for pid, os := range s.verdictSlotByPrincipal {
+		if os != slotID {
+			otherVoted = append(otherVoted, pid)
 		}
-		if otherSlot, voted := s.verdictSlotByPrincipal[pid]; voted && otherSlot != slotID {
-			continue
-		}
-		if slotSpec.RequiredModelFamily != "" && ep.ModelFamily != slotSpec.RequiredModelFamily {
-			continue
-		}
-		return nil
 	}
-	return newValidationError(ErrReviewSlotEligibilityExhausted, "eligible_principals", fmt.Sprintf("no eligible alternate principals remain for slot %q", slotID), "block slot without expanding preauthorized eligibility")
+	res, ferr := reviewcore.TrySessionCheckReplacementAvailable(
+		slotID, toReviewSubjectMeta(s.subject, s.subjectDigest),
+		voted, hasCur, cur.NextEpoch, cur.PrincipalID, disq, otherActive, otherVoted,
+	)
+	if ferr != nil {
+		return ErrReviewSlotTransition
+	}
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotTransition)
+	}
+	return nil
 }
 
-// SubmitVerdict verifies and records an active-assignment ReviewSlotVerdict.
-// Exact byte-for-byte retries return the exact recorded ReviewSlotVerdictReceipt;
-// conflicting verdicts, stale epochs, skipped epochs, forks, and duplicate
-// cross-slot principals are rejected fail-closed.
 func (s *ReviewSlotSession) SubmitVerdict(verdict ReviewSlotVerdict) (ReviewSlotVerdictReceipt, error) {
 	rawV, err := EncodeReviewSlotVerdictCanonical(verdict)
 	if err != nil {
 		return ReviewSlotVerdictReceipt{}, err
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if verdict.SubjectDigest != s.subjectDigest {
-		return ReviewSlotVerdictReceipt{}, newValidationError(ErrReviewSlotSubjectMismatch, "subject_digest", "verdict subject_digest does not match session subject", "bind verdict to session subject")
-	}
-	if _, ok := s.slotSpecs[verdict.SlotID]; !ok {
-		return ReviewSlotVerdictReceipt{}, newValidationError(ErrReviewSlotVerdict, "slot_id", fmt.Sprintf("unknown slot %q", verdict.SlotID), "target a declared subject slot")
-	}
+	_, slotDecl := s.slotSpecs[verdict.SlotID]
 	cur, hasCur := s.slotCurrent[verdict.SlotID]
-	if !hasCur {
-		return ReviewSlotVerdictReceipt{}, newValidationError(ErrReviewSlotTransition, "slot_id", fmt.Sprintf("slot %q has no active assignment", verdict.SlotID), "record initial assignment transition before verdict")
+	existing, hasVerdict := s.verdictsBySlot[verdict.SlotID]
+	ep, eligOK := s.eligibleByID[verdict.ReviewerID]
+	otherSlot, votedOther := s.verdictSlotByPrincipal[verdict.ReviewerID]
+	res, ferr := reviewcore.TrySessionCheckSubmitVerdict(
+		verdict.SubjectDigest == s.subjectDigest, slotDecl, hasCur,
+		hasVerdict, hasVerdict && bytes.Equal(existing.rawBytes, rawV), existing.verdict.AssignmentEpoch, verdict.AssignmentEpoch,
+		eligOK, votedOther && otherSlot != verdict.SlotID,
+	)
+	if ferr != nil {
+		return ReviewSlotVerdictReceipt{}, ErrReviewSlotVerdict
 	}
-
-	if existing, hasVerdict := s.verdictsBySlot[verdict.SlotID]; hasVerdict {
-		if bytes.Equal(existing.rawBytes, rawV) {
-			return existing.receipt, nil
-		}
-		if verdict.AssignmentEpoch < existing.verdict.AssignmentEpoch {
-			return ReviewSlotVerdictReceipt{}, newValidationError(ErrReviewSlotStaleEpoch, "assignment_epoch", fmt.Sprintf("stale verdict epoch %d after recorded epoch %d", verdict.AssignmentEpoch, existing.verdict.AssignmentEpoch), "do not replay stale-epoch verdicts")
-		}
-		return ReviewSlotVerdictReceipt{}, newValidationError(ErrReviewSlotVerdictConflict, "slot_id", fmt.Sprintf("conflicting verdict already recorded for slot %q", verdict.SlotID), "each slot assignment accepts one immutable verdict")
+	if !res.Ok {
+		return ReviewSlotVerdictReceipt{}, mapReviewErr(res.Err, ErrReviewSlotVerdict)
 	}
-
-	curDigest := s.slotCurrentDigest[verdict.SlotID]
-	ep, ok := s.eligibleByID[verdict.ReviewerID]
-	if !ok {
-		return ReviewSlotVerdictReceipt{}, newValidationError(ErrReviewSlotUnauthorizedEligibility, "reviewer_id", fmt.Sprintf("reviewer %s is not in subject.eligible_principals", verdict.ReviewerID), "use an authorized eligible principal")
+	if res.Val {
+		return existing.receipt, nil
 	}
-	if err := verifyReviewSlotVerdictPrecomputed(ep.Principal, s.subject, s.subjectDigest, cur, curDigest, verdict); err != nil {
+	if err := verifyReviewSlotVerdictPrecomputed(ep.Principal, s.subject, s.subjectDigest, cur, s.slotCurrentDigest[verdict.SlotID], verdict); err != nil {
 		return ReviewSlotVerdictReceipt{}, err
 	}
-	if otherSlot, used := s.verdictSlotByPrincipal[verdict.ReviewerID]; used && otherSlot != verdict.SlotID {
-		return ReviewSlotVerdictReceipt{}, newValidationError(ErrReviewSlotDuplicatePrincipal, "reviewer_id", fmt.Sprintf("principal %s already voted on slot %q", verdict.ReviewerID, otherSlot), "reject duplicate principals across slots")
-	}
-
 	receipt := computeReviewSlotVerdictReceipt(s.subjectDigest, verdict, rawV, true)
-	s.verdictsBySlot[verdict.SlotID] = recordedSlotVerdict{
-		verdict:  cloneReviewSlotVerdict(verdict),
-		rawBytes: rawV,
-		receipt:  receipt,
-	}
+	s.verdictsBySlot[verdict.SlotID] = recordedSlotVerdict{verdict: cloneReviewSlotVerdict(verdict), rawBytes: rawV, receipt: receipt}
 	s.verdictSlotByPrincipal[verdict.ReviewerID] = verdict.SlotID
 	return receipt, nil
 }
 
-// RecordLateAuditVerdict verifies and records an authenticated verdict bound to
-// a fenced historical assignment (< current slot epoch) for audit visibility
-// without counting it toward quorum.
 func (s *ReviewSlotSession) RecordLateAuditVerdict(verdict ReviewSlotVerdict) error {
 	rawV, err := EncodeReviewSlotVerdictCanonical(verdict)
 	if err != nil {
 		return err
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if verdict.SubjectDigest != s.subjectDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "subject_digest", "late verdict subject_digest mismatch", "bind verdict to session subject")
-	}
 	cur, hasCur := s.slotCurrent[verdict.SlotID]
-	if !hasCur {
-		return newValidationError(ErrReviewSlotTransition, "slot_id", fmt.Sprintf("slot %q has no assignments", verdict.SlotID), "cannot attach late verdict without assignment history")
-	}
-	if verdict.AssignmentEpoch >= cur.NextEpoch {
-		return newValidationError(ErrReviewSlotStaleEpoch, "assignment_epoch", fmt.Sprintf("late audit verdict epoch %d must be strictly less than active epoch %d", verdict.AssignmentEpoch, cur.NextEpoch), "use SubmitVerdict for active assignment epochs")
-	}
 	key := lateSlotEpochKey{slotID: verdict.SlotID, epoch: verdict.AssignmentEpoch}
-	if existing, exists := s.lateAudit[key]; exists {
-		if bytes.Equal(existing.rawBytes, rawV) {
-			return nil
-		}
-		return newValidationError(ErrReviewSlotVerdictConflict, "slot_id", fmt.Sprintf("conflicting late audit verdict for slot %q epoch %d", verdict.SlotID, verdict.AssignmentEpoch), "reject conflicting late verdicts")
-	}
-
+	existing, exists := s.lateAudit[key]
 	hist := s.slotHistory[verdict.SlotID]
 	idx := slices.IndexFunc(hist, func(t AssignmentTransition) bool { return t.NextEpoch == verdict.AssignmentEpoch })
-	if idx < 0 {
-		return newValidationError(ErrReviewSlotTransition, "assignment_epoch", fmt.Sprintf("no historical assignment at slot %q epoch %d", verdict.SlotID, verdict.AssignmentEpoch), "bind late verdict to recorded transition")
+	ep, eligOK := s.eligibleByID[verdict.ReviewerID]
+	res, ferr := reviewcore.TrySessionCheckLateAuditVerdict(
+		verdict.SubjectDigest == s.subjectDigest, hasCur, cur.NextEpoch, verdict.AssignmentEpoch,
+		exists, exists && bytes.Equal(existing.rawBytes, rawV), idx >= 0, eligOK,
+		verdict.Approve, string(verdict.Severity), s.subject.ReviewPolicy.BlockOnCritical,
+	)
+	if ferr != nil {
+		return ErrReviewSlotVerdict
+	}
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotVerdict)
+	}
+	if res.Val.Idempotent {
+		return nil
 	}
 	histTr := hist[idx]
 	histDigest, err := histTr.Digest()
 	if err != nil {
 		return err
 	}
-	ep, ok := s.eligibleByID[verdict.ReviewerID]
-	if !ok {
-		return newValidationError(ErrReviewSlotUnauthorizedEligibility, "reviewer_id", fmt.Sprintf("reviewer %s not eligible", verdict.ReviewerID), "use preauthorized principal")
-	}
 	if err := verifyReviewSlotVerdictPrecomputed(ep.Principal, s.subject, s.subjectDigest, histTr, histDigest, verdict); err != nil {
 		return err
 	}
-	receipt := computeReviewSlotVerdictReceipt(s.subjectDigest, verdict, rawV, false)
 	s.lateAudit[key] = recordedSlotVerdict{
 		verdict:  cloneReviewSlotVerdict(verdict),
 		rawBytes: rawV,
-		receipt:  receipt,
+		receipt:  computeReviewSlotVerdictReceipt(s.subjectDigest, verdict, rawV, false),
 	}
-	if !verdict.Approve || verdict.Severity.IsBlocking(s.subject.ReviewPolicy) {
+	if res.Val.BlockingConcern {
 		s.hasLateBlockingConcern = true
 	}
 	return nil

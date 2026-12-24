@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/accordcore"
 )
 
 // ComputePublicAccordV3ProposalStateDigest commits canonically sorted options
@@ -132,146 +134,116 @@ func computePublicAccordV3Head(specDigest, proposalStateDigest string, ballots [
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func verifyPublicBallotV3(
+func verifyPublicBallotV3Full(
 	spec PublicAccordV3Spec,
 	specDigest, proposalStateDigest string,
 	freezeTS int64,
 	participants map[string]Public,
 	voters map[string]TwoPhaseVoter,
 	optionIDs map[string]bool,
+	latestBallot map[string]PublicAccordV3Ballot,
+	vetoConflict bool,
 	b PublicAccordV3Ballot,
 ) error {
-	if err := ValidateWireHeaderV3(b.WireGeneration, b.WireSchema, b.WireKind, WireKindPublicBallotV3); err != nil {
-		return fmt.Errorf("%w: %w", ErrPublicAccordV3Ballot, err)
+	_, isVoter := voters[b.VoterID]
+	vPub, isPart := participants[b.VoterID]
+	validOpts := make([]string, 0, len(optionIDs))
+	for oid := range optionIDs {
+		validOpts = append(validOpts, oid)
 	}
-	if b.AccordID != spec.AccordID || b.SpecDigest != specDigest || b.ProposalStateDigest != proposalStateDigest {
-		return ErrTwoPhaseFreezeMismatch
-	}
-	if b.Revision == 0 || b.Revision > MaxSafeJSONUint || b.CastAt <= 0 || b.CastAt > MaxSafeJSONInt || !protocolHash(b.RationaleHash) {
-		return ErrPublicAccordV3Ballot
-	}
-	if freezeTS > 0 && b.CastAt < freezeTS {
-		return ErrPublicAccordV3Ballot
-	}
-	if spec.VoteCloseAt > 0 && b.CastAt >= spec.VoteCloseAt {
-		return ErrPublicAccordV3Phase
-	}
-	if _, ok := voters[b.VoterID]; !ok {
-		return ErrPublicAccordV3Authority
-	}
-	vPub, ok := participants[b.VoterID]
-	if !ok {
-		return ErrPublicAccordV3Authority
-	}
-	if len(b.Choices) == 0 || len(b.Choices) > len(optionIDs) {
-		return ErrPublicAccordV3Ballot
-	}
-	approvals := 0
+	cEntries := make([]accordcore.BallotChoiceEntry, len(b.Choices))
 	for i, ch := range b.Choices {
-		if !optionIDs[ch.OptionID] || !allowedBallotPosition(ch.Position) {
-			return ErrPublicAccordV3Ballot
-		}
-		if i > 0 && b.Choices[i-1].OptionID >= ch.OptionID {
-			return ErrPublicAccordV3Ballot
-		}
-		if ch.Position == BallotApprove {
-			approvals++
-		}
+		cEntries[i] = accordcore.BallotChoiceEntry{OptionId: ch.OptionID, OptionIdValid: true, Position: string(ch.Position)}
 	}
-	if spec.BallotMode == BallotSingleChoice && approvals > 1 {
-		return ErrAccordEquivocation
+	prev, hasPrev := latestBallot[b.VoterID]
+	res, err := accordcore.TryCheckPublicBallot(accordcore.PublicBallotCheckReq{
+		CheckWire: true, WireGeneration: int64(b.WireGeneration), WireSchema: b.WireSchema, WireKind: string(b.WireKind),
+		CheckBinding: true, ExpectedAccordId: spec.AccordID, GotAccordId: b.AccordID,
+		ExpectedSpecDigest: specDigest, GotSpecDigest: b.SpecDigest, ExpectedPropDigest: proposalStateDigest, GotPropDigest: b.ProposalStateDigest,
+		Revision: b.Revision, CastAt: b.CastAt, RationaleHash: b.RationaleHash, FreezeTs: freezeTS, VoteCloseAt: spec.VoteCloseAt,
+		CheckVoter: true, IsVoter: isVoter, IsParticipant: isPart, BallotMode: string(spec.BallotMode),
+		ValidOptionIds: validOpts, CheckOptionsInSet: true, RequireSorted: true, Choices: cEntries,
+		CheckRevision: true, AllowRevision: spec.AllowBallotRevision, HasPrev: hasPrev, PrevRevision: prev.Revision, PrevCastAt: prev.CastAt,
+		ConflictsWithVeto: vetoConflict,
+	})
+	if err != nil {
+		return ErrPublicAccordV3Ballot
+	}
+	if !res.Ok {
+		return mapAccordCoreErr(res.Code, false, false, ErrPublicAccordV3Ballot)
 	}
 	return protocolV3Verify(vPub, PublicAccordV3BallotSignDomain, publicBallotV3SignPayload{
-		WireGeneration:      b.WireGeneration,
-		WireSchema:          b.WireSchema,
-		WireKind:            b.WireKind,
-		AccordID:            b.AccordID,
-		SpecDigest:          b.SpecDigest,
-		ProposalStateDigest: b.ProposalStateDigest,
-		VoterID:             b.VoterID,
-		Revision:            b.Revision,
-		Choices:             b.Choices,
-		RationaleHash:       b.RationaleHash,
-		CastAt:              b.CastAt,
+		WireGeneration: b.WireGeneration, WireSchema: b.WireSchema, WireKind: b.WireKind,
+		AccordID: b.AccordID, SpecDigest: b.SpecDigest, ProposalStateDigest: b.ProposalStateDigest,
+		VoterID: b.VoterID, Revision: b.Revision, Choices: b.Choices, RationaleHash: b.RationaleHash, CastAt: b.CastAt,
 	}, b.Signature)
 }
 
-func verifyPublicVetoV3(
+func verifyPublicVetoV3Full(
 	spec PublicAccordV3Spec,
 	specDigest, proposalStateDigest string,
 	freezeTS int64,
+	phaseOpen, proposalsOpen bool,
 	participants map[string]Public,
 	vetoers map[string]bool,
 	voters map[string]TwoPhaseVoter,
 	optionIDs map[string]bool,
 	verifiedFacts map[string]VerifiedEvidenceFact,
 	latestBallot map[string]PublicAccordV3Ballot,
+	pairDup bool,
+	actorVetoCount uint32,
+	checkPhase bool,
 	vt PublicAccordV3Veto,
 ) error {
-	if err := ValidateWireHeaderV3(vt.WireGeneration, vt.WireSchema, vt.WireKind, WireKindPublicVetoV3); err != nil {
-		return fmt.Errorf("%w: %w", ErrPublicAccordV3Veto, err)
-	}
-	if vt.AccordID != spec.AccordID || vt.SpecDigest != specDigest || vt.ProposalStateDigest != proposalStateDigest {
-		return ErrTwoPhaseFreezeMismatch
-	}
-	if !optionIDs[vt.OptionID] || !protocolHash(vt.ReasonHash) || vt.VetoedAt <= 0 || vt.VetoedAt > MaxSafeJSONInt {
-		return ErrPublicAccordV3Veto
-	}
-	if freezeTS > 0 && vt.VetoedAt < freezeTS {
-		return ErrPublicAccordV3Veto
-	}
-	if spec.VoteCloseAt > 0 && vt.VetoedAt >= spec.VoteCloseAt {
-		return ErrPublicAccordV3Phase
-	}
-	if !vetoers[vt.VetoerID] {
-		return ErrPublicAccordV3Authority
-	}
 	vp := spec.effectiveVetoPolicy()
-	if len(vp.AllowedDomainRoles) > 0 {
-		v, ok := voters[vt.VetoerID]
-		if !ok || !slicesIntersect(v.DomainRoles, vp.AllowedDomainRoles) {
-			return ErrPublicAccordV3Authority
+	roleAllowed := len(vp.AllowedDomainRoles) == 0
+	if !roleAllowed {
+		if v, ok := voters[vt.VetoerID]; ok && slicesIntersect(v.DomainRoles, vp.AllowedDomainRoles) {
+			roleAllowed = true
 		}
 	}
-	if vp.RequireEvidence && len(vt.EvidenceIDs) == 0 {
-		return ErrPublicAccordV3Veto
-	}
-	if len(vt.EvidenceIDs) > 0 {
-		if !uniqueStrings(vt.EvidenceIDs, maxAccordVetoEvidence, validAccordID) {
-			return ErrPublicAccordV3Veto
-		}
-		for i, eid := range vt.EvidenceIDs {
-			if i > 0 && vt.EvidenceIDs[i-1] >= eid {
-				return ErrPublicAccordV3Veto
-			}
-			if _, ok := verifiedFacts[eid]; !ok {
-				return ErrAccordEvidence
-			}
+	evValid := true
+	for _, eid := range vt.EvidenceIDs {
+		if !validAccordID(eid) {
+			evValid = false
+			break
 		}
 	}
+	factIDs := make([]string, 0, len(verifiedFacts))
+	for fid := range verifiedFacts {
+		factIDs = append(factIDs, fid)
+	}
+	ballotConflict := false
 	if lb, voted := latestBallot[vt.VetoerID]; voted {
 		for _, ch := range lb.Choices {
 			if ch.OptionID == vt.OptionID && ch.Position != BallotDissent {
-				return ErrAccordEquivocation
+				ballotConflict = true
+				break
 			}
 		}
 	}
-	vPub, ok := participants[vt.VetoerID]
-	if !ok {
-		return ErrPublicAccordV3Authority
+	vPub, isPart := participants[vt.VetoerID]
+	res, err := accordcore.TryCheckPublicVeto(accordcore.PublicVetoCheckReq{
+		CheckPhase: checkPhase, PhaseOpen: phaseOpen, ProposalsOpen: proposalsOpen, VetoEnabled: vp.Mode != VetoDisabled,
+		CheckWire: true, WireGeneration: int64(vt.WireGeneration), WireSchema: vt.WireSchema, WireKind: string(vt.WireKind),
+		CheckBinding: true, ExpectedAccordId: spec.AccordID, GotAccordId: vt.AccordID,
+		ExpectedSpecDigest: specDigest, GotSpecDigest: vt.SpecDigest, ExpectedPropDigest: proposalStateDigest, GotPropDigest: vt.ProposalStateDigest,
+		OptionValid: optionIDs[vt.OptionID], ReasonHash: vt.ReasonHash, VetoedAt: vt.VetoedAt, FreezeTs: freezeTS, VoteCloseAt: spec.VoteCloseAt,
+		CheckAuthority: true, IsVetoer: vetoers[vt.VetoerID], RoleAllowed: roleAllowed, IsParticipant: isPart,
+		RequireEvidence: vp.RequireEvidence, RequireSortedEv: true, EvidenceIds: vt.EvidenceIDs, EvidenceIdsValid: evValid,
+		VerifiedFactIds: factIDs, CheckFactsPresent: true, ConflictsWithBallot: ballotConflict,
+		CheckLimits: true, PairDup: pairDup, ActorVetoCount: uint64(actorVetoCount), MaxVetoesPerActor: uint64(vp.MaxVetoesPerActor),
+	})
+	if err != nil {
+		return ErrPublicAccordV3Veto
+	}
+	if !res.Ok {
+		return mapAccordCoreErr(res.Code, false, false, ErrPublicAccordV3Veto)
 	}
 	return protocolV3Verify(vPub, PublicAccordV3VetoSignDomain, publicVetoV3SignPayload{
-		WireGeneration:      vt.WireGeneration,
-		WireSchema:          vt.WireSchema,
-		WireKind:            vt.WireKind,
-		AccordID:            vt.AccordID,
-		SpecDigest:          vt.SpecDigest,
-		ProposalStateDigest: vt.ProposalStateDigest,
-		VetoerID:            vt.VetoerID,
-		OptionID:            vt.OptionID,
-		ReasonHash:          vt.ReasonHash,
-		EvidenceIDs:         vt.EvidenceIDs,
-		VetoedAt:            vt.VetoedAt,
+		WireGeneration: vt.WireGeneration, WireSchema: vt.WireSchema, WireKind: vt.WireKind,
+		AccordID: vt.AccordID, SpecDigest: vt.SpecDigest, ProposalStateDigest: vt.ProposalStateDigest,
+		VetoerID: vt.VetoerID, OptionID: vt.OptionID, ReasonHash: vt.ReasonHash, EvidenceIDs: vt.EvidenceIDs, VetoedAt: vt.VetoedAt,
 	}, vt.Signature)
 }
 
@@ -424,58 +396,8 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 		return PublicAccordV3View{}, err
 	}
 	scope := spec.evidenceScope()
-
-	participants := make(map[string]Public, len(spec.Participants))
-	for _, p := range spec.Participants {
-		participants[p.ID()] = p
-	}
-	proposers := make(map[string]bool, len(spec.AuthorizedProposers))
-	for _, id := range spec.AuthorizedProposers {
-		proposers[id] = true
-	}
-	attesters := make(map[string]bool)
-	if len(spec.AuthorizedAttesters) > 0 {
-		for _, id := range spec.AuthorizedAttesters {
-			attesters[id] = true
-		}
-	} else {
-		for id := range participants {
-			attesters[id] = true
-		}
-	}
-	resolvers := make(map[string]bool, len(spec.ResolveAuthorities))
-	for _, id := range spec.ResolveAuthorities {
-		resolvers[id] = true
-	}
-	voters := make(map[string]TwoPhaseVoter, len(spec.Voters))
-	roleCount := make(map[string]uint64)
-	roleWeight := make(map[string]uint64)
-	for _, v := range spec.Voters {
-		cv := TwoPhaseVoter{Actor: v.Actor, Weight: v.Weight, DomainRoles: slices.Clone(v.DomainRoles)}
-		slices.Sort(cv.DomainRoles)
-		voters[v.Actor] = cv
-		for _, dr := range cv.DomainRoles {
-			roleCount[dr]++
-			roleWeight[dr] += cv.Weight
-		}
-	}
-	vetoers := make(map[string]bool)
 	vp := spec.effectiveVetoPolicy()
-	if vp.Mode != VetoDisabled {
-		if len(spec.AuthorizedVetoers) > 0 {
-			for _, id := range spec.AuthorizedVetoers {
-				vetoers[id] = true
-			}
-		} else {
-			for id := range voters {
-				vetoers[id] = true
-			}
-		}
-	}
-	evidenceByID := make(map[string]EvidenceSlot, len(spec.Evidence))
-	for _, slot := range spec.Evidence {
-		evidenceByID[slot.ID] = slot
-	}
+	idx := buildAccordIndexes(spec.Participants, spec.AuthorizedProposers, spec.AuthorizedAttesters, spec.ResolveAuthorities, spec.AuthorizedVetoers, vp.Mode != VetoDisabled, spec.Voters, spec.Evidence)
 
 	// 1. Replay Phase-1 proposals.
 	if !spec.AllowProposals && (len(bundle.Proposals) > 0 || bundle.Freeze != nil) {
@@ -487,44 +409,37 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 		accumulated = append(accumulated, cloneAccordOption(opt))
 		seenOptIDs[opt.ID] = true
 	}
+	var maxPropAt int64
 	for i, prop := range bundle.Proposals {
-		if err := ValidateWireHeaderV3(prop.WireGeneration, prop.WireSchema, prop.WireKind, WireKindPublicProposalV3); err != nil {
-			return PublicAccordV3View{}, fmt.Errorf("%w: %w", ErrTwoPhaseProposalWindow, err)
-		}
-		if prop.AccordID != spec.AccordID || prop.SpecDigest != specDigest || prop.ProposalSeq != uint64(i+1) || prop.ProposedAt <= 0 {
+		pPub, isPart := idx.participants[prop.ProposerID]
+		optErr := validateAccordOptionV3Only(prop.Option, idx.evidenceByID, idx.roleVoterCount, idx.roleVoterWeight)
+		res, err := accordcore.TryCheckAccordPropose(accordcore.AccordProposeReq{
+			PhaseOpen: true, ProposalsOpen: true, CheckWire: true,
+			WireGeneration: int64(prop.WireGeneration), WireSchema: prop.WireSchema, WireKind: string(prop.WireKind),
+			ExpectedAccordId: spec.AccordID, GotAccordId: prop.AccordID, ExpectedSpecDigest: specDigest, GotSpecDigest: prop.SpecDigest,
+			ExpectedSeq: uint64(i + 1), GotSeq: prop.ProposalSeq, ProposedAt: prop.ProposedAt, ProposalCloseAt: spec.ProposalCloseAt,
+			IsParticipant: isPart, SigningMatches: true, IsProposer: idx.proposers[prop.ProposerID],
+			ExistingOptionCount: int64(len(accumulated)), MaxOptions: int64(spec.MaxOptions),
+			OptionValid: optErr == nil, OptionDup: seenOptIDs[prop.Option.ID],
+		})
+		if err != nil {
 			return PublicAccordV3View{}, ErrTwoPhaseProposalWindow
 		}
-		if spec.ProposalCloseAt > 0 && prop.ProposedAt >= spec.ProposalCloseAt {
-			return PublicAccordV3View{}, ErrTwoPhaseProposalWindow
-		}
-		if !proposers[prop.ProposerID] {
-			return PublicAccordV3View{}, ErrPublicAccordV3Authority
-		}
-		pPub, ok := participants[prop.ProposerID]
-		if !ok {
-			return PublicAccordV3View{}, ErrPublicAccordV3Authority
-		}
-		if err := validateAccordOptionV3Only(prop.Option, evidenceByID, roleCount, roleWeight); err != nil {
-			return PublicAccordV3View{}, fmt.Errorf("%w: %w", ErrPublicAccordV3Spec, err)
-		}
-		if seenOptIDs[prop.Option.ID] {
-			return PublicAccordV3View{}, ErrTwoPhaseOptionDuplicate
-		}
-		if len(accumulated) >= spec.MaxOptions {
-			return PublicAccordV3View{}, ErrTwoPhaseProposalWindow
+		if !res.Ok {
+			if res.Code == 4 && optErr != nil {
+				return PublicAccordV3View{}, fmt.Errorf("%w: %w", ErrPublicAccordV3Spec, optErr)
+			}
+			return PublicAccordV3View{}, mapAccordCoreErr(res.Code, false, false, ErrTwoPhaseProposalWindow)
 		}
 		if err := protocolV3Verify(pPub, PublicAccordV3ProposalSignDomain, publicProposalV3SignPayload{
-			WireGeneration: prop.WireGeneration,
-			WireSchema:     prop.WireSchema,
-			WireKind:       prop.WireKind,
-			AccordID:       prop.AccordID,
-			SpecDigest:     prop.SpecDigest,
-			ProposalSeq:    prop.ProposalSeq,
-			ProposerID:     prop.ProposerID,
-			Option:         prop.Option,
-			ProposedAt:     prop.ProposedAt,
+			WireGeneration: prop.WireGeneration, WireSchema: prop.WireSchema, WireKind: prop.WireKind,
+			AccordID: prop.AccordID, SpecDigest: prop.SpecDigest, ProposalSeq: prop.ProposalSeq,
+			ProposerID: prop.ProposerID, Option: prop.Option, ProposedAt: prop.ProposedAt,
 		}, prop.Signature); err != nil {
 			return PublicAccordV3View{}, err
+		}
+		if prop.ProposedAt > maxPropAt {
+			maxPropAt = prop.ProposedAt
 		}
 		accumulated = append(accumulated, cloneAccordOption(prop.Option))
 		seenOptIDs[prop.Option.ID] = true
@@ -535,37 +450,28 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 	verFactsMap := make(map[string]VerifiedEvidenceFact, len(bundle.Attests))
 	verFactsSlice := make([]VerifiedEvidenceFact, 0, len(bundle.Attests))
 	for _, at := range bundle.Attests {
-		if err := ValidateWireHeaderV3(at.WireGeneration, at.WireSchema, at.WireKind, WireKindPublicAttestV3); err != nil {
-			return PublicAccordV3View{}, fmt.Errorf("%w: %w", ErrAccordEvidence, err)
-		}
-		if at.AccordID != spec.AccordID || at.SpecDigest != specDigest || at.Height == 0 {
+		aPub, isPart := idx.participants[at.AttesterID]
+		slot, exists := idx.evidenceByID[at.Payload.EvidenceID]
+		_, dup := verFactsMap[slot.ID]
+		res, err := accordcore.TryCheckAccordAttest(accordcore.AccordAttestReq{
+			IsReplay: true, CheckWire: true,
+			WireGeneration: int64(at.WireGeneration), WireSchema: at.WireSchema, WireKind: string(at.WireKind),
+			Height: at.Height, ExpectedAccordId: spec.AccordID, GotAccordId: at.AccordID,
+			ExpectedSpecDigest: specDigest, GotSpecDigest: at.SpecDigest,
+			IsParticipant: isPart, SigningMatches: true, IsAttester: idx.attesters[at.AttesterID],
+			SlotExists: exists, SlotDup: dup, AttesterId: at.AttesterID,
+		})
+		if err != nil {
 			return PublicAccordV3View{}, ErrAccordEvidence
 		}
-		if !attesters[at.AttesterID] {
-			return PublicAccordV3View{}, ErrPublicAccordV3Authority
-		}
-		aPub, ok := participants[at.AttesterID]
-		if !ok {
-			return PublicAccordV3View{}, ErrPublicAccordV3Authority
+		if !res.Ok {
+			return PublicAccordV3View{}, mapAccordCoreErr(res.Code, false, false, ErrAccordEvidence)
 		}
 		if err := protocolV3Verify(aPub, PublicAccordV3AttestSignDomain, publicAttestV3SignPayload{
-			WireGeneration: at.WireGeneration,
-			WireSchema:     at.WireSchema,
-			WireKind:       at.WireKind,
-			AccordID:       at.AccordID,
-			SpecDigest:     at.SpecDigest,
-			AttesterID:     at.AttesterID,
-			Height:         at.Height,
-			Payload:        at.Payload,
+			WireGeneration: at.WireGeneration, WireSchema: at.WireSchema, WireKind: at.WireKind,
+			AccordID: at.AccordID, SpecDigest: at.SpecDigest, AttesterID: at.AttesterID, Height: at.Height, Payload: at.Payload,
 		}, at.Signature); err != nil {
 			return PublicAccordV3View{}, err
-		}
-		slot, exists := evidenceByID[at.Payload.EvidenceID]
-		if !exists {
-			return PublicAccordV3View{}, ErrAccordEvidence
-		}
-		if _, dup := verFactsMap[slot.ID]; dup {
-			return PublicAccordV3View{}, ErrAccordEvidence
 		}
 		govFact, fact, err := VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
 		if err != nil {
@@ -590,21 +496,21 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 	if spec.AllowProposals {
 		if bundle.Freeze != nil {
 			fc := *bundle.Freeze
-			if err := ValidateWireHeaderV3(fc.WireGeneration, fc.WireSchema, fc.WireKind, WireKindPublicFreezeV3); err != nil {
-				return PublicAccordV3View{}, fmt.Errorf("%w: %w", ErrTwoPhaseFreezeMismatch, err)
-			}
-			if fc.AccordID != spec.AccordID || fc.SpecDigest != specDigest || fc.FreezeAuthority != spec.FreezeAuthority ||
-				fc.FreezeTimestamp <= 0 || fc.ProposalCount != len(bundle.Proposals) || len(bundle.Proposals) < spec.MinProposals {
+			fPub, isPart := idx.participants[fc.FreezeAuthority]
+			res, err := accordcore.TryCheckAccordFreeze(accordcore.AccordFreezeReq{
+				IsReplay: true, CheckWire: true,
+				WireGeneration: int64(fc.WireGeneration), WireSchema: fc.WireSchema, WireKind: string(fc.WireKind),
+				FreezeTs: fc.FreezeTimestamp, ExpectedAccordId: spec.AccordID, GotAccordId: fc.AccordID,
+				ExpectedSpecDigest: specDigest, GotSpecDigest: fc.SpecDigest,
+				ExpectedFreezeAuth: spec.FreezeAuthority, GotFreezeAuth: fc.FreezeAuthority, IsParticipant: isPart,
+				ActualProposalCount: int64(len(bundle.Proposals)), GotProposalCount: int64(fc.ProposalCount),
+				MinProposals: int64(spec.MinProposals), MaxProposedAt: maxPropAt,
+			})
+			if err != nil {
 				return PublicAccordV3View{}, ErrTwoPhaseFreezeMismatch
 			}
-			for _, prop := range bundle.Proposals {
-				if prop.ProposedAt > fc.FreezeTimestamp {
-					return PublicAccordV3View{}, ErrTwoPhaseFreezeMismatch
-				}
-			}
-			fPub, ok := participants[fc.FreezeAuthority]
-			if !ok {
-				return PublicAccordV3View{}, ErrPublicAccordV3Authority
+			if !res.Ok {
+				return PublicAccordV3View{}, mapAccordCoreErr(res.Code, false, false, ErrTwoPhaseFreezeMismatch)
 			}
 			expectedSorted := make([]AccordOption, len(accumulated))
 			copy(expectedSorted, accumulated)
@@ -624,27 +530,15 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 				return PublicAccordV3View{}, ErrTwoPhaseFreezeMismatch
 			}
 			if err := protocolV3Verify(fPub, PublicAccordV3FreezeSignDomain, publicFreezeV3SignPayload{
-				WireGeneration:   fc.WireGeneration,
-				WireSchema:       fc.WireSchema,
-				WireKind:         fc.WireKind,
-				AccordID:         fc.AccordID,
-				SpecDigest:       fc.SpecDigest,
-				FreezeAuthority:  fc.FreezeAuthority,
-				ProposalCount:    fc.ProposalCount,
-				FreezeTimestamp:  fc.FreezeTimestamp,
-				CommitmentDigest: fc.CommitmentDigest,
+				WireGeneration: fc.WireGeneration, WireSchema: fc.WireSchema, WireKind: fc.WireKind,
+				AccordID: fc.AccordID, SpecDigest: fc.SpecDigest, FreezeAuthority: fc.FreezeAuthority,
+				ProposalCount: fc.ProposalCount, FreezeTimestamp: fc.FreezeTimestamp, CommitmentDigest: fc.CommitmentDigest,
 			}, fc.Signature); err != nil {
 				return PublicAccordV3View{}, err
 			}
-			activeOptions = expectedSorted
-			proposalStateDigest = fc.CommitmentDigest
-			freezeTS = fc.FreezeTimestamp
-			proposalsOpen = false
+			activeOptions, proposalStateDigest, freezeTS, proposalsOpen = expectedSorted, fc.CommitmentDigest, fc.FreezeTimestamp, false
 		} else {
-			if len(bundle.Ballots) > 0 || len(bundle.Vetoes) > 0 {
-				return PublicAccordV3View{}, ErrPublicAccordV3Phase
-			}
-			if bundle.Outcome != nil && bundle.Outcome.Phase != AccordPhaseExpired {
+			if len(bundle.Ballots) > 0 || len(bundle.Vetoes) > 0 || (bundle.Outcome != nil && bundle.Outcome.Phase != AccordPhaseExpired) {
 				return PublicAccordV3View{}, ErrPublicAccordV3Phase
 			}
 			activeOptions = accumulated
@@ -667,16 +561,13 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 
 	// 4. Verify ballots (attributable, monotonic revision / anti-equivocation).
 	latestBallot := make(map[string]PublicAccordV3Ballot, len(bundle.Ballots))
+	var maxBallotAt int64
 	for _, b := range bundle.Ballots {
-		if err := verifyPublicBallotV3(spec, specDigest, proposalStateDigest, freezeTS, participants, voters, optIDs, b); err != nil {
+		if err := verifyPublicBallotV3Full(spec, specDigest, proposalStateDigest, freezeTS, idx.participants, idx.voters, optIDs, latestBallot, false, b); err != nil {
 			return PublicAccordV3View{}, err
 		}
-		if prev, exists := latestBallot[b.VoterID]; exists {
-			if !spec.AllowBallotRevision || b.Revision != prev.Revision+1 || b.CastAt < prev.CastAt {
-				return PublicAccordV3View{}, ErrAccordEquivocation
-			}
-		} else if b.Revision != 1 {
-			return PublicAccordV3View{}, ErrPublicAccordV3Ballot
+		if b.CastAt > maxBallotAt {
+			maxBallotAt = b.CastAt
 		}
 		latestBallot[b.VoterID] = b
 	}
@@ -687,16 +578,14 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 	if len(bundle.Vetoes) > 0 && vp.Mode == VetoDisabled {
 		return PublicAccordV3View{}, ErrPublicAccordV3Veto
 	}
+	var maxVetoAt int64
 	for _, vt := range bundle.Vetoes {
-		if err := verifyPublicVetoV3(spec, specDigest, proposalStateDigest, freezeTS, participants, vetoers, voters, optIDs, verFactsMap, latestBallot, vt); err != nil {
+		pair := vt.VetoerID + "\x00" + vt.OptionID
+		if err := verifyPublicVetoV3Full(spec, specDigest, proposalStateDigest, freezeTS, true, false, idx.participants, idx.vetoers, idx.voters, optIDs, verFactsMap, latestBallot, vetoPair[pair], vetoCount[vt.VetoerID], false, vt); err != nil {
 			return PublicAccordV3View{}, err
 		}
-		pair := vt.VetoerID + "\x00" + vt.OptionID
-		if vetoPair[pair] {
-			return PublicAccordV3View{}, ErrAccordEquivocation
-		}
-		if vetoCount[vt.VetoerID] >= vp.MaxVetoesPerActor {
-			return PublicAccordV3View{}, ErrPublicAccordV3Veto
+		if vt.VetoedAt > maxVetoAt {
+			maxVetoAt = vt.VetoedAt
 		}
 		vetoPair[pair] = true
 		vetoCount[vt.VetoerID]++
@@ -707,82 +596,48 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 	for i, opt := range activeOptions {
 		govOpts[i] = accordOptionToGovernance(opt)
 	}
-	state := buildPublicBallotState(voters, latestBallot, bundle.Vetoes)
-	decision, err := EvaluateGovernance(spec.governanceRules(), govOpts, state, factSet, scope)
+	decision, err := EvaluateGovernance(spec.governanceRules(), govOpts, buildPublicBallotState(idx.voters, latestBallot, bundle.Vetoes), factSet, scope)
 	if err != nil {
 		return PublicAccordV3View{}, err
 	}
 
 	view := PublicAccordV3View{
-		AccordID:            spec.AccordID,
-		SpecDigest:          specDigest,
-		ProposalStateDigest: proposalStateDigest,
-		Head:                computePublicAccordV3Head(specDigest, proposalStateDigest, bundle.Ballots, bundle.Vetoes, bundle.Attests, ""),
-		Phase:               AccordPhaseOpen,
-		ProposalsOpen:       proposalsOpen,
-		Options:             activeOptions,
-		Evidence:            cloneEvidenceSummary(verFactsSlice),
-		VerifiedFacts:       factSet,
-		Decision:            decision,
+		AccordID: spec.AccordID, SpecDigest: specDigest, ProposalStateDigest: proposalStateDigest,
+		Head: computePublicAccordV3Head(specDigest, proposalStateDigest, bundle.Ballots, bundle.Vetoes, bundle.Attests, ""),
+		Phase: AccordPhaseOpen, ProposalsOpen: proposalsOpen, Options: activeOptions,
+		Evidence: cloneEvidenceSummary(verFactsSlice), VerifiedFacts: factSet, Decision: decision,
 	}
 
 	if bundle.Outcome != nil {
 		out := *bundle.Outcome
-		if err := ValidateWireHeaderV3(out.WireGeneration, out.WireSchema, out.WireKind, WireKindPublicOutcomeV3); err != nil {
-			return PublicAccordV3View{}, fmt.Errorf("%w: %w", ErrPublicAccordV3Spec, err)
-		}
-		if !resolvers[out.ResolvedBy] {
-			return PublicAccordV3View{}, ErrPublicAccordV3Authority
-		}
-		rPub, ok := participants[out.ResolvedBy]
-		if !ok {
-			return PublicAccordV3View{}, ErrPublicAccordV3Authority
-		}
-		if !protocolHash(out.ReasonHash) || out.ResolvedAt <= 0 {
-			return PublicAccordV3View{}, ErrPublicAccordV3Spec
-		}
-		var signDomain string
-		expectedDecision := decision
-		switch out.Phase {
-		case AccordPhaseDecided, AccordPhaseDeadlocked:
-			signDomain = PublicAccordV3ResolveSignDomain
-			if freezeTS > 0 && out.ResolvedAt < freezeTS {
-				return PublicAccordV3View{}, ErrPublicAccordV3Phase
-			}
-			if spec.ResolveByAt > 0 && out.ResolvedAt >= spec.ResolveByAt {
-				return PublicAccordV3View{}, ErrPublicAccordV3Phase
-			}
-			for _, b := range bundle.Ballots {
-				if b.CastAt > out.ResolvedAt {
-					return PublicAccordV3View{}, ErrPublicAccordV3Phase
-				}
-			}
-			for _, vt := range bundle.Vetoes {
-				if vt.VetoedAt > out.ResolvedAt {
-					return PublicAccordV3View{}, ErrPublicAccordV3Phase
-				}
-			}
-		case AccordPhaseExpired:
-			signDomain = PublicAccordV3ExpireSignDomain
-			if spec.ResolveByAt <= 0 || out.ResolvedAt < spec.ResolveByAt {
-				return PublicAccordV3View{}, ErrPublicAccordV3Phase
-			}
-			expectedDecision.Phase = AccordPhaseExpired
-			expectedDecision.WinningOptionID = ""
-			expectedDecision.WinningBindingKind = ""
-			expectedDecision.WinningCommitment = ""
-			expectedDecision.DeadlockReason = ""
-			expectedDecision.TiedOptionIDs = nil
-			expectedDecision.WinningOptionDissents = nil
-			expectedDecision.WinningOptionVetoes = nil
-		default:
+		if out.Phase != AccordPhaseDecided && out.Phase != AccordPhaseDeadlocked && out.Phase != AccordPhaseExpired {
 			return PublicAccordV3View{}, ErrPublicAccordV3Phase
 		}
-
+		rPub, isPart := idx.participants[out.ResolvedBy]
+		isExpire := out.Phase == AccordPhaseExpired
+		res, err := accordcore.TryCheckPublicOutcomeWindow(accordcore.PublicOutcomeWindowReq{
+			IsReplay: true, IsExpire: isExpire, CheckWire: true,
+			WireGeneration: int64(out.WireGeneration), WireSchema: out.WireSchema, WireKind: string(out.WireKind),
+			ReasonHash: out.ReasonHash, ResolvedAt: out.ResolvedAt, FreezeTs: freezeTS, ResolveByAt: spec.ResolveByAt,
+			MaxBallotCastAt: maxBallotAt, MaxVetoAt: maxVetoAt, IsParticipant: isPart, IsResolver: idx.resolvers[out.ResolvedBy],
+		})
+		if err != nil {
+			return PublicAccordV3View{}, ErrPublicAccordV3Spec
+		}
+		if !res.Ok {
+			return PublicAccordV3View{}, mapAccordCoreErr(res.Code, false, false, ErrPublicAccordV3Spec)
+		}
+		signDomain := PublicAccordV3ResolveSignDomain
+		expectedDecision := decision
+		if isExpire {
+			signDomain = PublicAccordV3ExpireSignDomain
+			expectedDecision.Phase = AccordPhaseExpired
+			expectedDecision.WinningOptionID, expectedDecision.WinningBindingKind, expectedDecision.WinningCommitment, expectedDecision.DeadlockReason = "", "", "", ""
+			expectedDecision.TiedOptionIDs, expectedDecision.WinningOptionDissents, expectedDecision.WinningOptionVetoes = nil, nil, nil
+		}
 		expectedOut := governanceDecisionToPublicOutcome(
 			spec, specDigest, proposalStateDigest, activeOptions, expectedDecision,
-			verFactsSlice, bundle.Ballots, bundle.Vetoes, bundle.Attests,
-			out.ResolvedBy, out.ReasonHash, out.ResolvedAt,
+			verFactsSlice, bundle.Ballots, bundle.Vetoes, bundle.Attests, out.ResolvedBy, out.ReasonHash, out.ResolvedAt,
 		)
 		if err := protocolV3Verify(rPub, signDomain, publicOutcomeV3SignPayloadFrom(out), out.Signature); err != nil {
 			return PublicAccordV3View{}, err
@@ -793,10 +648,7 @@ func VerifyPublicAccordV3(bundle PublicAccordV3Bundle, sodCtx TrustedSoDContextV
 			return PublicAccordV3View{}, ErrPublicAccordV3Spec
 		}
 		cpOut := clonePublicOutcomeV3(out)
-		view.Phase = out.Phase
-		view.Head = out.Head
-		view.Decision = expectedDecision
-		view.Outcome = &cpOut
+		view.Phase, view.Head, view.Decision, view.Outcome = out.Phase, out.Head, expectedDecision, &cpOut
 	}
 
 	return view, nil

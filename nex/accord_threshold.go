@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/WillBeebe/nexum/v3/internal/he"
+	"github.com/WillBeebe/nexum/v3/nex/internal/accordcore"
 )
 
 const (
@@ -98,29 +99,31 @@ type ThresholdKeyDistribution struct {
 // commitments before returning. Post-distribution, once shares are transferred
 // via TakeShare and any remaining copies are wiped via WipeShares, no single
 // host retains decryption custody.
+func toThresholdAuthEntries(authorities []ThresholdAuthority) []accordcore.ThresholdAuthEntry {
+	out := make([]accordcore.ThresholdAuthEntry, len(authorities))
+	for i, a := range authorities {
+		valid := a.Public.Validate() == nil
+		pid := ""
+		if valid {
+			pid = a.Public.ID()
+		}
+		out[i] = accordcore.ThresholdAuthEntry{Index: int64(a.Index), Actor: a.Actor, PubId: pid, SigningHex: hex.EncodeToString(a.Public.Signing), PubValid: valid}
+	}
+	return out
+}
+
 func NewThresholdKeyDistribution(bits, threshold int, authorities []Public) (*ThresholdKeyDistribution, error) {
 	n := len(authorities)
-	if threshold < 2 || n < threshold || n > he.MaxThresholdParties {
-		return nil, ErrAccordSpec
-	}
-	seenActor := make(map[string]bool, n)
-	seenSig := make(map[string]bool, n)
 	roster := make([]ThresholdAuthority, n)
 	for i, pub := range authorities {
-		if pub.Validate() != nil {
-			return nil, ErrAccordSpec
+		actor := ""
+		if pub.Validate() == nil {
+			actor = pub.ID()
 		}
-		actor := pub.ID()
-		if seenActor[actor] || seenSig[string(pub.Signing)] {
-			return nil, ErrAccordSpec
-		}
-		seenActor[actor] = true
-		seenSig[string(pub.Signing)] = true
-		roster[i] = ThresholdAuthority{
-			Index:  i + 1,
-			Actor:  actor,
-			Public: cloneThresholdPublic(pub),
-		}
+		roster[i] = ThresholdAuthority{Index: i + 1, Actor: actor, Public: cloneThresholdPublic(pub)}
+	}
+	if res, err := accordcore.TryValidateThresholdRoster(int64(threshold), int64(n), toThresholdAuthEntries(roster)); err != nil || !res.Ok {
+		return nil, ErrAccordSpec
 	}
 
 	pk, shares, err := he.GenerateThresholdKey(he.ThresholdParams{
@@ -255,72 +258,36 @@ type ThresholdAccordTally struct {
 // Paillier public key invariant on cfg (ThresholdPublicKey.Validate relies on
 // the keygen dealer for safe-prime and gcd(N, phi(N)) == 1 validity).
 func (cfg ThresholdAccordConfig) Validate() error {
-	if !validAccordID(cfg.AccordID) {
-		return ErrAccordSpec
-	}
-	if cfg.BallotMode != BallotSingleChoice && cfg.BallotMode != BallotApproval {
-		return ErrAccordSpec
-	}
-	if len(cfg.Options) < 1 || len(cfg.Options) > maxAccordOptions {
-		return ErrAccordSpec
-	}
-	seenOpt := make(map[string]bool, len(cfg.Options))
+	optsValid := true
 	for _, opt := range cfg.Options {
-		if !validAccordID(opt) || seenOpt[opt] {
-			return ErrAccordSpec
+		if !validAccordID(opt) {
+			optsValid = false
+			break
 		}
-		seenOpt[opt] = true
 	}
-
-	if cfg.PublicKey == nil {
+	var pkValid bool
+	var thr, tot int64
+	if cfg.PublicKey != nil && cfg.PublicKey.Validate() == nil {
+		pkValid = true
+		thr, tot = int64(cfg.PublicKey.Threshold), int64(cfg.PublicKey.Total)
+	}
+	voters := make([]accordcore.ThresholdVoterEntry, len(cfg.Voters))
+	for i, v := range cfg.Voters {
+		valid := v.Public.Validate() == nil
+		pid := ""
+		if valid {
+			pid = v.Public.ID()
+		}
+		voters[i] = accordcore.ThresholdVoterEntry{Actor: v.Actor, PubId: pid, SigningHex: hex.EncodeToString(v.Public.Signing), PubValid: valid, Weight: v.Weight}
+	}
+	res, err := accordcore.TryValidateThresholdAccordConfig(accordcore.ThresholdConfigReq{
+		AccordIdOk: validAccordID(cfg.AccordID), BallotMode: string(cfg.BallotMode),
+		Options: cfg.Options, OptionsAllValid: optsValid, PkValid: pkValid, Threshold: thr, Total: tot,
+		Authorities: toThresholdAuthEntries(cfg.Authorities), Voters: voters,
+	})
+	if err != nil || !res.Ok {
 		return ErrAccordSpec
 	}
-	if err := cfg.PublicKey.Validate(); err != nil {
-		return ErrAccordSpec
-	}
-
-	if len(cfg.Authorities) != cfg.PublicKey.Total {
-		return ErrAccordSpec
-	}
-	seenAuthIdx := make(map[int]bool, len(cfg.Authorities))
-	seenAuthActor := make(map[string]bool, len(cfg.Authorities))
-	seenAuthSig := make(map[string]bool, len(cfg.Authorities))
-	for _, a := range cfg.Authorities {
-		if a.Index < 1 || a.Index > cfg.PublicKey.Total || seenAuthIdx[a.Index] {
-			return ErrAccordSpec
-		}
-		if a.Public.Validate() != nil || a.Actor != a.Public.ID() {
-			return ErrAccordSpec
-		}
-		if seenAuthActor[a.Actor] || seenAuthSig[string(a.Public.Signing)] {
-			return ErrAccordSpec
-		}
-		seenAuthIdx[a.Index] = true
-		seenAuthActor[a.Actor] = true
-		seenAuthSig[string(a.Public.Signing)] = true
-	}
-
-	if len(cfg.Voters) < 1 || len(cfg.Voters) > maxAccordParticipants {
-		return ErrAccordSpec
-	}
-	seenVoterActor := make(map[string]bool, len(cfg.Voters))
-	seenVoterSig := make(map[string]bool, len(cfg.Voters))
-	var totalWeight uint64
-	for _, v := range cfg.Voters {
-		if v.Public.Validate() != nil || v.Actor != v.Public.ID() {
-			return ErrAccordSpec
-		}
-		if seenVoterActor[v.Actor] || seenVoterSig[string(v.Public.Signing)] {
-			return ErrAccordSpec
-		}
-		if v.Weight == 0 || v.Weight > maxAccordTotalWeight || totalWeight > maxAccordTotalWeight-v.Weight {
-			return ErrAccordSpec
-		}
-		totalWeight += v.Weight
-		seenVoterActor[v.Actor] = true
-		seenVoterSig[string(v.Public.Signing)] = true
-	}
-
 	return nil
 }
 
@@ -667,21 +634,21 @@ func EncryptThresholdBallot(
 	}
 
 	opts := canonicalThresholdOptions(cfg.Options)
-	declared := make(map[string]bool, len(opts))
-	for _, opt := range opts {
-		declared[opt] = true
-	}
+	cEntries := make([]accordcore.BallotChoiceEntry, 0, len(choices))
 	approveTotal := 0
 	for optID, pos := range choices {
-		if !declared[optID] || !allowedBallotPosition(pos) {
-			return ThresholdSealedBallot{}, ErrAccordSpec
-		}
 		if pos == BallotApprove {
 			approveTotal++
 		}
+		cEntries = append(cEntries, accordcore.BallotChoiceEntry{OptionId: optID, OptionIdValid: true, Position: string(pos)})
 	}
-	if cfg.BallotMode == BallotSingleChoice && approveTotal > 1 {
-		return ThresholdSealedBallot{}, ErrAccordEquivocation
+	if res, err := accordcore.TryCheckSealedBallotChoices(string(cfg.BallotMode), opts, cEntries, rationaleHash); err != nil {
+		return ThresholdSealedBallot{}, ErrAccordSpec
+	} else if !res.Ok {
+		if res.Code == 12 {
+			return ThresholdSealedBallot{}, ErrAccordEquivocation
+		}
+		return ThresholdSealedBallot{}, ErrAccordSpec
 	}
 
 	pub, err := cfg.PublicKey.Paillier()
@@ -825,15 +792,15 @@ func verifyThresholdSealedBallot(cfg ThresholdAccordConfig, pub *he.Paillier, ba
 	if !validUTF8NoControl(ballot.AccordID) || !validUTF8NoControl(ballot.Actor) || !validSealedBallotStrings(&ballot.Payload) {
 		return ErrAccordSpec
 	}
-	if ballot.AccordID != cfg.AccordID {
-		return ErrAccordStale
-	}
-	if !protocolHash(ballot.Payload.RationaleHash) {
+	voter, isVoter := findThresholdVoter(cfg, ballot.Actor)
+	opts := canonicalThresholdOptions(cfg.Options)
+	if res, err := accordcore.TryCheckSealedBallotVerifyMeta(accordcore.SealedBallotVerifyReq{
+		ExpectedAccordId: cfg.AccordID, GotAccordId: ballot.AccordID, RationaleHash: ballot.Payload.RationaleHash,
+		IsVoter: isVoter, BallotMode: string(cfg.BallotMode), ExpectedOptions: opts, GotOptions: opts,
+	}); err != nil {
 		return ErrAccordSpec
-	}
-	voter, ok := findThresholdVoter(cfg, ballot.Actor)
-	if !ok {
-		return ErrAccordAuthority
+	} else if !res.Ok {
+		return mapAccordCoreErr(res.Code, false, true, nil)
 	}
 	signMsg, err := thresholdBallotSignBytes(ballot)
 	if err != nil {
@@ -842,12 +809,19 @@ func verifyThresholdSealedBallot(cfg ThresholdAccordConfig, pub *he.Paillier, ba
 	if !verifyEd25519(voter.Public, signMsg, ballot.Signature) {
 		return ErrAccordAuthority
 	}
-
-	opts := canonicalThresholdOptions(cfg.Options)
-	if len(ballot.Payload.Options) != len(opts) {
-		return ErrAccordSpec
+	gotOpts := make([]string, len(ballot.Payload.Options))
+	anyDisRand := false
+	for i, ob := range ballot.Payload.Options {
+		gotOpts[i] = ob.OptionID
+		if len(ob.DissentRandomness) != 0 {
+			anyDisRand = true
+		}
 	}
-	if cfg.BallotMode != BallotSingleChoice && len(ballot.Payload.SingleChoiceProof) != 0 {
+	if res, err := accordcore.TryCheckSealedBallotVerifyMeta(accordcore.SealedBallotVerifyReq{
+		ExpectedAccordId: cfg.AccordID, GotAccordId: ballot.AccordID, RationaleHash: ballot.Payload.RationaleHash,
+		IsVoter: true, BallotMode: string(cfg.BallotMode), HasSingleChoiceProof: len(ballot.Payload.SingleChoiceProof) != 0,
+		ExpectedOptions: opts, GotOptions: gotOpts, AnyDissentRandomness: anyDisRand,
+	}); err != nil || !res.Ok {
 		return ErrAccordSpec
 	}
 
@@ -1115,12 +1089,20 @@ func verifyThresholdPartialDecryptionValidated(
 	if !validUTF8NoControl(partial.AccordID) || !validUTF8NoControl(partial.AggregateDigest) || !validUTF8NoControl(partial.AuthorityActor) {
 		return ErrAccordSpec
 	}
-	if partial.AccordID != cfg.AccordID || partial.AggregateDigest != snapshot.AggregateDigest {
-		return ErrAccordStale
-	}
 	authEntry, ok := findThresholdAuthorityByIndex(cfg, partial.AuthorityIndex)
-	if !ok || authEntry.Actor != partial.AuthorityActor {
-		return ErrAccordAuthority
+	expOpts := make([]string, len(snapshot.Aggregates))
+	for i, agg := range snapshot.Aggregates {
+		expOpts[i] = agg.OptionID
+	}
+	if res, err := accordcore.TryCheckThresholdPartialMeta(accordcore.ThresholdPartialMetaReq{
+		ExpectedAccordId: cfg.AccordID, GotAccordId: partial.AccordID,
+		ExpectedAggDigest: snapshot.AggregateDigest, GotAggDigest: partial.AggregateDigest,
+		AuthorityFound: ok, ExpectedActor: authEntry.Actor, GotActor: partial.AuthorityActor,
+		ExpectedOptions: expOpts, GotOptions: expOpts, RoleCountsMatch: true, AllShareIndicesMatch: true,
+	}); err != nil {
+		return ErrAccordEvidence
+	} else if !res.Ok {
+		return mapAccordCoreErr(res.Code, false, true, nil)
 	}
 	signMsg, err := thresholdPartialSignBytes(partial)
 	if err != nil {
@@ -1129,9 +1111,27 @@ func verifyThresholdPartialDecryptionValidated(
 	if !verifyEd25519(authEntry.Public, signMsg, partial.Signature) {
 		return ErrAccordAuthority
 	}
-
-	if len(partial.Options) != len(snapshot.Aggregates) {
+	gotOpts := make([]string, len(partial.Options))
+	allIdxMatch := true
+	for i, optShare := range partial.Options {
+		if !validUTF8NoControl(optShare.OptionID) {
+			return ErrAccordEvidence
+		}
+		gotOpts[i] = optShare.OptionID
+		if optShare.ApproveCountShare.Index != partial.AuthorityIndex || optShare.ApproveWeightShare.Index != partial.AuthorityIndex ||
+			optShare.DissentCountShare.Index != partial.AuthorityIndex || optShare.DissentWeightShare.Index != partial.AuthorityIndex {
+			allIdxMatch = false
+		}
+	}
+	if res, err := accordcore.TryCheckThresholdPartialMeta(accordcore.ThresholdPartialMetaReq{
+		ExpectedAccordId: cfg.AccordID, GotAccordId: partial.AccordID,
+		ExpectedAggDigest: snapshot.AggregateDigest, GotAggDigest: partial.AggregateDigest,
+		AuthorityFound: true, ExpectedActor: authEntry.Actor, GotActor: partial.AuthorityActor,
+		ExpectedOptions: expOpts, GotOptions: gotOpts, RoleCountsMatch: true, AllShareIndicesMatch: allIdxMatch,
+	}); err != nil {
 		return ErrAccordEvidence
+	} else if !res.Ok {
+		return mapAccordCoreErr(res.Code, false, true, nil)
 	}
 
 	type shareCheck struct {
@@ -1142,29 +1142,12 @@ func verifyThresholdPartialDecryptionValidated(
 	checks := make([]shareCheck, 0, len(snapshot.Aggregates)*4)
 	for i, agg := range snapshot.Aggregates {
 		optShare := partial.Options[i]
-		if !validUTF8NoControl(optShare.OptionID) || optShare.OptionID != agg.OptionID {
-			return ErrAccordEvidence
-		}
-		slots := []struct {
-			ct   []byte
-			sh   he.ThresholdPartialShare
-			name string
-		}{
-			{agg.ApproveCountCT, optShare.ApproveCountShare, thresholdSlotApproveCount},
-			{agg.ApproveWeightCT, optShare.ApproveWeightShare, thresholdSlotApproveWeight},
-			{agg.DissentCountCT, optShare.DissentCountShare, thresholdSlotDissentCount},
-			{agg.DissentWeightCT, optShare.DissentWeightShare, thresholdSlotDissentWeight},
-		}
-		for _, sl := range slots {
-			if sl.sh.Index != partial.AuthorityIndex {
-				return ErrThresholdPartialProof
-			}
-			checks = append(checks, shareCheck{
-				ct:    sl.ct,
-				share: sl.sh,
-				ctx:   thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, sl.name),
-			})
-		}
+		checks = append(checks,
+			shareCheck{agg.ApproveCountCT, optShare.ApproveCountShare, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotApproveCount)},
+			shareCheck{agg.ApproveWeightCT, optShare.ApproveWeightShare, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight)},
+			shareCheck{agg.DissentCountCT, optShare.DissentCountShare, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotDissentCount)},
+			shareCheck{agg.DissentWeightCT, optShare.DissentWeightShare, thresholdShareContextDigest(cfg.AccordID, snapshot.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight)},
+		)
 	}
 
 	return runParallelOrdered(len(checks), 0, func(idx int) error {
@@ -1417,24 +1400,14 @@ func combineThresholdOptionTalliesVerified(
 	tallies := make([]ThresholdOptionTally, len(snap.Aggregates))
 	for i, agg := range snap.Aggregates {
 		base := i * 4
-		appCnt := uVals[base]
-		appWt := uVals[base+1]
-		disCnt := uVals[base+2]
-		disWt := uVals[base+3]
-		if appCnt > snap.ParticipatingCount || disCnt > snap.ParticipatingCount ||
-			appCnt > snap.ParticipatingCount-disCnt ||
-			appWt > snap.ParticipatingWeight || disWt > snap.ParticipatingWeight ||
-			appWt > snap.ParticipatingWeight-disWt {
+		appCnt, appWt, disCnt, disWt := uVals[base], uVals[base+1], uVals[base+2], uVals[base+3]
+		if bRes, bErr := accordcore.TryCheckSealedTallyOptionBounds(accordcore.TallyBoundsReq{
+			ExpectedOptionId: agg.OptionID, GotOptionId: agg.OptionID, PartCount: snap.ParticipatingCount, PartWeight: snap.ParticipatingWeight,
+			ApproveCount: appCnt, ApproveWeight: appWt, DissentCount: disCnt, DissentWeight: disWt,
+		}); bErr != nil || !bRes.Ok {
 			return nil, ErrAccordEvidence
 		}
-
-		tallies[i] = ThresholdOptionTally{
-			OptionID:      agg.OptionID,
-			ApproveCount:  appCnt,
-			ApproveWeight: appWt,
-			DissentCount:  disCnt,
-			DissentWeight: disWt,
-		}
+		tallies[i] = ThresholdOptionTally{OptionID: agg.OptionID, ApproveCount: appCnt, ApproveWeight: appWt, DissentCount: disCnt, DissentWeight: disWt}
 	}
 	return tallies, nil
 }
@@ -1555,17 +1528,16 @@ func VerifyThresholdAccordTally(tally ThresholdAccordTally) error {
 	}
 
 	// 3. Verify partial decryptions: reject duplicates first, require >= t, verify ALL shares.
-	seenAuthIdx := make(map[int]bool, len(tally.PartialDecryptions))
-	seenAuthActor := make(map[string]bool, len(tally.PartialDecryptions))
-	for _, p := range tally.PartialDecryptions {
-		if seenAuthIdx[p.AuthorityIndex] || seenAuthActor[p.AuthorityActor] {
-			return ErrThresholdDuplicateShare
-		}
-		seenAuthIdx[p.AuthorityIndex] = true
-		seenAuthActor[p.AuthorityActor] = true
+	pMeta := make([]accordcore.PartialMetaEntry, len(tally.PartialDecryptions))
+	for i, p := range tally.PartialDecryptions {
+		pMeta[i] = accordcore.PartialMetaEntry{AuthorityIndex: int64(p.AuthorityIndex), AuthorityActor: p.AuthorityActor}
 	}
-	if len(tally.PartialDecryptions) < cfg.PublicKey.Threshold {
-		return ErrThresholdQuorum
+	if qRes, qErr := accordcore.TryCheckThresholdPartialsQuorum(accordcore.ThresholdPartialsCheckReq{
+		Threshold: int64(cfg.PublicKey.Threshold), Partials: pMeta,
+	}); qErr != nil {
+		return ErrThresholdDuplicateShare
+	} else if !qRes.Ok {
+		return mapAccordCoreErr(qRes.Code, false, true, nil)
 	}
 	if err := runParallelOrdered(len(tally.PartialDecryptions), 0, func(i int) error {
 		return verifyThresholdPartialDecryptionValidated(cfg, snap, tally.PartialDecryptions[i])

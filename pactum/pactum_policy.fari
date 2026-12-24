@@ -1,0 +1,788 @@
+fari 5
+
+export application pactum_policy
+
+profile
+    name "pactum_policy"
+    max_loop_steps 2097152
+    max_alloc_bytes 33554432
+    max_call_depth 32
+end
+
+export record ValidationIssueRecord
+    field: Utf8<0, 256>
+    code: Utf8<0, 64>
+    message: Utf8<0, 512>
+end
+
+export record SimpleOutcome
+    ok: Bool
+    message: Utf8<0, 256>
+end
+
+export record TimestampOutcome
+    ok: Bool
+    unix_sec: Int64
+    nsec: Int64
+    canonical_utc: Utf8<0, 128>
+    err_msg: Utf8<0, 256>
+end
+
+export record PolicyValidationInput
+    schema: Utf8<0, 128>
+    party_id: Utf8<0, 256>
+    has_tools: Bool
+    has_tools_allowed: Bool
+    tools_allowed: Seq<Utf8<0, 256>, 0, 256>
+    has_tools_required: Bool
+    tools_required: Seq<Utf8<0, 256>, 0, 256>
+    has_data_regions: Bool
+    data_regions: Seq<Utf8<0, 256>, 0, 256>
+    has_budget: Bool
+    has_currency: Bool
+    currency: Utf8<0, 64>
+    has_min_cents: Bool
+    min_cents: Int64
+    has_max_cents: Bool
+    max_cents: Int64
+    has_window: Bool
+    has_earliest: Bool
+    earliest: Utf8<0, 128>
+    has_latest: Bool
+    latest: Utf8<0, 128>
+    has_min_dur: Bool
+    min_dur_sec: Int64
+    has_max_dur: Bool
+    max_dur_sec: Int64
+    has_review: Bool
+    has_min_rev: Bool
+    min_rev: Int64
+    has_max_rev: Bool
+    max_rev: Int64
+    has_req_indep: Bool
+    req_indep: Bool
+    has_req_human: Bool
+    req_human: Bool
+    has_allowed_modes: Bool
+    allowed_modes: Seq<Utf8<0, 256>, 0, 256>
+    has_required_modes: Bool
+    required_modes: Seq<Utf8<0, 256>, 0, 256>
+end
+
+export record PolicyValidationOutcome
+    valid: Bool
+    issues: Seq<ValidationIssueRecord, 0, 128>
+end
+
+pure fn cat256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Utf8<0, 256>
+    let r: Result<Utf8<0, 256>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn cat512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Utf8<0, 512>
+    let r: Result<Utf8<0, 512>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn cat128(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Utf8<0, 128>
+    let r: Result<Utf8<0, 128>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn cmp_utf8(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Int8
+    if str_eq(a, b) then
+        0i8
+    else
+        let la: UInt64 = a.byte_len()
+        let lb: UInt64 = b.byte_len()
+        let lim: UInt64 = if la < lb then la else lb end
+        repeat max_iters 513 with i: UInt64 = 0u64
+            if i >= lim then
+                if la < lb then break -1i8 end
+                if la > lb then break 1i8 end
+                break 0i8
+            end
+            let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+            let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+            if ba < bb then break -1i8 end
+            if ba > bb then break 1i8 end
+            continue(i + 1u64)
+        end
+    end
+end
+
+pure fn cmp_issue(a: ValidationIssueRecord, b: ValidationIssueRecord) -> Int8
+    let cf: Int8 = cmp_utf8(a.field, b.field)
+    if cf != 0i8 then
+        cf
+    else
+        let cc: Int8 = cmp_utf8(a.code, b.code)
+        if cc != 0i8 then cc else cmp_utf8(a.message, b.message) end
+    end
+end
+
+pure fn digit_char(d: Int64) -> Utf8<1, 1>
+    match d
+        0i64 -> "0"
+        1i64 -> "1"
+        2i64 -> "2"
+        3i64 -> "3"
+        4i64 -> "4"
+        5i64 -> "5"
+        6i64 -> "6"
+        7i64 -> "7"
+        8i64 -> "8"
+        _ -> "9"
+    end
+end
+
+pure fn u64_to_str(n: UInt64) -> Utf8<0, 32>
+    if n == 0u64 then
+        "0"
+    else
+        repeat max_iters 24 with cur: UInt64 = n, acc: Utf8<0, 32> = ""
+            if cur == 0u64 then
+                break acc
+            end
+            let d: Int64 = ((cur % 10u64) as Int64)
+            let ch: Utf8<1, 1> = digit_char(d)
+            let nr: Result<Utf8<0, 32>, Unit> = ch.concat(acc)
+            let nxt: Utf8<0, 32> = match nr Ok(v) -> v Err(_) -> acc end
+            continue(cur / 10u64, nxt)
+        end
+    end
+end
+
+pure fn format_2digits(v: Int64) -> Utf8<0, 4>
+    let clamped: Int64 = if v < 0i64 then 0i64 else v end
+    let hi: Utf8<1, 1> = digit_char((clamped / 10i64) % 10i64)
+    let lo: Utf8<1, 1> = digit_char(clamped % 10i64)
+    hi.concat(lo)
+end
+
+pure fn format_4digits(v: Int64) -> Utf8<0, 8>
+    let clamped: Int64 = if v < 0i64 then 0i64 else v end
+    let d0: Utf8<1, 1> = digit_char((clamped / 1000i64) % 10i64)
+    let d1: Utf8<1, 1> = digit_char((clamped / 100i64) % 10i64)
+    let d2: Utf8<1, 1> = digit_char((clamped / 10i64) % 10i64)
+    let d3: Utf8<1, 1> = digit_char(clamped % 10i64)
+    d0.concat(d1).concat(d2).concat(d3)
+end
+
+pure fn is_digit(b: UInt8) -> Bool
+    b >= 48u8 && b <= 57u8
+end
+
+pure fn is_lower_hex(b: UInt8) -> Bool
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn is_ws_ascii(b: UInt8) -> Bool
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+end
+
+pure fn is_upper_alpha(b: UInt8) -> Bool
+    b >= 65u8 && b <= 90u8
+end
+
+pure fn is_ident_byte(b: UInt8) -> Bool
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 58u8 || b == 47u8
+end
+
+export pure fn is_valid_digest(s: Utf8<0, 256>) -> Bool
+    if s.byte_len() != 71u64 then
+        false
+    else
+        if !s.starts_with("sha256:") then
+            false
+        else
+            repeat max_iters 66 with i: UInt64 = 7u64
+                if i >= 71u64 then
+                    break true
+                end
+                let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+                if !is_lower_hex(b) then
+                    break false
+                end
+                continue(i + 1u64)
+            end
+        end
+    end
+end
+
+export pure fn validate_identifier(raw: Utf8<0, 512>, field: Utf8<0, 64>) -> SimpleOutcome
+    let n: UInt64 = raw.byte_len()
+    if n == 0u64 then
+        SimpleOutcome { ok: false, message: cat256(field, " must be non-empty") }
+    else
+        let b0: UInt8 = raw.byte_at(0u64).unwrap_or(0u8)
+        let b_last: UInt8 = raw.byte_at(n - 1u64).unwrap_or(0u8)
+        if is_ws_ascii(b0) || is_ws_ascii(b_last) then
+            SimpleOutcome { ok: false, message: cat256(field, " must not have leading or trailing whitespace") }
+        else
+            if n > 128u64 then
+                SimpleOutcome { ok: false, message: cat256(field, " exceeds 128 bytes") }
+            else
+                let all_ok: Bool = repeat max_iters 130 with i: UInt64 = 0u64
+                    if i >= n then
+                        break true
+                    end
+                    let b: UInt8 = raw.byte_at(i).unwrap_or(0u8)
+                    if !is_ident_byte(b) then
+                        break false
+                    end
+                    continue(i + 1u64)
+                end
+                if all_ok then
+                    SimpleOutcome { ok: true, message: "" }
+                else
+                    SimpleOutcome { ok: false, message: cat256(field, " contains invalid characters (allowed: [A-Za-z0-9._:/-])") }
+                end
+            end
+        end
+    end
+end
+
+export pure fn validate_currency(raw: Utf8<0, 64>) -> SimpleOutcome
+    if raw.byte_len() != 3u64 then
+        SimpleOutcome { ok: false, message: "budget.currency must be a 3-letter uppercase ISO currency code" }
+    else
+        let b0: UInt8 = raw.byte_at(0u64).unwrap_or(0u8)
+        let b1: UInt8 = raw.byte_at(1u64).unwrap_or(0u8)
+        let b2: UInt8 = raw.byte_at(2u64).unwrap_or(0u8)
+        if is_upper_alpha(b0) && is_upper_alpha(b1) && is_upper_alpha(b2) then
+            SimpleOutcome { ok: true, message: "" }
+        else
+            SimpleOutcome { ok: false, message: "budget.currency must be a 3-letter uppercase ISO currency code" }
+        end
+    end
+end
+
+pure fn parse_two_digits(s: Utf8<0, 128>, pos: UInt64) -> Int64
+    let a: UInt8 = s.byte_at(pos).unwrap_or(0u8)
+    let b: UInt8 = s.byte_at(pos + 1u64).unwrap_or(0u8)
+    if !is_digit(a) || !is_digit(b) then
+        -1i64
+    else
+        ((a - 48u8) as Int64) * 10i64 + ((b - 48u8) as Int64)
+    end
+end
+
+pure fn parse_four_digits(s: Utf8<0, 128>, pos: UInt64) -> Int64
+    let hi: Int64 = parse_two_digits(s, pos)
+    let lo: Int64 = parse_two_digits(s, pos + 2u64)
+    if hi < 0i64 || lo < 0i64 then
+        -1i64
+    else
+        hi * 100i64 + lo
+    end
+end
+
+pure fn is_leap_year(y: Int64) -> Bool
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+end
+
+pure fn days_in_month(y: Int64, m: Int64) -> Int64
+    if m == 2i64 then
+        if is_leap_year(y) then 29i64 else 28i64 end
+    else
+        if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 then
+            30i64
+        else
+            31i64
+        end
+    end
+end
+
+pure fn days_from_civil(yr: Int64, mo: Int64, dy: Int64) -> Int64
+    let adj_y: Int64 = if mo <= 2i64 then yr - 1i64 else yr end
+    let era: Int64 = if adj_y >= 0i64 then adj_y / 400i64 else (adj_y - 399i64) / 400i64 end
+    let yoe: Int64 = adj_y - era * 400i64
+    let adj_m: Int64 = if mo > 2i64 then mo - 3i64 else mo + 9i64 end
+    let doy: Int64 = (153i64 * adj_m + 2i64) / 5i64 + dy - 1i64
+    let doe: Int64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+end
+
+pure fn div_floor(a: Int64, b: Int64) -> Int64
+    let q: Int64 = a / b
+    let r: Int64 = a % b
+    if r < 0i64 then q - 1i64 else q end
+end
+
+pure fn strip_trailing_zero_nsec(nsec: Int64) -> (Int64, Int64)
+    repeat max_iters 10 with cur: Int64 = nsec, zeros: Int64 = 0i64
+        if cur == 0i64 || cur % 10i64 != 0i64 then
+            break (cur, zeros)
+        end
+        continue(cur / 10i64, zeros + 1i64)
+    end
+end
+
+pure fn format_frac_trimmed(nsec: Int64) -> Utf8<0, 16>
+    if nsec <= 0i64 || nsec >= 1000000000i64 then
+        ""
+    else
+        let tz: (Int64, Int64) = strip_trailing_zero_nsec(nsec)
+        let digits_s: Utf8<0, 16> = repeat max_iters 10 with cur: Int64 = tz.0, rem: Int64 = 9i64 - tz.1, acc: Utf8<0, 16> = ""
+            if rem <= 0i64 then
+                break acc
+            end
+            let nr: Result<Utf8<0, 16>, Unit> = digit_char(cur % 10i64).concat(acc)
+            let nxt: Utf8<0, 16> = match nr Ok(v) -> v Err(_) -> acc end
+            continue(cur / 10i64, rem - 1i64, nxt)
+        end
+        if digits_s.byte_len() == 0u64 then
+            ""
+        else
+            let r: Result<Utf8<0, 16>, Unit> = ".".concat(digits_s)
+            match r Ok(v) -> v Err(_) -> "" end
+        end
+    end
+end
+
+export pure fn format_utc_rfc3339_nano(unix_sec: Int64, nsec: Int64) -> Utf8<0, 128>
+    let days: Int64 = div_floor(unix_sec, 86400i64)
+    let rem_sec: Int64 = unix_sec - days * 86400i64
+    let hr: Int64 = rem_sec / 3600i64
+    let mn: Int64 = (rem_sec % 3600i64) / 60i64
+    let sc: Int64 = rem_sec % 60i64
+
+    let z: Int64 = days + 719468i64
+    let era: Int64 = if z >= 0i64 then z / 146097i64 else (z - 146096i64) / 146097i64 end
+    let doe: Int64 = z - era * 146097i64
+    let yoe: Int64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: Int64 = yoe + era * 400i64
+    let doy: Int64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: Int64 = (5i64 * doy + 2i64) / 153i64
+    let dy: Int64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let mo: Int64 = if mp < 10i64 then mp + 3i64 else mp - 9i64 end
+    let yr: Int64 = y0 + (if mo <= 2i64 then 1i64 else 0i64 end)
+
+    let date_s: Utf8<0, 128> = cat128(
+        cat128(format_4digits(yr), "-"),
+        cat128(format_2digits(mo), cat128("-", format_2digits(dy)))
+    )
+    let time_s: Utf8<0, 128> = cat128(
+        cat128("T", format_2digits(hr)),
+        cat128(":", cat128(format_2digits(mn), cat128(":", format_2digits(sc))))
+    )
+    let frac_s: Utf8<0, 16> = format_frac_trimmed(nsec)
+    cat128(cat128(date_s, time_s), cat128(frac_s, "Z"))
+end
+
+pure fn ts_err(msg: Utf8<0, 256>) -> TimestampOutcome
+    TimestampOutcome { ok: false, unix_sec: 0i64, nsec: 0i64, canonical_utc: "", err_msg: msg }
+end
+
+pure fn scale_frac_nsec(digits: UInt64, acc: Int64) -> Int64
+    repeat max_iters 10 with rem: UInt64 = 9u64 - digits, s_acc: Int64 = acc
+        if rem == 0u64 then
+            break s_acc
+        end
+        continue(rem - 1u64, s_acc * 10i64)
+    end
+end
+
+export pure fn parse_strict_rfc3339_nano(raw: Utf8<0, 128>) -> TimestampOutcome
+    let n: UInt64 = raw.byte_len()
+    if n < 20u64 || n > 64u64 then
+        ts_err("timestamp must be valid RFC3339 with 'T' and timezone ('Z' or [+-]HH:MM)")
+    else
+        let b4: UInt8 = raw.byte_at(4u64).unwrap_or(0u8)
+        let b7: UInt8 = raw.byte_at(7u64).unwrap_or(0u8)
+        let b10: UInt8 = raw.byte_at(10u64).unwrap_or(0u8)
+        let b13: UInt8 = raw.byte_at(13u64).unwrap_or(0u8)
+        let b16: UInt8 = raw.byte_at(16u64).unwrap_or(0u8)
+        if b4 != 45u8 || b7 != 45u8 || b10 != 84u8 || b13 != 58u8 || b16 != 58u8 then
+            ts_err("timestamp must use canonical RFC3339 separators and uppercase 'T'")
+        else
+            let yr: Int64 = parse_four_digits(raw, 0u64)
+            let mo: Int64 = parse_two_digits(raw, 5u64)
+            let dy: Int64 = parse_two_digits(raw, 8u64)
+            let hr: Int64 = parse_two_digits(raw, 11u64)
+            let mn: Int64 = parse_two_digits(raw, 14u64)
+            let sc: Int64 = parse_two_digits(raw, 17u64)
+            if yr < 0i64 || mo < 1i64 || mo > 12i64 || dy < 1i64 || dy > days_in_month(yr, mo) || hr < 0i64 || hr > 23i64 || mn < 0i64 || mn > 59i64 || sc < 0i64 || sc > 59i64 then
+                ts_err("invalid RFC3339 calendar/time component")
+            else
+                # Optional fractional seconds at index 19
+                let frac_parse: (Bool, UInt64, Int64) = if raw.byte_at(19u64).unwrap_or(0u8) != 46u8 then
+                    (true, 19u64, 0i64)
+                else
+                    repeat max_iters 12 with p: UInt64 = 20u64, digits: UInt64 = 0u64, acc: Int64 = 0i64
+                        if p >= n then
+                            break (false, p, 0i64)
+                        end
+                        let fb: UInt8 = raw.byte_at(p).unwrap_or(0u8)
+                        if !is_digit(fb) then
+                            if digits == 0u64 then
+                                break (false, p, 0i64)
+                            end
+                            break (true, p, scale_frac_nsec(digits, acc))
+                        end
+                        if digits >= 9u64 then
+                            break (false, p, 0i64)
+                        end
+                        continue(p + 1u64, digits + 1u64, acc * 10i64 + ((fb - 48u8) as Int64))
+                    end
+                end
+                if !frac_parse.0 then
+                    ts_err("timestamp fractional seconds must have 1..9 digits")
+                else
+                    let tz_pos: UInt64 = frac_parse.1
+                    let b_tz: UInt8 = raw.byte_at(tz_pos).unwrap_or(0u8)
+                    let tz_res: (Bool, Int64) = if b_tz == 90u8 then
+                        if tz_pos + 1u64 == n then (true, 0i64) else (false, 0i64) end
+                    else
+                        if (b_tz == 43u8 || b_tz == 45u8) && (tz_pos + 6u64 == n) && raw.byte_at(tz_pos + 3u64).unwrap_or(0u8) == 58u8 then
+                            let oh: Int64 = parse_two_digits(raw, tz_pos + 1u64)
+                            let om: Int64 = parse_two_digits(raw, tz_pos + 4u64)
+                            if oh < 0i64 || oh > 23i64 || om < 0i64 || om > 59i64 then
+                                (false, 0i64)
+                            else
+                                let mag: Int64 = oh * 3600i64 + om * 60i64
+                                if b_tz == 45u8 then (true, -mag) else (true, mag) end
+                            end
+                        else
+                            (false, 0i64)
+                        end
+                    end
+                    if !tz_res.0 then
+                        ts_err("timestamp timezone must be 'Z' or [+-]HH:MM")
+                    else
+                        let days: Int64 = days_from_civil(yr, mo, dy)
+                        let unix_sec: Int64 = days * 86400i64 + hr * 3600i64 + mn * 60i64 + sc - tz_res.1
+                        let nsec: Int64 = frac_parse.2
+                        let canon: Utf8<0, 128> = format_utc_rfc3339_nano(unix_sec, nsec)
+                        TimestampOutcome { ok: true, unix_sec: unix_sec, nsec: nsec, canonical_utc: canon, err_msg: "" }
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn compare_instants(a_sec: Int64, a_nsec: Int64, b_sec: Int64, b_nsec: Int64) -> Int8
+    if a_sec < b_sec then
+        -1i8
+    else
+        if a_sec > b_sec then
+            1i8
+        else
+            if a_nsec < b_nsec then -1i8 else if a_nsec > b_nsec then 1i8 else 0i8 end end
+        end
+    end
+end
+
+export pure fn span_seconds_floor(start_sec: Int64, start_nsec: Int64, end_sec: Int64, end_nsec: Int64) -> Int64
+    let raw: Int64 = end_sec - start_sec
+    if end_nsec < start_nsec then raw - 1i64 else raw end
+end
+
+pure fn add_issue(xs: Seq<ValidationIssueRecord, 0, 128>, field: Utf8<0, 256>, code: Utf8<0, 64>, msg: Utf8<0, 512>) -> Seq<ValidationIssueRecord, 0, 128>
+    let item: ValidationIssueRecord = ValidationIssueRecord { field: field, code: code, message: msg }
+    let r: Result<Seq<ValidationIssueRecord, 0, 128>, Unit> = xs.append(item)
+    match r Ok(v) -> v Err(_) -> xs end
+end
+
+pure fn list_has_item(xs: Seq<Utf8<0, 256>, 0, 256>, target: Utf8<0, 256>) -> Bool
+    fold xs init false max_steps 260 |acc, x, _idx|
+        if str_eq(x, target) then
+            fold_break(true)
+        else
+            fold_continue(acc)
+        end
+    end
+end
+
+pure fn indexed_field(prefix: Utf8<0, 64>, idx: UInt64) -> Utf8<0, 256>
+    let s1: Utf8<0, 256> = cat256(prefix, "[")
+    let s2: Utf8<0, 256> = cat256(s1, u64_to_str(idx))
+    cat256(s2, "]")
+end
+
+pure fn validate_id_seq(issues: Seq<ValidationIssueRecord, 0, 128>, prefix: Utf8<0, 64>, xs: Seq<Utf8<0, 256>, 0, 256>) -> Seq<ValidationIssueRecord, 0, 128>
+    fold xs init issues max_steps 260 |cur, item, idx|
+        let f: Utf8<0, 256> = indexed_field(prefix, idx)
+        let r: SimpleOutcome = validate_identifier(item, prefix)
+        if !r.ok then
+            fold_continue(add_issue(cur, f, "invalid_identifier", r.message))
+        else
+            fold_continue(cur)
+        end
+    end
+end
+
+pure fn validate_subset_seq(issues: Seq<ValidationIssueRecord, 0, 128>, req_field: Utf8<0, 256>, msg_prefix: Utf8<0, 256>, allowed: Seq<Utf8<0, 256>, 0, 256>, required: Seq<Utf8<0, 256>, 0, 256>) -> Seq<ValidationIssueRecord, 0, 128>
+    fold required init issues max_steps 260 |cur, item, _idx|
+        if !list_has_item(allowed, item) then
+            let m: Utf8<0, 512> = cat512(cat512(msg_prefix, item), " must also be present in allowed list")
+            fold_continue(add_issue(cur, req_field, "invalid_requirement", m))
+        else
+            fold_continue(cur)
+        end
+    end
+end
+
+export pure fn validate_policy_rules(inp: PolicyValidationInput) -> PolicyValidationOutcome
+    let i0: Seq<ValidationIssueRecord, 0, 128> = []
+
+    # 1. Schema
+    let i1: Seq<ValidationIssueRecord, 0, 128> = if inp.schema.byte_len() == 0u64 then
+        add_issue(i0, "schema", "missing_field", "schema is required")
+    else
+        if !str_eq(inp.schema, "pactum-policy/v1") then
+            add_issue(i0, "schema", "unsupported_schema", "unsupported policy schema; expected pactum-policy/v1")
+        else
+            i0
+        end
+    end
+
+    # 2. Party ID
+    let i2: Seq<ValidationIssueRecord, 0, 128> = if inp.party_id.byte_len() == 0u64 then
+        add_issue(i1, "party_id", "missing_field", "party_id is required")
+    else
+        let pr: SimpleOutcome = validate_identifier(inp.party_id, "party_id")
+        if !pr.ok then
+            add_issue(i1, "party_id", "invalid_identifier", pr.message)
+        else
+            i1
+        end
+    end
+
+    # 3. Tools
+    let i3: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_tools then
+        add_issue(i2, "tools", "missing_field", "tools policy block is required")
+    else
+        let t1: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_tools_allowed then
+            add_issue(i2, "tools.allowed", "missing_field", "tools.allowed is required")
+        else
+            if inp.tools_allowed.len() == 0u64 then
+                add_issue(i2, "tools.allowed", "empty_list", "tools.allowed must declare at least one tool")
+            else
+                validate_id_seq(i2, "tools.allowed", inp.tools_allowed)
+            end
+        end
+        let t2: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_tools_required then
+            add_issue(t1, "tools.required", "missing_field", "tools.required is required (use [] if none)")
+        else
+            let t2a: Seq<ValidationIssueRecord, 0, 128> = validate_id_seq(t1, "tools.required", inp.tools_required)
+            if inp.has_tools_allowed then
+                validate_subset_seq(t2a, "tools.required", "required tool ", inp.tools_allowed, inp.tools_required)
+            else
+                t2a
+            end
+        end
+        t2
+    end
+
+    # 4. Data regions
+    let i4: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_data_regions then
+        add_issue(i3, "data_regions", "missing_field", "data_regions is required")
+    else
+        if inp.data_regions.len() == 0u64 then
+            add_issue(i3, "data_regions", "empty_list", "data_regions must declare at least one allowed region")
+        else
+            validate_id_seq(i3, "data_regions", inp.data_regions)
+        end
+    end
+
+    # 5. Budget
+    let i5: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_budget then
+        add_issue(i4, "budget", "missing_field", "budget policy block is required")
+    else
+        let b1: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_currency then
+            add_issue(i4, "budget.currency", "missing_field", "budget.currency is required")
+        else
+            let cr: SimpleOutcome = validate_currency(inp.currency)
+            if !cr.ok then add_issue(i4, "budget.currency", "invalid_currency", cr.message) else i4 end
+        end
+        let b2: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_min_cents then
+            add_issue(b1, "budget.min_cents", "missing_field", "budget.min_cents is required")
+        else
+            if inp.min_cents < 0i64 then add_issue(b1, "budget.min_cents", "invalid_value", "budget.min_cents cannot be negative") else b1 end
+        end
+        let b3: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_max_cents then
+            add_issue(b2, "budget.max_cents", "missing_field", "budget.max_cents is required")
+        else
+            if inp.max_cents < 0i64 then add_issue(b2, "budget.max_cents", "invalid_value", "budget.max_cents cannot be negative") else b2 end
+        end
+        if inp.has_min_cents && inp.has_max_cents && inp.min_cents > inp.max_cents then
+            add_issue(b3, "budget", "invalid_range", "budget.min_cents cannot exceed budget.max_cents")
+        else
+            b3
+        end
+    end
+
+    # 6. Completion window
+    let i6: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_window then
+        add_issue(i5, "completion_window", "missing_field", "completion_window policy block is required")
+    else
+        let te: TimestampOutcome = if inp.has_earliest then parse_strict_rfc3339_nano(inp.earliest) else ts_err("") end
+        let w1: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_earliest then
+            add_issue(i5, "completion_window.earliest", "missing_field", "completion_window.earliest is required")
+        else
+            if !te.ok then add_issue(i5, "completion_window.earliest", "invalid_timestamp", te.err_msg) else i5 end
+        end
+        let tl: TimestampOutcome = if inp.has_latest then parse_strict_rfc3339_nano(inp.latest) else ts_err("") end
+        let w2: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_latest then
+            add_issue(w1, "completion_window.latest", "missing_field", "completion_window.latest is required")
+        else
+            if !tl.ok then add_issue(w1, "completion_window.latest", "invalid_timestamp", tl.err_msg) else w1 end
+        end
+        let win_valid: Bool = inp.has_earliest && inp.has_latest && te.ok && tl.ok
+        let w3: Seq<ValidationIssueRecord, 0, 128> = if win_valid && compare_instants(te.unix_sec, te.nsec, tl.unix_sec, tl.nsec) >= 0i8 then
+            add_issue(w2, "completion_window", "invalid_range", "completion_window.earliest must be strictly before completion_window.latest")
+        else
+            w2
+        end
+        let w4: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_min_dur then
+            add_issue(w3, "completion_window.min_duration_seconds", "missing_field", "completion_window.min_duration_seconds is required")
+        else
+            if inp.min_dur_sec <= 0i64 then add_issue(w3, "completion_window.min_duration_seconds", "invalid_value", "completion_window.min_duration_seconds must be positive") else w3 end
+        end
+        let w5: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_max_dur then
+            add_issue(w4, "completion_window.max_duration_seconds", "missing_field", "completion_window.max_duration_seconds is required")
+        else
+            if inp.max_dur_sec <= 0i64 then add_issue(w4, "completion_window.max_duration_seconds", "invalid_value", "completion_window.max_duration_seconds must be positive") else w4 end
+        end
+        let w6: Seq<ValidationIssueRecord, 0, 128> = if inp.has_min_dur && inp.has_max_dur && inp.min_dur_sec > inp.max_dur_sec then
+            add_issue(w5, "completion_window", "invalid_range", "completion_window.min_duration_seconds cannot exceed max_duration_seconds")
+        else
+            w5
+        end
+        if win_valid && compare_instants(te.unix_sec, te.nsec, tl.unix_sec, tl.nsec) < 0i8 && inp.has_min_dur && inp.min_dur_sec > 0i64 then
+            let span: Int64 = span_seconds_floor(te.unix_sec, te.nsec, tl.unix_sec, tl.nsec)
+            if inp.min_dur_sec > span then
+                add_issue(w6, "completion_window", "invalid_range", "completion_window span is shorter than min_duration_seconds")
+            else
+                w6
+            end
+        else
+            w6
+        end
+    end
+
+    # 7. Review
+    let i7: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_review then
+        add_issue(i6, "review", "missing_field", "review policy block is required")
+    else
+        let r1: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_min_rev then
+            add_issue(i6, "review.min_reviewers", "missing_field", "review.min_reviewers is required")
+        else
+            if inp.min_rev < 0i64 then add_issue(i6, "review.min_reviewers", "invalid_value", "review.min_reviewers cannot be negative") else i6 end
+        end
+        let r2: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_max_rev then
+            add_issue(r1, "review.max_reviewers", "missing_field", "review.max_reviewers is required")
+        else
+            if inp.max_rev < 0i64 then add_issue(r1, "review.max_reviewers", "invalid_value", "review.max_reviewers cannot be negative") else r1 end
+        end
+        let r3: Seq<ValidationIssueRecord, 0, 128> = if inp.has_min_rev && inp.has_max_rev && inp.min_rev > inp.max_rev then
+            add_issue(r2, "review", "invalid_range", "review.min_reviewers cannot exceed review.max_reviewers")
+        else
+            r2
+        end
+        let r4: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_req_indep then
+            add_issue(r3, "review.require_independent_witness", "missing_field", "review.require_independent_witness is required")
+        else
+            r3
+        end
+        let r5: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_req_human then
+            add_issue(r4, "review.require_human_approval", "missing_field", "review.require_human_approval is required")
+        else
+            r4
+        end
+        let need_at_least_one: Bool = (inp.has_req_indep && inp.req_indep) || (inp.has_req_human && inp.req_human)
+        let r6: Seq<ValidationIssueRecord, 0, 128> = if need_at_least_one && inp.has_max_rev && inp.max_rev == 0i64 then
+            add_issue(r5, "review", "contradictory_review_policy", "review.max_reviewers cannot be 0 when independent witness or human approval is required")
+        else
+            r5
+        end
+        let r7: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_allowed_modes then
+            add_issue(r6, "review.allowed_modes", "missing_field", "review.allowed_modes is required")
+        else
+            if inp.allowed_modes.len() == 0u64 then
+                add_issue(r6, "review.allowed_modes", "empty_list", "review.allowed_modes must declare at least one mode")
+            else
+                validate_id_seq(r6, "review.allowed_modes", inp.allowed_modes)
+            end
+        end
+        let r8: Seq<ValidationIssueRecord, 0, 128> = if !inp.has_required_modes then
+            add_issue(r7, "review.required_modes", "missing_field", "review.required_modes is required (use [] if none)")
+        else
+            let r8a: Seq<ValidationIssueRecord, 0, 128> = validate_id_seq(r7, "review.required_modes", inp.required_modes)
+            if inp.has_allowed_modes then
+                validate_subset_seq(r8a, "review.required_modes", "required review mode ", inp.allowed_modes, inp.required_modes)
+            else
+                r8a
+            end
+        end
+        r8
+    end
+
+    let sorted: Seq<ValidationIssueRecord, 0, 128> = i7.sort(cmp_issue)
+    PolicyValidationOutcome { valid: sorted.len() == 0u64, issues: sorted }
+end
+
+export pure fn currency_is_valid(raw: Utf8<0, 64>) -> Bool
+    validate_currency(raw).ok
+end
+
+export pure fn ident_is_valid(raw: Utf8<0, 512>) -> Bool
+    validate_identifier(raw, "id").ok
+end
+
+export pure fn rfc3339_normalizes_to(raw: Utf8<0, 128>, want: Utf8<0, 128>) -> Bool
+    let o: TimestampOutcome = parse_strict_rfc3339_nano(raw)
+    o.ok && str_eq(o.canonical_utc, want)
+end
+
+export pure fn rfc3339_span_equals(start_s: Utf8<0, 128>, end_s: Utf8<0, 128>, want_secs: Int64) -> Bool
+    let a: TimestampOutcome = parse_strict_rfc3339_nano(start_s)
+    let b: TimestampOutcome = parse_strict_rfc3339_nano(end_s)
+    a.ok && b.ok && span_seconds_floor(a.unix_sec, a.nsec, b.unix_sec, b.nsec) == want_secs
+end
+
+export pure fn sample_policy_valid(party_id: Utf8<0, 256>) -> Bool
+    validate_policy_rules(PolicyValidationInput {
+        schema: "pactum-policy/v1",
+        party_id: party_id,
+        has_tools: true,
+        has_tools_allowed: true,
+        tools_allowed: ["go-test", "read-file"],
+        has_tools_required: true,
+        tools_required: ["go-test"],
+        has_data_regions: true,
+        data_regions: ["us-west"],
+        has_budget: true,
+        has_currency: true,
+        currency: "USD",
+        has_min_cents: true,
+        min_cents: 1000i64,
+        has_max_cents: true,
+        max_cents: 5000i64,
+        has_window: true,
+        has_earliest: true,
+        earliest: "2026-12-14T04:00:00-05:00",
+        has_latest: true,
+        latest: "2026-12-15T12:00:00.900Z",
+        has_min_dur: true,
+        min_dur_sec: 3600i64,
+        has_max_dur: true,
+        max_dur_sec: 7200i64,
+        has_review: true,
+        has_min_rev: true,
+        min_rev: 1i64,
+        has_max_rev: true,
+        max_rev: 3i64,
+        has_req_indep: true,
+        req_indep: true,
+        has_req_human: true,
+        req_human: false,
+        has_allowed_modes: true,
+        allowed_modes: ["witness_attestation"],
+        has_required_modes: true,
+        required_modes: ["witness_attestation"]
+    }).valid
+end

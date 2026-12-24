@@ -11,9 +11,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
 )
 
-// ErrGenerationOverflow is returned when a new fence generation would wrap.
 var ErrGenerationOverflow = errors.New("adapter: fence generation overflow")
 
 type Fence struct {
@@ -26,43 +27,17 @@ type Fence struct {
 type Checkpoint struct {
 	Head       string
 	Generation uint64
-	// Set is true only after RecordCheckpoint stores a non-empty head for
-	// the current generation. The zero Checkpoint is not a checkpoint.
-	Set bool
+	Set        bool
 }
 
-type leaseState int
-
-const (
-	leaseUnissued leaseState = iota
-	leaseActive
-	leaseFencedUnproven
-	leaseFencedProven
-)
-
-type admissionState int
-
-const (
-	admissionOpen admissionState = iota
-	admissionDraining
-	admissionStopped
-)
-
-// AuthorityGuard is the check a destination calls at its mutation.
-// Authorize holds the coordinator lock or shared row lock for the callback.
 type AuthorityGuard interface {
 	Authorize(fence Fence, fn func() error) error
 }
 
-// EpochSealer seals a fenced generation at external destinations before
-// StopAndFence declares fence proof.
 type EpochSealer interface {
 	SealFenceEpoch(ctx context.Context, scope string, generation uint64) error
 }
 
-// FenceCoordinator is the lifecycle and mutation-authorization interface
-// shared by in-memory Coordinator, vault-backed DurableCoordinator, and
-// database-backed SQLCoordinator.
 type FenceCoordinator interface {
 	AuthorityGuard
 	Current() (Fence, error)
@@ -76,9 +51,6 @@ type FenceCoordinator interface {
 	Activate(newOwner, observedHead string) (Fence, error)
 }
 
-// HandoffReady is implemented by FenceCoordinator authorities that can prove
-// a fenced generation has fence proof, stopped admission, and a non-empty
-// checkpoint head before HandoffCoordinatorDir copies state.
 type HandoffReady interface {
 	ReadyForHandoff() error
 }
@@ -86,131 +58,121 @@ type HandoffReady interface {
 var _ FenceCoordinator = (*Coordinator)(nil)
 var _ HandoffReady = (*Coordinator)(nil)
 
-// Coordinator is a synthetic, local, in-memory fencing authority.
-// It cannot prove distributed fencing, anti-rollback, or that a fence
-// survives coordinator process restart. A production durable coordinator
-// is a separate integration. A token copied out of a store is not authority.
-//
-// Lock order: Coordinator.mu is held around the synchronous callback.
-// Callbacks must not call back into Coordinator. Effect dispatch holds the
-// vault lock and only then calls Authorize, so a callback must not call
-// EffectAdapter.Apply either.
 type Coordinator struct {
-	mu            sync.Mutex
-	state         leaseState
-	generation    uint64
-	token         []byte
-	ownerID       string
-	checkpoint    Checkpoint
-	checkpointSet bool
-	fenceProof    bool
-	admission     admissionState
-	inflight      int
-	bound         []*Owner
+	mu         sync.Mutex
+	lease      adaptercore.LeaseState
+	generation uint64
+	token      []byte
+	checkpoint Checkpoint
+	bound      []*Owner
+}
+
+func (c *Coordinator) leaseStateLocked() adaptercore.LeaseState {
+	st := c.lease
+	if st.State == "" {
+		st.State = coordStateUnissued
+	}
+	if st.Admission == "" {
+		st.Admission = coordAdmissionOpen
+	}
+	st.Generation = c.generation
+	st.CheckpointSet = c.checkpoint.Set
+	st.CheckpointGen = c.checkpoint.Generation
+	st.CheckpointHeadNonblank = strings.TrimSpace(c.checkpoint.Head) != ""
+	st.HasToken = len(c.token) > 0
+	return st
 }
 
 func (c *Coordinator) Current() (Fence, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != leaseActive || c.generation == 0 || len(c.token) == 0 || c.ownerID == "" {
+	res, err := adaptercore.TryLeaseCheckCurrent(c.leaseStateLocked())
+	if err != nil || !res.Ok {
 		return Fence{}, ErrFenced
 	}
 	return c.fenceLocked(), nil
 }
 
-// Historical returns the fenced generation's token for evidence.
-// It does not authorize a mutation. Current is the only usable token.
 func (c *Coordinator) Historical() (Fence, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != leaseFencedProven && c.state != leaseFencedUnproven {
-		return Fence{}, ErrFenced
-	}
-	if c.generation == 0 || len(c.token) == 0 {
+	res, err := adaptercore.TryLeaseCheckHistorical(c.leaseStateLocked())
+	if err != nil || !res.Ok {
 		return Fence{}, ErrFenced
 	}
 	return c.fenceLocked(), nil
 }
 
-// Admission reports open, draining, or stopped. Unissued and fenced
-// coordinators report stopped. Draining is the stop that finishes the
-// callback already inside Authorize; because that callback holds mu,
-// a stop does not return while the callback is still running, and other
-// callers observe stopped only after the stop call returns.
 func (c *Coordinator) Admission() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	switch c.admission {
-	case admissionDraining:
-		return "draining"
-	case admissionStopped:
-		return "stopped"
-	default:
-		if c.state != leaseActive {
-			return "stopped"
-		}
-		return "open"
+	mode, err := adaptercore.TryLeaseEffectiveAdmission(c.leaseStateLocked())
+	if err != nil {
+		return coordAdmissionStopped
 	}
+	return mode
 }
 
 func (c *Coordinator) Issue(owner string) (Fence, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := validateID(owner); err != nil {
-		return Fence{}, err
+	ow, ok := boundUTF8(owner, 256)
+	if !ok {
+		return Fence{}, ErrItem
 	}
-	switch c.state {
-	case leaseUnissued:
-		if c.generation != 0 {
-			return Fence{}, ErrActivation
-		}
-		return c.mintLocked(owner)
-	case leaseActive:
-		return Fence{}, ErrConcurrentOwner
-	default:
-		// Replacement is Activate, not a second Issue.
+	res, err := adaptercore.TryLeaseStepIssue(c.leaseStateLocked(), ow, math.MaxUint64)
+	if err != nil {
 		return Fence{}, ErrActivation
 	}
+	if !res.Ok {
+		return Fence{}, mapAdapterErr(res.Err, ErrActivation)
+	}
+	return c.commitMintedLocked(res.Val)
 }
 
 func (c *Coordinator) RecordCheckpoint(head string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if head == "" || strings.TrimSpace(head) == "" {
+	res, err := adaptercore.TryLeaseStepRecordCheckpoint(c.leaseStateLocked(), strings.TrimSpace(head) != "")
+	if err != nil {
 		return ErrActivation
 	}
-	if c.state != leaseActive || c.generation == 0 {
-		return ErrFenced
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrFenced)
 	}
-	c.checkpoint = Checkpoint{Head: head, Generation: c.generation, Set: true}
-	c.checkpointSet = true
+	c.lease = res.Val
+	c.checkpoint = Checkpoint{Head: head, Generation: c.lease.Generation, Set: true}
 	return nil
 }
 
-// StopAdmission refuses new callbacks. An in-flight Authorize call is
-// draining: it already passed the gate and runs to completion because it
-// holds mu. This does not fence the generation and does not edit Outbox.
 func (c *Coordinator) StopAdmission() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state == leaseUnissued || c.generation == 0 {
+	res, err := adaptercore.TryLeaseStepStopAdmission(c.leaseStateLocked())
+	if err != nil {
 		return ErrFenced
 	}
-	return c.drainLocked()
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrFenced)
+	}
+	c.lease = res.Val.F0
+	if res.Val.F1 {
+		c.projectAllLocked()
+	}
+	return nil
 }
 
-// Resume reopens admission for the still-active generation.
-// It does not clear a fence or revive a stopped owner.
 func (c *Coordinator) Resume() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != leaseActive || c.generation == 0 {
+	res, err := adaptercore.TryLeaseStepResume(c.leaseStateLocked())
+	if err != nil {
 		return ErrFenced
 	}
-	if c.admission != admissionStopped || c.inflight != 0 {
-		return ErrActivation
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrActivation)
 	}
-	c.admission = admissionOpen
+	c.lease = res.Val
 	c.projectAllLocked()
 	return nil
 }
@@ -218,126 +180,90 @@ func (c *Coordinator) Resume() error {
 func (c *Coordinator) StopAndFence(owner string) (Fence, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := validateID(owner); err != nil {
-		return Fence{}, err
+	ow, ok := boundUTF8(owner, 256)
+	if !ok {
+		return Fence{}, ErrItem
 	}
-	if c.state != leaseActive || c.generation == 0 || c.ownerID != owner {
+	res, err := adaptercore.TryLeaseStepStopAndFence(c.leaseStateLocked(), ow, false)
+	if err != nil {
 		return Fence{}, ErrFenced
 	}
-	if err := c.drainLocked(); err != nil {
-		return Fence{}, err
+	if !res.Ok {
+		return Fence{}, mapAdapterErr(res.Err, ErrFenced)
 	}
-	c.state = leaseFencedProven
-	c.fenceProof = true
-	// Leave Owner.Active set. Deactivate is the local handoff signal;
-	// Submit fails from the coordinator state even when that flag stays true.
+	if c.lease.Admission != coordAdmissionStopped {
+		c.lease.Admission = coordAdmissionStopped
+		c.projectAllLocked()
+	}
+	c.lease = res.Val
 	return c.fenceLocked(), nil
 }
 
-// DisableFenceProof drops proof supplied by this coordinator.
-// Activation stays refused until a later StopAndFence supplies it again.
 func (c *Coordinator) DisableFenceProof() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.fenceProof = false
-	if c.state == leaseFencedProven {
-		c.state = leaseFencedUnproven
+	if next, err := adaptercore.TryLeaseStepDisableFenceProof(c.leaseStateLocked()); err == nil {
+		c.lease = next
 	}
 }
 
 func (c *Coordinator) Activate(newOwner, observedHead string) (Fence, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := validateID(newOwner); err != nil {
-		return Fence{}, err
+	ow, ok := boundUTF8(newOwner, 256)
+	if !ok {
+		return Fence{}, ErrItem
 	}
-	if c.generation == 0 || c.state == leaseUnissued {
+	res, err := adaptercore.TryLeaseStepActivate(
+		c.leaseStateLocked(), ow, observedHead != "", observedHead == c.checkpoint.Head, math.MaxUint64,
+	)
+	if err != nil {
 		return Fence{}, ErrActivation
 	}
-	if c.state != leaseFencedProven || !c.fenceProof {
-		return Fence{}, ErrActivation
+	if !res.Ok {
+		return Fence{}, mapAdapterErr(res.Err, ErrActivation)
 	}
-	if c.admission != admissionStopped || c.inflight != 0 {
-		return Fence{}, ErrActivation
-	}
-	if !c.checkpointSet || !c.checkpoint.Set || c.checkpoint.Head == "" || c.checkpoint.Generation != c.generation || observedHead == "" || observedHead != c.checkpoint.Head {
-		return Fence{}, ErrActivation
-	}
-	return c.mintLocked(newOwner)
+	return c.commitMintedLocked(res.Val)
 }
 
-// Authorize runs fn only for the active generation, holding c.mu the whole
-// time. fn must not call back into Coordinator. A stopped coordinator
-// refuses the call even when some Owner.Active copy is still true.
 func (c *Coordinator) Authorize(fence Fence, fn func() error) error {
 	if c == nil || fn == nil {
 		return ErrItem
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.admitLocked(fence); err != nil {
-		return err
+	ow, ok := boundUTF8(fence.Owner, 256)
+	if !ok {
+		return ErrFenced
 	}
-	c.inflight++
-	defer func() { c.inflight-- }()
+	tokenMatch := subtle.ConstantTimeCompare(fence.Token, c.token) == 1
+	res, err := adaptercore.TryLeaseCheckAdmit(c.leaseStateLocked(), fence.Generation, ow, tokenMatch)
+	if err != nil {
+		return ErrFenced
+	}
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrFenced)
+	}
+	c.lease.Inflight++
+	defer func() { c.lease.Inflight-- }()
 	return fn()
 }
 
-func (c *Coordinator) admitLocked(fence Fence) error {
-	if c.state != leaseActive || c.generation == 0 || len(c.token) == 0 {
-		return ErrFenced
-	}
-	if fence.Generation != c.generation || fence.Owner != c.ownerID || subtle.ConstantTimeCompare(fence.Token, c.token) != 1 {
-		return ErrFenced
-	}
-	if c.admission != admissionOpen {
-		return ErrAdmissionStopped
-	}
-	return nil
-}
-
-// drainLocked moves open admission to stopped. The callback already inside
-// Authorize holds mu, so inflight is zero here and that callback has finished
-// before StopAdmission or StopAndFence returns. New callers then see stopped,
-// not draining. Draining stays a separate state so admitted work is not
-// modeled as a fresh refusal.
-func (c *Coordinator) drainLocked() error {
-	if c.admission == admissionStopped && c.inflight == 0 {
-		return nil
-	}
-	c.admission = admissionDraining
-	if c.inflight != 0 {
-		c.admission = admissionOpen
-		return ErrActivation
-	}
-	c.admission = admissionStopped
-	c.projectAllLocked()
-	return nil
-}
-
-func (c *Coordinator) mintLocked(owner string) (Fence, error) {
-	if c.generation == math.MaxUint64 {
-		return Fence{}, ErrGenerationOverflow
-	}
+func (c *Coordinator) commitMintedLocked(next adaptercore.LeaseState) (Fence, error) {
 	token := make([]byte, 32)
 	if _, err := rand.Read(token); err != nil {
 		return Fence{}, err
 	}
-	c.generation++
 	c.token = token
-	c.ownerID = owner
-	c.state = leaseActive
-	c.fenceProof = false
-	c.admission = admissionOpen
-	c.inflight = 0
+	c.lease = next
+	c.generation = next.Generation
 	c.checkpoint = Checkpoint{}
-	c.checkpointSet = false
 	c.projectAllLocked()
 	return c.fenceLocked(), nil
 }
 
 func (c *Coordinator) fenceLocked() Fence {
-	return Fence{Version: Version, Generation: c.generation, Owner: c.ownerID, Token: append([]byte(nil), c.token...)}
+	return Fence{Version: Version, Generation: c.generation, Owner: c.lease.OwnerId, Token: append([]byte(nil), c.token...)}
 }
 
 func (c *Coordinator) register(o *Owner) {
@@ -364,27 +290,20 @@ func (c *Coordinator) projectLocked(o *Owner) {
 		o.Admission = false
 		return
 	}
-	match := c.state == leaseActive && c.generation > 0 && o.ID == c.ownerID && o.Fence.Generation == c.generation && subtle.ConstantTimeCompare(o.Fence.Token, c.token) == 1
+	st := c.leaseStateLocked()
+	match := st.State == coordStateActive && st.Generation > 0 && o.ID == st.OwnerId && o.Fence.Generation == st.Generation && subtle.ConstantTimeCompare(o.Fence.Token, c.token) == 1
 	o.Active = match
-	o.Admission = match && c.admission == admissionOpen
+	o.Admission = match && st.Admission == coordAdmissionOpen
 }
 
-// ReadyForHandoff reports whether this coordinator is fenced with proof,
-// stopped for admission, drained, and holding a non-empty checkpoint head for
-// the fenced generation.
 func (c *Coordinator) ReadyForHandoff() error {
 	if c == nil {
 		return ErrActivation
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != leaseFencedProven || !c.fenceProof {
-		return ErrActivation
-	}
-	if c.admission != admissionStopped || c.inflight != 0 {
-		return ErrActivation
-	}
-	if !c.checkpointSet || !c.checkpoint.Set || c.checkpoint.Head == "" || c.checkpoint.Generation != c.generation {
+	res, err := adaptercore.TryLeaseReadyForHandoff(c.leaseStateLocked())
+	if err != nil || !res.Ok {
 		return ErrActivation
 	}
 	return nil
@@ -398,10 +317,6 @@ func isNilCoordinator(coord FenceCoordinator) bool {
 	return v.Kind() == reflect.Ptr && v.IsNil()
 }
 
-// HandoffCoordinatorDir copies src to dst only after coord proves via
-// HandoffReady that it is fenced with proof, stopped for admission, and
-// holding a non-empty checkpoint head for the fenced generation. Coordinators
-// or wrappers that do not implement HandoffReady fail closed with ErrActivation.
 func HandoffCoordinatorDir(coord FenceCoordinator, src, dst string) error {
 	if isNilCoordinator(coord) {
 		return ErrActivation
@@ -413,15 +328,12 @@ func HandoffCoordinatorDir(coord FenceCoordinator, src, dst string) error {
 	if err := hr.ReadyForHandoff(); err != nil {
 		return err
 	}
-	if _, err := coord.Historical(); err != nil || coord.Admission() != "stopped" {
+	if _, err := coord.Historical(); err != nil || coord.Admission() != coordAdmissionStopped {
 		return ErrActivation
 	}
 	return CopyPrivateDir(src, dst)
 }
 
-// HandoffPrivateDir copies src to dst only after coord is fenced, drained,
-// and holding a non-empty checkpoint head. The copy is still not activation.
-// Rollback is a later generation via Activate, not a reuse of this one.
 func HandoffPrivateDir(coord *Coordinator, src, dst string) error {
 	if coord == nil {
 		return ErrActivation
@@ -429,8 +341,6 @@ func HandoffPrivateDir(coord *Coordinator, src, dst string) error {
 	return HandoffCoordinatorDir(coord, src, dst)
 }
 
-// Owner is one local compute host. Active is a projection, not the authority.
-// Submit asks the coordinator again at the mutation.
 type Owner struct {
 	ID        string
 	Fence     Fence
@@ -443,10 +353,7 @@ type Owner struct {
 }
 
 func (o *Owner) isRetired() bool {
-	if o == nil {
-		return true
-	}
-	return o.retired.Load()
+	return o == nil || o.retired.Load()
 }
 
 func (o *Owner) Submit(env RoutingEnvelope, fence Fence) (AuthenticatedResponse, error) {
@@ -458,13 +365,9 @@ func (o *Owner) Submit(env RoutingEnvelope, fence Fence) (AuthenticatedResponse,
 		base.Error = ErrFenced.Error()
 		return base, ErrFenced
 	}
-	var (
-		resp     AuthenticatedResponse
-		applyErr error
-		ran      bool
-	)
-	// Authority is the coordinator at this call, not the Active flag copied
-	// when the owner was bound. A stop that never cleared Active still fences.
+	var resp AuthenticatedResponse
+	var applyErr error
+	var ran bool
 	err := o.coord.Authorize(fence, func() error {
 		if o.isRetired() || o.ID == "" || o.ID != fence.Owner || env.Generation == 0 || env.Generation != fence.Generation || !FencesEqual(o.Fence, fence) {
 			return ErrFenced
@@ -515,7 +418,7 @@ func BindCoordinatorOwner(coord FenceCoordinator, id string, fence Fence, inner 
 	match := err == nil && cur.Generation > 0 && id == cur.Owner && FencesEqual(o.Fence, cur)
 	o.stateMu.Lock()
 	o.Active = match
-	o.Admission = match && coord.Admission() == "open"
+	o.Admission = match && coord.Admission() == coordAdmissionOpen
 	o.stateMu.Unlock()
 	return o
 }

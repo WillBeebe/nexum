@@ -1,0 +1,28 @@
+{
+  "schema": "pactum-policy/v1",
+  "party_id": "acme-requester",
+  "tools": {
+    "allowed": ["git-diff", "go-test", "read-file", "static-check"],
+    "required": ["go-test", "read-file"]
+  },
+  "data_regions": ["eu-central", "us-west"],
+  "budget": {
+    "currency": "USD",
+    "min_cents": 5000,
+    "max_cents": 25000
+  },
+  "completion_window": {
+    "earliest": "2026-12-14T09:00:00Z",
+    "latest": "2026-12-18T18:00:00Z",
+    "min_duration_seconds": 3600,
+    "max_duration_seconds": 86400
+  },
+  "review": {
+    "min_reviewers": 1,
+    "max_reviewers": 3,
+    "require_independent_witness": true,
+    "require_human_approval": false,
+    "allowed_modes": ["human_signoff", "repro_check", "witness_attestation"],
+    "required_modes": ["witness_attestation"]
+  }
+}

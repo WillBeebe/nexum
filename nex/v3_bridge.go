@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/internal/he"
+	"github.com/WillBeebe/nexum/v3/nex/internal/accordcore"
+	"github.com/WillBeebe/nexum/v3/nex/internal/sodcore"
 )
 
 // Domain separators for Nexum v3 R1+R2 integration seams.
@@ -51,34 +53,13 @@ func (v *CausalSoDValidator) Graph() *CausalSoDGraph {
 	return v.graph
 }
 
-// PrepareSoD builds an immutable single-compile SoDValidator snapshot bound to
-// (v.graph, spec) for repeated ValidateSoD checks across ProtocolSpecV3.Validate()
-// and VerifyProtocolV3Transcript() without re-exporting or recompiling per action.
-func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
-	if v == nil || v.graph == nil {
-		return v
-	}
-	bundle, err := v.graph.ExportProofBundle()
-	if err != nil {
-		return &preparedCausalSoDValidator{initErr: err}
-	}
-
-	actorByID := make(map[string]ActorIdentity, len(bundle.Actors))
-	for _, a := range bundle.Actors {
-		actorByID[a.ID] = a
-	}
-
-	existingStages := make(map[string]StageArtifactEvent, len(bundle.Stages))
-	origHasWorker := make(map[string]bool, len(bundle.Stages)+len(spec.Stages))
-	baseStages := make([]StageArtifactEvent, 0, len(bundle.Stages)+len(spec.Stages))
-	for _, st := range bundle.Stages {
+func synthesizeSpecStages(bundleStages []StageArtifactEvent, spec ProtocolSpecV3, bumpOnParentDissent bool) ([]StageArtifactEvent, map[string]StageSpec, []string) {
+	existingStages := make(map[string]StageArtifactEvent, len(bundleStages)+len(spec.Stages))
+	baseStages := make([]StageArtifactEvent, 0, len(bundleStages)+len(spec.Stages))
+	for _, st := range bundleStages {
 		existingStages[st.StageID] = st
-		if st.WorkerID != "" {
-			origHasWorker[st.StageID] = true
-		}
 		baseStages = append(baseStages, st)
 	}
-
 	specStageByID := make(map[string]StageSpec, len(spec.Stages))
 	parentStages := make(map[string][]string, len(spec.Stages))
 	for _, st := range spec.Stages {
@@ -89,7 +70,6 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 			parentStages[tr.To] = append(parentStages[tr.To], tr.From)
 		}
 	}
-
 	orderedIDs := specStageTopoOrder(spec)
 	for _, sid := range orderedIDs {
 		if _, present := existingStages[sid]; present {
@@ -110,19 +90,41 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 				}
 			}
 		}
-		if hasParentDissent {
+		if bumpOnParentDissent && hasParentDissent {
 			gen++
 		}
 		ev := StageArtifactEvent{
-			StageID:          st.ID,
-			Generation:       gen,
-			ParentStageIDs:   parents,
+			StageID: st.ID, Generation: gen, ParentStageIDs: parents,
 			TaintPropagating: len(st.AllowedWorkers) == 0 && len(parents) > 0,
 		}
 		existingStages[st.ID] = ev
 		baseStages = append(baseStages, ev)
 	}
+	return baseStages, specStageByID, orderedIDs
+}
 
+// PrepareSoD builds an immutable single-compile SoDValidator snapshot bound to
+// (v.graph, spec) for repeated ValidateSoD checks across ProtocolSpecV3.Validate()
+// and VerifyProtocolV3Transcript() without re-exporting or recompiling per action.
+func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
+	if v == nil || v.graph == nil {
+		return v
+	}
+	bundle, err := v.graph.ExportProofBundle()
+	if err != nil {
+		return &preparedCausalSoDValidator{initErr: err}
+	}
+	actorByID := make(map[string]ActorIdentity, len(bundle.Actors))
+	for _, a := range bundle.Actors {
+		actorByID[a.ID] = a
+	}
+	origHasWorker := make(map[string]bool, len(bundle.Stages))
+	for _, st := range bundle.Stages {
+		if st.WorkerID != "" {
+			origHasWorker[st.StageID] = true
+		}
+	}
+	baseStages, specStageByID, _ := synthesizeSpecStages(bundle.Stages, spec, true)
 	baseIdxByID := make(map[string]int, len(baseStages))
 	seededStages := make([]StageArtifactEvent, len(baseStages))
 	anyRemediation := false
@@ -133,15 +135,10 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 			anyRemediation = true
 		}
 	}
-
 	seededWorkerMask := make(map[string]bool, len(spec.Stages))
 	for _, st := range spec.Stages {
 		idx, ok := baseIdxByID[st.ID]
-		if !ok {
-			continue
-		}
-		cur := seededStages[idx]
-		if cur.WorkerID != "" || len(st.AllowedWorkers) == 0 {
+		if !ok || seededStages[idx].WorkerID != "" || len(st.AllowedWorkers) == 0 {
 			continue
 		}
 		allRegistered := true
@@ -154,7 +151,7 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 		if !allRegistered {
 			continue
 		}
-		seeded := cloneStageArtifactEvent(cur)
+		seeded := cloneStageArtifactEvent(seededStages[idx])
 		seeded.WorkerID = st.AllowedWorkers[0]
 		for _, extraW := range st.AllowedWorkers[1:] {
 			if extraW != seeded.WorkerID && !slices.Contains(seeded.DelegatorChain, extraW) {
@@ -164,28 +161,17 @@ func (v *CausalSoDValidator) PrepareSoD(spec ProtocolSpecV3) SoDValidator {
 		seededStages[idx] = seeded
 		seededWorkerMask[st.ID] = true
 	}
-
 	compiledSeeded, compiledErr := compileCausalSoDInternal(bundle.Actors, seededStages, bundle.Edges, bundle.Policy, false)
 	var baseVerifyErr error
 	if compiledErr == nil {
 		baseVerifyErr = compiledSeeded.verifyAll(false)
 	}
-
 	return &preparedCausalSoDValidator{
-		bundle:           bundle,
-		actorByID:        actorByID,
-		spec:             spec,
-		specStageByID:    specStageByID,
-		baseStages:       baseStages,
-		seededStages:     seededStages,
-		baseIdxByID:      baseIdxByID,
-		origHasWorker:    origHasWorker,
-		seededWorkerMask: seededWorkerMask,
-		anyRemediation:   anyRemediation,
-		compiledSeeded:   compiledSeeded,
-		compiledErr:      compiledErr,
-		baseVerifyErr:    baseVerifyErr,
-		actionCache:      make(map[preparedSoDActionKey]error, len(spec.Stages)*4),
+		bundle: bundle, actorByID: actorByID, spec: spec, specStageByID: specStageByID,
+		baseStages: baseStages, seededStages: seededStages, baseIdxByID: baseIdxByID,
+		origHasWorker: origHasWorker, seededWorkerMask: seededWorkerMask, anyRemediation: anyRemediation,
+		compiledSeeded: compiledSeeded, compiledErr: compiledErr, baseVerifyErr: baseVerifyErr,
+		actionCache: make(map[preparedSoDActionKey]error, len(spec.Stages)*4),
 	}
 }
 
@@ -257,35 +243,21 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 		return newCausalErr(action.StageID, action.ActorID, string(normRole), "unknown stage", ErrCausalSoDViolation)
 	}
 
-	// Fast single-compile evaluation when the prepared DAG compiled and verified cleanly
-	// without active remediation/blocking-dissenter edges.
 	if !p.anyRemediation && p.compiledErr == nil && p.baseVerifyErr == nil {
 		c := p.compiledSeeded
 		aIdx := c.actorIdx[action.ActorID]
 		st := c.stages[sIdx]
-
 		switch normRole {
 		case StageRoleReviewer:
-			if c.isCausalWriter(sIdx, aIdx) {
-				if c.isBaseWriter(sIdx, aIdx) {
-					return newCausalErr(st.StageID, action.ActorID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation)
-				}
-				return newCausalErr(st.StageID, action.ActorID, StageRoleReviewer, "reviewer shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+			if err := c.checkActorOverlap(st.StageID, action.ActorID, StageRoleReviewer, sIdx, aIdx); err != nil {
+				return err
 			}
 			if c.policy.RequireCrossFamilyAllStages && !slices.Contains(st.Reviewers, action.ActorID) {
-				if err := c.checkCrossFamilyActor(sIdx, action.ActorID, false); err != nil {
-					return err
-				}
+				return c.checkCrossFamilyActor(sIdx, action.ActorID, false)
 			}
 			return nil
 		case StageRoleDecider:
-			if c.isCausalWriter(sIdx, aIdx) {
-				if c.isBaseWriter(sIdx, aIdx) {
-					return newCausalErr(st.StageID, action.ActorID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation)
-				}
-				return newCausalErr(st.StageID, action.ActorID, StageRoleDecider, "decider shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
-			}
-			return nil
+			return c.checkActorOverlap(st.StageID, action.ActorID, StageRoleDecider, sIdx, aIdx)
 		case StageRoleWorker:
 			if stSpec, ok := p.specStageByID[action.StageID]; ok && !p.origHasWorker[action.StageID] &&
 				p.seededWorkerMask[action.StageID] && len(stSpec.AllowedWorkers) == 1 && stSpec.AllowedWorkers[0] == action.ActorID {
@@ -294,8 +266,6 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 		}
 	}
 
-	// Fallback for remediation stages, blocking dissenters, multi-worker unseeded diffs, or invalid base graphs:
-	// still skips ExportProofBundle, NewEmptyCausalSoDGraph, RegisterActor, AddStage, and specStageTopoOrder.
 	stages := make([]StageArtifactEvent, len(p.seededStages))
 	for i := range p.seededStages {
 		if normRole == StageRoleWorker && i == sIdx && p.seededWorkerMask[action.StageID] {
@@ -304,12 +274,11 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 			stages[i] = cloneStageArtifactEvent(p.seededStages[i])
 		}
 	}
-
 	if stSpec, ok := p.specStageByID[action.StageID]; ok && normRole == StageRoleDecider {
 		cur := stages[sIdx]
 		if cur.RemediationAuth != nil && len(cur.Reviewers) == 0 && len(stSpec.AllowedWitnesses) > 0 {
 			for _, wID := range stSpec.AllowedWitnesses {
-				if err := p.applyStageActionToSlice(&stages[sIdx], action.StageID, wID, StageRoleReviewer); err != nil {
+				if err := applyStageAction(&stages[sIdx], action.StageID, wID, StageRoleReviewer); err != nil {
 					return err
 				}
 				c, err := compileCausalSoDInternal(p.bundle.Actors, stages, p.bundle.Edges, p.bundle.Policy, false)
@@ -322,8 +291,7 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 			}
 		}
 	}
-
-	if err := p.applyStageActionToSlice(&stages[sIdx], action.StageID, action.ActorID, normRole); err != nil {
+	if err := applyStageAction(&stages[sIdx], action.StageID, action.ActorID, normRole); err != nil {
 		return err
 	}
 	c, err := compileCausalSoDInternal(p.bundle.Actors, stages, p.bundle.Edges, p.bundle.Policy, false)
@@ -331,51 +299,6 @@ func (p *preparedCausalSoDValidator) evalAction(action SoDAction, normRole Stage
 		return err
 	}
 	return c.verifyAll(false)
-}
-
-func (p *preparedCausalSoDValidator) applyStageActionToSlice(cand *StageArtifactEvent, stageID, actorID string, normRole StageActionRole) error {
-	switch normRole {
-	case StageRoleWorker:
-		if cand.WorkerID == "" {
-			cand.WorkerID = actorID
-		} else if cand.WorkerID != actorID {
-			if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID != actorID {
-				return newCausalErr(stageID, actorID, string(normRole), fmt.Sprintf("worker %q conflicts with authorized_worker_id %q", actorID, cand.RemediationAuth.AuthorizedWorkerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-			if !slices.Contains(cand.DelegatorChain, actorID) {
-				cand.DelegatorChain = append(cand.DelegatorChain, actorID)
-			}
-		}
-	case StageRoleDelegator:
-		if !slices.Contains(cand.DelegatorChain, actorID) {
-			cand.DelegatorChain = append(cand.DelegatorChain, actorID)
-		}
-	case StageRoleReviewer:
-		if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID == actorID {
-			return newCausalErr(stageID, actorID, string(normRole), "authorized remediator is permanently stripped from Reviewers", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if !slices.Contains(cand.Reviewers, actorID) {
-			cand.Reviewers = append(cand.Reviewers, actorID)
-		}
-	case StageRoleBlockingDissenter:
-		if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID == actorID {
-			return newCausalErr(stageID, actorID, string(normRole), "authorized remediator is permanently stripped from Reviewers", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if !slices.Contains(cand.Reviewers, actorID) {
-			cand.Reviewers = append(cand.Reviewers, actorID)
-		}
-		if !slices.Contains(cand.BlockingDissenters, actorID) {
-			cand.BlockingDissenters = append(cand.BlockingDissenters, actorID)
-		}
-	case StageRoleDecider:
-		if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID == actorID {
-			return newCausalErr(stageID, actorID, string(normRole), "authorized remediator is permanently stripped from Deciders", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if !slices.Contains(cand.Deciders, actorID) {
-			cand.Deciders = append(cand.Deciders, actorID)
-		}
-	}
-	return nil
 }
 
 // ValidateSoD evaluates action against an immutable snapshot clone of the
@@ -386,149 +309,7 @@ func (v *CausalSoDValidator) ValidateSoD(spec ProtocolSpecV3, action SoDAction) 
 	if v == nil || v.graph == nil {
 		return newCausalErr(action.StageID, action.ActorID, action.Role, "nil causal SoD graph", ErrCausalSoDViolation)
 	}
-	normRole, ok := normalizeStageActionRole(action.Role)
-	if !ok {
-		return newCausalErr(action.StageID, action.ActorID, action.Role, fmt.Sprintf("unknown stage action role %q", action.Role), ErrCausalSoDViolation)
-	}
-
-	bundle, err := v.graph.ExportProofBundle()
-	if err != nil {
-		return err
-	}
-	actorByID := make(map[string]ActorIdentity, len(bundle.Actors))
-	for _, a := range bundle.Actors {
-		actorByID[a.ID] = a
-	}
-	actor, exists := actorByID[action.ActorID]
-	if !exists {
-		return newCausalErr(action.StageID, action.ActorID, string(normRole), "unregistered actor in CausalSoDGraph", ErrCausalSoDViolation)
-	}
-	if err := checkActorModelFamilyMatch(action.StageID, actor, action.Role, action.ModelFamily); err != nil {
-		return err
-	}
-
-	working := NewEmptyCausalSoDGraph(bundle.Policy)
-	for _, a := range bundle.Actors {
-		if err := working.RegisterActor(a); err != nil {
-			return err
-		}
-	}
-
-	existingStages := make(map[string]StageArtifactEvent, len(bundle.Stages))
-	for _, st := range bundle.Stages {
-		existingStages[st.StageID] = st
-		if err := working.AddStage(st); err != nil {
-			return err
-		}
-	}
-
-	specStageByID := make(map[string]StageSpec, len(spec.Stages))
-	parentStages := make(map[string][]string, len(spec.Stages))
-	for _, st := range spec.Stages {
-		specStageByID[st.ID] = st
-	}
-	for _, tr := range spec.Transitions {
-		if !slices.Contains(parentStages[tr.To], tr.From) {
-			parentStages[tr.To] = append(parentStages[tr.To], tr.From)
-		}
-	}
-
-	// Register any spec stages not yet added to the graph in topological order
-	// so synthesized generations are monotonically >= max(parent.Generation) and
-	// static Validate() can check cross-stage taint propagation and AllowedWorkers.
-	orderedIDs := specStageTopoOrder(spec)
-	for _, sid := range orderedIDs {
-		if _, present := existingStages[sid]; present {
-			continue
-		}
-		st := specStageByID[sid]
-		parents := slices.Clone(parentStages[sid])
-		slices.Sort(parents)
-		gen := 1
-		hasParentDissent := false
-		for _, pid := range parents {
-			if pst, ok := existingStages[pid]; ok {
-				if pst.Generation > gen {
-					gen = pst.Generation
-				}
-				if len(pst.BlockingDissenters) > 0 {
-					hasParentDissent = true
-				}
-			}
-		}
-		if hasParentDissent {
-			gen++
-		}
-		ev := StageArtifactEvent{
-			StageID:          st.ID,
-			Generation:       gen,
-			ParentStageIDs:   parents,
-			TaintPropagating: len(st.AllowedWorkers) == 0 && len(parents) > 0,
-		}
-		if err := working.AddStage(ev); err != nil {
-			return err
-		}
-		existingStages[st.ID] = ev
-	}
-
-	for _, edge := range bundle.Edges {
-		if err := working.AddSubLeaseEdge(edge); err != nil {
-			return err
-		}
-	}
-
-	// Seed declared AllowedWorkers onto stages that do not yet have a recorded
-	// WorkerID in the snapshot so static Validate() catches fork-tainted
-	// AllowedWitnesses / AllowedDeciders before runtime execution begins.
-	for _, st := range spec.Stages {
-		cur, ok := existingStages[st.ID]
-		if !ok || cur.WorkerID != "" || len(st.AllowedWorkers) == 0 {
-			continue
-		}
-		if st.ID == action.StageID && normRole == StageRoleWorker {
-			continue
-		}
-		allRegistered := true
-		for _, wID := range st.AllowedWorkers {
-			if _, ok := actorByID[wID]; !ok {
-				allRegistered = false
-				break
-			}
-		}
-		if !allRegistered {
-			continue
-		}
-		working.mu.Lock()
-		updated := cloneStageArtifactEvent(working.stages[st.ID])
-		updated.WorkerID = st.AllowedWorkers[0]
-		for _, extraW := range st.AllowedWorkers[1:] {
-			if extraW != updated.WorkerID && !slices.Contains(updated.DelegatorChain, extraW) {
-				updated.DelegatorChain = append(updated.DelegatorChain, extraW)
-			}
-		}
-		working.stages[st.ID] = updated
-		working.dirty = true
-		working.mu.Unlock()
-	}
-
-	// For pre-execution static validation of a remediation stage whose fresh
-	// witnesses are declared in AllowedWitnesses but not yet recorded at runtime,
-	// verify every declared witness first before admitting a declared decider.
-	if stSpec, ok := specStageByID[action.StageID]; ok && normRole == StageRoleDecider {
-		working.mu.Lock()
-		cur := working.stages[action.StageID]
-		needSeed := cur.RemediationAuth != nil && len(cur.Reviewers) == 0 && len(stSpec.AllowedWitnesses) > 0
-		working.mu.Unlock()
-		if needSeed {
-			for _, wID := range stSpec.AllowedWitnesses {
-				if err := working.AdmitStageAction(action.StageID, wID, StageRoleReviewer); err != nil {
-					return err
-				}
-			}
-		}
-	}
-
-	return working.AdmitStageAction(action.StageID, action.ActorID, action.Role)
+	return v.PrepareSoD(spec).ValidateSoD(spec, action)
 }
 
 // AdmitAction enforces Blueprint §7.5 Causal Stage-Scoped SoD at runtime and
@@ -553,57 +334,43 @@ func (v *CausalSoDValidator) AdmitAction(spec ProtocolSpecV3, action SoDAction) 
 	return v.graph.AdmitStageAction(action.StageID, action.ActorID, action.Role)
 }
 
-// AdmitGradedReview verifies a signed ProtocolSpecV3 GradedReview against spec
-// (Ed25519 signature, ChallengeDigest, AllowedWitnesses, ModelFamily) and
-// atomically admits the reviewer into the live CausalSoDGraph. Whenever the
-// review rejects the stage (!rev.Approve || rev.Severity.IsBlocking(policy),
-// matching WitnessQuorum.EvaluateQuorumWithContext), it records the actor in
-// BlockingDissenters via CausalSoDGraph.RecordBlockingDissent so downstream
-// Anti-Dissent-to-Seize-Remediation enforcement applies without any private
-// field access.
-func (v *CausalSoDValidator) AdmitGradedReview(spec ProtocolSpecV3, rev GradedReview) error {
-	if v == nil || v.graph == nil {
-		return newCausalErr(rev.StageID, rev.ReviewerID, StageRoleReviewer, "nil causal SoD graph", ErrCausalSoDViolation)
-	}
-	if rev.ProtocolID != spec.ProtocolID {
-		return ErrProtocolV3Review
-	}
+func findSpecStageAndPub(spec ProtocolSpecV3, stageID, actorID string) (*StageSpec, Public, bool) {
 	var stSpec *StageSpec
 	for i := range spec.Stages {
-		if spec.Stages[i].ID == rev.StageID {
+		if spec.Stages[i].ID == stageID {
 			stSpec = &spec.Stages[i]
 			break
 		}
 	}
-	if stSpec == nil {
-		return ErrProtocolV3Stage
-	}
-	if len(stSpec.AllowedWitnesses) > 0 && !slices.Contains(stSpec.AllowedWitnesses, rev.ReviewerID) {
-		return ErrProtocolV3Review
-	}
-	var rPub Public
-	foundPub := false
 	for _, p := range spec.Participants {
-		if p.ID() == rev.ReviewerID {
-			rPub = p
-			foundPub = true
-			break
+		if p.ID() == actorID {
+			return stSpec, p, true
 		}
 	}
-	if !foundPub {
-		return ErrProtocolV3Signature
+	return stSpec, Public{}, false
+}
+
+// AdmitGradedReview verifies a signed ProtocolSpecV3 GradedReview against spec
+// (Ed25519 signature, ChallengeDigest, AllowedWitnesses, ModelFamily) and
+// atomically admits the reviewer into the live CausalSoDGraph.
+func (v *CausalSoDValidator) AdmitGradedReview(spec ProtocolSpecV3, rev GradedReview) error {
+	if v == nil || v.graph == nil {
+		return newCausalErr(rev.StageID, rev.ReviewerID, StageRoleReviewer, "nil causal SoD graph", ErrCausalSoDViolation)
 	}
-	if !protocolHash(rev.TargetDigest) {
-		return ErrProtocolV3Review
-	}
-	expectedChallenge, err := ComputeReviewChallengeDigest(spec, rev.StageID, rev.TargetDigest)
-	if err != nil || rev.ChallengeDigest != expectedChallenge {
-		return ErrProtocolV3Review
+	stSpec, rPub, foundPub := findSpecStageAndPub(spec, rev.StageID, rev.ReviewerID)
+	targetOK := protocolHash(rev.TargetDigest)
+	expectedChallenge, cErr := ComputeReviewChallengeDigest(spec, rev.StageID, rev.TargetDigest)
+	res, ferr := sodcore.TryCheckBridgeAdmit(sodcore.BridgeAdmitReq{
+		Mode: 0, ProtoMatch: rev.ProtocolID == spec.ProtocolID, StageFound: stSpec != nil,
+		ActorAllowed: stSpec == nil || len(stSpec.AllowedWitnesses) == 0 || slices.Contains(stSpec.AllowedWitnesses, rev.ReviewerID),
+		PubFound: foundPub, TargetHashValid: targetOK, ChallengeMatch: targetOK && cErr == nil && rev.ChallengeDigest == expectedChallenge,
+	})
+	if err := mapSoDCoreErr(res, ferr, rev.StageID, rev.ReviewerID, StageRoleReviewer, ErrProtocolV3Review); err != nil {
+		return err
 	}
 	if err := VerifyGradedReview(rPub, rev); err != nil {
 		return err
 	}
-
 	policy := spec.ReviewPolicy
 	if stSpec.ReviewPolicy != nil {
 		policy = *stSpec.ReviewPolicy
@@ -613,11 +380,7 @@ func (v *CausalSoDValidator) AdmitGradedReview(spec ProtocolSpecV3, rev GradedRe
 		role = StageRoleBlockingDissenter
 	}
 	return v.AdmitAction(spec, SoDAction{
-		ProtocolID:  spec.ProtocolID,
-		StageID:     rev.StageID,
-		ActorID:     rev.ReviewerID,
-		Role:        role,
-		ModelFamily: rev.ModelFamily,
+		ProtocolID: spec.ProtocolID, StageID: rev.StageID, ActorID: rev.ReviewerID, Role: role, ModelFamily: rev.ModelFamily,
 	})
 }
 
@@ -632,43 +395,20 @@ func (v *CausalSoDValidator) AdmitStageReport(spec ProtocolSpecV3, rep StageRepo
 	if err != nil {
 		return ErrProtocolV3Spec
 	}
-	if rep.ProtocolID != spec.ProtocolID || rep.SpecDigest != specDigest {
-		return ErrProtocolV3Transcript
-	}
-	var stSpec *StageSpec
-	for i := range spec.Stages {
-		if spec.Stages[i].ID == rep.StageID {
-			stSpec = &spec.Stages[i]
-			break
-		}
-	}
-	if stSpec == nil {
-		return ErrProtocolV3Stage
-	}
-	if len(stSpec.AllowedWorkers) > 0 && !slices.Contains(stSpec.AllowedWorkers, rep.WorkerID) {
-		return ErrProtocolV3Transcript
-	}
-	var wPub Public
-	foundPub := false
-	for _, p := range spec.Participants {
-		if p.ID() == rep.WorkerID {
-			wPub = p
-			foundPub = true
-			break
-		}
-	}
-	if !foundPub {
-		return ErrProtocolV3Signature
+	stSpec, wPub, foundPub := findSpecStageAndPub(spec, rep.StageID, rep.WorkerID)
+	res, ferr := sodcore.TryCheckBridgeAdmit(sodcore.BridgeAdmitReq{
+		Mode: 1, ProtoMatch: rep.ProtocolID == spec.ProtocolID, DigestOk: true, DigestMatch: rep.SpecDigest == specDigest,
+		StageFound: stSpec != nil, ActorAllowed: stSpec == nil || len(stSpec.AllowedWorkers) == 0 || slices.Contains(stSpec.AllowedWorkers, rep.WorkerID),
+		PubFound: foundPub,
+	})
+	if err := mapSoDCoreErr(res, ferr, rep.StageID, rep.WorkerID, StageRoleWorker, ErrProtocolV3Transcript); err != nil {
+		return err
 	}
 	if err := VerifyStageReport(wPub, rep); err != nil {
 		return err
 	}
 	return v.AdmitAction(spec, SoDAction{
-		ProtocolID:  spec.ProtocolID,
-		StageID:     rep.StageID,
-		ActorID:     rep.WorkerID,
-		Role:        StageRoleWorker,
-		ModelFamily: rep.ModelFamily,
+		ProtocolID: spec.ProtocolID, StageID: rep.StageID, ActorID: rep.WorkerID, Role: StageRoleWorker, ModelFamily: rep.ModelFamily,
 	})
 }
 
@@ -683,42 +423,20 @@ func (v *CausalSoDValidator) AdmitStageTransition(spec ProtocolSpecV3, tr StageT
 	if err != nil {
 		return ErrProtocolV3Spec
 	}
-	if tr.ProtocolID != spec.ProtocolID || tr.SpecDigest != specDigest {
-		return ErrProtocolV3Transition
-	}
-	var fromSpec *StageSpec
-	for i := range spec.Stages {
-		if spec.Stages[i].ID == tr.FromStage {
-			fromSpec = &spec.Stages[i]
-			break
-		}
-	}
-	if fromSpec == nil {
-		return ErrProtocolV3Stage
-	}
-	if len(fromSpec.AllowedDeciders) > 0 && !slices.Contains(fromSpec.AllowedDeciders, tr.DeciderID) {
-		return ErrProtocolV3Transition
-	}
-	var dPub Public
-	foundPub := false
-	for _, p := range spec.Participants {
-		if p.ID() == tr.DeciderID {
-			dPub = p
-			foundPub = true
-			break
-		}
-	}
-	if !foundPub {
-		return ErrProtocolV3Signature
+	fromSpec, dPub, foundPub := findSpecStageAndPub(spec, tr.FromStage, tr.DeciderID)
+	res, ferr := sodcore.TryCheckBridgeAdmit(sodcore.BridgeAdmitReq{
+		Mode: 2, ProtoMatch: tr.ProtocolID == spec.ProtocolID, DigestOk: true, DigestMatch: tr.SpecDigest == specDigest,
+		StageFound: fromSpec != nil, ActorAllowed: fromSpec == nil || len(fromSpec.AllowedDeciders) == 0 || slices.Contains(fromSpec.AllowedDeciders, tr.DeciderID),
+		PubFound: foundPub,
+	})
+	if err := mapSoDCoreErr(res, ferr, tr.FromStage, tr.DeciderID, StageRoleDecider, ErrProtocolV3Transition); err != nil {
+		return err
 	}
 	if err := VerifyStageTransition(dPub, tr); err != nil {
 		return err
 	}
 	return v.AdmitAction(spec, SoDAction{
-		ProtocolID: spec.ProtocolID,
-		StageID:    tr.FromStage,
-		ActorID:    tr.DeciderID,
-		Role:       StageRoleDecider,
+		ProtocolID: spec.ProtocolID, StageID: tr.FromStage, ActorID: tr.DeciderID, Role: StageRoleDecider,
 	})
 }
 
@@ -741,54 +459,17 @@ func (v *CausalSoDValidator) VerifyTranscriptAndProof(spec ProtocolSpecV3, exec 
 	if err != nil {
 		return err
 	}
-
 	replay := NewEmptyCausalSoDGraph(bundle.Policy)
 	for _, a := range bundle.Actors {
 		if err := replay.RegisterActor(a); err != nil {
 			return err
 		}
 	}
-	existingStages := make(map[string]StageArtifactEvent, len(bundle.Stages))
-	for _, st := range bundle.Stages {
-		existingStages[st.StageID] = st
+	allStages, specStageByID, orderedIDs := synthesizeSpecStages(bundle.Stages, spec, false)
+	for _, st := range allStages {
 		if err := replay.AddStage(st); err != nil {
 			return err
 		}
-	}
-	specStageByID := make(map[string]StageSpec, len(spec.Stages))
-	parentStages := make(map[string][]string, len(spec.Stages))
-	for _, st := range spec.Stages {
-		specStageByID[st.ID] = st
-	}
-	for _, tr := range spec.Transitions {
-		if !slices.Contains(parentStages[tr.To], tr.From) {
-			parentStages[tr.To] = append(parentStages[tr.To], tr.From)
-		}
-	}
-	orderedIDs := specStageTopoOrder(spec)
-	for _, sid := range orderedIDs {
-		if _, present := existingStages[sid]; present {
-			continue
-		}
-		st := specStageByID[sid]
-		parents := slices.Clone(parentStages[sid])
-		slices.Sort(parents)
-		gen := 1
-		for _, pid := range parents {
-			if pst, ok := existingStages[pid]; ok && pst.Generation > gen {
-				gen = pst.Generation
-			}
-		}
-		ev := StageArtifactEvent{
-			StageID:          st.ID,
-			Generation:       gen,
-			ParentStageIDs:   parents,
-			TaintPropagating: len(st.AllowedWorkers) == 0 && len(parents) > 0,
-		}
-		if err := replay.AddStage(ev); err != nil {
-			return err
-		}
-		existingStages[sid] = ev
 	}
 	for _, edge := range bundle.Edges {
 		if err := replay.AddSubLeaseEdge(edge); err != nil {
@@ -1034,47 +715,17 @@ type TwoPhaseThresholdAccordBundle struct {
 }
 
 func validateThresholdAuthorityRoster(pk *he.ThresholdPublicKey, authorities []ThresholdAuthority) ([]ThresholdAuthority, error) {
-	if pk == nil {
+	if pk == nil || pk.Validate() != nil {
 		return nil, ErrTwoPhaseSpec
 	}
-	if err := pk.Validate(); err != nil {
+	if res, err := accordcore.TryValidateThresholdRoster(int64(pk.Threshold), int64(pk.Total), toThresholdAuthEntries(authorities)); err != nil || !res.Ok {
 		return nil, ErrTwoPhaseSpec
 	}
-	if len(authorities) != pk.Total {
-		return nil, ErrTwoPhaseSpec
-	}
-	seenIdx := make(map[int]bool, len(authorities))
-	seenActor := make(map[string]bool, len(authorities))
-	seenSig := make(map[string]bool, len(authorities))
 	out := make([]ThresholdAuthority, len(authorities))
 	for i, a := range authorities {
-		if a.Index < 1 || a.Index > pk.Total || seenIdx[a.Index] {
-			return nil, ErrTwoPhaseSpec
-		}
-		if a.Public.Validate() != nil || a.Actor != a.Public.ID() {
-			return nil, ErrTwoPhaseSpec
-		}
-		if seenActor[a.Actor] || seenSig[string(a.Public.Signing)] {
-			return nil, ErrTwoPhaseSpec
-		}
-		seenIdx[a.Index] = true
-		seenActor[a.Actor] = true
-		seenSig[string(a.Public.Signing)] = true
-		out[i] = ThresholdAuthority{
-			Index:  a.Index,
-			Actor:  a.Actor,
-			Public: clonePublic(a.Public),
-		}
+		out[i] = ThresholdAuthority{Index: a.Index, Actor: a.Actor, Public: clonePublic(a.Public)}
 	}
-	slices.SortFunc(out, func(a, b ThresholdAuthority) int {
-		if a.Index < b.Index {
-			return -1
-		}
-		if a.Index > b.Index {
-			return 1
-		}
-		return 0
-	})
+	slices.SortFunc(out, func(a, b ThresholdAuthority) int { return a.Index - b.Index })
 	return out, nil
 }
 
@@ -1383,33 +1034,62 @@ func verifyTwoPhaseThresholdPartialValidated(
 	snap TwoPhaseThresholdSnapshot,
 	partial TwoPhaseThresholdPartialDecryption,
 ) error {
-	if !protocolHash(snap.SpecDigest) ||
-		partial.AccordID != snap.AccordID ||
-		partial.SpecDigest != snap.SpecDigest ||
-		partial.FreezeCommitmentDigest != snap.FreezeCommitmentDigest ||
-		partial.AggregateDigest != snap.AggregateDigest {
-		return ErrTwoPhaseFreezeMismatch
-	}
-	if partial.CreatedAt <= 0 {
-		return ErrTwoPhaseTally
-	}
 	authEntry, ok := findTwoPhaseThresholdAuthority(roster, partial.AuthorityIndex)
-	if !ok || authEntry.Actor != partial.AuthorityActor {
-		return ErrTwoPhaseAuthority
+	expOpts := make([]string, len(snap.Aggregates))
+	for i, agg := range snap.Aggregates {
+		expOpts[i] = agg.OptionID
+	}
+	if res, err := accordcore.TryCheckThresholdPartialMeta(accordcore.ThresholdPartialMetaReq{
+		IsTwoPhase: true, ExpectedAccordId: snap.AccordID, GotAccordId: partial.AccordID,
+		ExpectedSpecDigest: snap.SpecDigest, GotSpecDigest: partial.SpecDigest,
+		ExpectedFreezeDigest: snap.FreezeCommitmentDigest, GotFreezeDigest: partial.FreezeCommitmentDigest,
+		ExpectedAggDigest: snap.AggregateDigest, GotAggDigest: partial.AggregateDigest,
+		CreatedAt: partial.CreatedAt, AuthorityFound: ok, ExpectedActor: authEntry.Actor, GotActor: partial.AuthorityActor,
+		ExpectedOptions: expOpts, GotOptions: expOpts, RoleCountsMatch: true, AllShareIndicesMatch: true,
+	}); err != nil {
+		return ErrTwoPhaseFreezeMismatch
+	} else if !res.Ok {
+		return mapAccordCoreErr(res.Code, true, false, nil)
 	}
 	if err := twoPhaseVerify(authEntry.Public, TwoPhaseThresholdPartialSignDomain, twoPhaseThresholdPartialSignPayload{
-		AccordID:               partial.AccordID,
-		SpecDigest:             partial.SpecDigest,
-		FreezeCommitmentDigest: partial.FreezeCommitmentDigest,
-		AggregateDigest:        partial.AggregateDigest,
-		AuthorityIndex:         partial.AuthorityIndex,
-		AuthorityActor:         partial.AuthorityActor,
-		CreatedAt:              partial.CreatedAt,
-		Options:                partial.Options,
+		AccordID: partial.AccordID, SpecDigest: partial.SpecDigest, FreezeCommitmentDigest: partial.FreezeCommitmentDigest,
+		AggregateDigest: partial.AggregateDigest, AuthorityIndex: partial.AuthorityIndex, AuthorityActor: partial.AuthorityActor,
+		CreatedAt: partial.CreatedAt, Options: partial.Options,
 	}, partial.Signature); err != nil {
 		return err
 	}
-	if len(partial.Options) != len(snap.Aggregates) {
+	gotOpts := make([]string, len(partial.Options))
+	roleMatch, idxMatch := len(partial.Options) == len(snap.Aggregates), true
+	for i, os := range partial.Options {
+		gotOpts[i] = os.OptionID
+		if i < len(snap.Aggregates) {
+			agg := snap.Aggregates[i]
+			if len(os.RoleShares) != len(agg.RoleAggregates) {
+				roleMatch = false
+			}
+			if os.ApproveCountShare.Index != partial.AuthorityIndex || os.ApproveWeightShare.Index != partial.AuthorityIndex ||
+				os.DissentCountShare.Index != partial.AuthorityIndex || os.DissentWeightShare.Index != partial.AuthorityIndex {
+				idxMatch = false
+			}
+			for j := 0; j < len(os.RoleShares) && j < len(agg.RoleAggregates); j++ {
+				rs := os.RoleShares[j]
+				if rs.Role != agg.RoleAggregates[j].Role {
+					roleMatch = false
+				}
+				if rs.ApproveCountShare.Index != partial.AuthorityIndex || rs.ApproveWeightShare.Index != partial.AuthorityIndex {
+					idxMatch = false
+				}
+			}
+		}
+	}
+	if res, err := accordcore.TryCheckThresholdPartialMeta(accordcore.ThresholdPartialMetaReq{
+		IsTwoPhase: true, ExpectedAccordId: snap.AccordID, GotAccordId: partial.AccordID,
+		ExpectedSpecDigest: snap.SpecDigest, GotSpecDigest: partial.SpecDigest,
+		ExpectedFreezeDigest: snap.FreezeCommitmentDigest, GotFreezeDigest: partial.FreezeCommitmentDigest,
+		ExpectedAggDigest: snap.AggregateDigest, GotAggDigest: partial.AggregateDigest,
+		CreatedAt: partial.CreatedAt, AuthorityFound: true, ExpectedActor: authEntry.Actor, GotActor: partial.AuthorityActor,
+		ExpectedOptions: expOpts, GotOptions: gotOpts, RoleCountsMatch: roleMatch, AllShareIndicesMatch: idxMatch,
+	}); err != nil || !res.Ok {
 		return ErrThresholdPartialProof
 	}
 
@@ -1421,45 +1101,17 @@ func verifyTwoPhaseThresholdPartialValidated(
 	checks := make([]shareCheck, 0, len(snap.Aggregates)*4)
 	for i, agg := range snap.Aggregates {
 		os := partial.Options[i]
-		if os.OptionID != agg.OptionID || len(os.RoleShares) != len(agg.RoleAggregates) {
-			return ErrThresholdPartialProof
-		}
-		base := []struct {
-			ct   []byte
-			sh   he.ThresholdPartialShare
-			name string
-		}{
-			{agg.ApproveCountCT, os.ApproveCountShare, thresholdSlotApproveCount},
-			{agg.ApproveWeightCT, os.ApproveWeightShare, thresholdSlotApproveWeight},
-			{agg.DissentCountCT, os.DissentCountShare, thresholdSlotDissentCount},
-			{agg.DissentWeightCT, os.DissentWeightShare, thresholdSlotDissentWeight},
-		}
-		for _, b := range base {
-			if b.sh.Index != partial.AuthorityIndex {
-				return ErrThresholdPartialProof
-			}
-			checks = append(checks, shareCheck{
-				ct:    b.ct,
-				share: b.sh,
-				ctx:   twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, b.name),
-			})
-		}
+		checks = append(checks,
+			shareCheck{agg.ApproveCountCT, os.ApproveCountShare, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveCount)},
+			shareCheck{agg.ApproveWeightCT, os.ApproveWeightShare, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotApproveWeight)},
+			shareCheck{agg.DissentCountCT, os.DissentCountShare, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentCount)},
+			shareCheck{agg.DissentWeightCT, os.DissentWeightShare, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, thresholdSlotDissentWeight)},
+		)
 		for j, ra := range agg.RoleAggregates {
 			rs := os.RoleShares[j]
-			if rs.Role != ra.Role || rs.ApproveCountShare.Index != partial.AuthorityIndex || rs.ApproveWeightShare.Index != partial.AuthorityIndex {
-				return ErrThresholdPartialProof
-			}
 			checks = append(checks,
-				shareCheck{
-					ct:    ra.ApproveCountCT,
-					share: rs.ApproveCountShare,
-					ctx:   twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count"),
-				},
-				shareCheck{
-					ct:    ra.ApproveWeightCT,
-					share: rs.ApproveWeightShare,
-					ctx:   twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight"),
-				},
+				shareCheck{ra.ApproveCountCT, rs.ApproveCountShare, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":count")},
+				shareCheck{ra.ApproveWeightCT, rs.ApproveWeightShare, twoPhaseThresholdContextDigest(snap.SpecDigest, roster, snap.AccordID, snap.FreezeCommitmentDigest, snap.AggregateDigest, agg.OptionID, "role:"+ra.Role+":weight")},
 			)
 		}
 	}
@@ -1544,60 +1196,30 @@ func combineTwoPhaseThresholdResultsVerified(
 	proofOpts := make([]SealedOptionTallyProof, len(snap.Aggregates))
 	pos := 0
 	for i, agg := range snap.Aggregates {
-		appCnt := uVals[pos]
-		appWt := uVals[pos+1]
-		disCnt := uVals[pos+2]
-		disWt := uVals[pos+3]
+		appCnt, appWt, disCnt, disWt := uVals[pos], uVals[pos+1], uVals[pos+2], uVals[pos+3]
 		pos += 4
-
-		if appCnt > snap.ParticipatingCount || disCnt > snap.ParticipatingCount ||
-			appCnt > snap.ParticipatingCount-disCnt ||
-			appWt > snap.ParticipatingWeight || disWt > snap.ParticipatingWeight ||
-			appWt > snap.ParticipatingWeight-disWt {
-			return nil, SealedTallyProof{}, ErrTwoPhaseTally
-		}
-
 		var roleRes []TwoPhaseThresholdRoleResult
 		var roleProofs []SealedRoleTallyProof
+		roleBounds := make([]accordcore.RoleTallyBoundEntry, len(agg.RoleAggregates))
 		if len(agg.RoleAggregates) > 0 {
 			roleRes = make([]TwoPhaseThresholdRoleResult, len(agg.RoleAggregates))
 			roleProofs = make([]SealedRoleTallyProof, len(agg.RoleAggregates))
 			for rIdx, ra := range agg.RoleAggregates {
-				rcVal := uVals[pos]
-				rwVal := uVals[pos+1]
+				rcVal, rwVal := uVals[pos], uVals[pos+1]
 				pos += 2
-				if rcVal > appCnt || rwVal > appWt {
-					return nil, SealedTallyProof{}, ErrTwoPhaseTally
-				}
-				roleRes[rIdx] = TwoPhaseThresholdRoleResult{
-					Role:          ra.Role,
-					ApproveCount:  rcVal,
-					ApproveWeight: rwVal,
-				}
-				roleProofs[rIdx] = SealedRoleTallyProof{
-					Role:          ra.Role,
-					ApproveCount:  rcVal,
-					ApproveWeight: rwVal,
-				}
+				roleBounds[rIdx] = accordcore.RoleTallyBoundEntry{ExpectedRole: ra.Role, GotRole: ra.Role, ApproveCount: rcVal, ApproveWeight: rwVal}
+				roleRes[rIdx] = TwoPhaseThresholdRoleResult{Role: ra.Role, ApproveCount: rcVal, ApproveWeight: rwVal}
+				roleProofs[rIdx] = SealedRoleTallyProof{Role: ra.Role, ApproveCount: rcVal, ApproveWeight: rwVal}
 			}
 		}
-
-		results[i] = TwoPhaseThresholdOptionResult{
-			OptionID:      agg.OptionID,
-			ApproveCount:  appCnt,
-			ApproveWeight: appWt,
-			DissentCount:  disCnt,
-			DissentWeight: disWt,
-			RoleResults:   roleRes,
+		if bRes, bErr := accordcore.TryCheckSealedTallyOptionBounds(accordcore.TallyBoundsReq{
+			ExpectedOptionId: agg.OptionID, GotOptionId: agg.OptionID, PartCount: snap.ParticipatingCount, PartWeight: snap.ParticipatingWeight,
+			ApproveCount: appCnt, ApproveWeight: appWt, DissentCount: disCnt, DissentWeight: disWt, RoleTallies: roleBounds,
+		}); bErr != nil || !bRes.Ok {
+			return nil, SealedTallyProof{}, ErrTwoPhaseTally
 		}
-		proofOpts[i] = SealedOptionTallyProof{
-			OptionID:      agg.OptionID,
-			ApproveCount:  appCnt,
-			ApproveWeight: appWt,
-			DissentCount:  disCnt,
-			DissentWeight: disWt,
-			RoleTallies:   roleProofs,
-		}
+		results[i] = TwoPhaseThresholdOptionResult{OptionID: agg.OptionID, ApproveCount: appCnt, ApproveWeight: appWt, DissentCount: disCnt, DissentWeight: disWt, RoleResults: roleRes}
+		proofOpts[i] = SealedOptionTallyProof{OptionID: agg.OptionID, ApproveCount: appCnt, ApproveWeight: appWt, DissentCount: disCnt, DissentWeight: disWt, RoleTallies: roleProofs}
 	}
 
 	return results, SealedTallyProof{Options: proofOpts}, nil
@@ -1715,29 +1337,22 @@ func FinalizeTwoPhaseThresholdTally(
 		return 0
 	})
 
-	seenIdx := make(map[int]bool, len(sortedPartials))
-	seenActor := make(map[string]bool, len(sortedPartials))
-	var maxPartialAt int64
-	for _, p := range sortedPartials {
-		if seenIdx[p.AuthorityIndex] || seenActor[p.AuthorityActor] {
-			return TwoPhaseThresholdAccordBundle{}, ErrThresholdDuplicateShare
-		}
-		if p.CreatedAt <= 0 || p.CreatedAt < accordBundle.Freeze.FreezeTimestamp || p.CreatedAt < maxBallotCastAt {
-			return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseTally
-		}
-		if p.CreatedAt > maxPartialAt {
-			maxPartialAt = p.CreatedAt
-		}
-		seenIdx[p.AuthorityIndex] = true
-		seenActor[p.AuthorityActor] = true
+	pMeta := make([]accordcore.PartialMetaEntry, len(sortedPartials))
+	for i, p := range sortedPartials {
+		pMeta[i] = accordcore.PartialMetaEntry{AuthorityIndex: int64(p.AuthorityIndex), AuthorityActor: p.AuthorityActor, CreatedAt: p.CreatedAt}
 	}
-	if len(sortedPartials) < pk.Threshold {
-		return TwoPhaseThresholdAccordBundle{}, ErrThresholdQuorum
+	qRes, qErr := accordcore.TryCheckThresholdPartialsQuorum(accordcore.ThresholdPartialsCheckReq{
+		Threshold: int64(pk.Threshold), CheckTimestamps: true,
+		FreezeTs: accordBundle.Freeze.FreezeTimestamp, MaxBallotCastAt: maxBallotCastAt,
+		ExpectedTalliedAt: talliedAt, Partials: pMeta,
+	})
+	if qErr != nil {
+		return TwoPhaseThresholdAccordBundle{}, ErrThresholdDuplicateShare
 	}
-	effectiveTalliedAt := maxPartialAt
-	if talliedAt != 0 && talliedAt != maxPartialAt {
-		return TwoPhaseThresholdAccordBundle{}, ErrTwoPhaseTally
+	if !qRes.Ok {
+		return TwoPhaseThresholdAccordBundle{}, mapAccordCoreErr(qRes.Code, true, false, nil)
 	}
+	effectiveTalliedAt := qRes.MaxPartialAt
 	accord.mu.Lock()
 	sodCtx := accord.sodCtx
 	accord.mu.Unlock()
@@ -1824,7 +1439,6 @@ func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBund
 	if err != nil {
 		return verifiedTwoPhasePreTally{}, err
 	}
-	specDigestHex := hex.EncodeToString(specDigest[:])
 	if spec.ThresholdPublicKey == nil || len(spec.ThresholdAuthorities) == 0 {
 		return verifiedTwoPhasePreTally{}, ErrTwoPhaseSpec
 	}
@@ -1836,221 +1450,20 @@ func verifyTwoPhaseThresholdAccordPreTally(accordBundle TwoPhaseSealedAccordBund
 	if err != nil {
 		return verifiedTwoPhasePreTally{}, err
 	}
-	if !spec.ThresholdPublicKey.Equal(pk) || !thresholdRostersEqual(authorities, specRoster) || !thresholdRostersEqual(roster, specRoster) {
-		return verifiedTwoPhasePreTally{}, ErrTwoPhaseSpec
-	}
-	if !bytes.Equal(pk.NBytes(), spec.PaillierPublicKey) {
+	if !spec.ThresholdPublicKey.Equal(pk) || !thresholdRostersEqual(authorities, specRoster) || !thresholdRostersEqual(roster, specRoster) || !bytes.Equal(pk.NBytes(), spec.PaillierPublicKey) {
 		return verifiedTwoPhasePreTally{}, ErrTwoPhaseSpec
 	}
 	pub, err := pk.Paillier()
 	if err != nil {
 		return verifiedTwoPhasePreTally{}, ErrTwoPhaseSpec
 	}
-
-	participants := make(map[string]Public, len(spec.Participants))
-	for _, p := range spec.Participants {
-		participants[p.ID()] = p
-	}
-	proposers := make(map[string]bool, len(spec.AuthorizedProposers))
-	for _, id := range spec.AuthorizedProposers {
-		proposers[id] = true
-	}
-	attesters := make(map[string]bool)
-	if len(spec.AuthorizedAttesters) > 0 {
-		for _, id := range spec.AuthorizedAttesters {
-			attesters[id] = true
-		}
-	} else {
-		for id := range participants {
-			attesters[id] = true
-		}
-	}
-	voters := make(map[string]TwoPhaseVoter, len(spec.Voters))
-	roleVoterCount := make(map[string]uint64)
-	roleVoterWeight := make(map[string]uint64)
-	for _, v := range spec.Voters {
-		cv := TwoPhaseVoter{Actor: v.Actor, Weight: v.Weight, DomainRoles: slices.Clone(v.DomainRoles)}
-		slices.Sort(cv.DomainRoles)
-		voters[v.Actor] = cv
-		for _, dr := range cv.DomainRoles {
-			roleVoterCount[dr]++
-			roleVoterWeight[dr] += cv.Weight
-		}
-	}
-	evidenceByID := make(map[string]EvidenceSlot, len(spec.Evidence))
-	for _, slot := range spec.Evidence {
-		evidenceByID[slot.ID] = slot
-	}
-
-	// 1. Replay Phase-1 dynamic proposals.
-	accumulated := make([]AccordOption, 0, len(spec.GenesisOptions)+len(accordBundle.Proposals))
-	seenOptIDs := make(map[string]bool, len(spec.GenesisOptions)+len(accordBundle.Proposals))
-	for _, opt := range spec.GenesisOptions {
-		accumulated = append(accumulated, cloneAccordOption(opt))
-		seenOptIDs[opt.ID] = true
-	}
-	for i, prop := range accordBundle.Proposals {
-		if prop.AccordID != spec.AccordID || prop.SpecDigest != specDigestHex || prop.ProposalSeq != uint64(i+1) || prop.ProposedAt <= 0 {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseProposalWindow
-		}
-		if spec.ProposalCloseAt > 0 && prop.ProposedAt >= spec.ProposalCloseAt {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseProposalWindow
-		}
-		if !proposers[prop.ProposerID] {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
-		}
-		pPub, ok := participants[prop.ProposerID]
-		if !ok {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
-		}
-		if err := validateAccordOption(prop.Option, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseSpec
-		}
-		if seenOptIDs[prop.Option.ID] {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseOptionDuplicate
-		}
-		if len(accumulated) >= spec.MaxOptions {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseProposalWindow
-		}
-		if err := twoPhaseVerify(pPub, TwoPhaseProposalSignDomain, twoPhaseProposalSignPayload{
-			AccordID:    prop.AccordID,
-			SpecDigest:  prop.SpecDigest,
-			ProposalSeq: prop.ProposalSeq,
-			ProposerID:  prop.ProposerID,
-			Option:      prop.Option,
-			ProposedAt:  prop.ProposedAt,
-		}, prop.Signature); err != nil {
-			return verifiedTwoPhasePreTally{}, err
-		}
-		accumulated = append(accumulated, cloneAccordOption(prop.Option))
-		seenOptIDs[prop.Option.ID] = true
-	}
-
-	// 2. Replay signed evidence attestations.
-	scope := spec.evidenceScope()
-	facts := make(map[string]VerifiedEvidenceFact, len(accordBundle.Attests))
-	govFactsSlice := make([]GovernanceEvidenceFact, 0, len(accordBundle.Attests))
-	verFactsSlice := make([]VerifiedEvidenceFact, 0, len(accordBundle.Attests))
-	for _, at := range accordBundle.Attests {
-		if at.AccordID != spec.AccordID || at.SpecDigest != specDigestHex || at.Height == 0 {
-			return verifiedTwoPhasePreTally{}, ErrAccordEvidence
-		}
-		if !attesters[at.AttesterID] {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
-		}
-		aPub, ok := participants[at.AttesterID]
-		if !ok {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
-		}
-		if err := twoPhaseVerify(aPub, TwoPhaseAttestSignDomain, twoPhaseAttestSignPayload{
-			AccordID:   at.AccordID,
-			SpecDigest: at.SpecDigest,
-			AttesterID: at.AttesterID,
-			Height:     at.Height,
-			Payload:    at.Payload,
-		}, at.Signature); err != nil {
-			return verifiedTwoPhasePreTally{}, err
-		}
-		slot, exists := evidenceByID[at.Payload.EvidenceID]
-		if !exists {
-			return verifiedTwoPhasePreTally{}, ErrAccordEvidence
-		}
-		if _, dup := facts[slot.ID]; dup {
-			return verifiedTwoPhasePreTally{}, ErrAccordEvidence
-		}
-		if slot.RequiredAttester != "" && at.AttesterID != slot.RequiredAttester {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
-		}
-		govFact, fact, err := VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
-		if err != nil {
-			return verifiedTwoPhasePreTally{}, err
-		}
-		facts[slot.ID] = fact
-		govFactsSlice = append(govFactsSlice, govFact)
-		verFactsSlice = append(verFactsSlice, fact)
-	}
-	factSet, err := NewGovernanceEvidenceSet(scope, govFactsSlice...)
+	rep, err := replayTwoPhasePreTally(accordBundle, specDigest, pub, false, true, talliedAt, sodCtx)
 	if err != nil {
 		return verifiedTwoPhasePreTally{}, err
 	}
-
-	// 3. Verify atomic FreezeOptionsCommitment (rejecting post-freeze tampering).
-	if accordBundle.Freeze == nil {
-		return verifiedTwoPhasePreTally{}, ErrTwoPhasePhase
-	}
-	freeze := *accordBundle.Freeze
-	if freeze.AccordID != spec.AccordID || freeze.SpecDigest != specDigestHex || freeze.FreezeAuthority != spec.FreezeAuthority ||
-		freeze.FreezeTimestamp <= 0 || freeze.ProposalCount != len(accordBundle.Proposals) ||
-		len(accordBundle.Proposals) < spec.MinProposals {
-		return verifiedTwoPhasePreTally{}, ErrTwoPhaseFreezeMismatch
-	}
-	for _, prop := range accordBundle.Proposals {
-		if prop.ProposedAt > freeze.FreezeTimestamp {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseFreezeMismatch
-		}
-	}
-	fPub, ok := participants[freeze.FreezeAuthority]
-	if !ok {
-		return verifiedTwoPhasePreTally{}, ErrTwoPhaseAuthority
-	}
-	expectedSorted := make([]AccordOption, len(accumulated))
-	copy(expectedSorted, accumulated)
-	slices.SortFunc(expectedSorted, func(x, y AccordOption) int {
-		return strings.Compare(x.ID, y.ID)
-	})
-	if len(freeze.Options) != len(expectedSorted) {
-		return verifiedTwoPhasePreTally{}, ErrTwoPhaseFreezeMismatch
-	}
-	for i := range expectedSorted {
-		rawExpected, err1 := json.Marshal(expectedSorted[i])
-		rawFrozen, err2 := json.Marshal(freeze.Options[i])
-		if err1 != nil || err2 != nil || !bytes.Equal(rawExpected, rawFrozen) {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseFreezeMismatch
-		}
-	}
-	expectedDigest, err := ComputeFreezeOptionsCommitment(spec.AccordID, specDigest, expectedSorted, len(accordBundle.Proposals), freeze.FreezeTimestamp)
-	if err != nil || expectedDigest != freeze.CommitmentDigest {
-		return verifiedTwoPhasePreTally{}, ErrTwoPhaseFreezeMismatch
-	}
-	if err := twoPhaseVerify(fPub, TwoPhaseFreezeSignDomain, twoPhaseFreezeSignPayload{
-		AccordID:         freeze.AccordID,
-		SpecDigest:       freeze.SpecDigest,
-		FreezeAuthority:  freeze.FreezeAuthority,
-		ProposalCount:    freeze.ProposalCount,
-		FreezeTimestamp:  freeze.FreezeTimestamp,
-		CommitmentDigest: freeze.CommitmentDigest,
-	}, freeze.Signature); err != nil {
-		return verifiedTwoPhasePreTally{}, err
-	}
-
-	// 4. Verify Phase-2 binary NXOR01 CDS94 ballots pinned to SpecDigest & FreezeOptionsCommitment.
-	seenVoter := make(map[string]bool, len(accordBundle.Ballots))
-	var maxBallotCastAt int64
-	for _, b := range accordBundle.Ballots {
-		if seenVoter[b.VoterID] {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseEquivocation
-		}
-		seenVoter[b.VoterID] = true
-		if b.CastAt > talliedAt {
-			return verifiedTwoPhasePreTally{}, ErrTwoPhaseTally
-		}
-		if b.CastAt > maxBallotCastAt {
-			maxBallotCastAt = b.CastAt
-		}
-	}
-	if err := runParallelOrdered(len(accordBundle.Ballots), 0, func(i int) error {
-		return verifyTwoPhaseBallotWithPub(spec, specDigest, freeze, participants, voters, pub, accordBundle.Ballots[i])
-	}); err != nil {
-		return verifiedTwoPhasePreTally{}, err
-	}
 	return verifiedTwoPhasePreTally{
-		spec:            spec,
-		specDigestHex:   specDigestHex,
-		roster:          roster,
-		freeze:          freeze,
-		facts:           verFactsSlice,
-		factSet:         factSet,
-		maxBallotCastAt: maxBallotCastAt,
+		spec: spec, specDigestHex: rep.specDigestHex, roster: roster,
+		freeze: rep.freeze, facts: rep.facts, factSet: rep.factSet, maxBallotCastAt: rep.maxBallotCastAt,
 	}, nil
 }
 
@@ -2109,30 +1522,18 @@ func verifyTwoPhaseThresholdAccordWithFacts(bundle TwoPhaseThresholdAccordBundle
 
 	// 6. Verify >= t distinct canonically-ordered Ed25519-signed Chaum-Pedersen partial decryptions
 	//    and enforce deterministic unforgeable TalliedAt == max(partial.CreatedAt).
-	seenIdx := make(map[int]bool, len(tr.PartialDecryptions))
-	seenActor := make(map[string]bool, len(tr.PartialDecryptions))
-	var maxPartialAt int64
+	pMeta := make([]accordcore.PartialMetaEntry, len(tr.PartialDecryptions))
 	for i, p := range tr.PartialDecryptions {
-		if seenIdx[p.AuthorityIndex] || seenActor[p.AuthorityActor] {
-			return nil, nil, ErrThresholdDuplicateShare
-		}
-		if i > 0 && tr.PartialDecryptions[i-1].AuthorityIndex >= p.AuthorityIndex {
-			return nil, nil, ErrTwoPhaseTally
-		}
-		if p.CreatedAt <= 0 || p.CreatedAt < freeze.FreezeTimestamp || p.CreatedAt < maxBallotCastAt {
-			return nil, nil, ErrTwoPhaseTally
-		}
-		if p.CreatedAt > maxPartialAt {
-			maxPartialAt = p.CreatedAt
-		}
-		seenIdx[p.AuthorityIndex] = true
-		seenActor[p.AuthorityActor] = true
+		pMeta[i] = accordcore.PartialMetaEntry{AuthorityIndex: int64(p.AuthorityIndex), AuthorityActor: p.AuthorityActor, CreatedAt: p.CreatedAt}
 	}
-	if len(tr.PartialDecryptions) < tr.ThresholdPublicKey.Threshold {
-		return nil, nil, ErrThresholdQuorum
-	}
-	if tr.TalliedAt != maxPartialAt {
-		return nil, nil, ErrTwoPhaseTally
+	if qRes, qErr := accordcore.TryCheckThresholdPartialsQuorum(accordcore.ThresholdPartialsCheckReq{
+		Threshold: int64(tr.ThresholdPublicKey.Threshold), RequireSorted: true, CheckTimestamps: true,
+		FreezeTs: freeze.FreezeTimestamp, MaxBallotCastAt: maxBallotCastAt,
+		ExpectedTalliedAt: tr.TalliedAt, RequireExactTalliedAt: true, Partials: pMeta,
+	}); qErr != nil {
+		return nil, nil, ErrThresholdDuplicateShare
+	} else if !qRes.Ok {
+		return nil, nil, mapAccordCoreErr(qRes.Code, true, false, nil)
 	}
 	if err := runParallelOrdered(len(tr.PartialDecryptions), 0, func(idx int) error {
 		return verifyTwoPhaseThresholdPartialValidated(tr.ThresholdPublicKey, roster, wantSnap, tr.PartialDecryptions[idx])
@@ -2250,12 +1651,7 @@ func AnchorTwoPhaseThresholdAccord(
 	}, signers, ts)
 }
 
-// VerifyAnchoredTwoPhaseThresholdAccord performs pure offline verification of
-// both bundle and its quorum-certified EpochCommit checkpoint against set.
-func VerifyAnchoredTwoPhaseThresholdAccord(set AuthoritySet, bundle TwoPhaseThresholdAccordBundle, cp CertifiedCheckpoint) error {
-	if err := VerifyTwoPhaseThresholdAccord(bundle); err != nil {
-		return err
-	}
+func verifyAnchoredCheckpoint(set AuthoritySet, cp CertifiedCheckpoint, domain CheckpointDomain, objectID, head string, checkSummary bool, summary string) error {
 	if err := VerifyEpochCommit(set, cp.Commit); err != nil {
 		return err
 	}
@@ -2263,17 +1659,29 @@ func VerifyAnchoredTwoPhaseThresholdAccord(set AuthoritySet, bundle TwoPhaseThre
 	if err != nil {
 		return err
 	}
-	if payloadHash != cp.Commit.PayloadHash || canon.Domain != CheckpointAccord {
-		return ErrCheckpointMismatch
+	var entryDomain, entryObjID, entryHead string
+	if len(canon.Entries) == 1 {
+		entryDomain, entryObjID, entryHead = string(canon.Entries[0].Domain), canon.Entries[0].ObjectID, canon.Entries[0].Head
 	}
-	wantObjID := AnchorObjectID(CheckpointAccord, bundle.Accord.Spec.AccordID)
-	if canon.SummaryHash != bundle.Accord.Freeze.CommitmentDigest || len(canon.Entries) != 1 ||
-		canon.Entries[0].Domain != CheckpointAccord ||
-		canon.Entries[0].ObjectID != wantObjID ||
-		canon.Entries[0].Head != bundle.ThresholdTally.TallyDigest {
+	if res, err := accordcore.TryCheckAnchoredCheckpoint(accordcore.AnchoredCheckpointReq{
+		PayloadHash: payloadHash, CommitPayloadHash: cp.Commit.PayloadHash,
+		ExpectedDomain: string(domain), CanonDomain: string(canon.Domain),
+		CheckSummary: checkSummary, ExpectedSummary: summary, CanonSummary: canon.SummaryHash,
+		EntryCount: int64(len(canon.Entries)), EntryDomain: entryDomain,
+		ExpectedObjectId: objectID, EntryObjectId: entryObjID, ExpectedHead: head, EntryHead: entryHead,
+	}); err != nil || !res.Ok {
 		return ErrCheckpointMismatch
 	}
 	return nil
+}
+
+// VerifyAnchoredTwoPhaseThresholdAccord performs pure offline verification of
+// both bundle and its quorum-certified EpochCommit checkpoint against set.
+func VerifyAnchoredTwoPhaseThresholdAccord(set AuthoritySet, bundle TwoPhaseThresholdAccordBundle, cp CertifiedCheckpoint) error {
+	if err := VerifyTwoPhaseThresholdAccord(bundle); err != nil {
+		return err
+	}
+	return verifyAnchoredCheckpoint(set, cp, CheckpointAccord, AnchorObjectID(CheckpointAccord, bundle.Accord.Spec.AccordID), bundle.ThresholdTally.TallyDigest, true, bundle.Accord.Freeze.CommitmentDigest)
 }
 
 // ComputeProtocolV3TranscriptDigest computes a domain-separated canonical
@@ -2351,16 +1759,6 @@ func VerifyAnchoredProtocolV3Transcript(set AuthoritySet, spec ProtocolSpecV3, e
 	} else if err := VerifyProtocolV3Transcript(spec, exec); err != nil {
 		return err
 	}
-	if err := VerifyEpochCommit(set, cp.Commit); err != nil {
-		return err
-	}
-	payloadHash, canon, err := ComputeCheckpointPayloadHash(cp.Payload)
-	if err != nil {
-		return err
-	}
-	if payloadHash != cp.Commit.PayloadHash || canon.Domain != CheckpointProtocol {
-		return ErrCheckpointMismatch
-	}
 	specDigest, err := spec.Digest()
 	if err != nil {
 		return err
@@ -2369,14 +1767,7 @@ func VerifyAnchoredProtocolV3Transcript(set AuthoritySet, spec ProtocolSpecV3, e
 	if err != nil {
 		return err
 	}
-	wantObjID := AnchorObjectID(CheckpointProtocol, spec.ProtocolID)
-	if canon.SummaryHash != specDigest || len(canon.Entries) != 1 ||
-		canon.Entries[0].Domain != CheckpointProtocol ||
-		canon.Entries[0].ObjectID != wantObjID ||
-		canon.Entries[0].Head != transcriptDigest {
-		return ErrCheckpointMismatch
-	}
-	return nil
+	return verifyAnchoredCheckpoint(set, cp, CheckpointProtocol, AnchorObjectID(CheckpointProtocol, spec.ProtocolID), transcriptDigest, true, specDigest)
 }
 
 // AnchorStreamingWorkReport strictly verifies report (requiring worker-signed
@@ -2412,22 +1803,5 @@ func VerifyAnchoredStreamingWorkReport(set AuthoritySet, workerPub Public, repor
 	if err := VerifyStreamingWorkReportStrict(workerPub, report); err != nil {
 		return err
 	}
-	if err := VerifyEpochCommit(set, cp.Commit); err != nil {
-		return err
-	}
-	payloadHash, canon, err := ComputeCheckpointPayloadHash(cp.Payload)
-	if err != nil {
-		return err
-	}
-	if payloadHash != cp.Commit.PayloadHash || canon.Domain != CheckpointGoal {
-		return ErrCheckpointMismatch
-	}
-	wantObjID := AnchorObjectID(CheckpointGoal, report.TaskID)
-	if len(canon.Entries) != 1 ||
-		canon.Entries[0].Domain != CheckpointGoal ||
-		canon.Entries[0].ObjectID != wantObjID ||
-		canon.Entries[0].Head != report.SealedRootDigest {
-		return ErrCheckpointMismatch
-	}
-	return nil
+	return verifyAnchoredCheckpoint(set, cp, CheckpointGoal, AnchorObjectID(CheckpointGoal, report.TaskID), report.SealedRootDigest, false, "")
 }

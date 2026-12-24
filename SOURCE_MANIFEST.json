@@ -45,11 +45,11 @@
   },
   {
     "path": "adapter/coordinator_durable.go",
-    "sha256": "45f9387783ab1083b248e9d3ff352221bc05602e8f5d606c94bfbd722511846d"
+    "sha256": "a2ce2cc0a31bd93b53f0b9afb6d921ceff5fa869d3f7be7a075b1149d9617c9c"
   },
   {
     "path": "adapter/coordinator_sql.go",
-    "sha256": "32e11e399b11c7716d95c084e2225993646c7bd350d3c3dc2a212ddc83165c16"
+    "sha256": "ad9fed2d2434dfe46bfe72adfacfd73fad915dc0255aac2837d6c9d4d10e24d2"
   },
   {
     "path": "adapter/coordinator_sql_nx6_test.go",
@@ -57,7 +57,7 @@
   },
   {
     "path": "adapter/coordinator_sql_row.go",
-    "sha256": "f8ce08fb42c5dac20accef717a68f0a0b55b00fb1f121d6d77e0a0f4010c674f"
+    "sha256": "1cd49bd67bb051da7fd920e83606c64357f491e5e0c60a3c416ee49b807eac98"
   },
   {
     "path": "adapter/coordinator_test.go",
@@ -73,7 +73,7 @@
   },
   {
     "path": "adapter/effect.go",
-    "sha256": "81e4d6745e4bdc411d1f1ccb9c72f941be732f6204e45cad6e91da2cea29b4b0"
+    "sha256": "989e66eda5c9b7c6c875a8d528dbb26831227a8e9479060ffdeaa6ece3504e70"
   },
   {
     "path": "adapter/effect_test.go",
@@ -85,11 +85,15 @@
   },
   {
     "path": "adapter/encode.go",
-    "sha256": "c608cf4e2aad598c3705d8e2b4f24e0f336154c34d5afd310460eb582f396f08"
+    "sha256": "b97f893575b539e8d7eea77e4ae3ada50af39c97b63b7cb44806d77815479171"
+  },
+  {
+    "path": "adapter/fari_parity_test.go",
+    "sha256": "042b9d8b2447e62c2e9a3d4a14c736cb9b1df3e7a27de875d6bd6d07b7a08f55"
   },
   {
     "path": "adapter/fence.go",
-    "sha256": "a44bc951072e537d5b011c1205bf4c26140649f5843abfdd70265a9ed341cfae"
+    "sha256": "5a7ebe84620707124f47df836c34a62f70839dc3fc8f41fea92e07da07cb9d31"
   },
   {
     "path": "adapter/fence_test.go",
@@ -102,6 +106,18 @@
   {
     "path": "adapter/helper_test.go",
     "sha256": "0d727a99eb1589abacca96f9c13920fce1ff3ee49d0c65ac42347e3496fcee5b"
+  },
+  {
+    "path": "adapter/internal/adaptercore/adaptercore.fari",
+    "sha256": "04b972b1a69dcad7b9bcf420a4c65f2b85e49fe8b240c134efd9a88636ed06c0"
+  },
+  {
+    "path": "adapter/internal/adaptercore/adaptercore.go",
+    "sha256": "4861a419a311e7cf1fde3d74de53d7b8f5ff7c8ff6724c347515bdb3a212de7a"
+  },
+  {
+    "path": "adapter/internal/adaptercore/adaptercore_spec.fari",
+    "sha256": "f264fa3c0bdb55510d992f6f3ba81fb63d7e77654c1a44bbc239d4329b6ddf26"
   },
   {
     "path": "adapter/interop_n3_test.go",
@@ -117,7 +133,7 @@
   },
   {
     "path": "adapter/outbox.go",
-    "sha256": "045c52588145347f9fe6d82cae8cc4bce2569940a6d77c6dfc13a5baa83f3ad6"
+    "sha256": "a52c4cf4e67950166d853c3f29d63d3b274c39adff4d52090665d90b2e5f007c"
   },
   {
     "path": "adapter/outbox_stop_failclosed_test.go",
@@ -145,11 +161,11 @@
   },
   {
     "path": "adapter/types.go",
-    "sha256": "a6c2aa739f2ce1e74eddf937441303b4bb0d8cc5293927e2c3054b2b2664b179"
+    "sha256": "9cefbb340f2ccf47e19258f31f03df7370f6f47fce44dda30b1c57e041f36bd0"
   },
   {
     "path": "adapter/vault.go",
-    "sha256": "81ecde45fbcd8810e1335e7bf693e9f926d99dcf98f2160338697de92eec7248"
+    "sha256": "00310d9d462ce7dd1bc9d350943b6706071f15b7eead9be64a7b24c2addd0522"
   },
   {
     "path": "assets/device-dark.svg",
@@ -201,7 +217,15 @@
   },
   {
     "path": "cmd/nex/main.go",
-    "sha256": "66f0d2fa75d353a244b82e9d2eabf8a2de4faf09ee9bd65f4ff6801be73ac1ad"
+    "sha256": "5c43d500f33177cec5475abdb63503c637d12d45ff40b25bce9be54df9177a71"
+  },
+  {
+    "path": "cmd/nex/pactum.go",
+    "sha256": "c22439c3639b232d7b7c573074b4b584e41f3f65ece0bec67d781a66e57fa325"
+  },
+  {
+    "path": "cmd/nex/pactum_test.go",
+    "sha256": "89f224144debed0f408eb73af89c5132f18925ce8351d701f36c0d65d2295f07"
   },
   {
     "path": "cmd/portus/main.go",
@@ -689,11 +713,11 @@
   },
   {
     "path": "go.mod",
-    "sha256": "008890e1cc5b76b7302ba8c9b4a586dd92cc6c4337650e863ec26231bbbb6920"
+    "sha256": "208962f198d1753013fd5df4189903374a06d11c972db876d4eb8c087205ce02"
   },
   {
     "path": "go.sum",
-    "sha256": "82a1f267a324386e8f40d623da89a9bddbdf3f05f8082fe279db79949512f531"
+    "sha256": "d6a45c745a2e522ceb22f8d81e21afdb57e9bed3d5513068adf4cb167bbdb1b9"
   },
   {
     "path": "identity/binding.go",
@@ -749,15 +773,31 @@
   },
   {
     "path": "internal/consensus/cluster.go",
-    "sha256": "25d4d35686702736ff81e119c7cd70ee192f116481d3bf11c028b716b6f01cb0"
+    "sha256": "0f991e6c19634802dbf086c1aaa2b592e906cf58e4a8001dbf636b3b7272957c"
   },
   {
     "path": "internal/consensus/consensus_test.go",
     "sha256": "60f7cd9264949a9d795f546309ff609c4bf06b574dbd73c1ef7258d37bf53079"
   },
   {
+    "path": "internal/consensus/fari_parity_test.go",
+    "sha256": "8862b8b5b3349b9cf3b62a35fbb0a6d991566609f61f1193079b2e7b3ef639ce"
+  },
+  {
+    "path": "internal/consensus/internal/consensuscore/consensuscore.fari",
+    "sha256": "f323b4b054f706f668cf164ab9e1c196525c90f59c6ba5f9eb76bc20560e8664"
+  },
+  {
+    "path": "internal/consensus/internal/consensuscore/consensuscore.go",
+    "sha256": "7ce477ec47c25d0d84c0bd44666eb36e338dde299649021233b4c3df3bbbe47d"
+  },
+  {
+    "path": "internal/consensus/internal/consensuscore/consensuscore_spec.fari",
+    "sha256": "5ddcdd2fadbc3586354137009563a1004a007da6803b24c64d0922fb5d4bd23e"
+  },
+  {
     "path": "internal/consensus/raft_bft.go",
-    "sha256": "d28ec5146664501ca86363fa98b9bb3d1d620617a00608e920be207e78218b8a"
+    "sha256": "69f3918f408eba1e0ec3f7e304906eefd8ad6d364392bca1a119c6525ddb6c37"
   },
   {
     "path": "internal/he/checkpoint.go",
@@ -973,11 +1013,11 @@
   },
   {
     "path": "nex/accord_sealed.go",
-    "sha256": "de5dd61108e88000ba8de7a409940c038500677d5317436eb13dd7f4cfffb6f7"
+    "sha256": "5cf0c7c475fc36f5fa7b545292265e03912cc23e2ae38fce01007c5a97bdade2"
   },
   {
     "path": "nex/accord_threshold.go",
-    "sha256": "b92c11d02e2e667954fe871a66df167d99d4b5ff17d7475d080f0fd3d50bf8aa"
+    "sha256": "46f59ed9e0f42e749a0d6b978b895317415a3bd6f9ff15ddb7adc4b4f1b598a0"
   },
   {
     "path": "nex/accord_threshold_test.go",
@@ -985,7 +1025,7 @@
   },
   {
     "path": "nex/accord_twophase_sealed.go",
-    "sha256": "ba70c866d77b7b0f924f86f0a36126b8c2cf49ccec3d8eb3bbbdbf95674118dd"
+    "sha256": "cbd00c97919923a67d9d5ef226112d5f61611f1efbeb73be1fa1c56fff6df2d9"
   },
   {
     "path": "nex/accord_twophase_sealed_test.go",
@@ -993,7 +1033,7 @@
   },
   {
     "path": "nex/accord_v3_authorize.go",
-    "sha256": "490e23961c55a1abd7092c029ab0ba36057e2ac7f4606ac07c4d0299b0ffe542"
+    "sha256": "780d9cea5277160c4049fcca081d5769cc84d10dccdba9696ffcd7a0ee0b007d"
   },
   {
     "path": "nex/accord_v3_evidence.go",
@@ -1001,15 +1041,15 @@
   },
   {
     "path": "nex/accord_v3_promote.go",
-    "sha256": "7dd19426de8441a796806d92a02bdee55296197fc46c8edc7eaf0c7caf2b233a"
+    "sha256": "e82efe2079753ca4fed845855a2c9572a7d5bac9e9b5605414f24b9ef34a7184"
   },
   {
     "path": "nex/accord_v3_public.go",
-    "sha256": "b043b73a69cdafa01bcb66ddb4c445711f43e87a4c017ee2250856e49bb22de4"
+    "sha256": "e0debf88df0360e73ca557a9f3160e6638a7ec4f440d33e663fc7fa7abd8b907"
   },
   {
     "path": "nex/accord_v3_public_verify.go",
-    "sha256": "e71d933f46ad0521c7726034da78a2fd16d7e31381e6b41b996e6f9e94a1c2da"
+    "sha256": "74453ed048ef5f120a4fafc6e406552a4d27e3fc2b86b87be58f2d6181bbc75e"
   },
   {
     "path": "nex/accord_v3_store.go",
@@ -1053,7 +1093,7 @@
   },
   {
     "path": "nex/cache_limits.go",
-    "sha256": "5c1880c9d62fbec2db4057c307a919e2d816b7a348cb24060e4d0ae1d36754ea"
+    "sha256": "13ff6093226011c10918aafcd3ec7e3cfb216666e5ec6c67994c62c4d740aa42"
   },
   {
     "path": "nex/cache_limits_test.go",
@@ -1061,11 +1101,11 @@
   },
   {
     "path": "nex/causal_sod.go",
-    "sha256": "d9b7fa6e445ab426862b2197765398cb9dd2da5001a909ef06f4c0e8cb96c37a"
+    "sha256": "7422333e0a1b18d10b2cadded36185d18eea8cc928fe3b5c88e87cc697a1c738"
   },
   {
     "path": "nex/causal_sod_accord.go",
-    "sha256": "d4af534a00d334c673e3d50cfdde6a9ce49abf2c09828b501b928f2a4933f01c"
+    "sha256": "2bc832ca32cb1446cc40e89215cd3c82d9d56da399e99a9f5277321cb382f258"
   },
   {
     "path": "nex/causal_sod_latent_test.go",
@@ -1093,7 +1133,7 @@
   },
   {
     "path": "nex/coordination.go",
-    "sha256": "b9cb0b2d957a786580e93cee5e616d2d6b3b5bb69f5e7f3140a47bf0daca401f"
+    "sha256": "0cdce18b312c69f970fba1843de20b3f7b0657ee4990c50c08677f5d9ad03fbb"
   },
   {
     "path": "nex/coordination_checkpoint_test.go",
@@ -1109,7 +1149,7 @@
   },
   {
     "path": "nex/coordination_plan.go",
-    "sha256": "e2fdac58b0b0ccbfefde89001d80fe6140d1511d42f5ad651556252370859ea1"
+    "sha256": "109137ebe68e42fd08a31772d401ba5a435332cd2aeb6c85dfec14fb30292e6f"
   },
   {
     "path": "nex/coordination_plan_test.go",
@@ -1117,7 +1157,7 @@
   },
   {
     "path": "nex/coordination_sublease.go",
-    "sha256": "20116cab8581b53918336d7bdd362d49bb29dfb8d5949a7cae028b535002f6e2"
+    "sha256": "73907457062b01b00b806a13c254189391f9d4be9f9ff98037446ccd9794f328"
   },
   {
     "path": "nex/coordination_test.go",
@@ -1125,11 +1165,11 @@
   },
   {
     "path": "nex/custody.go",
-    "sha256": "fb8648d368b9567c99d058158f6a98cff7fa56111ca4a9b62252259270d18a20"
+    "sha256": "0508c8648a4cc1e5eb2dadc897ebad9d8b185cdc34b9916e3c083fb51fa3fdb3"
   },
   {
     "path": "nex/custody_claim.go",
-    "sha256": "6525c9daeef16ceff040bead3185f425e0873aaf1ed392f2e1fb8c3beb5c1c36"
+    "sha256": "fdbba8067295469dbbb74bf34dfe08a71256b7059fe7c41013926b4c629f41ae"
   },
   {
     "path": "nex/custody_claim_test.go",
@@ -1150,6 +1190,10 @@
   {
     "path": "nex/fari_bounds_regression_test.go",
     "sha256": "44f4520c317e4bb2a57ef4beb54a9fedbf7c0c8954e6de31afb20df721f985b2"
+  },
+  {
+    "path": "nex/fari_wave4_parity_test.go",
+    "sha256": "409d9826eb7d14fcadd78148b9109e7285f8a20272429f26fa20f09dd5531cae"
   },
   {
     "path": "nex/fuzz_memopt_test.go",
@@ -1173,15 +1217,39 @@
   },
   {
     "path": "nex/handoff_v3.go",
-    "sha256": "6c56a918d1a4c55e9c9f99fa5c49f94d242effd152d461d2f74b898cd863fab4"
+    "sha256": "e0f6b5aff71638d1b0e6a2bd715ba4464e534a76e51353e86c6cb8a4c58ed5a2"
   },
   {
     "path": "nex/handoff_v3_sod.go",
-    "sha256": "b63d8b03c56264ab492cfd21e5a422219961f74f30fcc233f490536f1af97d06"
+    "sha256": "53890b798ec9d7173e56347d6bedcfb6a1c54aae8d0654426d6ff6d9d49d55c8"
   },
   {
     "path": "nex/identity.go",
     "sha256": "b8c5efb1db98865bc5cd85ea8c543ef9e6454132b09db3599dfeaa529336a2ec"
+  },
+  {
+    "path": "nex/internal/accordcore/accordcore.fari",
+    "sha256": "90676431c7bcc0b31cc325a734ca836182df24e458835afd99983d1954ed094d"
+  },
+  {
+    "path": "nex/internal/accordcore/accordcore.go",
+    "sha256": "545fb6fa447730c0623f0953e9c5662039a52b618441c5d6148a771d6604c45f"
+  },
+  {
+    "path": "nex/internal/accordcore/accordcore_spec.fari",
+    "sha256": "166d562b7f6d6cf2de5ef4dc334b486888203c32d6f3ea8210f58ddd8ffe88d3"
+  },
+  {
+    "path": "nex/internal/coordcore/coordcore.fari",
+    "sha256": "25ce03c39655cf5322156d92af1ec7e1c00bcaeacf65251a393cbaf18d581975"
+  },
+  {
+    "path": "nex/internal/coordcore/coordcore.go",
+    "sha256": "4a2a4ffcc2d7e7808226dd5775e8beb80e1d16e8830e537a9f938ed36abdb3c8"
+  },
+  {
+    "path": "nex/internal/coordcore/coordcore_spec.fari",
+    "sha256": "a619d4d045803b4a10edf699b8a38912735301b5a8ab253556755f1bec0b5cb8"
   },
   {
     "path": "nex/internal/govcore/govcore.fari",
@@ -1232,6 +1300,54 @@
     "sha256": "7177bc20d92071dd9f68084145211e58964cf2a193bcae10238ad5dd47d47112"
   },
   {
+    "path": "nex/internal/reviewcore/reviewcore.fari",
+    "sha256": "720f59753c030ece64907db5b950517229e96c943d53625122f7eb8ab1b7db79"
+  },
+  {
+    "path": "nex/internal/reviewcore/reviewcore.go",
+    "sha256": "6bc9707b9adbfb3875b5513e122d8018404d94a64db03c156abfdfe25d916907"
+  },
+  {
+    "path": "nex/internal/reviewcore/reviewcore_spec.fari",
+    "sha256": "7cf8095844e0128ea159396a827108f0d3abb24f11169da88a14848fcb439dec"
+  },
+  {
+    "path": "nex/internal/sodcore/sodcore.fari",
+    "sha256": "e0b07337a6ebeb2de94e67d1f0f97360f55a55b62e97f383124c1e0871ec2842"
+  },
+  {
+    "path": "nex/internal/sodcore/sodcore.go",
+    "sha256": "1ea1c16362f1f2f1a3c7c08a2f6e23dd24ab2d8a16aa8ae77708208e90287afe"
+  },
+  {
+    "path": "nex/internal/sodcore/sodcore_spec.fari",
+    "sha256": "530ce66962d8dfde95e858d12f19f240f8b3dcada538944fbfe6b344065758e4"
+  },
+  {
+    "path": "nex/internal/speccore/speccore.fari",
+    "sha256": "5f7fa87ff3379615ea7759a6a45d82291fa40c622e61f473df4728efd15a1252"
+  },
+  {
+    "path": "nex/internal/speccore/speccore.go",
+    "sha256": "072ee1c27c6482c39be5ff70223d8f146572fe94b2e6d7cc47b93ce2db4af8a5"
+  },
+  {
+    "path": "nex/internal/speccore/speccore_spec.fari",
+    "sha256": "fc65660b3c9848c04236623822e7dffaab9367c46b81dbf0146ef59fc862874b"
+  },
+  {
+    "path": "nex/internal/streamcore/streamcore.fari",
+    "sha256": "5bf98e84d36a476d80020747bb65b416ed7224e8a97cc961196cb6bf3b8df505"
+  },
+  {
+    "path": "nex/internal/streamcore/streamcore.go",
+    "sha256": "ce738844d72b4b7fa911fe3a7fe97d66634228699ee6b90722c64120fa282739"
+  },
+  {
+    "path": "nex/internal/streamcore/streamcore_spec.fari",
+    "sha256": "c421808f1a0b3ad446a69d8a21c31bb7a520cb4fb7c533e8c5057890ffb239b7"
+  },
+  {
     "path": "nex/interop_n3_test.go",
     "sha256": "28507f657b129498a48d0e8257f206faecd8cecf0eea537f58c22d93e888c294"
   },
@@ -1241,7 +1357,7 @@
   },
   {
     "path": "nex/packet.go",
-    "sha256": "e83e67cf2132460246570aff81cad7322ae40a25ad311ca6317f9c1b49a8ee1c"
+    "sha256": "42c9d6b23efaae070286edc32bc6e9da33632685ecd5e0cf0aa369b81c22469c"
   },
   {
     "path": "nex/packet_fuzz_bench_test.go",
@@ -1249,11 +1365,11 @@
   },
   {
     "path": "nex/packet_merkle.go",
-    "sha256": "edfbcbb92fc550e809634fc33fec14f4c188c5312e036d04785c63624df6ae27"
+    "sha256": "48a738bf983578fcf98b129be2fa4fe6ada38d00ab8eb608a83a4e4a9c0b4d26"
   },
   {
     "path": "nex/packet_stream.go",
-    "sha256": "9a53a10c5a571700dba25ac3000f0bca47d81a515092628233cfda75ec2609e5"
+    "sha256": "13aa601b35cb7359d0353db6d2bc4d6c4ddc7218777cf194157c60b78103a35c"
   },
   {
     "path": "nex/packet_test.go",
@@ -1285,7 +1401,7 @@
   },
   {
     "path": "nex/protocol_v3.go",
-    "sha256": "1accfda28fedddb6f9b5a644396739a1c6284343dd9cac0b9a6aeedf63bfabca"
+    "sha256": "5f4f67128e1b075db3d2722214230da380cdc51d0ce4bfe513bd07134a639776"
   },
   {
     "path": "nex/protocol_v3_test.go",
@@ -1301,15 +1417,15 @@
   },
   {
     "path": "nex/review_slot_session.go",
-    "sha256": "b3de7503fe8dfa628eb1d5aaa3fb399076624f0330cd0802ae58da6dd2d666e4"
+    "sha256": "35f1d459e8f9e0e3b64a69dbd5267838103125f691a9f879a330968470c4702e"
   },
   {
     "path": "nex/review_slot_settlement.go",
-    "sha256": "830c80e3fbaace51f964bbc92db68b3e630eed9bdfdd891585d19b674fcdcf5a"
+    "sha256": "492fca8e7ee2a0896533f58e945535d0a9a5a6832f82c860eff2b6cfa572e1d7"
   },
   {
     "path": "nex/review_slots.go",
-    "sha256": "072b9f1018a3545d63463570ecada91de373b01de05d2975e09cc88f26bddc8a"
+    "sha256": "5473055362ef523c57bc1c87ad96990df99ddd529e0724b2bcf24b8b5342641c"
   },
   {
     "path": "nex/review_slots_test.go",
@@ -1377,7 +1493,7 @@
   },
   {
     "path": "nex/streaming_report.go",
-    "sha256": "9a0d126dfef45e100ee2b8f18100fce2ddb99346e5b4b9681c0fd84b30d9f69f"
+    "sha256": "460f4e42748a23925212931078c1a22d05a908cff873982305b3d19c89f7389b"
   },
   {
     "path": "nex/streaming_report_test.go",
@@ -1405,7 +1521,7 @@
   },
   {
     "path": "nex/v3_bridge.go",
-    "sha256": "88e26a3f85c89397a1c4bac78c6ff9d4f64263efbe15b1c563a51f5f598b965d"
+    "sha256": "50836701346fc9806fa98cd46bd782f4a7344d869a4287df4f9c6945f1843a02"
   },
   {
     "path": "nex/v3_integration_test.go",
@@ -1492,6 +1608,114 @@
     "sha256": "0df6953050b66b8597234a162f37fb3c432a41bd29d5f8c1e78d121571b6b3d0"
   },
   {
+    "path": "pactum/agreement.go",
+    "sha256": "1e0bdf0cb60e7ac2673862bcc92e16331950b9547c6eca7360f465fdd8e5494f"
+  },
+  {
+    "path": "pactum/dep_test.go",
+    "sha256": "70300280532b831bcb1ab064c9f6cf381c5e741bb9b1434791ab237cccbdada2"
+  },
+  {
+    "path": "pactum/digest.go",
+    "sha256": "ac9d4b2f1f03a48950f472733843aca7e85beaa3cde3cabc8a0ee02aabc921a9"
+  },
+  {
+    "path": "pactum/examples/policy_acme.json",
+    "sha256": "b90430f880bee730a1521125074a06dadb8a3f7ab35f9d3c2d6516665e287865"
+  },
+  {
+    "path": "pactum/examples/policy_conflict.json",
+    "sha256": "85e6497a2b5f7c27cf890d61b6390dbc4aa53e1f178b4599b2f90fd0b8959592"
+  },
+  {
+    "path": "pactum/examples/policy_nova.json",
+    "sha256": "09e5d871204a45cafa5fa05ac9fd41a03d57c978e811d48eae629a987e8f3fd0"
+  },
+  {
+    "path": "pactum/examples/policy_nova_amendment.json",
+    "sha256": "2e8f971c1aeed651ff529f25e8e244a7fe8b1bc823b621b00d54c6c41d4a4938"
+  },
+  {
+    "path": "pactum/fari_parity_test.go",
+    "sha256": "1e729d4678e8f90ca45ffbf622126aa5462895b7c38278bcdec02f70334248ce"
+  },
+  {
+    "path": "pactum/internal/agreementcore/agreementcore.go",
+    "sha256": "e38a2ab7a3201438d8d25e830dad3dd4338b16acd7ec8f773326f17f6be5c3c6"
+  },
+  {
+    "path": "pactum/internal/jsoncore/jsoncore.go",
+    "sha256": "7f7762072f5228a9bf18b75872c5baa47cab8d461eb045d68ac5d24deca89385"
+  },
+  {
+    "path": "pactum/internal/negotiatecore/negotiatecore.go",
+    "sha256": "4041e04bc42da2e3e251c70f3279e9f0e349782bcdb9f787743be071729cb5e2"
+  },
+  {
+    "path": "pactum/internal/policycore/policycore.go",
+    "sha256": "5142314934c0666049296b21de27bf673bfde6922730af8f978d650bebe18f76"
+  },
+  {
+    "path": "pactum/internal/reportcore/reportcore.go",
+    "sha256": "fdb5f48a1c652d3af02d137d19a6c3fc747ac3c589c4c064c5055e8d0c7a53a7"
+  },
+  {
+    "path": "pactum/negotiate.go",
+    "sha256": "2c8d5e3f680495ae302da488eecded84f6b4f9b77e638e21d866fa9930f145ab"
+  },
+  {
+    "path": "pactum/pactum_agreement.fari",
+    "sha256": "a0c3c52fc4cd826eada39ef43b02331cd42039b831437202ecaf7616a9c4e482"
+  },
+  {
+    "path": "pactum/pactum_agreement.fari.spec",
+    "sha256": "310c20110f2a078dd3111be8516c70edf8d736692caa0df98d36524a939a743e"
+  },
+  {
+    "path": "pactum/pactum_json.fari",
+    "sha256": "7d59c7d7c7de3ecbf6278e714974335accd844c27e5beb1863d8047f65466711"
+  },
+  {
+    "path": "pactum/pactum_json.fari.spec",
+    "sha256": "b1a8dfce53665fb6b36746e03848783a1896b597adfaa98a46729773c6067fc7"
+  },
+  {
+    "path": "pactum/pactum_negotiate.fari",
+    "sha256": "2db5da9f1a385b89afbbd6985b0cb572601f0fbb5b4957819830b8a1699d2e68"
+  },
+  {
+    "path": "pactum/pactum_negotiate.fari.spec",
+    "sha256": "d3b2802afc42d964c0b82dbdc67177aaf56c0ef9be7c806bda7f0b20e82985a0"
+  },
+  {
+    "path": "pactum/pactum_policy.fari",
+    "sha256": "1322e038c36ea3bea0d7e645f16d653f1e8c575075a1863f2203b10749a29fdc"
+  },
+  {
+    "path": "pactum/pactum_policy.fari.spec",
+    "sha256": "1f023500185284bf12de31177d7c249b9227f17006fb8abb87db6d41e760f5f4"
+  },
+  {
+    "path": "pactum/pactum_report.fari",
+    "sha256": "20e7240ee7994980d80420cbe3f527c5e754a5f0bc3878bda1f9a0b906ff8f8a"
+  },
+  {
+    "path": "pactum/pactum_report.fari.spec",
+    "sha256": "3981eb2060190af994a9264f52bfd45dc92dd82dbda5174b61cc6b85e77043b3"
+  },
+  {
+    "path": "pactum/pactum_test.go",
+    "sha256": "91cfe68c34f25ec68e2394324a7f008c75cd315c9a7a8a702ae0a3f60700ff08"
+  },
+  {
+    "path": "pactum/policy.go",
+    "sha256": "8cb09092bf485530af62cc73e12a4a25ba5cf680975a32fd19933b93dd5b7719"
+  },
+  {
+    "path": "pactum/report.go",
+    "sha256": "ed05db86602ce22bab201885c82c8f07adf7b52393d01a264b788855580fa831"
+  },
+  {
     "path": "portus/partial_other.go",
     "sha256": "985e1cd729db33a9c6bc72d7e16b77e81885169c0ca5b4c247f6265adf0efdc5"
   },
@@ -1517,7 +1741,7 @@
   },
   {
     "path": "scripts/release/README.md",
-    "sha256": "c8b1ae9d9b1cf2b9dbc4ba88b677f8a4c76167e923c7a2965af7e41c1cfd9b83"
+    "sha256": "de95cd8a5f59feea090a413600405a25c9dfb9e03cc99bebf50f1ce32eb74ae8"
   },
   {
     "path": "scripts/release/cmd/collect/main.go",
@@ -1565,11 +1789,11 @@
   },
   {
     "path": "scripts/release/release_claims_test.go",
-    "sha256": "03f3f68106b5ec33480ff22d271064ac13380bf7b9b4972dea72bfbe1e15e986"
+    "sha256": "c4148250a4d0914cdd4f0590b9bc76bdc5d8e31ee9e20432fe97532a69ff90d9"
   },
   {
     "path": "scripts/release/run.sh",
-    "sha256": "e746f9cd039d14f667b6ac9ea2fc582d5ab3b8842944ccd2cfacae6848cb924a"
+    "sha256": "0bcdcc09e668db09e65449f8319a48f836d4b1212f840579d8656068e419b9cd"
   },
   {
     "path": "session/accord_handoff.go",

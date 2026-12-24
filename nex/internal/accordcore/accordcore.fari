@@ -1,0 +1,1766 @@
+fari 5
+export application accordcore
+
+profile
+  name "nex_accordcore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+end
+
+# Sentinel codes:
+# 0=none, 1=WireGen, 2=WireSchema, 3=WireKind, 4=Spec, 5=Phase, 6=Authority,
+# 7=ProposalWindow, 8=OptionDuplicate, 9=FreezeMismatch, 10=Ballot, 11=Veto,
+# 12=Equivocation, 13=Evidence, 14=Tally, 15=ThresholdQuorum, 16=ThresholdDupShare,
+# 17=ThresholdPartialProof, 18=Stale, 19=Binding, 20=Promotion, 21=RetiredPrivacy,
+# 22=CheckpointMismatch
+
+export record AccordResult
+  ok: Bool
+  code: Int64
+end
+
+export record ParticipantEntry
+  id: Utf8<0, 128>
+  signing_hex: Utf8<0, 128>
+  valid: Bool
+end
+
+export record VoterEntry
+  actor: Utf8<0, 128>
+  weight: UInt64
+  domain_roles: Seq<Utf8<0, 128>, 0, 16>
+  roles_valid: Bool
+end
+
+export record ThresholdAuthEntry
+  index: Int64
+  actor: Utf8<0, 128>
+  pub_id: Utf8<0, 128>
+  signing_hex: Utf8<0, 128>
+  pub_valid: Bool
+end
+
+export record ThresholdVoterEntry
+  actor: Utf8<0, 128>
+  pub_id: Utf8<0, 128>
+  signing_hex: Utf8<0, 128>
+  pub_valid: Bool
+  weight: UInt64
+end
+
+export record PublicSpecReq
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  privacy: Utf8<0, 64>
+  accord_id_ok: Bool
+  purpose_ok: Bool
+  scope_ok: Bool
+  policy_hash: Utf8<0, 128>
+  nonce_empty: Bool
+  nonce_ok: Bool
+  participants: Seq<ParticipantEntry, 0, 256>
+  resolve_authorities: Seq<Utf8<0, 128>, 0, 256>
+  allow_proposals: Bool
+  authorized_proposers: Seq<Utf8<0, 128>, 0, 256>
+  freeze_authority: Utf8<0, 128>
+  min_proposals: Int64
+  max_options: Int64
+  proposal_close_at: Int64
+  vote_close_at: Int64
+  resolve_by_at: Int64
+  authorized_attesters: Seq<Utf8<0, 128>, 0, 256>
+  voters: Seq<VoterEntry, 0, 256>
+  veto_mode: Utf8<0, 64>
+  authorized_vetoers: Seq<Utf8<0, 128>, 0, 256>
+  veto_allowed_roles: Seq<Utf8<0, 128>, 0, 16>
+  require_independent_resolver: Bool
+  evidence_ids: Seq<Utf8<0, 128>, 0, 16>
+  genesis_option_ids: Seq<Utf8<0, 128>, 0, 32>
+end
+
+export record TwoPhaseSpecReq
+  accord_id_ok: Bool
+  purpose_ok: Bool
+  scope_ok: Bool
+  nonce_empty: Bool
+  nonce_ok: Bool
+  policy_hash: Utf8<0, 128>
+  has_promotion: Bool
+  promotion_valid: Bool
+  promotion_policy_matches: Bool
+  paillier_pub_valid: Bool
+  has_threshold_pk: Bool
+  has_threshold_authorities: Bool
+  threshold_pk_valid: Bool
+  threshold_n_matches: Bool
+  threshold_roster_valid: Bool
+  participants: Seq<ParticipantEntry, 0, 256>
+  authorized_proposers: Seq<Utf8<0, 128>, 0, 256>
+  freeze_authority: Utf8<0, 128>
+  tally_authority: Utf8<0, 128>
+  authorized_attesters: Seq<Utf8<0, 128>, 0, 256>
+  voters: Seq<VoterEntry, 0, 256>
+  max_options: Int64
+  min_proposals: Int64
+  proposal_close_at: Int64
+  ballot_mode: Utf8<0, 32>
+  tie_break: Utf8<0, 32>
+  min_participation_count: UInt64
+  min_participation_weight: UInt64
+  min_approval_count: UInt64
+  min_approval_weight: UInt64
+  min_approval_margin_weight: UInt64
+  evidence_ids: Seq<Utf8<0, 128>, 0, 16>
+  genesis_option_ids: Seq<Utf8<0, 128>, 0, 32>
+end
+
+export record ThresholdConfigReq
+  accord_id_ok: Bool
+  ballot_mode: Utf8<0, 32>
+  options: Seq<Utf8<0, 128>, 0, 32>
+  options_all_valid: Bool
+  pk_valid: Bool
+  threshold: Int64
+  total: Int64
+  authorities: Seq<ThresholdAuthEntry, 0, 64>
+  voters: Seq<ThresholdVoterEntry, 0, 256>
+end
+
+export record AccordProposeReq
+  phase_open: Bool
+  proposals_open: Bool
+  check_wire: Bool
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  expected_accord_id: Utf8<0, 128>
+  got_accord_id: Utf8<0, 128>
+  expected_spec_digest: Utf8<0, 128>
+  got_spec_digest: Utf8<0, 128>
+  expected_seq: UInt64
+  got_seq: UInt64
+  proposed_at: Int64
+  require_safe_int: Bool
+  proposal_close_at: Int64
+  is_participant: Bool
+  signing_matches: Bool
+  is_proposer: Bool
+  existing_option_count: Int64
+  max_options: Int64
+  option_valid: Bool
+  option_dup: Bool
+  check_max_before_opt: Bool
+end
+
+export record AccordFreezeReq
+  phase_open: Bool
+  proposals_open: Bool
+  is_replay: Bool
+  check_wire: Bool
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  require_safe_int: Bool
+  freeze_ts: Int64
+  expected_accord_id: Utf8<0, 128>
+  got_accord_id: Utf8<0, 128>
+  expected_spec_digest: Utf8<0, 128>
+  got_spec_digest: Utf8<0, 128>
+  expected_freeze_auth: Utf8<0, 128>
+  got_freeze_auth: Utf8<0, 128>
+  is_participant: Bool
+  signing_matches: Bool
+  actual_proposal_count: Int64
+  got_proposal_count: Int64
+  min_proposals: Int64
+  option_count: Int64
+  max_options: Int64
+  max_proposed_at: Int64
+end
+
+export record AccordAttestReq
+  phase_allows: Bool
+  is_replay: Bool
+  check_wire: Bool
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  require_safe_uint: Bool
+  height: UInt64
+  expected_accord_id: Utf8<0, 128>
+  got_accord_id: Utf8<0, 128>
+  expected_spec_digest: Utf8<0, 128>
+  got_spec_digest: Utf8<0, 128>
+  is_participant: Bool
+  signing_matches: Bool
+  is_attester: Bool
+  slot_exists: Bool
+  slot_dup: Bool
+  required_attester: Utf8<0, 128>
+  attester_id: Utf8<0, 128>
+end
+
+export record BallotChoiceEntry
+  option_id: Utf8<0, 128>
+  option_id_valid: Bool
+  position: Utf8<0, 32>
+end
+
+export record PublicBallotCheckReq
+  check_phase: Bool
+  phase_open: Bool
+  proposals_open: Bool
+  check_wire: Bool
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  check_binding: Bool
+  expected_accord_id: Utf8<0, 128>
+  got_accord_id: Utf8<0, 128>
+  expected_spec_digest: Utf8<0, 128>
+  got_spec_digest: Utf8<0, 128>
+  expected_prop_digest: Utf8<0, 128>
+  got_prop_digest: Utf8<0, 128>
+  revision: UInt64
+  cast_at: Int64
+  rationale_hash: Utf8<0, 128>
+  freeze_ts: Int64
+  vote_close_at: Int64
+  check_voter: Bool
+  is_voter: Bool
+  is_participant: Bool
+  ballot_mode: Utf8<0, 32>
+  valid_option_ids: Seq<Utf8<0, 128>, 0, 32>
+  check_options_in_set: Bool
+  require_sorted: Bool
+  choices: Seq<BallotChoiceEntry, 0, 32>
+  check_revision: Bool
+  allow_revision: Bool
+  has_prev: Bool
+  prev_revision: UInt64
+  prev_cast_at: Int64
+  conflicts_with_veto: Bool
+end
+
+export record PublicVetoCheckReq
+  check_phase: Bool
+  phase_open: Bool
+  proposals_open: Bool
+  veto_enabled: Bool
+  check_wire: Bool
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  check_binding: Bool
+  expected_accord_id: Utf8<0, 128>
+  got_accord_id: Utf8<0, 128>
+  expected_spec_digest: Utf8<0, 128>
+  got_spec_digest: Utf8<0, 128>
+  expected_prop_digest: Utf8<0, 128>
+  got_prop_digest: Utf8<0, 128>
+  option_valid: Bool
+  reason_hash: Utf8<0, 128>
+  vetoed_at: Int64
+  freeze_ts: Int64
+  vote_close_at: Int64
+  check_authority: Bool
+  is_vetoer: Bool
+  role_allowed: Bool
+  is_participant: Bool
+  require_evidence: Bool
+  require_sorted_ev: Bool
+  evidence_ids: Seq<Utf8<0, 128>, 0, 16>
+  evidence_ids_valid: Bool
+  verified_fact_ids: Seq<Utf8<0, 128>, 0, 16>
+  check_facts_present: Bool
+  conflicts_with_ballot: Bool
+  check_limits: Bool
+  pair_dup: Bool
+  actor_veto_count: UInt64
+  max_vetoes_per_actor: UInt64
+end
+
+export record PublicOutcomeWindowReq
+  is_replay: Bool
+  is_expire: Bool
+  check_wire: Bool
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  phase_open: Bool
+  proposals_open: Bool
+  reason_hash: Utf8<0, 128>
+  resolved_at: Int64
+  freeze_ts: Int64
+  resolve_by_at: Int64
+  max_ballot_cast_at: Int64
+  max_veto_at: Int64
+  is_participant: Bool
+  signing_matches: Bool
+  is_resolver: Bool
+end
+
+export record RoleTallyBoundEntry
+  expected_role: Utf8<0, 128>
+  got_role: Utf8<0, 128>
+  approve_count: UInt64
+  approve_weight: UInt64
+end
+
+export record TallyBoundsReq
+  expected_option_id: Utf8<0, 128>
+  got_option_id: Utf8<0, 128>
+  part_count: UInt64
+  part_weight: UInt64
+  approve_count: UInt64
+  approve_weight: UInt64
+  dissent_count: UInt64
+  dissent_weight: UInt64
+  role_tallies: Seq<RoleTallyBoundEntry, 0, 16>
+end
+
+export record PartialMetaEntry
+  authority_index: Int64
+  authority_actor: Utf8<0, 128>
+  created_at: Int64
+end
+
+export record ThresholdPartialsCheckReq
+  threshold: Int64
+  require_sorted: Bool
+  check_timestamps: Bool
+  freeze_ts: Int64
+  max_ballot_cast_at: Int64
+  expected_tallied_at: Int64
+  require_exact_tallied_at: Bool
+  partials: Seq<PartialMetaEntry, 0, 64>
+end
+
+export record ThresholdPartialsResult
+  ok: Bool
+  code: Int64
+  max_partial_at: Int64
+end
+
+export record TallyBrief
+  option_id: Utf8<0, 128>
+  eligible: Bool
+  approve_weight: UInt64
+end
+
+export record SealedVerifiedOutcome
+  phase: Utf8<0, 32>
+  tied_option_ids: Seq<Utf8<0, 128>, 0, 32>
+end
+
+export record V3AuthorizeReq
+  expected_accord_id_ok: Bool
+  expected_head: Utf8<0, 128>
+  target_kind: Utf8<0, 64>
+  check_post_verify: Bool
+  verified_phase: Utf8<0, 32>
+  has_winning_binding: Bool
+end
+
+export record SuccessorFactEntry
+  evidence_id: Utf8<0, 128>
+  protocol_phase: Utf8<0, 32>
+  successor_specs: Seq<Utf8<0, 128>, 0, 32>
+end
+
+export record SuccessorCollectResult
+  ok: Bool
+  digests: Seq<Utf8<0, 128>, 0, 256>
+end
+
+export record PromotionLineageReq
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  source_accord_id_ok: Bool
+  source_spec_digest: Utf8<0, 128>
+  source_head: Utf8<0, 128>
+  source_outcome_hash: Utf8<0, 128>
+  source_policy_hash: Utf8<0, 128>
+  frozen_option_ids: Seq<Utf8<0, 128>, 0, 32>
+  frozen_ids_all_valid: Bool
+end
+
+export record PreparePromotionReq
+  target_privacy: Utf8<0, 64>
+  veto_mode: Utf8<0, 64>
+  expected_src_accord_id_ok: Bool
+  expected_src_head: Utf8<0, 128>
+  check_post_verify: Bool
+  src_accord_id: Utf8<0, 128>
+  expected_src_accord_id: Utf8<0, 128>
+  src_head: Utf8<0, 128>
+  has_src_outcome: Bool
+  target_accord_id: Utf8<0, 128>
+  has_threshold_pk: Bool
+  has_threshold_authorities: Bool
+  check_open_promoted: Bool
+  has_promotion: Bool
+  min_proposals: Int64
+  genesis_count: Int64
+  max_options: Int64
+end
+
+export record PreparePromotionResult
+  ok: Bool
+  code: Int64
+  effective_privacy: Utf8<0, 64>
+end
+
+export record AnchoredCheckpointReq
+  payload_hash: Utf8<0, 128>
+  commit_payload_hash: Utf8<0, 128>
+  expected_domain: Utf8<0, 64>
+  canon_domain: Utf8<0, 64>
+  check_summary: Bool
+  expected_summary: Utf8<0, 128>
+  canon_summary: Utf8<0, 128>
+  entry_count: Int64
+  entry_domain: Utf8<0, 64>
+  expected_object_id: Utf8<0, 128>
+  entry_object_id: Utf8<0, 128>
+  expected_head: Utf8<0, 128>
+  entry_head: Utf8<0, 128>
+end
+
+export record SealedBallotVerifyReq
+  is_two_phase: Bool
+  expected_accord_id: Utf8<0, 128>
+  got_accord_id: Utf8<0, 128>
+  cast_at: Int64
+  freeze_ts: Int64
+  rationale_hash: Utf8<0, 128>
+  expected_spec_digest: Utf8<0, 128>
+  got_spec_digest: Utf8<0, 128>
+  expected_freeze_digest: Utf8<0, 128>
+  got_freeze_digest: Utf8<0, 128>
+  expected_ctx_digest: Utf8<0, 128>
+  got_ctx_digest: Utf8<0, 128>
+  is_voter: Bool
+  is_participant: Bool
+  ballot_mode: Utf8<0, 32>
+  has_single_choice_proof: Bool
+  expected_options: Seq<Utf8<0, 128>, 0, 32>
+  got_options: Seq<Utf8<0, 128>, 0, 32>
+  any_dissent_randomness: Bool
+end
+
+export record ThresholdPartialMetaReq
+  is_two_phase: Bool
+  expected_accord_id: Utf8<0, 128>
+  got_accord_id: Utf8<0, 128>
+  expected_spec_digest: Utf8<0, 128>
+  got_spec_digest: Utf8<0, 128>
+  expected_freeze_digest: Utf8<0, 128>
+  got_freeze_digest: Utf8<0, 128>
+  expected_agg_digest: Utf8<0, 128>
+  got_agg_digest: Utf8<0, 128>
+  created_at: Int64
+  authority_found: Bool
+  expected_actor: Utf8<0, 128>
+  got_actor: Utf8<0, 128>
+  expected_options: Seq<Utf8<0, 128>, 0, 32>
+  got_options: Seq<Utf8<0, 128>, 0, 32>
+  role_counts_match: Bool
+  all_share_indices_match: Bool
+end
+
+pure fn ok_res() -> AccordResult
+  AccordResult { ok: true, code: 0i64 }
+end
+
+pure fn err_res(c: Int64) -> AccordResult
+  AccordResult { ok: false, code: c }
+end
+
+pure fn is_protocol_hash(s: Utf8<0, 128>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 65 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then break true end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let digit: Bool = r >= 0x30u32 && r <= 0x39u32
+    let hex_lo: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !digit && !hex_lo then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn check_wire_v3(gen: Int64, schema: Utf8<0, 64>, kind: Utf8<0, 64>, want_kind: Utf8<0, 64>) -> AccordResult
+  if gen != 3i64 then
+    return err_res(1i64)
+  end
+  if !schema.eq("nexum.wire/v3") then
+    return err_res(2i64)
+  end
+  if !kind.eq(want_kind) then
+    return err_res(3i64)
+  end
+  ok_res()
+end
+
+pure fn set_add_256(s: Set<Utf8<0, 128>, 256>, v: Utf8<0, 128>) -> Set<Utf8<0, 128>, 256>
+  let r: Result<Set<Utf8<0, 128>, 256>, Unit> = s.add(v)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+pure fn set_add_64(s: Set<Utf8<0, 128>, 64>, v: Utf8<0, 128>) -> Set<Utf8<0, 128>, 64>
+  let r: Result<Set<Utf8<0, 128>, 64>, Unit> = s.add(v)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+pure fn set_add_i64_64(s: Set<Int64, 64>, v: Int64) -> Set<Int64, 64>
+  let r: Result<Set<Int64, 64>, Unit> = s.add(v)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+pure fn set_add_32(s: Set<Utf8<0, 128>, 32>, v: Utf8<0, 128>) -> Set<Utf8<0, 128>, 32>
+  let r: Result<Set<Utf8<0, 128>, 32>, Unit> = s.add(v)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+pure fn set_add_16(s: Set<Utf8<0, 128>, 16>, v: Utf8<0, 128>) -> Set<Utf8<0, 128>, 16>
+  let r: Result<Set<Utf8<0, 128>, 16>, Unit> = s.add(v)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+pure fn seq_append_32(s: Seq<Utf8<0, 128>, 0, 32>, v: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 32>
+  let r: Result<Seq<Utf8<0, 128>, 0, 32>, Unit> = s.append(v)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+pure fn seq_append_256(s: Seq<Utf8<0, 128>, 0, 256>, v: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 256>
+  let r: Result<Seq<Utf8<0, 128>, 0, 256>, Unit> = s.append(v)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+pure fn cmp_str(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Int8
+  if a < b then -1i8 else if a > b then 1i8 else 0i8 end end
+end
+
+pure fn u64_to_i64_small(v: UInt64) -> Int64
+  repeat max_iters 513 with i: UInt64 = 0u64, acc: Int64 = 0i64
+    let idx = i
+    let cur = acc
+    if idx >= v then break cur end
+    continue(idx + 1u64, cur + 1i64)
+  end
+end
+
+pure fn unique_members_256(items: Seq<Utf8<0, 128>, 0, 256>, allowed: Set<Utf8<0, 128>, 256>, require_non_empty: Bool) -> Bool
+  let n: UInt64 = items.len()
+  if require_non_empty && n == 0u64 then
+    return false
+  end
+  repeat max_iters 257 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+    let idx = i
+    if idx >= n then break true end
+    let item = items.get(idx).unwrap_or("")
+    if !allowed.has(item) || seen.has(item) then break false end
+    continue(idx + 1u64, set_add_256(seen, item))
+  end
+end
+
+pure fn unique_strs_16(items: Seq<Utf8<0, 128>, 0, 16>) -> Bool
+  let n: UInt64 = items.len()
+  repeat max_iters 17 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 16> = set_new<Utf8<0, 128>, 16>()
+    let idx = i
+    if idx >= n then break true end
+    let item = items.get(idx).unwrap_or("")
+    if seen.has(item) then break false end
+    continue(idx + 1u64, set_add_16(seen, item))
+  end
+end
+
+pure fn unique_strs_32(items: Seq<Utf8<0, 128>, 0, 32>) -> Bool
+  let n: UInt64 = items.len()
+  repeat max_iters 33 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 32> = set_new<Utf8<0, 128>, 32>()
+    let idx = i
+    if idx >= n then break true end
+    let item = items.get(idx).unwrap_or("")
+    if seen.has(item) then break false end
+    continue(idx + 1u64, set_add_32(seen, item))
+  end
+end
+
+pure fn roles_intersect(a: Seq<Utf8<0, 128>, 0, 16>, b: Seq<Utf8<0, 128>, 0, 16>) -> Bool
+  let na: UInt64 = a.len()
+  let nb: UInt64 = b.len()
+  repeat max_iters 17 with i: UInt64 = 0u64
+    let idx = i
+    if idx >= na then break false end
+    let x = a.get(idx).unwrap_or("")
+    let found: Bool = repeat max_iters 17 with j: UInt64 = 0u64
+      let jdx = j
+      if jdx >= nb then break false end
+      if b.get(jdx).unwrap_or("").eq(x) then break true end
+      continue(jdx + 1u64)
+    end
+    if found then break true end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn seq_contains_256(items: Seq<Utf8<0, 128>, 0, 256>, target: Utf8<0, 128>) -> Bool
+  let n: UInt64 = items.len()
+  repeat max_iters 257 with i: UInt64 = 0u64
+    let idx = i
+    if idx >= n then break false end
+    if items.get(idx).unwrap_or("").eq(target) then break true end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn seq_contains_32(items: Seq<Utf8<0, 128>, 0, 32>, target: Utf8<0, 128>) -> Bool
+  let n: UInt64 = items.len()
+  repeat max_iters 33 with i: UInt64 = 0u64
+    let idx = i
+    if idx >= n then break false end
+    if items.get(idx).unwrap_or("").eq(target) then break true end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn seq_contains_16(items: Seq<Utf8<0, 128>, 0, 16>, target: Utf8<0, 128>) -> Bool
+  let n: UInt64 = items.len()
+  repeat max_iters 17 with i: UInt64 = 0u64
+    let idx = i
+    if idx >= n then break false end
+    if items.get(idx).unwrap_or("").eq(target) then break true end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn allowed_ballot_pos(pos: Utf8<0, 32>) -> Bool
+  pos.eq("approve") || pos.eq("dissent") || pos.eq("abstain")
+end
+
+pure fn allowed_ballot_mode(mode: Utf8<0, 32>) -> Bool
+  mode.eq("single_choice") || mode.eq("approval")
+end
+
+pure fn allowed_tie_break(tb: Utf8<0, 32>) -> Bool
+  tb.eq("") || tb.eq("deadlock") || tb.eq("lowest_priority") || tb.eq("fewest_dissents") || tb.eq("lexicographic_id")
+end
+
+pure fn build_participant_set(parts: Seq<ParticipantEntry, 0, 256>) -> Option<Set<Utf8<0, 128>, 256>>
+  let n: UInt64 = parts.len()
+  if n < 2u64 || n > 256u64 then
+    return None
+  end
+  repeat max_iters 257 with i: UInt64 = 0u64, ids: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>(), sigs: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+    let idx = i
+    if idx >= n then break Some(ids) end
+    let p = parts.get(idx).unwrap_or(ParticipantEntry { id: "", signing_hex: "", valid: false })
+    if !p.valid || p.id.byte_len() == 0u64 || ids.has(p.id) || sigs.has(p.signing_hex) then break None end
+    continue(idx + 1u64, set_add_256(ids, p.id), set_add_256(sigs, p.signing_hex))
+  end
+end
+
+# 1. PublicAccordV3Spec structural & governance-precondition validation
+export pure fn validate_public_accord_v3_spec(req: PublicSpecReq) -> AccordResult
+  let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "accord_public_v3")
+  if !wh.ok then
+    return wh
+  end
+  if !req.privacy.eq("") && !req.privacy.eq("public") then
+    return err_res(4i64)
+  end
+  if !req.accord_id_ok || !req.purpose_ok || !req.scope_ok || !is_protocol_hash(req.policy_hash) then
+    return err_res(4i64)
+  end
+  if !req.nonce_empty && !req.nonce_ok then
+    return err_res(4i64)
+  end
+  let parties_opt = build_participant_set(req.participants)
+  if !parties_opt.is_some() then
+    return err_res(4i64)
+  end
+  let parties = parties_opt.unwrap_or(set_new<Utf8<0, 128>, 256>())
+  if !unique_members_256(req.resolve_authorities, parties, true) then
+    return err_res(4i64)
+  end
+  let gen_len: Int64 = u64_to_i64_small(req.genesis_option_ids.len())
+  if req.allow_proposals then
+    if !unique_members_256(req.authorized_proposers, parties, true) || !parties.has(req.freeze_authority) then
+      return err_res(4i64)
+    end
+  else
+    if req.authorized_proposers.len() != 0u64 || req.min_proposals != 0i64 || req.proposal_close_at != 0i64 || gen_len < 1i64 then
+      return err_res(4i64)
+    end
+  end
+  if req.proposal_close_at < 0i64 || req.vote_close_at < 0i64 || req.resolve_by_at < 0i64 then
+    return err_res(4i64)
+  end
+  if req.proposal_close_at > 0i64 && req.vote_close_at > 0i64 && req.vote_close_at <= req.proposal_close_at then
+    return err_res(4i64)
+  end
+  if req.vote_close_at > 0i64 && req.resolve_by_at > 0i64 && req.resolve_by_at <= req.vote_close_at then
+    return err_res(4i64)
+  end
+  if req.max_options < 1i64 || req.max_options > 32i64 then
+    return err_res(4i64)
+  end
+  if req.min_proposals < 0i64 || req.min_proposals + gen_len < 1i64 || req.min_proposals + gen_len > req.max_options then
+    return err_res(4i64)
+  end
+  if req.authorized_attesters.len() > 0u64 && !unique_members_256(req.authorized_attesters, parties, true) then
+    return err_res(4i64)
+  end
+  let vn: UInt64 = req.voters.len()
+  if vn == 0u64 || vn > 256u64 then
+    return err_res(4i64)
+  end
+  let voter_set_opt: Option<Set<Utf8<0, 128>, 256>> = repeat max_iters 257 with i: UInt64 = 0u64, vs: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+    let idx = i
+    if idx >= vn then break Some(vs) end
+    let v = req.voters.get(idx).unwrap_or(VoterEntry { actor: "", weight: 0u64, domain_roles: [], roles_valid: false })
+    if !parties.has(v.actor) || vs.has(v.actor) || v.weight == 0u64 || !v.roles_valid || !unique_strs_16(v.domain_roles) then break None end
+    continue(idx + 1u64, set_add_256(vs, v.actor))
+  end
+  if !voter_set_opt.is_some() then
+    return err_res(4i64)
+  end
+  let voter_set = voter_set_opt.unwrap_or(set_new<Utf8<0, 128>, 256>())
+  let veto_disabled: Bool = req.veto_mode.eq("") || req.veto_mode.eq("disabled")
+  let veto_set_opt: Option<Set<Utf8<0, 128>, 256>> = if veto_disabled then
+    if req.authorized_vetoers.len() != 0u64 then None else Some(set_new<Utf8<0, 128>, 256>()) end
+  else
+    if req.authorized_vetoers.len() > 0u64 then
+      if !unique_members_256(req.authorized_vetoers, parties, true) then
+        None
+      else
+        let an: UInt64 = req.authorized_vetoers.len()
+        repeat max_iters 257 with i: UInt64 = 0u64, s: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+          let idx = i
+          if idx >= an then break Some(s) end
+          let id = req.authorized_vetoers.get(idx).unwrap_or("")
+          continue(idx + 1u64, set_add_256(s, id))
+        end
+      end
+    else
+      Some(voter_set)
+    end
+  end
+  if !veto_set_opt.is_some() then
+    return err_res(4i64)
+  end
+  let veto_set = veto_set_opt.unwrap_or(set_new<Utf8<0, 128>, 256>())
+  if !veto_disabled then
+    let has_allowed_roles: Bool = req.veto_allowed_roles.len() > 0u64
+    let eligible: UInt64 = if !has_allowed_roles then
+      if req.authorized_vetoers.len() > 0u64 then req.authorized_vetoers.len() else vn end
+    else
+      repeat max_iters 257 with i: UInt64 = 0u64, cnt: UInt64 = 0u64
+        let idx = i
+        let cur_cnt = cnt
+        if idx >= vn then break cur_cnt end
+        let v = req.voters.get(idx).unwrap_or(VoterEntry { actor: "", weight: 0u64, domain_roles: [], roles_valid: false })
+        let ncnt: UInt64 = if veto_set.has(v.actor) && roles_intersect(v.domain_roles, req.veto_allowed_roles) then cur_cnt + 1u64 else cur_cnt end
+        continue(idx + 1u64, ncnt)
+      end
+    end
+    if eligible == 0u64 then
+      return err_res(4i64)
+    end
+  end
+  if req.require_independent_resolver then
+    let rn: UInt64 = req.resolve_authorities.len()
+    let indep_ok: Bool = repeat max_iters 257 with i: UInt64 = 0u64
+      let idx = i
+      if idx >= rn then break true end
+      let rid = req.resolve_authorities.get(idx).unwrap_or("")
+      if voter_set.has(rid) || veto_set.has(rid) || seq_contains_256(req.authorized_proposers, rid) then break false end
+      continue(idx + 1u64)
+    end
+    if !indep_ok then
+      return err_res(4i64)
+    end
+  end
+  if !unique_strs_16(req.evidence_ids) || !unique_strs_32(req.genesis_option_ids) then
+    return err_res(4i64)
+  end
+  ok_res()
+end
+
+# 2. TwoPhaseSealedAccordSpec structural validation
+export pure fn validate_two_phase_sealed_spec(req: TwoPhaseSpecReq) -> AccordResult
+  if !req.accord_id_ok || !req.purpose_ok || !req.scope_ok then
+    return err_res(4i64)
+  end
+  if !req.nonce_empty && !req.nonce_ok then
+    return err_res(4i64)
+  end
+  if req.policy_hash.byte_len() > 0u64 && !is_protocol_hash(req.policy_hash) then
+    return err_res(4i64)
+  end
+  if req.has_promotion && (!req.promotion_valid || !req.promotion_policy_matches) then
+    return err_res(4i64)
+  end
+  if !req.paillier_pub_valid then
+    return err_res(4i64)
+  end
+  if req.has_threshold_pk != req.has_threshold_authorities then
+    return err_res(4i64)
+  end
+  if req.has_threshold_pk && (!req.threshold_pk_valid || !req.threshold_n_matches || !req.threshold_roster_valid) then
+    return err_res(4i64)
+  end
+  let parties_opt = build_participant_set(req.participants)
+  if !parties_opt.is_some() then
+    return err_res(4i64)
+  end
+  let parties = parties_opt.unwrap_or(set_new<Utf8<0, 128>, 256>())
+  if !unique_members_256(req.authorized_proposers, parties, true) then
+    return err_res(4i64)
+  end
+  if !parties.has(req.freeze_authority) || !parties.has(req.tally_authority) then
+    return err_res(4i64)
+  end
+  if req.authorized_attesters.len() > 0u64 && !unique_members_256(req.authorized_attesters, parties, true) then
+    return err_res(4i64)
+  end
+  let vn: UInt64 = req.voters.len()
+  if vn == 0u64 || vn > 256u64 then
+    return err_res(4i64)
+  end
+  let max_w: UInt64 = 1125899906842624u64
+  let total_w_opt: Option<UInt64> = repeat max_iters 257 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>(), tw: UInt64 = 0u64
+    let idx = i
+    let cur_tw = tw
+    if idx >= vn then break Some(cur_tw) end
+    let v = req.voters.get(idx).unwrap_or(VoterEntry { actor: "", weight: 0u64, domain_roles: [], roles_valid: false })
+    if !parties.has(v.actor) || seen.has(v.actor) || v.weight == 0u64 then break None end
+    if v.weight > max_w || cur_tw > max_w - v.weight then break None end
+    if !v.roles_valid || !unique_strs_16(v.domain_roles) then break None end
+    continue(idx + 1u64, set_add_256(seen, v.actor), cur_tw + v.weight)
+  end
+  if !total_w_opt.is_some() then
+    return err_res(4i64)
+  end
+  let total_weight = total_w_opt.unwrap_or(0u64)
+  let gen_len: Int64 = u64_to_i64_small(req.genesis_option_ids.len())
+  if req.max_options < 1i64 || req.max_options > 32i64 then
+    return err_res(4i64)
+  end
+  if req.min_proposals < 0i64 || req.min_proposals + gen_len < 1i64 || req.min_proposals + gen_len > req.max_options then
+    return err_res(4i64)
+  end
+  if req.proposal_close_at < 0i64 || !allowed_ballot_mode(req.ballot_mode) || !allowed_tie_break(req.tie_break) then
+    return err_res(4i64)
+  end
+  if req.min_participation_count > vn || req.min_participation_weight > total_weight then
+    return err_res(4i64)
+  end
+  if req.min_approval_count > vn || req.min_approval_weight > total_weight || req.min_approval_margin_weight > total_weight then
+    return err_res(4i64)
+  end
+  if !unique_strs_16(req.evidence_ids) then
+    return err_res(4i64)
+  end
+  if !unique_strs_32(req.genesis_option_ids) then
+    return err_res(8i64)
+  end
+  ok_res()
+end
+
+# 3. Threshold authority roster validation
+export pure fn validate_threshold_roster(threshold: Int64, total: Int64, authorities: Seq<ThresholdAuthEntry, 0, 64>) -> AccordResult
+  if threshold < 2i64 || total < threshold || total > 64i64 then
+    return err_res(4i64)
+  end
+  let n: UInt64 = authorities.len()
+  if u64_to_i64_small(n) != total then
+    return err_res(4i64)
+  end
+  let ok: Bool = repeat max_iters 65 with i: UInt64 = 0u64, s_idx: Set<Int64, 64> = set_new<Int64, 64>(), s_act: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>(), s_sig: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+    let idx = i
+    if idx >= n then break true end
+    let a = authorities.get(idx).unwrap_or(ThresholdAuthEntry { index: 0i64, actor: "", pub_id: "", signing_hex: "", pub_valid: false })
+    if a.index < 1i64 || a.index > total || s_idx.has(a.index) then break false end
+    if !a.pub_valid || !a.actor.eq(a.pub_id) || s_act.has(a.actor) || s_sig.has(a.signing_hex) then break false end
+    continue(idx + 1u64, set_add_i64_64(s_idx, a.index), set_add_64(s_act, a.actor), set_add_64(s_sig, a.signing_hex))
+  end
+  if !ok then
+    return err_res(4i64)
+  end
+  ok_res()
+end
+
+# 4. ThresholdAccordConfig validation
+export pure fn validate_threshold_accord_config(req: ThresholdConfigReq) -> AccordResult
+  if !req.accord_id_ok || !allowed_ballot_mode(req.ballot_mode) then
+    return err_res(4i64)
+  end
+  let on: UInt64 = req.options.len()
+  if on < 1u64 || on > 32u64 || !req.options_all_valid || !unique_strs_32(req.options) then
+    return err_res(4i64)
+  end
+  if !req.pk_valid then
+    return err_res(4i64)
+  end
+  let rres = validate_threshold_roster(req.threshold, req.total, req.authorities)
+  if !rres.ok then
+    return rres
+  end
+  let vn: UInt64 = req.voters.len()
+  if vn < 1u64 || vn > 256u64 then
+    return err_res(4i64)
+  end
+  let max_w: UInt64 = 1125899906842624u64
+  let vok: Bool = repeat max_iters 257 with i: UInt64 = 0u64, s_act: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>(), s_sig: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>(), tw: UInt64 = 0u64
+    let idx = i
+    let cur_tw = tw
+    if idx >= vn then break true end
+    let v = req.voters.get(idx).unwrap_or(ThresholdVoterEntry { actor: "", pub_id: "", signing_hex: "", pub_valid: false, weight: 0u64 })
+    if !v.pub_valid || !v.actor.eq(v.pub_id) || s_act.has(v.actor) || s_sig.has(v.signing_hex) then break false end
+    if v.weight == 0u64 || v.weight > max_w || cur_tw > max_w - v.weight then break false end
+    continue(idx + 1u64, set_add_256(s_act, v.actor), set_add_256(s_sig, v.signing_hex), cur_tw + v.weight)
+  end
+  if !vok then
+    return err_res(4i64)
+  end
+  ok_res()
+end
+
+# 5. Unified Phase-1 proposal admission & replay check
+export pure fn check_accord_propose(req: AccordProposeReq) -> AccordResult
+  if !req.phase_open || !req.proposals_open then
+    return err_res(5i64)
+  end
+  if req.check_wire then
+    let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "public_proposal_v3")
+    if !wh.ok then
+      return wh
+    end
+  end
+  if !req.got_accord_id.eq(req.expected_accord_id) || !req.got_spec_digest.eq(req.expected_spec_digest) || req.got_seq != req.expected_seq then
+    return err_res(7i64)
+  end
+  if req.proposed_at <= 0i64 || (req.require_safe_int && req.proposed_at > 9007199254740991i64) then
+    return err_res(7i64)
+  end
+  if req.proposal_close_at > 0i64 && req.proposed_at >= req.proposal_close_at then
+    return err_res(7i64)
+  end
+  if !req.is_participant || !req.signing_matches || !req.is_proposer then
+    return err_res(6i64)
+  end
+  if req.check_max_before_opt && req.existing_option_count >= req.max_options then
+    return err_res(7i64)
+  end
+  if !req.option_valid then
+    return err_res(4i64)
+  end
+  if req.option_dup then
+    return err_res(8i64)
+  end
+  if !req.check_max_before_opt && req.existing_option_count >= req.max_options then
+    return err_res(7i64)
+  end
+  ok_res()
+end
+
+# 6. Unified Phase-1 -> Phase-2 freeze admission & replay check
+export pure fn check_accord_freeze(req: AccordFreezeReq) -> AccordResult
+  if !req.is_replay && (!req.phase_open || !req.proposals_open) then
+    return err_res(5i64)
+  end
+  if req.check_wire then
+    let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "public_freeze_v3")
+    if !wh.ok then
+      return wh
+    end
+  end
+  if req.is_replay then
+    if !req.got_accord_id.eq(req.expected_accord_id) || !req.got_spec_digest.eq(req.expected_spec_digest) || !req.got_freeze_auth.eq(req.expected_freeze_auth) then
+      return err_res(9i64)
+    end
+    if req.freeze_ts <= 0i64 || req.got_proposal_count != req.actual_proposal_count || req.actual_proposal_count < req.min_proposals then
+      return err_res(9i64)
+    end
+    if req.max_proposed_at > req.freeze_ts then
+      return err_res(9i64)
+    end
+    if !req.is_participant then
+      return err_res(6i64)
+    end
+    return ok_res()
+  end
+  if req.freeze_ts <= 0i64 || (req.require_safe_int && req.freeze_ts > 9007199254740991i64) then
+    return err_res(4i64)
+  end
+  if !req.is_participant || !req.signing_matches || !req.got_freeze_auth.eq(req.expected_freeze_auth) then
+    return err_res(6i64)
+  end
+  if req.actual_proposal_count < req.min_proposals || req.option_count == 0i64 || req.option_count > req.max_options then
+    return err_res(7i64)
+  end
+  if req.max_proposed_at > req.freeze_ts then
+    return err_res(7i64)
+  end
+  ok_res()
+end
+
+# 7. Unified evidence attestation admission & replay check
+export pure fn check_accord_attest(req: AccordAttestReq) -> AccordResult
+  if !req.is_replay && !req.phase_allows then
+    return err_res(5i64)
+  end
+  if req.check_wire then
+    let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "public_attest_v3")
+    if !wh.ok then
+      return wh
+    end
+  end
+  if req.is_replay then
+    if !req.got_accord_id.eq(req.expected_accord_id) || !req.got_spec_digest.eq(req.expected_spec_digest) || req.height == 0u64 then
+      return err_res(13i64)
+    end
+    if !req.is_attester || !req.is_participant then
+      return err_res(6i64)
+    end
+    if !req.slot_exists || req.slot_dup then
+      return err_res(13i64)
+    end
+    if req.required_attester.byte_len() > 0u64 && !req.attester_id.eq(req.required_attester) then
+      return err_res(6i64)
+    end
+    return ok_res()
+  end
+  if req.height == 0u64 || (req.require_safe_uint && req.height > 9007199254740991u64) then
+    return err_res(4i64)
+  end
+  if !req.is_participant || !req.signing_matches || !req.is_attester then
+    return err_res(6i64)
+  end
+  if !req.slot_exists then
+    return err_res(13i64)
+  end
+  if req.slot_dup then
+    return err_res(5i64)
+  end
+  if req.required_attester.byte_len() > 0u64 && !req.attester_id.eq(req.required_attester) then
+    return err_res(6i64)
+  end
+  ok_res()
+end
+
+# 8. Public V3 ballot sign / verify / cast check
+export pure fn check_public_ballot(req: PublicBallotCheckReq) -> AccordResult
+  if req.check_phase && (!req.phase_open || req.proposals_open) then
+    return err_res(5i64)
+  end
+  if req.check_wire then
+    let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "public_ballot_v3")
+    if !wh.ok then
+      return wh
+    end
+  end
+  if req.check_binding then
+    if !req.got_accord_id.eq(req.expected_accord_id) || !req.got_spec_digest.eq(req.expected_spec_digest) || !req.got_prop_digest.eq(req.expected_prop_digest) then
+      return err_res(9i64)
+    end
+  else
+    if !is_protocol_hash(req.got_prop_digest) then
+      return err_res(10i64)
+    end
+  end
+  if req.revision == 0u64 || req.revision > 9007199254740991u64 || req.cast_at <= 0i64 || req.cast_at > 9007199254740991i64 || !is_protocol_hash(req.rationale_hash) then
+    return err_res(10i64)
+  end
+  if req.freeze_ts > 0i64 && req.cast_at < req.freeze_ts then
+    return err_res(10i64)
+  end
+  if req.vote_close_at > 0i64 && req.cast_at >= req.vote_close_at then
+    return err_res(5i64)
+  end
+  if req.check_voter && (!req.is_voter || !req.is_participant) then
+    return err_res(6i64)
+  end
+  let cn: UInt64 = req.choices.len()
+  if cn == 0u64 || (req.check_options_in_set && cn > req.valid_option_ids.len()) || (!req.check_options_in_set && cn > 32u64) then
+    return err_res(10i64)
+  end
+  let app_opt: Option<UInt64> = repeat max_iters 33 with i: UInt64 = 0u64, prev: Utf8<0, 128> = "", apps: UInt64 = 0u64
+    let idx = i
+    let cur_prev = prev
+    let cur_apps = apps
+    if idx >= cn then break Some(cur_apps) end
+    let ch = req.choices.get(idx).unwrap_or(BallotChoiceEntry { option_id: "", option_id_valid: false, position: "" })
+    if !allowed_ballot_pos(ch.position) then break None end
+    if req.check_options_in_set && !seq_contains_32(req.valid_option_ids, ch.option_id) then break None end
+    if !req.check_options_in_set && !ch.option_id_valid then break None end
+    if req.require_sorted && idx > 0u64 && !(cur_prev < ch.option_id) then break None end
+    let napps: UInt64 = if ch.position.eq("approve") then cur_apps + 1u64 else cur_apps end
+    continue(idx + 1u64, ch.option_id, napps)
+  end
+  if !app_opt.is_some() then
+    return err_res(10i64)
+  end
+  let approvals = app_opt.unwrap_or(0u64)
+  if req.ballot_mode.eq("single_choice") && approvals > 1u64 then
+    return err_res(12i64)
+  end
+  if req.check_revision then
+    if req.has_prev then
+      if !req.allow_revision || req.revision != req.prev_revision + 1u64 || req.cast_at < req.prev_cast_at then
+        return err_res(12i64)
+      end
+    else
+      if req.revision != 1u64 then
+        return err_res(10i64)
+      end
+    end
+  end
+  if req.conflicts_with_veto then
+    return err_res(12i64)
+  end
+  ok_res()
+end
+
+# 9. Public V3 veto sign / verify / cast check
+export pure fn check_public_veto(req: PublicVetoCheckReq) -> AccordResult
+  if req.check_phase && (!req.phase_open || req.proposals_open) then
+    return err_res(5i64)
+  end
+  if req.check_phase && !req.veto_enabled then
+    return err_res(11i64)
+  end
+  if req.check_wire then
+    let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "public_veto_v3")
+    if !wh.ok then
+      return wh
+    end
+  end
+  if req.check_binding then
+    if !req.got_accord_id.eq(req.expected_accord_id) || !req.got_spec_digest.eq(req.expected_spec_digest) || !req.got_prop_digest.eq(req.expected_prop_digest) then
+      return err_res(9i64)
+    end
+  else
+    if !is_protocol_hash(req.got_prop_digest) then
+      return err_res(11i64)
+    end
+  end
+  if !req.option_valid || !is_protocol_hash(req.reason_hash) || req.vetoed_at <= 0i64 || req.vetoed_at > 9007199254740991i64 then
+    return err_res(11i64)
+  end
+  if req.freeze_ts > 0i64 && req.vetoed_at < req.freeze_ts then
+    return err_res(11i64)
+  end
+  if req.vote_close_at > 0i64 && req.vetoed_at >= req.vote_close_at then
+    return err_res(5i64)
+  end
+  if req.check_authority && (!req.is_vetoer || !req.role_allowed) then
+    return err_res(6i64)
+  end
+  let en: UInt64 = req.evidence_ids.len()
+  if req.require_evidence && en == 0u64 then
+    return err_res(11i64)
+  end
+  if en > 0u64 then
+    if !req.evidence_ids_valid || !unique_strs_16(req.evidence_ids) then
+      return err_res(11i64)
+    end
+    let ev_res: AccordResult = repeat max_iters 17 with i: UInt64 = 0u64, prev: Utf8<0, 128> = ""
+      let idx = i
+      let cur_prev = prev
+      if idx >= en then break ok_res() end
+      let eid = req.evidence_ids.get(idx).unwrap_or("")
+      if req.require_sorted_ev && idx > 0u64 && !(cur_prev < eid) then break err_res(11i64) end
+      if req.check_facts_present && !seq_contains_16(req.verified_fact_ids, eid) then break err_res(13i64) end
+      continue(idx + 1u64, eid)
+    end
+    if !ev_res.ok then
+      return ev_res
+    end
+  end
+  if req.conflicts_with_ballot then
+    return err_res(12i64)
+  end
+  if req.check_authority && !req.is_participant then
+    return err_res(6i64)
+  end
+  if req.check_limits then
+    if req.pair_dup then
+      return err_res(12i64)
+    end
+    if req.actor_veto_count >= req.max_vetoes_per_actor then
+      return err_res(11i64)
+    end
+  end
+  ok_res()
+end
+
+# 10. Public V3 resolve / expire window & authority check
+export pure fn check_public_outcome_window(req: PublicOutcomeWindowReq) -> AccordResult
+  if req.check_wire then
+    let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "public_outcome_v3")
+    if !wh.ok then
+      return wh
+    end
+  end
+  if req.is_replay then
+    if !req.is_resolver || !req.is_participant then
+      return err_res(6i64)
+    end
+    if !is_protocol_hash(req.reason_hash) || req.resolved_at <= 0i64 then
+      return err_res(4i64)
+    end
+    if req.is_expire then
+      if req.resolve_by_at <= 0i64 || req.resolved_at < req.resolve_by_at then
+        return err_res(5i64)
+      end
+      return ok_res()
+    end
+    if req.freeze_ts > 0i64 && req.resolved_at < req.freeze_ts then
+      return err_res(5i64)
+    end
+    if req.resolve_by_at > 0i64 && req.resolved_at >= req.resolve_by_at then
+      return err_res(5i64)
+    end
+    if req.max_ballot_cast_at > req.resolved_at || req.max_veto_at > req.resolved_at then
+      return err_res(5i64)
+    end
+    return ok_res()
+  end
+  if !req.phase_open then
+    return err_res(5i64)
+  end
+  if req.is_expire then
+    if req.resolve_by_at <= 0i64 || req.resolved_at < req.resolve_by_at || req.resolved_at > 9007199254740991i64 || !is_protocol_hash(req.reason_hash) then
+      return err_res(5i64)
+    end
+    if !req.is_participant || !req.signing_matches || !req.is_resolver then
+      return err_res(6i64)
+    end
+    return ok_res()
+  end
+  if req.proposals_open then
+    return err_res(5i64)
+  end
+  if !is_protocol_hash(req.reason_hash) || req.resolved_at <= 0i64 || req.resolved_at > 9007199254740991i64 then
+    return err_res(4i64)
+  end
+  if req.freeze_ts > 0i64 && req.resolved_at < req.freeze_ts then
+    return err_res(5i64)
+  end
+  if req.resolve_by_at > 0i64 && req.resolved_at >= req.resolve_by_at then
+    return err_res(5i64)
+  end
+  if req.max_ballot_cast_at > req.resolved_at || req.max_veto_at > req.resolved_at then
+    return err_res(5i64)
+  end
+  if !req.is_participant || !req.signing_matches || !req.is_resolver then
+    return err_res(6i64)
+  end
+  ok_res()
+end
+
+# 11. Sealed/threshold option tally bounds & role consistency check
+export pure fn check_sealed_tally_option_bounds(req: TallyBoundsReq) -> AccordResult
+  if !req.got_option_id.eq(req.expected_option_id) then
+    return err_res(14i64)
+  end
+  if req.approve_count > req.part_count || req.dissent_count > req.part_count || req.approve_count > req.part_count - req.dissent_count then
+    return err_res(14i64)
+  end
+  if req.approve_weight > req.part_weight || req.dissent_weight > req.part_weight || req.approve_weight > req.part_weight - req.dissent_weight then
+    return err_res(14i64)
+  end
+  let rn: UInt64 = req.role_tallies.len()
+  let rok: Bool = repeat max_iters 17 with i: UInt64 = 0u64
+    let idx = i
+    if idx >= rn then break true end
+    let rt = req.role_tallies.get(idx).unwrap_or(RoleTallyBoundEntry { expected_role: "", got_role: "", approve_count: 0u64, approve_weight: 0u64 })
+    if !rt.got_role.eq(rt.expected_role) || rt.approve_count > req.approve_count || rt.approve_weight > req.approve_weight then break false end
+    continue(idx + 1u64)
+  end
+  if !rok then
+    return err_res(14i64)
+  end
+  ok_res()
+end
+
+# 12. Threshold partial decryption uniqueness, ordering, timestamp & quorum check
+export pure fn check_threshold_partials_quorum(req: ThresholdPartialsCheckReq) -> ThresholdPartialsResult
+  let n: UInt64 = req.partials.len()
+  let scan: ThresholdPartialsResult = repeat max_iters 65 with i: UInt64 = 0u64, prev_idx: Int64 = 0i64, s_idx: Set<Int64, 64> = set_new<Int64, 64>(), s_act: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>(), max_at: Int64 = 0i64
+    let idx = i
+    let cur_prev = prev_idx
+    let cur_max = max_at
+    if idx >= n then break ThresholdPartialsResult { ok: true, code: 0i64, max_partial_at: cur_max } end
+    let p = req.partials.get(idx).unwrap_or(PartialMetaEntry { authority_index: 0i64, authority_actor: "", created_at: 0i64 })
+    if s_idx.has(p.authority_index) || s_act.has(p.authority_actor) then break ThresholdPartialsResult { ok: false, code: 16i64, max_partial_at: 0i64 } end
+    if req.require_sorted && idx > 0u64 && cur_prev >= p.authority_index then break ThresholdPartialsResult { ok: false, code: 14i64, max_partial_at: 0i64 } end
+    if req.check_timestamps && (p.created_at <= 0i64 || p.created_at < req.freeze_ts || p.created_at < req.max_ballot_cast_at) then break ThresholdPartialsResult { ok: false, code: 14i64, max_partial_at: 0i64 } end
+    let nmax: Int64 = if p.created_at > cur_max then p.created_at else cur_max end
+    continue(idx + 1u64, p.authority_index, set_add_i64_64(s_idx, p.authority_index), set_add_64(s_act, p.authority_actor), nmax)
+  end
+  if !scan.ok then
+    return scan
+  end
+  if u64_to_i64_small(n) < req.threshold then
+    return ThresholdPartialsResult { ok: false, code: 15i64, max_partial_at: 0i64 }
+  end
+  if req.check_timestamps then
+    if req.require_exact_tallied_at then
+      if req.expected_tallied_at != scan.max_partial_at then
+        return ThresholdPartialsResult { ok: false, code: 14i64, max_partial_at: 0i64 }
+      end
+    else
+      if req.expected_tallied_at != 0i64 && req.expected_tallied_at != scan.max_partial_at then
+        return ThresholdPartialsResult { ok: false, code: 14i64, max_partial_at: 0i64 }
+      end
+    end
+  end
+  scan
+end
+
+# 13. Tagged V3AccordExportBundle single-body envelope validation
+export pure fn validate_v3_export_bundle_envelope(wire_gen: Int64, wire_schema: Utf8<0, 64>, wire_kind: Utf8<0, 64>, has_public: Bool, has_two_phase: Bool, has_threshold: Bool) -> AccordResult
+  if wire_gen != 3i64 then
+    return err_res(1i64)
+  end
+  if !wire_schema.eq("nexum.wire/v3") then
+    return err_res(2i64)
+  end
+  let c1: Int64 = if has_public then 1i64 else 0i64 end
+  let c2: Int64 = if has_two_phase then 1i64 else 0i64 end
+  let c3: Int64 = if has_threshold then 1i64 else 0i64 end
+  if c1 + c2 + c3 != 1i64 then
+    return err_res(3i64)
+  end
+  if wire_kind.eq("accord_public_v3") && has_public then
+    return ok_res()
+  end
+  if wire_kind.eq("accord_two_phase_sealed_v3") && has_two_phase then
+    return ok_res()
+  end
+  if wire_kind.eq("accord_threshold_v3") && has_threshold then
+    return ok_res()
+  end
+  err_res(3i64)
+end
+
+# 14. Sealed verified outcome phase & sorted tie extraction
+export pure fn eval_sealed_verified_outcome(winning_option_id: Utf8<0, 128>, deadlock_reason: Utf8<0, 64>, tallies: Seq<TallyBrief, 0, 32>) -> SealedVerifiedOutcome
+  let phase: Utf8<0, 32> = if winning_option_id.byte_len() > 0u64 && deadlock_reason.byte_len() == 0u64 then "decided" else "deadlocked" end
+  if !deadlock_reason.eq("tie") then
+    return SealedVerifiedOutcome { phase: phase, tied_option_ids: [] }
+  end
+  let n: UInt64 = tallies.len()
+  let max_w: UInt64 = repeat max_iters 33 with i: UInt64 = 0u64, mw: UInt64 = 0u64
+    let idx = i
+    let cur = mw
+    if idx >= n then break cur end
+    let t = tallies.get(idx).unwrap_or(TallyBrief { option_id: "", eligible: false, approve_weight: 0u64 })
+    let nxt: UInt64 = if t.eligible && t.approve_weight > cur then t.approve_weight else cur end
+    continue(idx + 1u64, nxt)
+  end
+  let raw_ties: Seq<Utf8<0, 128>, 0, 32> = repeat max_iters 33 with i: UInt64 = 0u64, acc: Seq<Utf8<0, 128>, 0, 32> = []
+    let idx = i
+    if idx >= n then break acc end
+    let t = tallies.get(idx).unwrap_or(TallyBrief { option_id: "", eligible: false, approve_weight: 0u64 })
+    let nacc: Seq<Utf8<0, 128>, 0, 32> = if t.eligible && t.approve_weight == max_w then seq_append_32(acc, t.option_id) else acc end
+    continue(idx + 1u64, nacc)
+  end
+  SealedVerifiedOutcome { phase: phase, tied_option_ids: raw_ties.sort(cmp_str) }
+end
+
+# 15. V3 authorization request pre/post validation
+export pure fn validate_v3_authorize_request(req: V3AuthorizeReq) -> AccordResult
+  if !req.expected_accord_id_ok || !is_protocol_hash(req.expected_head) then
+    return err_res(19i64)
+  end
+  if req.target_kind.eq("protocol_spec") then
+    return err_res(19i64)
+  end
+  if req.check_post_verify then
+    if !req.verified_phase.eq("decided") || !req.has_winning_binding then
+      return err_res(19i64)
+    end
+    let known: Bool = req.target_kind.eq("protocol_spec_v3") || req.target_kind.eq("task_spec") || req.target_kind.eq("disposition")
+    if !known then
+      return err_res(19i64)
+    end
+  end
+  ok_res()
+end
+
+# 16. Collect & sort V3 attested successor digests from verified facts
+export pure fn collect_v3_attested_successors(facts: Seq<SuccessorFactEntry, 0, 64>, evidence_id: Utf8<0, 128>, evidence_id_valid: Bool) -> SuccessorCollectResult
+  let fn_len: UInt64 = facts.len()
+  if evidence_id.byte_len() > 0u64 then
+    if !evidence_id_valid then
+      return SuccessorCollectResult { ok: false, digests: [] }
+    end
+    let found_opt: Option<UInt64> = repeat max_iters 65 with i: UInt64 = 0u64
+      let idx = i
+      if idx >= fn_len then break None end
+      let f = facts.get(idx).unwrap_or(SuccessorFactEntry { evidence_id: "", protocol_phase: "", successor_specs: [] })
+      if f.evidence_id.eq(evidence_id) then break Some(idx) end
+      continue(idx + 1u64)
+    end
+    if !found_opt.is_some() then
+      return SuccessorCollectResult { ok: false, digests: [] }
+    end
+    let f = facts.get(found_opt.unwrap_or(0u64)).unwrap_or(SuccessorFactEntry { evidence_id: "", protocol_phase: "", successor_specs: [] })
+    if !f.protocol_phase.eq("complete") || f.successor_specs.len() == 0u64 then
+      return SuccessorCollectResult { ok: false, digests: [] }
+    end
+    let sn: UInt64 = f.successor_specs.len()
+    let copied: Seq<Utf8<0, 128>, 0, 256> = repeat max_iters 33 with j: UInt64 = 0u64, acc: Seq<Utf8<0, 128>, 0, 256> = []
+      let jdx = j
+      if jdx >= sn then break acc end
+      let h = f.successor_specs.get(jdx).unwrap_or("")
+      continue(jdx + 1u64, seq_append_256(acc, h))
+    end
+    return SuccessorCollectResult { ok: true, digests: copied.sort(cmp_str) }
+  end
+  repeat max_iters 65 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>(), acc: Seq<Utf8<0, 128>, 0, 256> = []
+    let idx = i
+    if idx >= fn_len then break SuccessorCollectResult { ok: acc.len() > 0u64, digests: acc.sort(cmp_str) } end
+    let f = facts.get(idx).unwrap_or(SuccessorFactEntry { evidence_id: "", protocol_phase: "", successor_specs: [] })
+    let skip: Bool = !f.protocol_phase.eq("complete") || f.successor_specs.len() == 0u64
+    let step_res: SuccessorCollectResult = if skip then
+      SuccessorCollectResult { ok: true, digests: acc }
+    else
+      let sn: UInt64 = f.successor_specs.len()
+      repeat max_iters 33 with j: UInt64 = 0u64, s2: Set<Utf8<0, 128>, 256> = seen, a2: Seq<Utf8<0, 128>, 0, 256> = acc
+        let jdx = j
+        if jdx >= sn then break SuccessorCollectResult { ok: true, digests: a2 } end
+        let h = f.successor_specs.get(jdx).unwrap_or("")
+        if !is_protocol_hash(h) then break SuccessorCollectResult { ok: false, digests: [] } end
+        let already: Bool = s2.has(h)
+        if !already && a2.len() >= 256u64 then break SuccessorCollectResult { ok: false, digests: [] } end
+        let ns2: Set<Utf8<0, 128>, 256> = if already then s2 else set_add_256(s2, h) end
+        let na2: Seq<Utf8<0, 128>, 0, 256> = if already then a2 else seq_append_256(a2, h) end
+        continue(jdx + 1u64, ns2, na2)
+      end
+    end
+    if !step_res.ok then break SuccessorCollectResult { ok: false, digests: [] } end
+    let rlen: UInt64 = step_res.digests.len()
+    let rebuilt: Set<Utf8<0, 128>, 256> = repeat max_iters 257 with k: UInt64 = 0u64, ss: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+      let kdx = k
+      if kdx >= rlen then break ss end
+      continue(kdx + 1u64, set_add_256(ss, step_res.digests.get(kdx).unwrap_or("")))
+    end
+    continue(idx + 1u64, rebuilt, step_res.digests)
+  end
+end
+
+# 17. AccordPromotionLineage validation
+export pure fn validate_promotion_lineage(req: PromotionLineageReq) -> AccordResult
+  let wh = check_wire_v3(req.wire_generation, req.wire_schema, req.wire_kind, "accord_promotion_v3")
+  if !wh.ok then
+    return wh
+  end
+  if !req.source_accord_id_ok || !is_protocol_hash(req.source_spec_digest) || !is_protocol_hash(req.source_head) || !is_protocol_hash(req.source_outcome_hash) || !is_protocol_hash(req.source_policy_hash) then
+    return err_res(20i64)
+  end
+  let n: UInt64 = req.frozen_option_ids.len()
+  if n == 0u64 || !req.frozen_ids_all_valid || !unique_strs_32(req.frozen_option_ids) then
+    return err_res(20i64)
+  end
+  let sorted_ok: Bool = repeat max_iters 33 with i: UInt64 = 1u64
+    let idx = i
+    if idx >= n then break true end
+    let prev = req.frozen_option_ids.get(idx - 1u64).unwrap_or("")
+    let cur = req.frozen_option_ids.get(idx).unwrap_or("")
+    if !(prev < cur) then break false end
+    continue(idx + 1u64)
+  end
+  if !sorted_ok then
+    return err_res(20i64)
+  end
+  ok_res()
+end
+
+# 18. Promotion privacy, veto, source-pin, threshold-param, and open-promoted checks
+export pure fn check_prepare_promotion(req: PreparePromotionReq) -> PreparePromotionResult
+  if req.check_open_promoted then
+    if !req.has_promotion || req.min_proposals != 0i64 || req.genesis_count == 0i64 || req.max_options != req.genesis_count then
+      return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+    end
+    return PreparePromotionResult { ok: true, code: 0i64, effective_privacy: "" }
+  end
+  let eff: Utf8<0, 64> = if req.target_privacy.byte_len() == 0u64 then "two_phase_sealed" else req.target_privacy end
+  if eff.eq("sealed_paillier") then
+    return PreparePromotionResult { ok: false, code: 21i64, effective_privacy: "" }
+  end
+  if !eff.eq("two_phase_sealed") && !eff.eq("threshold_paillier") then
+    return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+  end
+  if req.veto_mode.byte_len() > 0u64 && !req.veto_mode.eq("disabled") then
+    return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+  end
+  if !req.expected_src_accord_id_ok || !is_protocol_hash(req.expected_src_head) then
+    return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+  end
+  if req.check_post_verify then
+    if !req.src_accord_id.eq(req.expected_src_accord_id) || !req.src_head.eq(req.expected_src_head) || !req.has_src_outcome then
+      return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+    end
+    if req.target_accord_id.byte_len() == 0u64 || req.target_accord_id.eq(req.src_accord_id) then
+      return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+    end
+    if eff.eq("threshold_paillier") && (!req.has_threshold_pk || !req.has_threshold_authorities) then
+      return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+    end
+    if eff.eq("two_phase_sealed") && (req.has_threshold_pk || req.has_threshold_authorities) then
+      return PreparePromotionResult { ok: false, code: 20i64, effective_privacy: "" }
+    end
+  end
+  PreparePromotionResult { ok: true, code: 0i64, effective_privacy: eff }
+end
+
+# 19. EpochCommit anchored checkpoint verification
+export pure fn check_anchored_checkpoint(req: AnchoredCheckpointReq) -> AccordResult
+  if !req.payload_hash.eq(req.commit_payload_hash) || !req.canon_domain.eq(req.expected_domain) then
+    return err_res(22i64)
+  end
+  if req.check_summary && !req.canon_summary.eq(req.expected_summary) then
+    return err_res(22i64)
+  end
+  if req.entry_count != 1i64 || !req.entry_domain.eq(req.expected_domain) || !req.entry_object_id.eq(req.expected_object_id) || !req.entry_head.eq(req.expected_head) then
+    return err_res(22i64)
+  end
+  ok_res()
+end
+
+# 20. Bounded parallel verification worker pool sizing
+export pure fn resolve_sealed_workers(n: Int64, workers: Int64, gomaxprocs: Int64) -> Int64
+  if n <= 1i64 || workers == 1i64 then
+    return 1i64
+  end
+  let base: Int64 = if workers <= 0i64 then gomaxprocs else workers end
+  if base <= 1i64 then
+    return 1i64
+  end
+  let capped: Int64 = if base > 64i64 then 64i64 else base end
+  if capped > n then
+    return n
+  end
+  capped
+end
+
+# 21. Sealed/threshold ballot plaintext choices & rationale pre-encryption validation
+export pure fn check_sealed_ballot_choices(ballot_mode: Utf8<0, 32>, declared_options: Seq<Utf8<0, 128>, 0, 32>, choices: Seq<BallotChoiceEntry, 0, 32>, rationale_hash: Utf8<0, 128>) -> AccordResult
+  if !is_protocol_hash(rationale_hash) then
+    return err_res(10i64)
+  end
+  let cn: UInt64 = choices.len()
+  let app_opt: Option<UInt64> = repeat max_iters 33 with i: UInt64 = 0u64, apps: UInt64 = 0u64
+    let idx = i
+    let cur_apps = apps
+    if idx >= cn then break Some(cur_apps) end
+    let ch = choices.get(idx).unwrap_or(BallotChoiceEntry { option_id: "", option_id_valid: false, position: "" })
+    if !seq_contains_32(declared_options, ch.option_id) || !allowed_ballot_pos(ch.position) then break None end
+    let napps: UInt64 = if ch.position.eq("approve") then cur_apps + 1u64 else cur_apps end
+    continue(idx + 1u64, napps)
+  end
+  if !app_opt.is_some() then
+    return err_res(10i64)
+  end
+  if ballot_mode.eq("single_choice") && app_opt.unwrap_or(0u64) > 1u64 then
+    return err_res(12i64)
+  end
+  ok_res()
+end
+
+# 22. Sealed/threshold ballot metadata & option alignment verification
+export pure fn check_sealed_ballot_verify_meta(req: SealedBallotVerifyReq) -> AccordResult
+  if req.is_two_phase then
+    if !req.got_accord_id.eq(req.expected_accord_id) || req.cast_at <= 0i64 || req.cast_at < req.freeze_ts || !is_protocol_hash(req.rationale_hash) then
+      return err_res(10i64)
+    end
+    if !req.got_spec_digest.eq(req.expected_spec_digest) || !req.got_freeze_digest.eq(req.expected_freeze_digest) || !req.got_ctx_digest.eq(req.expected_ctx_digest) then
+      return err_res(9i64)
+    end
+    if !req.is_voter || !req.is_participant then
+      return err_res(6i64)
+    end
+    if req.got_options.len() != req.expected_options.len() then
+      return err_res(9i64)
+    end
+  else
+    if !req.got_accord_id.eq(req.expected_accord_id) then
+      return err_res(18i64)
+    end
+    if !is_protocol_hash(req.rationale_hash) then
+      return err_res(4i64)
+    end
+    if !req.is_voter then
+      return err_res(6i64)
+    end
+    if req.got_options.len() != req.expected_options.len() then
+      return err_res(4i64)
+    end
+  end
+  let on: UInt64 = req.expected_options.len()
+  let opts_ok: Bool = repeat max_iters 33 with i: UInt64 = 0u64
+    let idx = i
+    if idx >= on then break true end
+    let exp_id = req.expected_options.get(idx).unwrap_or("")
+    let got_id = req.got_options.get(idx).unwrap_or("")
+    if !got_id.eq(exp_id) then break false end
+    continue(idx + 1u64)
+  end
+  if !opts_ok then
+    if req.is_two_phase then
+      return err_res(9i64)
+    end
+    return err_res(4i64)
+  end
+  if req.any_dissent_randomness then
+    if req.is_two_phase then
+      return err_res(10i64)
+    end
+    return err_res(4i64)
+  end
+  if !req.ballot_mode.eq("single_choice") && req.has_single_choice_proof then
+    if req.is_two_phase then
+      return err_res(10i64)
+    end
+    return err_res(4i64)
+  end
+  ok_res()
+end
+
+# 23. Threshold partial decryption envelope & option alignment check
+export pure fn check_threshold_partial_meta(req: ThresholdPartialMetaReq) -> AccordResult
+  if req.is_two_phase then
+    if !is_protocol_hash(req.expected_spec_digest) || !req.got_accord_id.eq(req.expected_accord_id) || !req.got_spec_digest.eq(req.expected_spec_digest) || !req.got_freeze_digest.eq(req.expected_freeze_digest) || !req.got_agg_digest.eq(req.expected_agg_digest) then
+      return err_res(9i64)
+    end
+    if req.created_at <= 0i64 then
+      return err_res(14i64)
+    end
+    if !req.authority_found || !req.got_actor.eq(req.expected_actor) then
+      return err_res(6i64)
+    end
+  else
+    if !req.got_accord_id.eq(req.expected_accord_id) || !req.got_agg_digest.eq(req.expected_agg_digest) then
+      return err_res(18i64)
+    end
+    if !req.authority_found || !req.got_actor.eq(req.expected_actor) then
+      return err_res(6i64)
+    end
+  end
+  let on: UInt64 = req.expected_options.len()
+  if req.got_options.len() != on then
+    if req.is_two_phase then
+      return err_res(17i64)
+    end
+    return err_res(13i64)
+  end
+  let align_ok: Bool = repeat max_iters 33 with i: UInt64 = 0u64
+    let idx = i
+    if idx >= on then break true end
+    let exp_id = req.expected_options.get(idx).unwrap_or("")
+    let got_id = req.got_options.get(idx).unwrap_or("")
+    if !got_id.eq(exp_id) then break false end
+    continue(idx + 1u64)
+  end
+  if !align_ok || !req.role_counts_match then
+    if req.is_two_phase then
+      return err_res(17i64)
+    end
+    return err_res(13i64)
+  end
+  if !req.all_share_indices_match then
+    return err_res(17i64)
+  end
+  ok_res()
+end
+
+# Spec & property entrypoints
+export pure fn sample_accord_v3_lifecycle(unused: Int64) -> Bool
+  let h64: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let p1 = ParticipantEntry { id: "alice", signing_hex: "aa", valid: true }
+  let p2 = ParticipantEntry { id: "bob", signing_hex: "bb", valid: true }
+  let p3 = ParticipantEntry { id: "carol", signing_hex: "cc", valid: true }
+  let v1 = VoterEntry { actor: "alice", weight: 2u64, domain_roles: ["eng"], roles_valid: true }
+  let v2 = VoterEntry { actor: "bob", weight: 3u64, domain_roles: ["sec"], roles_valid: true }
+  let spec_res = validate_public_accord_v3_spec(PublicSpecReq {
+    wire_generation: 3i64,
+    wire_schema: "nexum.wire/v3",
+    wire_kind: "accord_public_v3",
+    privacy: "public",
+    accord_id_ok: true,
+    purpose_ok: true,
+    scope_ok: true,
+    policy_hash: h64,
+    nonce_empty: true,
+    nonce_ok: false,
+    participants: [p1, p2, p3],
+    resolve_authorities: ["carol"],
+    allow_proposals: true,
+    authorized_proposers: ["alice"],
+    freeze_authority: "carol",
+    min_proposals: 1i64,
+    max_options: 4i64,
+    proposal_close_at: 100i64,
+    vote_close_at: 200i64,
+    resolve_by_at: 300i64,
+    authorized_attesters: ["carol"],
+    voters: [v1, v2],
+    veto_mode: "disabled",
+    authorized_vetoers: [],
+    veto_allowed_roles: [],
+    require_independent_resolver: true,
+    evidence_ids: ["ev1"],
+    genesis_option_ids: ["opt-a"]
+  })
+  let env_ok = validate_v3_export_bundle_envelope(3i64, "nexum.wire/v3", "accord_public_v3", true, false, false)
+  let env_bad = validate_v3_export_bundle_envelope(3i64, "nexum.wire/v3", "accord_public_v3", true, true, false)
+  let tie = eval_sealed_verified_outcome("", "tie", [
+    TallyBrief { option_id: "opt-b", eligible: true, approve_weight: 5u64 },
+    TallyBrief { option_id: "opt-a", eligible: true, approve_weight: 5u64 },
+    TallyBrief { option_id: "opt-c", eligible: true, approve_weight: 2u64 }
+  ])
+  let tie_ok: Bool = tie.phase.eq("deadlocked") && tie.tied_option_ids.len() == 2u64 && tie.tied_option_ids.get(0u64).unwrap_or("").eq("opt-a")
+  spec_res.ok && env_ok.ok && !env_bad.ok && tie_ok && unused == 0i64
+end
+
+export pure fn prop_sealed_workers_bounded(n: Int64) -> Bool
+  let w0 = resolve_sealed_workers(n, 0i64, 16i64)
+  let w1 = resolve_sealed_workers(n, 1i64, 16i64)
+  let w99 = resolve_sealed_workers(n, 99i64, 16i64)
+  if n <= 1i64 then
+    return w0 == 1i64 && w1 == 1i64 && w99 == 1i64
+  end
+  w0 >= 1i64 && w0 <= 64i64 && w0 <= n && w1 == 1i64 && w99 >= 1i64 && w99 <= 64i64 && w99 <= n
+end

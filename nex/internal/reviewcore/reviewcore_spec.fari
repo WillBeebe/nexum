@@ -1,0 +1,20 @@
+generator gen_epoch
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 62
+end
+
+property prop_epoch_transition_is_monotonic
+  forall cur_ep_i: Int64 from gen_epoch
+  invariant prop_epoch_transition_monotonic(cur_ep_i)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario review_slot_lifecycle
+  entry sample_review_slot_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_review_slot_lifecycle(0) "review_lifecycle_ok"
+end

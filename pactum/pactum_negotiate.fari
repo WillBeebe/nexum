@@ -1,0 +1,797 @@
+fari 5
+
+export application pactum_negotiate
+
+profile
+    name "pactum_negotiate"
+    max_loop_steps 2097152
+    max_alloc_bytes 33554432
+    max_call_depth 32
+end
+
+export record ConflictRecord
+    field: Utf8<0, 128>
+    code: Utf8<0, 64>
+    message: Utf8<0, 512>
+    party_a_value: Utf8<0, 256>
+    party_b_value: Utf8<0, 256>
+end
+
+export record NegotiatePolicyInput
+    party_id: Utf8<0, 256>
+    tools_allowed: Seq<Utf8<0, 256>, 0, 256>
+    tools_required: Seq<Utf8<0, 256>, 0, 256>
+    data_regions: Seq<Utf8<0, 256>, 0, 256>
+    currency: Utf8<0, 16>
+    min_cents: Int64
+    max_cents: Int64
+    earliest: Utf8<0, 128>
+    latest: Utf8<0, 128>
+    min_dur_sec: Int64
+    max_dur_sec: Int64
+    min_rev: Int64
+    max_rev: Int64
+    req_indep: Bool
+    req_human: Bool
+    allowed_modes: Seq<Utf8<0, 256>, 0, 256>
+    required_modes: Seq<Utf8<0, 256>, 0, 256>
+end
+
+export record TermsRecord
+    parties: Seq<Utf8<0, 256>, 0, 16>
+    tools_allowed: Seq<Utf8<0, 256>, 0, 256>
+    tools_required: Seq<Utf8<0, 256>, 0, 256>
+    data_regions: Seq<Utf8<0, 256>, 0, 256>
+    currency: Utf8<0, 16>
+    min_cents: Int64
+    max_cents: Int64
+    earliest: Utf8<0, 128>
+    latest: Utf8<0, 128>
+    min_dur_sec: Int64
+    max_dur_sec: Int64
+    min_rev: Int64
+    max_rev: Int64
+    req_indep: Bool
+    req_human: Bool
+    allowed_modes: Seq<Utf8<0, 256>, 0, 256>
+    required_modes: Seq<Utf8<0, 256>, 0, 256>
+end
+
+export record NegotiateOutcome
+    err_kind: Utf8<0, 32>
+    err_msg: Utf8<0, 512>
+    feasible: Bool
+    terms: TermsRecord
+    conflicts: Seq<ConflictRecord, 0, 128>
+end
+
+export record TermsValidationOutcome
+    ok: Bool
+    message: Utf8<0, 512>
+end
+
+record InstantResult
+    ok: Bool
+    unix_sec: Int64
+    nsec: Int64
+    canonical_utc: Utf8<0, 128>
+end
+
+pure fn cat128(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Utf8<0, 128>
+    let r: Result<Utf8<0, 128>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn cat256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Utf8<0, 256>
+    let r: Result<Utf8<0, 256>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn cat512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Utf8<0, 512>
+    let r: Result<Utf8<0, 512>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn max_i64(a: Int64, b: Int64) -> Int64
+    if a > b then a else b end
+end
+
+pure fn min_i64(a: Int64, b: Int64) -> Int64
+    if a < b then a else b end
+end
+
+pure fn cmp_utf8(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Int8
+    if str_eq(a, b) then
+        0i8
+    else
+        let la: UInt64 = a.byte_len()
+        let lb: UInt64 = b.byte_len()
+        let lim: UInt64 = if la < lb then la else lb end
+        repeat max_iters 513 with i: UInt64 = 0u64
+            if i >= lim then
+                if la < lb then break -1i8 end
+                if la > lb then break 1i8 end
+                break 0i8
+            end
+            let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+            let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+            if ba < bb then break -1i8 end
+            if ba > bb then break 1i8 end
+            continue(i + 1u64)
+        end
+    end
+end
+
+pure fn cmp_str256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Int8
+    cmp_utf8(a, b)
+end
+
+pure fn cmp_conflict(a: ConflictRecord, b: ConflictRecord) -> Int8
+    let cf: Int8 = cmp_utf8(a.field, b.field)
+    if cf != 0i8 then
+        cf
+    else
+        let cc: Int8 = cmp_utf8(a.code, b.code)
+        if cc != 0i8 then
+            cc
+        else
+            let cm: Int8 = cmp_utf8(a.message, b.message)
+            if cm != 0i64 as Int8 then cm else cmp_utf8(a.party_a_value, b.party_a_value) end
+        end
+    end
+end
+
+pure fn digit_char(d: Int64) -> Utf8<1, 1>
+    match d
+        0i64 -> "0" 1i64 -> "1" 2i64 -> "2" 3i64 -> "3" 4i64 -> "4"
+        5i64 -> "5" 6i64 -> "6" 7i64 -> "7" 8i64 -> "8" _ -> "9"
+    end
+end
+
+pure fn i64_to_str(v: Int64) -> Utf8<0, 32>
+    if v == 0i64 then
+        "0"
+    else
+        let neg: Bool = v < 0i64
+        let mag: UInt64 = if neg then ((-v) as UInt64) else (v as UInt64) end
+        let abs_s: Utf8<0, 32> = repeat max_iters 24 with cur: UInt64 = mag, acc: Utf8<0, 32> = ""
+            if cur == 0u64 then
+                break acc
+            end
+            let d: Int64 = ((cur % 10u64) as Int64)
+            let nr: Result<Utf8<0, 32>, Unit> = digit_char(d).concat(acc)
+            let nxt: Utf8<0, 32> = match nr Ok(s) -> s Err(_) -> acc end
+            continue(cur / 10u64, nxt)
+        end
+        if neg then
+            let sr: Result<Utf8<0, 32>, Unit> = "-".concat(abs_s)
+            match sr Ok(s) -> s Err(_) -> abs_s end
+        else
+            abs_s
+        end
+    end
+end
+
+pure fn is_digit(b: UInt8) -> Bool
+    b >= 48u8 && b <= 57u8
+end
+
+pure fn parse_two_digits(s: Utf8<0, 128>, pos: UInt64) -> Int64
+    let a: UInt8 = s.byte_at(pos).unwrap_or(0u8)
+    let b: UInt8 = s.byte_at(pos + 1u64).unwrap_or(0u8)
+    if !is_digit(a) || !is_digit(b) then -1i64 else ((a - 48u8) as Int64) * 10i64 + ((b - 48u8) as Int64) end
+end
+
+pure fn parse_four_digits(s: Utf8<0, 128>, pos: UInt64) -> Int64
+    let hi: Int64 = parse_two_digits(s, pos)
+    let lo: Int64 = parse_two_digits(s, pos + 2u64)
+    if hi < 0i64 || lo < 0i64 then -1i64 else hi * 100i64 + lo end
+end
+
+pure fn is_leap_year(y: Int64) -> Bool
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+end
+
+pure fn days_in_month(y: Int64, m: Int64) -> Int64
+    if m == 2i64 then
+        if is_leap_year(y) then 29i64 else 28i64 end
+    else
+        if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 then 30i64 else 31i64 end
+    end
+end
+
+pure fn days_from_civil(yr: Int64, mo: Int64, dy: Int64) -> Int64
+    let adj_y: Int64 = if mo <= 2i64 then yr - 1i64 else yr end
+    let era: Int64 = if adj_y >= 0i64 then adj_y / 400i64 else (adj_y - 399i64) / 400i64 end
+    let yoe: Int64 = adj_y - era * 400i64
+    let adj_m: Int64 = if mo > 2i64 then mo - 3i64 else mo + 9i64 end
+    let doy: Int64 = (153i64 * adj_m + 2i64) / 5i64 + dy - 1i64
+    let doe: Int64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+end
+
+pure fn div_floor(a: Int64, b: Int64) -> Int64
+    let q: Int64 = a / b
+    let r: Int64 = a % b
+    if r < 0i64 then q - 1i64 else q end
+end
+
+pure fn format_2digits(v: Int64) -> Utf8<0, 4>
+    let clamped: Int64 = if v < 0i64 then 0i64 else v end
+    digit_char((clamped / 10i64) % 10i64).concat(digit_char(clamped % 10i64))
+end
+
+pure fn format_4digits(v: Int64) -> Utf8<0, 8>
+    let c: Int64 = if v < 0i64 then 0i64 else v end
+    digit_char((c / 1000i64) % 10i64).concat(digit_char((c / 100i64) % 10i64)).concat(digit_char((c / 10i64) % 10i64)).concat(digit_char(c % 10i64))
+end
+
+pure fn strip_trailing_zero_nsec(nsec: Int64) -> (Int64, Int64)
+    repeat max_iters 10 with cur: Int64 = nsec, zeros: Int64 = 0i64
+        if cur == 0i64 || cur % 10i64 != 0i64 then
+            break (cur, zeros)
+        end
+        continue(cur / 10i64, zeros + 1i64)
+    end
+end
+
+pure fn format_frac_trimmed(nsec: Int64) -> Utf8<0, 16>
+    if nsec <= 0i64 || nsec >= 1000000000i64 then
+        ""
+    else
+        let tz: (Int64, Int64) = strip_trailing_zero_nsec(nsec)
+        let digits_s: Utf8<0, 16> = repeat max_iters 10 with cur: Int64 = tz.0, rem: Int64 = 9i64 - tz.1, acc: Utf8<0, 16> = ""
+            if rem <= 0i64 then
+                break acc
+            end
+            let nr: Result<Utf8<0, 16>, Unit> = digit_char(cur % 10i64).concat(acc)
+            let nxt: Utf8<0, 16> = match nr Ok(v) -> v Err(_) -> acc end
+            continue(cur / 10i64, rem - 1i64, nxt)
+        end
+        if digits_s.byte_len() == 0u64 then
+            ""
+        else
+            let r: Result<Utf8<0, 16>, Unit> = ".".concat(digits_s)
+            match r Ok(v) -> v Err(_) -> "" end
+        end
+    end
+end
+
+pure fn format_utc_rfc3339_nano(unix_sec: Int64, nsec: Int64) -> Utf8<0, 128>
+    let days: Int64 = div_floor(unix_sec, 86400i64)
+    let rem_sec: Int64 = unix_sec - days * 86400i64
+    let hr: Int64 = rem_sec / 3600i64
+    let mn: Int64 = (rem_sec % 3600i64) / 60i64
+    let sc: Int64 = rem_sec % 60i64
+
+    let z: Int64 = days + 719468i64
+    let era: Int64 = if z >= 0i64 then z / 146097i64 else (z - 146096i64) / 146097i64 end
+    let doe: Int64 = z - era * 146097i64
+    let yoe: Int64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: Int64 = yoe + era * 400i64
+    let doy: Int64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: Int64 = (5i64 * doy + 2i64) / 153i64
+    let dy: Int64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let mo: Int64 = if mp < 10i64 then mp + 3i64 else mp - 9i64 end
+    let yr: Int64 = y0 + (if mo <= 2i64 then 1i64 else 0i64 end)
+
+    let d_str: Utf8<0, 128> = cat128(cat128(format_4digits(yr), "-"), cat128(format_2digits(mo), cat128("-", format_2digits(dy))))
+    let t_str: Utf8<0, 128> = cat128(cat128("T", format_2digits(hr)), cat128(":", cat128(format_2digits(mn), cat128(":", format_2digits(sc)))))
+    cat128(cat128(d_str, t_str), cat128(format_frac_trimmed(nsec), "Z"))
+end
+
+pure fn scale_frac(digits: UInt64, acc: Int64) -> Int64
+    repeat max_iters 10 with rem: UInt64 = 9u64 - digits, s_acc: Int64 = acc
+        if rem == 0u64 then break s_acc end
+        continue(rem - 1u64, s_acc * 10i64)
+    end
+end
+
+pure fn parse_instant(raw: Utf8<0, 128>) -> InstantResult
+    let n: UInt64 = raw.byte_len()
+    let fail: InstantResult = InstantResult { ok: false, unix_sec: 0i64, nsec: 0i64, canonical_utc: "" }
+    if n < 20u64 || n > 64u64 then
+        fail
+    else
+        let b4: UInt8 = raw.byte_at(4u64).unwrap_or(0u8)
+        let b7: UInt8 = raw.byte_at(7u64).unwrap_or(0u8)
+        let b10: UInt8 = raw.byte_at(10u64).unwrap_or(0u8)
+        let b13: UInt8 = raw.byte_at(13u64).unwrap_or(0u8)
+        let b16: UInt8 = raw.byte_at(16u64).unwrap_or(0u8)
+        if b4 != 45u8 || b7 != 45u8 || b10 != 84u8 || b13 != 58u8 || b16 != 58u8 then
+            fail
+        else
+            let yr: Int64 = parse_four_digits(raw, 0u64)
+            let mo: Int64 = parse_two_digits(raw, 5u64)
+            let dy: Int64 = parse_two_digits(raw, 8u64)
+            let hr: Int64 = parse_two_digits(raw, 11u64)
+            let mn: Int64 = parse_two_digits(raw, 14u64)
+            let sc: Int64 = parse_two_digits(raw, 17u64)
+            if yr < 0i64 || mo < 1i64 || mo > 12i64 || dy < 1i64 || dy > days_in_month(yr, mo) || hr < 0i64 || hr > 23i64 || mn < 0i64 || mn > 59i64 || sc < 0i64 || sc > 59i64 then
+                fail
+            else
+                let fp: (Bool, UInt64, Int64) = if raw.byte_at(19u64).unwrap_or(0u8) != 46u8 then
+                    (true, 19u64, 0i64)
+                else
+                    repeat max_iters 12 with p: UInt64 = 20u64, d: UInt64 = 0u64, acc: Int64 = 0i64
+                        if p >= n then break (false, p, 0i64) end
+                        let fb: UInt8 = raw.byte_at(p).unwrap_or(0u8)
+                        if !is_digit(fb) then
+                            if d == 0u64 then break (false, p, 0i64) end
+                            break (true, p, scale_frac(d, acc))
+                        end
+                        if d >= 9u64 then break (false, p, 0i64) end
+                        continue(p + 1u64, d + 1u64, acc * 10i64 + ((fb - 48u8) as Int64))
+                    end
+                end
+                if !fp.0 then
+                    fail
+                else
+                    let tz_p: UInt64 = fp.1
+                    let b_tz: UInt8 = raw.byte_at(tz_p).unwrap_or(0u8)
+                    let tz: (Bool, Int64) = if b_tz == 90u8 then
+                        if tz_p + 1u64 == n then (true, 0i64) else (false, 0i64) end
+                    else
+                        if (b_tz == 43u8 || b_tz == 45u8) && tz_p + 6u64 == n && raw.byte_at(tz_p + 3u64).unwrap_or(0u8) == 58u8 then
+                            let oh: Int64 = parse_two_digits(raw, tz_p + 1u64)
+                            let om: Int64 = parse_two_digits(raw, tz_p + 4u64)
+                            if oh < 0i64 || oh > 23i64 || om < 0i64 || om > 59i64 then
+                                (false, 0i64)
+                            else
+                                let mag: Int64 = oh * 3600i64 + om * 60i64
+                                if b_tz == 45u8 then (true, -mag) else (true, mag) end
+                            end
+                        else
+                            (false, 0i64)
+                        end
+                    end
+                    if !tz.0 then
+                        fail
+                    else
+                        let us: Int64 = days_from_civil(yr, mo, dy) * 86400i64 + hr * 3600i64 + mn * 60i64 + sc - tz.1
+                        InstantResult { ok: true, unix_sec: us, nsec: fp.2, canonical_utc: format_utc_rfc3339_nano(us, fp.2) }
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn cmp_inst(a: InstantResult, b: InstantResult) -> Int8
+    if a.unix_sec < b.unix_sec then
+        -1i8
+    else
+        if a.unix_sec > b.unix_sec then
+            1i8
+        else
+            if a.nsec < b.nsec then -1i8 else if a.nsec > b.nsec then 1i8 else 0i8 end end
+        end
+    end
+end
+
+pure fn span_floor(s: InstantResult, e: InstantResult) -> Int64
+    let d: Int64 = e.unix_sec - s.unix_sec
+    if e.nsec < s.nsec then d - 1i64 else d end
+end
+
+pure fn seq_contains(xs: Seq<Utf8<0, 256>, 0, 256>, item: Utf8<0, 256>) -> Bool
+    fold xs init false max_steps 260 |acc, x, _idx|
+        if str_eq(x, item) then fold_break(true) else fold_continue(acc) end
+    end
+end
+
+pure fn dedupe_sorted(xs: Seq<Utf8<0, 256>, 0, 256>) -> Seq<Utf8<0, 256>, 0, 256>
+    xs.distinct().sort(cmp_str256)
+end
+
+pure fn intersect_sorted(a: Seq<Utf8<0, 256>, 0, 256>, b: Seq<Utf8<0, 256>, 0, 256>) -> Seq<Utf8<0, 256>, 0, 256>
+    let init_out: Seq<Utf8<0, 256>, 0, 256> = []
+    let out: Seq<Utf8<0, 256>, 0, 256> = fold a init init_out max_steps 260 |acc, item, _idx|
+        if seq_contains(b, item) then
+            let r: Result<Seq<Utf8<0, 256>, 0, 256>, Unit> = acc.append(item)
+            fold_continue(match r Ok(v) -> v Err(_) -> acc end)
+        else
+            fold_continue(acc)
+        end
+    end
+    dedupe_sorted(out)
+end
+
+pure fn union_sorted(a: Seq<Utf8<0, 256>, 0, 256>, b: Seq<Utf8<0, 256>, 0, 256>) -> Seq<Utf8<0, 256>, 0, 256>
+    let joined: Seq<Utf8<0, 256>, 0, 256> = fold b init a max_steps 260 |acc, item, _idx|
+        if seq_contains(acc, item) then
+            fold_continue(acc)
+        else
+            let r: Result<Seq<Utf8<0, 256>, 0, 256>, Unit> = acc.append(item)
+            fold_continue(match r Ok(v) -> v Err(_) -> acc end)
+        end
+    end
+    dedupe_sorted(joined)
+end
+
+pure fn join_csv(xs: Seq<Utf8<0, 256>, 0, 256>) -> Utf8<0, 256>
+    fold xs init "" max_steps 260 |acc, item, idx|
+        let r: Utf8<0, 256> = if idx == 0u64 then item else cat256(cat256(acc, ","), item) end
+        fold_continue(r)
+    end
+end
+
+pure fn add_conflict(cs: Seq<ConflictRecord, 0, 128>, field: Utf8<0, 128>, code: Utf8<0, 64>, msg: Utf8<0, 512>, va: Utf8<0, 256>, vb: Utf8<0, 256>) -> Seq<ConflictRecord, 0, 128>
+    let c: ConflictRecord = ConflictRecord { field: field, code: code, message: msg, party_a_value: va, party_b_value: vb }
+    let r: Result<Seq<ConflictRecord, 0, 128>, Unit> = cs.append(c)
+    match r Ok(v) -> v Err(_) -> cs end
+end
+
+pure fn check_required_subset_conflicts(
+    cs: Seq<ConflictRecord, 0, 128>,
+    req_list: Seq<Utf8<0, 256>, 0, 256>,
+    peer_allowed: Seq<Utf8<0, 256>, 0, 256>,
+    owner_party: Utf8<0, 256>,
+    peer_party: Utf8<0, 256>,
+    field_name: Utf8<0, 128>,
+    item_kind: Utf8<0, 64>,
+    owner_is_left: Bool
+) -> Seq<ConflictRecord, 0, 128>
+    fold req_list init cs max_steps 260 |acc, req, _idx|
+        if !seq_contains(peer_allowed, req) then
+            let m: Utf8<0, 512> = cat512(cat512(cat512(item_kind, " \""), req), cat512("\" required by ", cat512(owner_party, cat512(" is disallowed by ", peer_party))))
+            let req_lbl: Utf8<0, 256> = cat256(owner_party, cat256(": required ", req))
+            let dis_lbl: Utf8<0, 256> = cat256(peer_party, cat256(": disallowed ", req))
+            let va: Utf8<0, 256> = if owner_is_left then req_lbl else dis_lbl end
+            let vb: Utf8<0, 256> = if owner_is_left then dis_lbl else req_lbl end
+            fold_continue(add_conflict(acc, field_name, "unsatisfied_requirement", m, va, vb))
+        else
+            fold_continue(acc)
+        end
+    end
+end
+
+pure fn empty_terms() -> TermsRecord
+    let es: Seq<Utf8<0, 256>, 0, 256> = []
+    let ep: Seq<Utf8<0, 256>, 0, 16> = []
+    TermsRecord {
+        parties: ep,
+        tools_allowed: es,
+        tools_required: es,
+        data_regions: es,
+        currency: "",
+        min_cents: 0i64,
+        max_cents: 0i64,
+        earliest: "",
+        latest: "",
+        min_dur_sec: 0i64,
+        max_dur_sec: 0i64,
+        min_rev: 0i64,
+        max_rev: 0i64,
+        req_indep: false,
+        req_human: false,
+        allowed_modes: es,
+        required_modes: es
+    }
+end
+
+pure fn is_sorted_unique(xs: Seq<Utf8<0, 256>, 0, 256>) -> Bool
+    let res: (Bool, Utf8<0, 256>) = fold xs init (true, "") max_steps 260 |acc, x, idx|
+        if idx == 0u64 then
+            fold_continue((true, x))
+        else
+            if cmp_utf8(acc.1, x) >= 0i8 then
+                fold_break((false, acc.1))
+            else
+                fold_continue((true, x))
+            end
+        end
+    end
+    res.0
+end
+
+export pure fn negotiate_policies(a: NegotiatePolicyInput, b: NegotiatePolicyInput) -> NegotiateOutcome
+    if str_eq(a.party_id, b.party_id) then
+        NegotiateOutcome {
+            err_kind: "same_party",
+            err_msg: cat512("parties must be distinct; got same party_id ", a.party_id),
+            feasible: false,
+            terms: empty_terms(),
+            conflicts: []
+        }
+    else
+        let left: NegotiatePolicyInput = if cmp_utf8(a.party_id, b.party_id) <= 0i8 then a else b end
+        let right: NegotiatePolicyInput = if cmp_utf8(a.party_id, b.party_id) <= 0i8 then b else a end
+
+        let c0: Seq<ConflictRecord, 0, 128> = []
+
+        # 1. Tools
+        let left_t_all: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(left.tools_allowed)
+        let right_t_all: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(right.tools_allowed)
+        let agreed_t_all: Seq<Utf8<0, 256>, 0, 256> = intersect_sorted(left_t_all, right_t_all)
+        let c1: Seq<ConflictRecord, 0, 128> = if agreed_t_all.len() == 0u64 then
+            add_conflict(c0, "tools.allowed", "empty_intersection", "parties have no mutually permitted tools", join_csv(left_t_all), join_csv(right_t_all))
+        else
+            c0
+        end
+        let left_t_req: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(left.tools_required)
+        let right_t_req: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(right.tools_required)
+        let c2: Seq<ConflictRecord, 0, 128> = check_required_subset_conflicts(c1, left_t_req, right_t_all, left.party_id, right.party_id, "tools.required", "tool", true)
+        let c3: Seq<ConflictRecord, 0, 128> = check_required_subset_conflicts(c2, right_t_req, left_t_all, right.party_id, left.party_id, "tools.required", "tool", false)
+        let agreed_t_req: Seq<Utf8<0, 256>, 0, 256> = union_sorted(left_t_req, right_t_req)
+
+        # 2. Data regions
+        let left_reg: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(left.data_regions)
+        let right_reg: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(right.data_regions)
+        let agreed_reg: Seq<Utf8<0, 256>, 0, 256> = intersect_sorted(left_reg, right_reg)
+        let c4: Seq<ConflictRecord, 0, 128> = if agreed_reg.len() == 0u64 then
+            add_conflict(c3, "data_regions", "empty_intersection", "parties have no mutually permitted data regions", join_csv(left_reg), join_csv(right_reg))
+        else
+            c3
+        end
+
+        # 3. Budget
+        let cur_match: Bool = str_eq(left.currency, right.currency)
+        let min_c: Int64 = max_i64(left.min_cents, right.min_cents)
+        let max_c: Int64 = min_i64(left.max_cents, right.max_cents)
+        let c5: Seq<ConflictRecord, 0, 128> = if !cur_match then
+            add_conflict(c4, "budget.currency", "currency_mismatch", "budget currencies do not match", left.currency, right.currency)
+        else
+            if min_c > max_c then
+                let la_b: Utf8<0, 256> = cat256(i64_to_str(left.min_cents), cat256("..", i64_to_str(left.max_cents)))
+                let rb_b: Utf8<0, 256> = cat256(i64_to_str(right.min_cents), cat256("..", i64_to_str(right.max_cents)))
+                add_conflict(c4, "budget", "empty_intersection", "budget ranges do not overlap", la_b, rb_b)
+            else
+                c4
+            end
+        end
+
+        # 4. Completion window
+        let le: InstantResult = parse_instant(left.earliest)
+        let ll: InstantResult = parse_instant(left.latest)
+        let re: InstantResult = parse_instant(right.earliest)
+        let rl: InstantResult = parse_instant(right.latest)
+        let ag_e: InstantResult = if cmp_inst(le, re) >= 0i8 then le else re end
+        let ag_l: InstantResult = if cmp_inst(ll, rl) <= 0i8 then ll else rl end
+        let min_d: Int64 = max_i64(left.min_dur_sec, right.min_dur_sec)
+        let max_d_raw: Int64 = min_i64(left.max_dur_sec, right.max_dur_sec)
+
+        let c6: Seq<ConflictRecord, 0, 128> = if cmp_inst(ag_e, ag_l) >= 0i8 then
+            let la_w: Utf8<0, 256> = cat256(le.canonical_utc, cat256("..", ll.canonical_utc))
+            let rb_w: Utf8<0, 256> = cat256(re.canonical_utc, cat256("..", rl.canonical_utc))
+            add_conflict(c5, "completion_window", "empty_intersection", "completion windows do not overlap with non-zero span", la_w, rb_w)
+        else
+            c5
+        end
+        let c7: Seq<ConflictRecord, 0, 128> = if min_d > max_d_raw then
+            let la_d: Utf8<0, 256> = cat256(i64_to_str(left.min_dur_sec), cat256("..", i64_to_str(left.max_dur_sec)))
+            let rb_d: Utf8<0, 256> = cat256(i64_to_str(right.min_dur_sec), cat256("..", i64_to_str(right.max_dur_sec)))
+            add_conflict(c6, "completion_window.duration", "empty_intersection", "requested duration bounds do not overlap", la_d, rb_d)
+        else
+            c6
+        end
+        let span: Int64 = if cmp_inst(ag_e, ag_l) < 0i8 then span_floor(ag_e, ag_l) else 0i64 end
+        let c8: Seq<ConflictRecord, 0, 128> = if cmp_inst(ag_e, ag_l) < 0i8 && min_d <= max_d_raw && span < min_d then
+            add_conflict(c7, "completion_window", "insufficient_window_span", "overlapping completion window is shorter than agreed min_duration_seconds", i64_to_str(span), i64_to_str(min_d))
+        else
+            c7
+        end
+        let clamped_max_d: Int64 = min_i64(max_d_raw, span)
+
+        # 5. Review
+        let req_indep: Bool = left.req_indep || right.req_indep
+        let req_human: Bool = left.req_human || right.req_human
+        let min_r0: Int64 = max_i64(left.min_rev, right.min_rev)
+        let min_r: Int64 = if (req_indep || req_human) && min_r0 < 1i64 then 1i64 else min_r0 end
+        let max_r: Int64 = min_i64(left.max_rev, right.max_rev)
+        let c9: Seq<ConflictRecord, 0, 128> = if min_r > max_r then
+            let la_r: Utf8<0, 256> = cat256(i64_to_str(left.min_rev), cat256("..", i64_to_str(left.max_rev)))
+            let rb_r: Utf8<0, 256> = cat256(i64_to_str(right.min_rev), cat256("..", i64_to_str(right.max_rev)))
+            add_conflict(c8, "review.reviewers", "empty_intersection", "reviewer count bounds (after boolean review gates) have no valid intersection", la_r, rb_r)
+        else
+            c8
+        end
+        let left_m_all: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(left.allowed_modes)
+        let right_m_all: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(right.allowed_modes)
+        let agreed_m_all: Seq<Utf8<0, 256>, 0, 256> = intersect_sorted(left_m_all, right_m_all)
+        let c10: Seq<ConflictRecord, 0, 128> = if agreed_m_all.len() == 0u64 then
+            add_conflict(c9, "review.allowed_modes", "empty_intersection", "parties have no mutually permitted review modes", join_csv(left_m_all), join_csv(right_m_all))
+        else
+            c9
+        end
+        let left_m_req: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(left.required_modes)
+        let right_m_req: Seq<Utf8<0, 256>, 0, 256> = dedupe_sorted(right.required_modes)
+        let c11: Seq<ConflictRecord, 0, 128> = check_required_subset_conflicts(c10, left_m_req, right_m_all, left.party_id, right.party_id, "review.required_modes", "review mode", true)
+        let c12: Seq<ConflictRecord, 0, 128> = check_required_subset_conflicts(c11, right_m_req, left_m_all, right.party_id, left.party_id, "review.required_modes", "review mode", false)
+        let agreed_m_req: Seq<Utf8<0, 256>, 0, 256> = union_sorted(left_m_req, right_m_req)
+
+        let sorted_c: Seq<ConflictRecord, 0, 128> = c12.sort(cmp_conflict)
+        if sorted_c.len() > 0u64 then
+            NegotiateOutcome { err_kind: "", err_msg: "", feasible: false, terms: empty_terms(), conflicts: sorted_c }
+        else
+            let terms: TermsRecord = TermsRecord {
+                parties: [left.party_id, right.party_id],
+                tools_allowed: agreed_t_all,
+                tools_required: agreed_t_req,
+                data_regions: agreed_reg,
+                currency: left.currency,
+                min_cents: min_c,
+                max_cents: max_c,
+                earliest: ag_e.canonical_utc,
+                latest: ag_l.canonical_utc,
+                min_dur_sec: min_d,
+                max_dur_sec: clamped_max_d,
+                min_rev: min_r,
+                max_rev: max_r,
+                req_indep: req_indep,
+                req_human: req_human,
+                allowed_modes: agreed_m_all,
+                required_modes: agreed_m_req
+            }
+            NegotiateOutcome { err_kind: "", err_msg: "", feasible: true, terms: terms, conflicts: [] }
+        end
+    end
+end
+
+pure fn all_subset(allowed: Seq<Utf8<0, 256>, 0, 256>, required: Seq<Utf8<0, 256>, 0, 256>) -> Bool
+    fold required init true max_steps 260 |acc, x, _idx|
+        if !seq_contains(allowed, x) then fold_break(false) else fold_continue(acc) end
+    end
+end
+
+pure fn tv_err(msg: Utf8<0, 512>) -> TermsValidationOutcome
+    TermsValidationOutcome { ok: false, message: msg }
+end
+
+export pure fn validate_terms_rules(t: TermsRecord) -> TermsValidationOutcome
+    if t.parties.len() != 2u64 then
+        tv_err("terms.parties must contain exactly 2 parties")
+    else
+        let p0: Utf8<0, 256> = t.parties.get(0u64).unwrap_or("")
+        let p1: Utf8<0, 256> = t.parties.get(1u64).unwrap_or("")
+        if p0.byte_len() == 0u64 || p1.byte_len() == 0u64 || cmp_utf8(p0, p1) >= 0i8 then
+            tv_err("terms.parties must be two distinct sorted non-empty identifiers")
+        else
+            if t.tools_allowed.len() == 0u64 || !is_sorted_unique(t.tools_allowed) || !is_sorted_unique(t.tools_required) || !all_subset(t.tools_allowed, t.tools_required) then
+                tv_err("terms.tools invariants violated (non-empty sorted allowed, sorted required subset)")
+            else
+                if t.data_regions.len() == 0u64 || !is_sorted_unique(t.data_regions) then
+                    tv_err("terms.data_regions must be non-empty and canonically sorted without duplicates")
+                else
+                    if t.currency.byte_len() != 3u64 || t.min_cents < 0i64 || t.max_cents < 0i64 || t.min_cents > t.max_cents then
+                        tv_err("terms.budget invariants violated")
+                    else
+                        let te: InstantResult = parse_instant(t.earliest)
+                        let tl: InstantResult = parse_instant(t.latest)
+                        if !te.ok || !tl.ok || cmp_inst(te, tl) >= 0i8 then
+                            tv_err("terms.completion_window must have valid RFC3339 earliest < latest")
+                        else
+                            let span: Int64 = span_floor(te, tl)
+                            if t.min_dur_sec <= 0i64 || t.max_dur_sec <= 0i64 || t.min_dur_sec > t.max_dur_sec || t.max_dur_sec > span then
+                                tv_err("terms.completion_window duration invariants violated")
+                            else
+                                if t.min_rev < 0i64 || t.max_rev < 0i64 || t.min_rev > t.max_rev then
+                                    tv_err("terms.review reviewer count bounds violated")
+                                else
+                                    if (t.req_indep || t.req_human) && t.min_rev < 1i64 then
+                                        tv_err("terms.review.min_reviewers must be >= 1 when witness or human approval is required")
+                                    else
+                                        if t.allowed_modes.len() == 0u64 || !is_sorted_unique(t.allowed_modes) || !is_sorted_unique(t.required_modes) || !all_subset(t.allowed_modes, t.required_modes) then
+                                            tv_err("terms.review mode invariants violated")
+                                        else
+                                            TermsValidationOutcome { ok: true, message: "" }
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn same_party_rejected(p: Utf8<0, 256>) -> Bool
+    let inp: NegotiatePolicyInput = NegotiatePolicyInput {
+        party_id: p,
+        tools_allowed: ["go-test"],
+        tools_required: [],
+        data_regions: ["us-west"],
+        currency: "USD",
+        min_cents: 100i64,
+        max_cents: 500i64,
+        earliest: "2026-12-14T09:00:00Z",
+        latest: "2026-12-15T09:00:00Z",
+        min_dur_sec: 3600i64,
+        max_dur_sec: 7200i64,
+        min_rev: 1i64,
+        max_rev: 2i64,
+        req_indep: true,
+        req_human: false,
+        allowed_modes: ["witness_attestation"],
+        required_modes: []
+    }
+    str_eq(negotiate_policies(inp, inp).err_kind, "same_party")
+end
+
+export pure fn negotiate_sample_ok(party_a: Utf8<0, 256>, party_b: Utf8<0, 256>) -> Bool
+    let a: NegotiatePolicyInput = NegotiatePolicyInput {
+        party_id: party_a,
+        tools_allowed: ["static-check", "go-test", "read-file"],
+        tools_required: ["go-test"],
+        data_regions: ["us-west", "eu-central"],
+        currency: "USD",
+        min_cents: 5000i64,
+        max_cents: 25000i64,
+        earliest: "2026-12-14T04:00:00-05:00",
+        latest: "2026-12-15T09:00:00Z",
+        min_dur_sec: 3600i64,
+        max_dur_sec: 200000i64,
+        min_rev: 1i64,
+        max_rev: 3i64,
+        req_indep: true,
+        req_human: false,
+        allowed_modes: ["witness_attestation", "repro_check"],
+        required_modes: ["witness_attestation"]
+    }
+    let b: NegotiatePolicyInput = NegotiatePolicyInput {
+        party_id: party_b,
+        tools_allowed: ["go-test", "read-file"],
+        tools_required: ["read-file"],
+        data_regions: ["us-west"],
+        currency: "USD",
+        min_cents: 12000i64,
+        max_cents: 50000i64,
+        earliest: "2026-12-14T15:00:00+02:00",
+        latest: "2026-12-15T01:00:00Z",
+        min_dur_sec: 7200i64,
+        max_dur_sec: 100000i64,
+        min_rev: 2i64,
+        max_rev: 5i64,
+        req_indep: false,
+        req_human: true,
+        allowed_modes: ["witness_attestation", "repro_check"],
+        required_modes: ["repro_check"]
+    }
+    let r: NegotiateOutcome = negotiate_policies(a, b)
+    r.feasible && validate_terms_rules(r.terms).ok && r.terms.max_dur_sec == 43200i64 && str_eq(r.terms.earliest, "2026-12-14T13:00:00Z")
+end
+
+export pure fn subsec_span_conflict_rejected() -> Bool
+    let a: NegotiatePolicyInput = NegotiatePolicyInput {
+        party_id: "short-a",
+        tools_allowed: ["go-test"],
+        tools_required: [],
+        data_regions: ["us-west"],
+        currency: "USD",
+        min_cents: 100i64,
+        max_cents: 500i64,
+        earliest: "2026-12-14T12:00:00.900Z",
+        latest: "2026-12-14T14:00:00Z",
+        min_dur_sec: 3600i64,
+        max_dur_sec: 7200i64,
+        min_rev: 1i64,
+        max_rev: 2i64,
+        req_indep: true,
+        req_human: false,
+        allowed_modes: ["witness_attestation"],
+        required_modes: []
+    }
+    let b: NegotiatePolicyInput = NegotiatePolicyInput {
+        party_id: "short-b",
+        tools_allowed: ["go-test"],
+        tools_required: [],
+        data_regions: ["us-west"],
+        currency: "USD",
+        min_cents: 100i64,
+        max_cents: 500i64,
+        earliest: "2026-12-14T11:00:00Z",
+        latest: "2026-12-14T13:00:00.800Z",
+        min_dur_sec: 3600i64,
+        max_dur_sec: 7200i64,
+        min_rev: 1i64,
+        max_rev: 2i64,
+        req_indep: true,
+        req_human: false,
+        allowed_modes: ["witness_attestation"],
+        required_modes: []
+    }
+    let r: NegotiateOutcome = negotiate_policies(a, b)
+    !r.feasible && r.conflicts.len() == 1u64
+end

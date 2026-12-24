@@ -1,0 +1,829 @@
+fari 5
+export application sodcore
+
+profile
+  name "nex_sodcore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+end
+
+# Kind mask bits:
+#    1 = ErrCausalSoDViolation
+#    2 = ErrForkTaintViolation
+#    4 = ErrLatentTaintViolation
+#    8 = ErrDissentSeizeViolation
+#   16 = ErrProtocolV3SoD
+#   32 = ErrSoDPolicyMismatchV3
+#   64 = ErrSoDContextMissingV3
+#  128 = ErrProtocolV3Review
+#  256 = ErrProtocolV3Stage
+#  512 = ErrProtocolV3Signature
+# 1024 = ErrProtocolV3Transcript
+# 2048 = ErrProtocolV3Transition
+
+export record SoDResult
+  ok: Bool
+  kind_mask: Int64
+  detail_code: Int64
+end
+
+export record RoleNormResult
+  ok: Bool
+  role_code: Int64
+end
+
+export record ActorIdentityReq
+  id_valid: Bool
+  pub_key_len: Int64
+  model_family_valid: Bool
+  conv_id_valid: Bool
+  fork_source_valid: Bool
+  fork_root_valid: Bool
+  latent_taint_count: Int64
+  all_latent_ids_valid: Bool
+end
+
+export record RemAuthShapeReq
+  target_valid: Bool
+  from_valid: Bool
+  worker_valid: Bool
+  authorizer_valid: Bool
+  commit_hash_valid: Bool
+  target_eq_from: Bool
+  kind: Utf8<0, 32>
+  kind_too_long: Bool
+  commit_hash_empty: Bool
+  pub_key_len: Int64
+end
+
+export record RemAuthVerifyReq
+  mode: Int64
+  self_auth: Bool
+  sig_len: Int64
+  authorizer_tainted: Bool
+  has_trusted_authorizers: Bool
+  trusted_match: Bool
+  reg_pub_conflict: Bool
+  is_accord_kind: Bool
+  coord_match: Bool
+  reg_match: Bool
+  accord_authority_match: Bool
+  has_accord_proof: Bool
+  accord_commit_match: Bool
+end
+
+export record RemCondAReq
+  from_exists: Bool
+  target_matches: Bool
+  from_matches: Bool
+  has_parents: Bool
+  is_ancestor: Bool
+  shares_parent: Bool
+  stage_gen: Int64
+  src_gen: Int64
+  worker_matches: Bool
+  worker_in_causal: Bool
+  worker_in_src_dis: Bool
+  anc_dis_conflict: Bool
+end
+
+export record RemD2ActorReq
+  has_auth: Bool
+  is_auth_worker: Bool
+  in_src_dis: Bool
+  anc_dis_set: Bool
+  anc_dis_multi: Bool
+  has_blocking_other_src: Bool
+end
+
+export record RemOversightReq
+  mode: Int64
+  require_reviewers: Bool
+  decider_count: Int64
+  reviewer_count: Int64
+  is_auth_worker: Bool
+  in_causal: Bool
+  in_base: Bool
+  in_src_causal: Bool
+  in_src_rev: Bool
+  in_src_dis: Bool
+  in_banned_class: Bool
+  is_forked: Bool
+  is_latent_tainted: Bool
+end
+
+export record StageActionMutReq
+  role_code: Int64
+  worker_empty: Bool
+  worker_is_actor: Bool
+  has_rem_auth: Bool
+  rem_auth_worker_is_actor: Bool
+  in_delegators: Bool
+  in_reviewers: Bool
+  in_dissenters: Bool
+  in_deciders: Bool
+end
+
+export record StageActionMutPlan
+  res: SoDResult
+  set_worker: Bool
+  add_delegator: Bool
+  add_reviewer: Bool
+  add_dissenter: Bool
+  add_decider: Bool
+end
+
+export record LatentTaintReq
+  taint_id_valid: Bool
+  has_actor_a: Bool
+  has_actor_b: Bool
+  same_actor: Bool
+  a_has_taint: Bool
+  b_has_taint: Bool
+  a_taint_count: Int64
+  b_taint_count: Int64
+end
+
+export record LatentTaintPlan
+  res: SoDResult
+  add_a: Bool
+  add_b: Bool
+end
+
+export record RemTransPreReq
+  from_exists: Bool
+  auth_from_matches: Bool
+  worker_empty: Bool
+  worker_matches: Bool
+  had_reviewers: Bool
+  remaining_reviewers: Int64
+end
+
+export record AccordVoterReq
+  has_valid_part_pub: Bool
+  tainted_id_or_pub: Bool
+  reg_pub_conflict: Bool
+  reg_id_tainted: Bool
+  has_trusted_voters: Bool
+  pinned_by_id: Bool
+  pinned_by_id_matches: Bool
+  pinned_by_pub_clean: Bool
+  in_registry: Bool
+end
+
+export record SoDReconstructReq
+  require_sod: Bool
+  trusted_require_sod: Bool
+  has_expected_digest: Bool
+  expected_digest_valid: Bool
+  has_trusted_digest: Bool
+  trusted_digest_valid: Bool
+  digests_conflict: Bool
+  has_proof: Bool
+  has_fallback: Bool
+  fallback_is_causal: Bool
+  fallback_graph_valid: Bool
+  has_policy_override: Bool
+end
+
+export record SoDReconstructPlan
+  res: SoDResult
+  action: Int64
+end
+
+export record SoDPolicyCheckReq
+  has_override: Bool
+  ov_all_stages: Bool
+  got_all_stages: Bool
+  ov_remediation: Bool
+  got_remediation: Bool
+  any_untrusted_authorizer: Bool
+  any_untrusted_voter: Bool
+  has_digest_pin: Bool
+  digest_matches: Bool
+end
+
+export record BridgeAdmitReq
+  mode: Int64
+  proto_match: Bool
+  digest_ok: Bool
+  digest_match: Bool
+  stage_found: Bool
+  actor_allowed: Bool
+  pub_found: Bool
+  target_hash_valid: Bool
+  challenge_match: Bool
+end
+
+pure fn ok_sod() -> SoDResult
+  SoDResult { ok: true, kind_mask: 0i64, detail_code: 0i64 }
+end
+
+pure fn err_sod(mask: Int64, code: Int64) -> SoDResult
+  SoDResult { ok: false, kind_mask: mask, detail_code: code }
+end
+
+pure fn is_unicode_control(r: UInt32) -> Bool
+  r <= 0x1Fu32 || (r >= 0x7Fu32 && r <= 0x9Fu32)
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+pure fn ascii_lower(r: UInt32) -> UInt32
+  if r >= 0x41u32 && r <= 0x5Au32 then
+    r + 32u32
+  else
+    r
+  end
+end
+
+export pure fn valid_causal_id(s: Utf8<0, 256>) -> Bool
+  let blen: UInt64 = s.byte_len()
+  if blen == 0u64 || blen > 256u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  if n == 0u64 then
+    return false
+  end
+  let first: UInt32 = s.scalar_at(0u64).unwrap_or(0x20u32)
+  let last: UInt32 = s.scalar_at(n - 1u64).unwrap_or(0x20u32)
+  if is_unicode_space(first) || is_unicode_space(last) then
+    return false
+  end
+  repeat max_iters 257 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    if is_unicode_control(s.scalar_at(idx).unwrap_or(0u32)) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn valid_causal_opt_field(s: Utf8<0, 512>) -> Bool
+  if s.byte_len() > 512u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 513 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    if is_unicode_control(s.scalar_at(idx).unwrap_or(0u32)) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn is_designated_coordinator(id: Utf8<0, 256>, is_coord_flag: Bool) -> Bool
+  is_coord_flag || id == "@coordinator" || id == "coordinator"
+end
+
+export pure fn is_actor_forked(conv_id: Utf8<0, 512>, fork_source: Utf8<0, 512>, fork_root: Utf8<0, 512>) -> Bool
+  if fork_source.byte_len() > 0u64 then
+    return true
+  end
+  fork_root.byte_len() > 0u64 && fork_root != conv_id
+end
+
+pure fn trimmed_eq_ci(s: Utf8<0, 64>, start: UInt64, end_idx: UInt64, lit: Utf8<0, 32>) -> Bool
+  let seg_len: UInt64 = end_idx - start
+  if seg_len != lit.scalar_len() then
+    return false
+  end
+  repeat max_iters 33 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= seg_len then
+      break true
+    end
+    let a: UInt32 = ascii_lower(s.scalar_at(start + idx).unwrap_or(0u32))
+    let b: UInt32 = lit.scalar_at(idx).unwrap_or(0u32)
+    if a != b then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn normalize_stage_action_role(role: Utf8<0, 64>) -> RoleNormResult
+  let n: UInt64 = role.scalar_len()
+  let start: UInt64 = repeat max_iters 65 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break idx
+    end
+    if !is_unicode_space(role.scalar_at(idx).unwrap_or(0u32)) then
+      break idx
+    end
+    continue(idx + 1u64)
+  end
+  let end_idx: UInt64 = repeat max_iters 65 with j: UInt64 = n
+    let cur: UInt64 = j
+    if cur <= start then
+      break start
+    end
+    if !is_unicode_space(role.scalar_at(cur - 1u64).unwrap_or(0u32)) then
+      break cur
+    end
+    continue(cur - 1u64)
+  end
+  if end_idx <= start then
+    return RoleNormResult { ok: false, role_code: 0i64 }
+  end
+  if trimmed_eq_ci(role, start, end_idx, "worker") || trimmed_eq_ci(role, start, end_idx, "work") || trimmed_eq_ci(role, start, end_idx, "remediator") then
+    return RoleNormResult { ok: true, role_code: 1i64 }
+  end
+  if trimmed_eq_ci(role, start, end_idx, "reviewer") || trimmed_eq_ci(role, start, end_idx, "review") || trimmed_eq_ci(role, start, end_idx, "witness") then
+    return RoleNormResult { ok: true, role_code: 2i64 }
+  end
+  if trimmed_eq_ci(role, start, end_idx, "blocking_dissenter") || trimmed_eq_ci(role, start, end_idx, "blocking_dissent") || trimmed_eq_ci(role, start, end_idx, "dissenter") || trimmed_eq_ci(role, start, end_idx, "dissent") then
+    return RoleNormResult { ok: true, role_code: 3i64 }
+  end
+  if trimmed_eq_ci(role, start, end_idx, "decider") || trimmed_eq_ci(role, start, end_idx, "decide") then
+    return RoleNormResult { ok: true, role_code: 4i64 }
+  end
+  if trimmed_eq_ci(role, start, end_idx, "delegator") || trimmed_eq_ci(role, start, end_idx, "delegate") then
+    return RoleNormResult { ok: true, role_code: 5i64 }
+  end
+  RoleNormResult { ok: false, role_code: 0i64 }
+end
+
+export pure fn validate_actor_identity(req: ActorIdentityReq) -> SoDResult
+  if !req.id_valid then
+    return err_sod(1i64, 1i64)
+  end
+  if req.pub_key_len != 0i64 && req.pub_key_len != 32i64 then
+    return err_sod(1i64, 2i64)
+  end
+  if !req.model_family_valid || !req.conv_id_valid || !req.fork_source_valid || !req.fork_root_valid then
+    return err_sod(1i64, 3i64)
+  end
+  if req.latent_taint_count > 64i64 then
+    return err_sod(5i64, 4i64)
+  end
+  if !req.all_latent_ids_valid then
+    return err_sod(5i64, 5i64)
+  end
+  ok_sod()
+end
+
+export pure fn validate_remediation_auth_shape(req: RemAuthShapeReq) -> SoDResult
+  if !req.target_valid || !req.from_valid || !req.worker_valid || !req.authorizer_valid || !req.commit_hash_valid then
+    return err_sod(9i64, 10i64)
+  end
+  if req.target_eq_from then
+    return err_sod(9i64, 11i64)
+  end
+  if req.kind_too_long || (req.kind != "coordinator" && req.kind != "accord") then
+    return err_sod(9i64, 12i64)
+  end
+  if req.kind == "accord" && req.commit_hash_empty then
+    return err_sod(9i64, 13i64)
+  end
+  if req.pub_key_len != 32i64 then
+    return err_sod(9i64, 14i64)
+  end
+  ok_sod()
+end
+
+export pure fn check_remediation_auth_verify(req: RemAuthVerifyReq) -> SoDResult
+  if req.mode == 0i64 then
+    if req.self_auth then
+      return err_sod(9i64, 15i64)
+    end
+    if req.sig_len != 64i64 then
+      return err_sod(9i64, 16i64)
+    end
+    if req.authorizer_tainted then
+      return err_sod(9i64, 17i64)
+    end
+    if req.has_trusted_authorizers then
+      if !req.trusted_match then
+        return err_sod(9i64, 18i64)
+      end
+      if req.reg_pub_conflict then
+        return err_sod(9i64, 19i64)
+      end
+      return ok_sod()
+    end
+    if !req.is_accord_kind then
+      if !req.coord_match then
+        return err_sod(9i64, 20i64)
+      end
+      return ok_sod()
+    end
+    # accord kind with empty TrustedAuthorizers
+    if req.coord_match then
+      return ok_sod()
+    end
+    if req.reg_match then
+      if !req.accord_authority_match then
+        return err_sod(9i64, 21i64)
+      end
+      return ok_sod()
+    end
+    return err_sod(9i64, 22i64)
+  end
+  # mode == 1: post-signature accord checks
+  if !req.has_accord_proof then
+    return err_sod(9i64, 23i64)
+  end
+  if !req.accord_commit_match then
+    return err_sod(9i64, 24i64)
+  end
+  ok_sod()
+end
+
+export pure fn stage_gen_blocks_seize(is_strict_ancestor: Bool, stage_gen: Int64, dissent_gen: Int64) -> Bool
+  if is_strict_ancestor then
+    return false
+  end
+  stage_gen >= dissent_gen || stage_gen == 0i64
+end
+
+export pure fn check_remediation_cond_a(req: RemCondAReq) -> SoDResult
+  if !req.from_exists then
+    return err_sod(9i64, 30i64)
+  end
+  if !req.target_matches then
+    return err_sod(9i64, 31i64)
+  end
+  if !req.from_matches then
+    return err_sod(9i64, 32i64)
+  end
+  if req.has_parents && !req.is_ancestor && !req.shares_parent then
+    return err_sod(9i64, 33i64)
+  end
+  if req.stage_gen <= req.src_gen then
+    return err_sod(9i64, 34i64)
+  end
+  if !req.worker_matches then
+    return err_sod(9i64, 35i64)
+  end
+  if !req.worker_in_causal then
+    return err_sod(9i64, 36i64)
+  end
+  if !req.worker_in_src_dis then
+    return err_sod(9i64, 37i64)
+  end
+  if req.anc_dis_conflict then
+    return err_sod(9i64, 38i64)
+  end
+  ok_sod()
+end
+
+export pure fn check_remediation_d2_actor(req: RemD2ActorReq) -> SoDResult
+  if !req.has_auth then
+    if req.anc_dis_multi then
+      return err_sod(9i64, 40i64)
+    end
+    if req.anc_dis_set || req.has_blocking_other_src then
+      return err_sod(9i64, 41i64)
+    end
+    return ok_sod()
+  end
+  if !req.is_auth_worker then
+    if req.in_src_dis || req.anc_dis_set || req.has_blocking_other_src then
+      return err_sod(9i64, 42i64)
+    end
+    return ok_sod()
+  end
+  if req.has_blocking_other_src then
+    return err_sod(9i64, 43i64)
+  end
+  ok_sod()
+end
+
+export pure fn check_remediation_oversight(req: RemOversightReq) -> SoDResult
+  if req.mode == 0i64 then
+    # Condition (c) require reviewers check
+    if (req.require_reviewers || req.decider_count > 0i64) && req.reviewer_count == 0i64 then
+      return err_sod(9i64, 50i64)
+    end
+    return ok_sod()
+  end
+  if req.mode == 1i64 then
+    # Condition (b) decider check
+    if req.is_auth_worker then
+      return err_sod(9i64, 51i64)
+    end
+    if req.in_causal then
+      if req.in_base then
+        return err_sod(9i64, 52i64)
+      end
+      return err_sod(11i64, 53i64)
+    end
+    if req.in_src_causal || req.in_src_dis then
+      return err_sod(9i64, 54i64)
+    end
+    if req.in_banned_class then
+      return err_sod(11i64, 55i64)
+    end
+    return ok_sod()
+  end
+  # mode == 2: Condition (c) reviewer check
+  if req.is_auth_worker then
+    return err_sod(9i64, 56i64)
+  end
+  if req.in_src_causal then
+    return err_sod(9i64, 57i64)
+  end
+  if req.in_src_rev || req.in_src_dis then
+    return err_sod(9i64, 58i64)
+  end
+  if req.in_banned_class then
+    if req.is_latent_tainted then
+      return err_sod(15i64, 59i64)
+    end
+    return err_sod(11i64, 60i64)
+  end
+  if req.is_forked then
+    return err_sod(11i64, 61i64)
+  end
+  if req.is_latent_tainted then
+    return err_sod(15i64, 62i64)
+  end
+  ok_sod()
+end
+
+export pure fn classify_role_overlap(in_causal: Bool, in_base: Bool, has_fork_only: Bool, fork_linked: Bool) -> SoDResult
+  if !in_causal then
+    return ok_sod()
+  end
+  if in_base then
+    return err_sod(1i64, 65i64)
+  end
+  if has_fork_only && !fork_linked then
+    return err_sod(7i64, 66i64)
+  end
+  err_sod(3i64, 67i64)
+end
+
+export pure fn check_cross_family(has_worker: Bool, worker_fam_empty: Bool, rev_fam_empty: Bool, fam_collides: Bool, remediation: Bool) -> SoDResult
+  let mask: Int64 = if remediation then 9i64 else 1i64 end
+  if has_worker && worker_fam_empty then
+    return err_sod(mask, 70i64)
+  end
+  if rev_fam_empty then
+    return err_sod(mask, 71i64)
+  end
+  if fam_collides then
+    return err_sod(mask, 72i64)
+  end
+  ok_sod()
+end
+
+export pure fn plan_stage_action_mutation(req: StageActionMutReq) -> StageActionMutPlan
+  if req.role_code == 1i64 then
+    # Worker
+    if req.worker_empty then
+      return StageActionMutPlan { res: ok_sod(), set_worker: true, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: false }
+    end
+    if !req.worker_is_actor then
+      if req.has_rem_auth && !req.rem_auth_worker_is_actor then
+        return StageActionMutPlan { res: err_sod(9i64, 75i64), set_worker: false, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: false }
+      end
+      return StageActionMutPlan { res: ok_sod(), set_worker: false, add_delegator: !req.in_delegators, add_reviewer: false, add_dissenter: false, add_decider: false }
+    end
+    return StageActionMutPlan { res: ok_sod(), set_worker: false, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: false }
+  end
+  if req.role_code == 5i64 then
+    # Delegator
+    return StageActionMutPlan { res: ok_sod(), set_worker: false, add_delegator: !req.in_delegators, add_reviewer: false, add_dissenter: false, add_decider: false }
+  end
+  if req.role_code == 2i64 then
+    # Reviewer
+    if req.has_rem_auth && req.rem_auth_worker_is_actor then
+      return StageActionMutPlan { res: err_sod(9i64, 76i64), set_worker: false, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: false }
+    end
+    return StageActionMutPlan { res: ok_sod(), set_worker: false, add_delegator: false, add_reviewer: !req.in_reviewers, add_dissenter: false, add_decider: false }
+  end
+  if req.role_code == 3i64 then
+    # BlockingDissenter
+    if req.has_rem_auth && req.rem_auth_worker_is_actor then
+      return StageActionMutPlan { res: err_sod(9i64, 76i64), set_worker: false, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: false }
+    end
+    return StageActionMutPlan { res: ok_sod(), set_worker: false, add_delegator: false, add_reviewer: !req.in_reviewers, add_dissenter: !req.in_dissenters, add_decider: false }
+  end
+  if req.role_code == 4i64 then
+    # Decider
+    if req.has_rem_auth && req.rem_auth_worker_is_actor then
+      return StageActionMutPlan { res: err_sod(9i64, 77i64), set_worker: false, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: false }
+    end
+    return StageActionMutPlan { res: ok_sod(), set_worker: false, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: !req.in_deciders }
+  end
+  StageActionMutPlan { res: err_sod(1i64, 78i64), set_worker: false, add_delegator: false, add_reviewer: false, add_dissenter: false, add_decider: false }
+end
+
+export pure fn plan_latent_taint(req: LatentTaintReq) -> LatentTaintPlan
+  if !req.taint_id_valid then
+    return LatentTaintPlan { res: err_sod(5i64, 80i64), add_a: false, add_b: false }
+  end
+  if !req.has_actor_a || !req.has_actor_b then
+    return LatentTaintPlan { res: err_sod(5i64, 81i64), add_a: false, add_b: false }
+  end
+  let add_a: Bool = !req.a_has_taint
+  let add_b: Bool = !req.same_actor && !req.b_has_taint
+  if (add_a && req.a_taint_count >= 64i64) || (add_b && req.b_taint_count >= 64i64) then
+    return LatentTaintPlan { res: err_sod(5i64, 82i64), add_a: false, add_b: false }
+  end
+  LatentTaintPlan { res: ok_sod(), add_a: add_a, add_b: add_b }
+end
+
+export pure fn check_remediation_transition_pre(req: RemTransPreReq) -> SoDResult
+  if !req.from_exists then
+    return err_sod(9i64, 85i64)
+  end
+  if !req.auth_from_matches then
+    return err_sod(9i64, 86i64)
+  end
+  if !req.worker_empty && !req.worker_matches then
+    return err_sod(9i64, 87i64)
+  end
+  if req.had_reviewers && req.remaining_reviewers == 0i64 then
+    return err_sod(9i64, 88i64)
+  end
+  ok_sod()
+end
+
+export pure fn check_accord_voter(req: AccordVoterReq) -> SoDResult
+  if !req.has_valid_part_pub then
+    return err_sod(9i64, 90i64)
+  end
+  if req.tainted_id_or_pub || req.reg_id_tainted then
+    return err_sod(9i64, 91i64)
+  end
+  if req.reg_pub_conflict then
+    return err_sod(9i64, 92i64)
+  end
+  if req.has_trusted_voters then
+    if req.pinned_by_id then
+      if !req.pinned_by_id_matches then
+        return err_sod(9i64, 93i64)
+      end
+      return ok_sod()
+    end
+    if !req.pinned_by_pub_clean then
+      return err_sod(9i64, 94i64)
+    end
+    return ok_sod()
+  end
+  if !req.in_registry then
+    return err_sod(9i64, 95i64)
+  end
+  ok_sod()
+end
+
+export pure fn check_accord_voter_quorum(seen_count: Int64, approving_count: Int64, is_sealed: Bool, has_winner: Bool, winning_approve_count: UInt64) -> SoDResult
+  if seen_count == 0i64 || approving_count == 0i64 then
+    return err_sod(9i64, 96i64)
+  end
+  if is_sealed then
+    if !has_winner || winning_approve_count == 0u64 || (approving_count as UInt64) < winning_approve_count then
+      return err_sod(9i64, 97i64)
+    end
+  end
+  ok_sod()
+end
+
+# action codes: 0=nil_validator, 1=use_fallback_causal, 2=use_fallback_generic, 3=check_fallback_causal_policy, 4=rebuild_proof
+export pure fn plan_sod_reconstruct(req: SoDReconstructReq) -> SoDReconstructPlan
+  let must_enforce: Bool = req.require_sod || req.trusted_require_sod || req.has_expected_digest || req.has_trusted_digest
+  if req.has_expected_digest && !req.expected_digest_valid then
+    return SoDReconstructPlan { res: err_sod(48i64, 100i64), action: 0i64 }
+  end
+  if req.has_trusted_digest && !req.trusted_digest_valid then
+    return SoDReconstructPlan { res: err_sod(48i64, 101i64), action: 0i64 }
+  end
+  if req.has_expected_digest && req.has_trusted_digest && req.digests_conflict then
+    return SoDReconstructPlan { res: err_sod(48i64, 102i64), action: 0i64 }
+  end
+  if !req.has_proof then
+    if !must_enforce then
+      if req.has_fallback then
+        let act: Int64 = if req.fallback_is_causal then 1i64 else 2i64 end
+        return SoDReconstructPlan { res: ok_sod(), action: act }
+      end
+      return SoDReconstructPlan { res: ok_sod(), action: 0i64 }
+    end
+    if req.has_fallback then
+      if req.fallback_is_causal then
+        if !req.fallback_graph_valid then
+          return SoDReconstructPlan { res: err_sod(80i64, 103i64), action: 0i64 }
+        end
+        return SoDReconstructPlan { res: ok_sod(), action: 3i64 }
+      end
+      if req.has_expected_digest || req.has_trusted_digest || req.has_policy_override then
+        return SoDReconstructPlan { res: err_sod(80i64, 104i64), action: 0i64 }
+      end
+      return SoDReconstructPlan { res: ok_sod(), action: 2i64 }
+    end
+    return SoDReconstructPlan { res: err_sod(80i64, 105i64), action: 0i64 }
+  end
+  SoDReconstructPlan { res: ok_sod(), action: 4i64 }
+end
+
+export pure fn check_reconstructed_policy(req: SoDPolicyCheckReq) -> SoDResult
+  if req.has_override then
+    if req.ov_all_stages && !req.got_all_stages then
+      return err_sod(48i64, 106i64)
+    end
+    if req.ov_remediation && !req.got_remediation then
+      return err_sod(48i64, 107i64)
+    end
+    if req.any_untrusted_authorizer then
+      return err_sod(48i64, 108i64)
+    end
+    if req.any_untrusted_voter then
+      return err_sod(48i64, 109i64)
+    end
+  end
+  if req.has_digest_pin && !req.digest_matches then
+    return err_sod(48i64, 110i64)
+  end
+  ok_sod()
+end
+
+export pure fn check_bridge_admit(req: BridgeAdmitReq) -> SoDResult
+  if req.mode == 0i64 then
+    # AdmitGradedReview
+    if !req.proto_match then
+      return err_sod(128i64, 115i64)
+    end
+    if !req.stage_found then
+      return err_sod(256i64, 116i64)
+    end
+    if !req.actor_allowed then
+      return err_sod(128i64, 117i64)
+    end
+    if !req.pub_found then
+      return err_sod(512i64, 118i64)
+    end
+    if !req.target_hash_valid || !req.challenge_match then
+      return err_sod(128i64, 119i64)
+    end
+    return ok_sod()
+  end
+  if req.mode == 1i64 then
+    # AdmitStageReport
+    if !req.proto_match || !req.digest_match then
+      return err_sod(1024i64, 120i64)
+    end
+    if !req.stage_found then
+      return err_sod(256i64, 116i64)
+    end
+    if !req.actor_allowed then
+      return err_sod(1024i64, 121i64)
+    end
+    if !req.pub_found then
+      return err_sod(512i64, 118i64)
+    end
+    return ok_sod()
+  end
+  # mode == 2: AdmitStageTransition
+  if !req.proto_match || !req.digest_match then
+    return err_sod(2048i64, 122i64)
+  end
+  if !req.stage_found then
+    return err_sod(256i64, 116i64)
+  end
+  if !req.actor_allowed then
+    return err_sod(2048i64, 123i64)
+  end
+  if !req.pub_found then
+    return err_sod(512i64, 118i64)
+  end
+  ok_sod()
+end
+
+export pure fn prop_stage_gen_seize_safe(stage_gen: Int64) -> Bool
+  let blocks_same: Bool = stage_gen_blocks_seize(false, stage_gen, stage_gen)
+  let allows_anc: Bool = !stage_gen_blocks_seize(true, stage_gen, stage_gen)
+  blocks_same && allows_anc
+end
+
+export pure fn sample_sodcore_lifecycle(seed: Int64) -> Bool
+  let id_ok: Bool = valid_causal_id("actor-1") && !valid_causal_id(" bad") && valid_causal_opt_field("google")
+  let coord_ok: Bool = is_designated_coordinator("@coordinator", false) && !is_designated_coordinator("w1", false)
+  let fork_ok: Bool = is_actor_forked("c2", "c1", "c0") && !is_actor_forked("c1", "", "c1")
+  let rn: RoleNormResult = normalize_stage_action_role("  Witness ")
+  let role_ok: Bool = rn.ok && rn.role_code == 2i64
+  let ov: SoDResult = classify_role_overlap(true, false, true, false)
+  let ov_ok: Bool = !ov.ok && ov.kind_mask == 7i64
+  let mp: StageActionMutPlan = plan_stage_action_mutation(StageActionMutReq {
+    role_code: 3i64, worker_empty: false, worker_is_actor: false, has_rem_auth: false,
+    rem_auth_worker_is_actor: false, in_delegators: false, in_reviewers: false, in_dissenters: false, in_deciders: false
+  })
+  let mp_ok: Bool = mp.res.ok && mp.add_reviewer && mp.add_dissenter
+  seed >= 0i64 && id_ok && coord_ok && fork_ok && role_ok && ov_ok && mp_ok
+end

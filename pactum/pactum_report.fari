@@ -1,0 +1,252 @@
+fari 5
+
+export application pactum_report
+
+profile
+    name "pactum_report"
+    max_loop_steps 1048576
+    max_alloc_bytes 16777216
+    max_call_depth 32
+end
+
+export record DemoPolicySpec
+    schema: Utf8<0, 64>
+    party_id: Utf8<0, 256>
+    tools_allowed: Seq<Utf8<0, 256>, 0, 64>
+    tools_required: Seq<Utf8<0, 256>, 0, 64>
+    data_regions: Seq<Utf8<0, 256>, 0, 64>
+    currency: Utf8<0, 16>
+    min_cents: Int64
+    max_cents: Int64
+    earliest: Utf8<0, 128>
+    latest: Utf8<0, 128>
+    min_dur_sec: Int64
+    max_dur_sec: Int64
+    min_rev: Int64
+    max_rev: Int64
+    req_indep: Bool
+    req_human: Bool
+    allowed_modes: Seq<Utf8<0, 256>, 0, 64>
+    required_modes: Seq<Utf8<0, 256>, 0, 64>
+end
+
+export record DemoRunConfig
+    acme_seed_label: Utf8<0, 64>
+    nova_seed_label: Utf8<0, 64>
+    v1_acme_at: Utf8<0, 64>
+    v1_nova_at: Utf8<0, 64>
+    v2_acme_at: Utf8<0, 64>
+    v2_nova_at: Utf8<0, 64>
+    missing_policy_json: Utf8<0, 1024>
+end
+
+export record DemoReportInput
+    commutativity_verified: Bool
+    chain_verified: Bool
+    stale_amendment_rejected: Bool
+    missing_value_rejected: Bool
+    has_conflict_result: Bool
+    conflict_feasible: Bool
+    conflict_fields: Seq<Utf8<0, 128>, 0, 64>
+    missing_fields: Seq<Utf8<0, 128>, 0, 64>
+    v1_verified: Bool
+    v2_verified: Bool
+    failure_detail: Utf8<0, 512>
+end
+
+export record DemoReportVerdict
+    schema: Utf8<0, 64>
+    project: Utf8<0, 32>
+    status: Utf8<0, 32>
+    summary: Utf8<0, 512>
+    automatic_execution: Bool
+    sorted_conflicts: Seq<Utf8<0, 128>, 0, 64>
+    sorted_missing: Seq<Utf8<0, 128>, 0, 64>
+end
+
+pure fn cmp_utf8(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Int8
+    if str_eq(a, b) then
+        0i8
+    else
+        let la: UInt64 = a.byte_len()
+        let lb: UInt64 = b.byte_len()
+        let lim: UInt64 = if la < lb then la else lb end
+        repeat max_iters 257 with i: UInt64 = 0u64
+            if i >= lim then
+                if la < lb then break -1i8 end
+                if la > lb then break 1i8 end
+                break 0i8
+            end
+            let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+            let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+            if ba < bb then break -1i8 end
+            if ba > bb then break 1i8 end
+            continue(i + 1u64)
+        end
+    end
+end
+
+pure fn cmp_field(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Int8
+    cmp_utf8(a, b)
+end
+
+pure fn cat512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Utf8<0, 512>
+    let r: Result<Utf8<0, 512>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+export pure fn demo_acme_policy() -> DemoPolicySpec
+    DemoPolicySpec {
+        schema: "pactum-policy/v1",
+        party_id: "acme-requester",
+        tools_allowed: ["git-diff", "go-test", "read-file", "static-check"],
+        tools_required: ["go-test", "read-file"],
+        data_regions: ["eu-central", "us-west"],
+        currency: "USD",
+        min_cents: 5000i64,
+        max_cents: 25000i64,
+        earliest: "2026-12-14T09:00:00Z",
+        latest: "2026-12-18T18:00:00Z",
+        min_dur_sec: 3600i64,
+        max_dur_sec: 86400i64,
+        min_rev: 1i64,
+        max_rev: 3i64,
+        req_indep: true,
+        req_human: false,
+        allowed_modes: ["human_signoff", "repro_check", "witness_attestation"],
+        required_modes: ["witness_attestation"]
+    }
+end
+
+export pure fn demo_nova_initial_policy() -> DemoPolicySpec
+    DemoPolicySpec {
+        schema: "pactum-policy/v1",
+        party_id: "nova-executor",
+        tools_allowed: ["go-test", "read-file", "static-check", "write-patch"],
+        tools_required: ["static-check"],
+        data_regions: ["ap-northeast", "us-west"],
+        currency: "USD",
+        min_cents: 10000i64,
+        max_cents: 40000i64,
+        earliest: "2026-12-14T12:00:00Z",
+        latest: "2026-12-16T12:00:00Z",
+        min_dur_sec: 7200i64,
+        max_dur_sec: 172800i64,
+        min_rev: 2i64,
+        max_rev: 4i64,
+        req_indep: false,
+        req_human: false,
+        allowed_modes: ["repro_check", "witness_attestation"],
+        required_modes: []
+    }
+end
+
+export pure fn demo_nova_amendment_policy() -> DemoPolicySpec
+    DemoPolicySpec {
+        schema: "pactum-policy/v1",
+        party_id: "nova-executor",
+        tools_allowed: ["go-test", "read-file", "static-check", "write-patch"],
+        tools_required: ["static-check"],
+        data_regions: ["ap-northeast", "us-west"],
+        currency: "USD",
+        min_cents: 12000i64,
+        max_cents: 20000i64,
+        earliest: "2026-12-14T12:00:00Z",
+        latest: "2026-12-16T12:00:00Z",
+        min_dur_sec: 7200i64,
+        max_dur_sec: 86400i64,
+        min_rev: 2i64,
+        max_rev: 3i64,
+        req_indep: true,
+        req_human: false,
+        allowed_modes: ["repro_check", "witness_attestation"],
+        required_modes: ["repro_check"]
+    }
+end
+
+export pure fn demo_conflict_policy() -> DemoPolicySpec
+    DemoPolicySpec {
+        schema: "pactum-policy/v1",
+        party_id: "orion-conflict",
+        tools_allowed: ["shell-exec"],
+        tools_required: ["shell-exec"],
+        data_regions: ["ap-south"],
+        currency: "USD",
+        min_cents: 50000i64,
+        max_cents: 90000i64,
+        earliest: "2026-12-25T00:00:00Z",
+        latest: "2026-12-26T00:00:00Z",
+        min_dur_sec: 3600i64,
+        max_dur_sec: 7200i64,
+        min_rev: 4i64,
+        max_rev: 5i64,
+        req_indep: true,
+        req_human: true,
+        allowed_modes: ["manual_audit"],
+        required_modes: ["manual_audit"]
+    }
+end
+
+export pure fn demo_run_config() -> DemoRunConfig
+    DemoRunConfig {
+        acme_seed_label: "acme-demo-key",
+        nova_seed_label: "nova-demo-key",
+        v1_acme_at: "2026-12-13T18:00:00Z",
+        v1_nova_at: "2026-12-13T18:01:00Z",
+        v2_acme_at: "2026-12-13T19:00:00Z",
+        v2_nova_at: "2026-12-13T19:01:00Z",
+        missing_policy_json: "{\"schema\":\"pactum-policy/v1\",\"party_id\":\"incomplete-party\",\"tools\":{\"allowed\":[\"go-test\"],\"required\":[]},\"data_regions\":[\"us-west\"],\"budget\":{\"currency\":\"USD\",\"max_cents\":10000},\"completion_window\":{\"earliest\":\"2026-12-14T09:00:00Z\",\"latest\":\"2026-12-15T09:00:00Z\",\"min_duration_seconds\":3600,\"max_duration_seconds\":7200},\"review\":{\"min_reviewers\":1,\"max_reviewers\":2,\"require_human_approval\":false,\"allowed_modes\":[\"witness_attestation\"],\"required_modes\":[]}}"
+    }
+end
+
+export pure fn build_demo_report_verdict(inp: DemoReportInput) -> DemoReportVerdict
+    let conflicts: Seq<Utf8<0, 128>, 0, 64> = inp.conflict_fields.sort(cmp_field)
+    let missing: Seq<Utf8<0, 128>, 0, 64> = inp.missing_fields.sort(cmp_field)
+    let conflict_detected: Bool = inp.has_conflict_result && !inp.conflict_feasible && conflicts.len() > 0u64
+    let all_ok: Bool = (inp.failure_detail.byte_len() == 0u64 && inp.commutativity_verified && inp.v1_verified && inp.v2_verified && inp.chain_verified && conflict_detected && inp.stale_amendment_rejected && inp.missing_value_rejected && missing.len() > 0u64)
+
+    let status: Utf8<0, 32> = if all_ok then "ok" else "error" end
+    let summary: Utf8<0, 512> = if all_ok then
+        "Negotiated and verified a two-party policy agreement and revision-2 amendment while rejecting conflicting policies, stale amendments, and missing values."
+    else
+        if inp.failure_detail.byte_len() > 0u64 then
+            cat512("Demo failed: ", inp.failure_detail)
+        else
+            "Demo invariant check failed."
+        end
+    end
+    DemoReportVerdict {
+        schema: "agent-report/v1",
+        project: "pactum",
+        status: status,
+        summary: summary,
+        automatic_execution: false,
+        sorted_conflicts: conflicts,
+        sorted_missing: missing
+    }
+end
+
+export pure fn demo_spec_parties_distinct() -> Bool
+    !str_eq(demo_acme_policy().party_id, demo_nova_initial_policy().party_id) && !str_eq(demo_acme_policy().party_id, demo_conflict_policy().party_id)
+end
+
+export pure fn demo_report_ok_check(flag: Bool) -> Bool
+    let v: DemoReportVerdict = build_demo_report_verdict(DemoReportInput {
+        commutativity_verified: flag,
+        chain_verified: flag,
+        stale_amendment_rejected: flag,
+        missing_value_rejected: flag,
+        has_conflict_result: flag,
+        conflict_feasible: false,
+        conflict_fields: ["tools.required", "budget"],
+        missing_fields: ["review.require_independent_witness", "budget.min_cents"],
+        v1_verified: flag,
+        v2_verified: flag,
+        failure_detail: ""
+    })
+    str_eq(v.status, "ok") && !v.automatic_execution && v.sorted_missing.len() == 2u64
+end
+
+export pure fn demo_report_bool_prop(x: Int64) -> Bool
+    demo_report_ok_check(x == 1i64) == (x == 1i64)
+end

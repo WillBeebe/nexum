@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/coordcore"
 )
 
 const ClaimSignatureDomain = "coordination-claim/v1"
@@ -53,40 +55,40 @@ type TaskResult struct {
 	Artifacts []TaskArtifact
 }
 
-// ValidateTaskResult checks structural and domain invariants on r (lease bounds,
-// terminal head digest, canonical TaskOutcome, and artifact slots) before
+func toCoordTaskDeps(deps []TaskDependency) []coordcore.TaskDepSpec {
+	out := make([]coordcore.TaskDepSpec, len(deps))
+	for i, d := range deps {
+		out[i] = coordcore.TaskDepSpec{Input: d.Input, TaskId: d.TaskID, ProtocolId: d.ProtocolID, Head: d.Head, Slot: d.Slot, Digest: d.Digest, Outcome: string(d.Outcome)}
+	}
+	return out
+}
+
+func toCoordPlannedDeps(deps []PlannedDependency) []coordcore.PlannedDepSpec {
+	out := make([]coordcore.PlannedDepSpec, len(deps))
+	for i, p := range deps {
+		out[i] = coordcore.PlannedDepSpec{Input: p.Input, TaskId: p.TaskID, Slot: p.Slot, Outcome: string(p.Outcome)}
+	}
+	return out
+}
+
+// ValidateTaskResult checks structural and domain invariants on r before
 // persistence, handoff construction, or signing.
 func ValidateTaskResult(r TaskResult) error {
-	if !protocolHash(r.Lease.GoalID) || !protocolHash(r.Lease.TaskID) ||
-		!validAccordID(r.Lease.ProtocolID) || !protocolHash(r.Lease.WorkerID) ||
-		validateOperationID(r.Lease.RequestID) != nil {
-		return newValidationError(ErrTaskResult, "lease", "invalid TaskLease identifiers", "provide valid GoalID, TaskID, ProtocolID, WorkerID, and RequestID")
-	}
-	if r.Lease.Generation == 0 || r.Lease.Generation > MaxSafeJSONUint ||
-		r.Lease.LeaseUntilHeight < 2 || r.Lease.LeaseUntilHeight > MaxSafeJSONUint {
-		return newValidationError(ErrTaskResult, "lease", "invalid TaskLease generation or lease_until_height", "set Generation >= 1 and LeaseUntilHeight >= 2")
-	}
-	if err := validateSubLeaseCheckpoint(r.Lease); err != nil {
-		return fmt.Errorf("%w: %w", ErrTaskResult, err)
-	}
-	if !protocolHash(r.Head) {
-		return validateProtocolHashField(ErrTaskResult, "head", r.Head, "provide a 64-char lowercase hex SHA-256 terminal head")
-	}
-	if err := ValidateTaskOutcome(r.Outcome); err != nil {
-		return err
-	}
 	if len(r.Artifacts) > 64 {
 		return newBoundValidationError(ErrTaskResult, "artifacts", int64(len(r.Artifacts)), 64, "artifacts count exceeds 64", "keep artifacts <= 64")
 	}
-	seenSlots := make(map[string]bool, len(r.Artifacts))
+	arts := make([]coordcore.TaskArtifactSpec, len(r.Artifacts))
 	for i, a := range r.Artifacts {
-		if !coordinationName(a.Slot) || !protocolHash(a.Digest) {
-			return newValidationError(ErrTaskResult, fmt.Sprintf("artifacts[%d]", i), "invalid artifact slot or digest", "provide valid slot name and 64-char SHA-256 digest")
+		arts[i] = coordcore.TaskArtifactSpec{Slot: a.Slot, Digest: a.Digest}
+	}
+	res, err := coordcore.TryValidateTaskResult(coordcore.TaskResultSpec{
+		Lease: toCoordTaskLease(r.Lease), Head: r.Head, Outcome: string(r.Outcome), Artifacts: arts,
+	})
+	if err != nil || !res.Ok {
+		if err == nil && res.Err == 5 {
+			return ValidateTaskOutcome(r.Outcome)
 		}
-		if seenSlots[a.Slot] {
-			return newValidationError(ErrTaskResult, fmt.Sprintf("artifacts[%d].slot", i), fmt.Sprintf("duplicate artifact slot %q", a.Slot), "deduplicate artifact slots")
-		}
-		seenSlots[a.Slot] = true
+		return newValidationError(ErrTaskResult, "task_result", "invalid TaskResult fields", "provide valid lease, head, outcome, and unique artifacts")
 	}
 	return nil
 }
@@ -209,16 +211,19 @@ func (s *CoordinationStore) Stats() StoreStats {
 }
 
 func deriveTaskStatus(state taskCheckpoint, height uint64) string {
+	hasAccepted := false
 	for _, result := range state.Results {
 		if result.Outcome == TaskAccepted {
-			return "accepted"
+			hasAccepted = true
+			break
 		}
 	}
 	_, finalized := state.Results[state.Lease.ProtocolID]
-	if state.Lease.Generation != 0 && height < state.Lease.LeaseUntilHeight && !finalized {
-		return "active"
+	status, err := coordcore.TryDeriveTaskStatus(hasAccepted, state.Lease.Generation, state.Lease.LeaseUntilHeight, finalized, height)
+	if err != nil {
+		return "reclaimable"
 	}
-	return "reclaimable"
+	return status
 }
 
 func (s *CoordinationStore) parseAuthenticatedTaskCheckpointOpts(goalID, taskID string, plainJSON []byte, meta checkpointMeta, readOnly bool) (state taskCheckpoint, fromCache bool, err error) {
@@ -307,36 +312,18 @@ func (s *CoordinationStore) invalidateTaskCacheLocked(taskID string) {
 	s.mu.Unlock()
 }
 
-// validateTaskCheckpoint checks every retained result, not only the current
-// lease. At most one accepted task result is legal. Caller clocks do not
-// decide expiry; height is a trusted monotone input at admission.
 func validateTaskCheckpoint(state taskCheckpoint, goalID, taskID string) error {
-	if state.Version != taskCheckpointVersion || state.Lease.TaskID != taskID || state.Lease.GoalID != goalID ||
-		state.Lease.Generation == 0 || state.Results == nil || state.ClaimHash == "" {
+	ok, err := coordcore.TryValidateTaskCheckpointHeader(int64(state.Version), state.Lease.GoalID, state.Lease.TaskID, state.Lease.Generation, state.Results != nil, state.ClaimHash != "", goalID, taskID)
+	if err != nil || !ok || validateSubLeaseCheckpoint(state.Lease) != nil {
 		return ErrCorruptStore
 	}
-	if err := validateSubLeaseCheckpoint(state.Lease); err != nil {
-		return ErrCorruptStore
-	}
-	accepted := 0
+	var accepted int64
 	for id, result := range state.Results {
-		if id == "" || id != result.Lease.ProtocolID || result.Lease.GoalID != goalID || result.Lease.TaskID != taskID ||
-			result.Lease.Generation == 0 || result.Head == "" {
+		step, serr := coordcore.TryValidateTaskCheckpointResultStep(accepted, id, result.Lease.ProtocolID, result.Lease.GoalID, result.Lease.TaskID, result.Lease.Generation, result.Head != "", string(result.Outcome), goalID, taskID)
+		if serr != nil || !step.Ok || validateSubLeaseCheckpoint(result.Lease) != nil {
 			return ErrCorruptStore
 		}
-		if err := validateSubLeaseCheckpoint(result.Lease); err != nil {
-			return ErrCorruptStore
-		}
-		switch result.Outcome {
-		case TaskAccepted:
-			accepted++
-		case TaskRejected, TaskIncomplete:
-		default:
-			return ErrCorruptStore
-		}
-	}
-	if accepted > 1 {
-		return ErrCorruptStore
+		accepted = step.Val
 	}
 	return nil
 }
@@ -587,46 +574,22 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 	}
 	for i := range out {
 		t := out[i].Task
-		taskDepsReady := true
-		taskDepsMismatch := false
-		for _, dep := range t.Dependencies {
+		depIn := make([]coordcore.DiscoveryDepInput, len(t.Dependencies))
+		for j, dep := range t.Dependencies {
 			depState, ok := states[dep.TaskID]
-			if !ok {
-				if !seen[dep.TaskID] {
-					return nil, cacheMissValidations, ErrCorruptStore
-				}
-				// Pass 1 already locked and inspected dep.TaskID and observed it as
-				// unclaimed in this snapshot; do not redundantly call s.Result,
-				// inflate cacheMissValidations, swallow storage errors, or tear the snapshot.
-				taskDepsReady = false
-				continue
-			}
 			res, found := depState.Results[dep.ProtocolID]
-			if !found {
-				taskDepsReady = false
-				continue
-			}
-			if res.Head != dep.Head || res.Outcome != dep.Outcome ||
-				!slices.Contains(res.Artifacts, TaskArtifact{Slot: dep.Slot, Digest: dep.Digest}) {
-				taskDepsReady = false
-				taskDepsMismatch = true
+			depIn[j] = coordcore.DiscoveryDepInput{
+				StateFound: ok, TaskSeen: seen[dep.TaskID], ResultFound: ok && found,
+				Matched: ok && found && res.Head == dep.Head && res.Outcome == dep.Outcome && slices.Contains(res.Artifacts, TaskArtifact{Slot: dep.Slot, Digest: dep.Digest}),
 			}
 		}
-		for _, dep := range t.PlannedDependencies {
+		planIn := make([]coordcore.DiscoveryPlannedInput, len(t.PlannedDependencies))
+		for j, dep := range t.PlannedDependencies {
 			depState, ok := states[dep.TaskID]
-			if !ok {
-				if !seen[dep.TaskID] {
-					return nil, cacheMissValidations, ErrCorruptStore
-				}
-				taskDepsReady = false
-				continue
-			}
-			matched := false
-			acceptedObserved := false
-			acceptedMissingSlot := false
+			matched, accObs, accMiss := false, false, false
 			for _, res := range depState.Results {
 				if res.Outcome == TaskAccepted {
-					acceptedObserved = true
+					accObs = true
 				}
 				if res.Outcome == dep.Outcome {
 					if slices.ContainsFunc(res.Artifacts, func(a TaskArtifact) bool { return a.Slot == dep.Slot }) {
@@ -634,37 +597,24 @@ func (s *CoordinationStore) DiscoverGoal(goalID string, height uint64) ([]TaskDi
 						break
 					}
 					if res.Outcome == TaskAccepted {
-						acceptedMissingSlot = true
+						accMiss = true
 					}
 				}
 			}
-			if !matched {
-				taskDepsReady = false
-				if acceptedMissingSlot || (acceptedObserved && dep.Outcome != TaskAccepted) {
-					taskDepsMismatch = true
-				}
-			}
+			planIn[j] = coordcore.DiscoveryPlannedInput{StateFound: ok, TaskSeen: seen[dep.TaskID], Matched: matched, AcceptedObserved: accObs, AcceptedMissingSlot: accMiss, WantAccepted: dep.Outcome == TaskAccepted}
 		}
-		gatesReady := true
-		gatesMismatch := false
-		for _, dep := range t.GateDependencies {
+		gateIn := make([]coordcore.DiscoveryGateInput, len(t.GateDependencies))
+		for j, dep := range t.GateDependencies {
 			gateState, ok := gateStates[dep.GateID]
-			if !ok {
-				if _, declared := seenGates[dep.GateID]; !declared {
-					return nil, cacheMissValidations, ErrCorruptStore
-				}
-				gatesReady = false
-				continue
-			}
-			if !gateSatisfiesDependency(gateState, dep) {
-				gatesReady = false
-				gatesMismatch = true
-			}
+			_, declared := seenGates[dep.GateID]
+			gateIn[j] = coordcore.DiscoveryGateInput{GateFound: ok, GateDeclared: declared, Satisfied: ok && gateSatisfiesDependency(gateState, dep)}
 		}
-		out[i].GatesReady = gatesReady
-		out[i].GatesMismatch = gatesMismatch
-		out[i].DependenciesReady = taskDepsReady && gatesReady
-		out[i].DependenciesMismatch = taskDepsMismatch || gatesMismatch
+		evalRes, evalErr := coordcore.TryEvalDiscoveryTask(depIn, planIn, gateIn)
+		if evalErr != nil || !evalRes.Ok {
+			return nil, cacheMissValidations, ErrCorruptStore
+		}
+		out[i].GatesReady, out[i].GatesMismatch = evalRes.Val.GatesReady, evalRes.Val.GatesMismatch
+		out[i].DependenciesReady, out[i].DependenciesMismatch = evalRes.Val.DepsReady, evalRes.Val.DepsMismatch
 	}
 	return out, cacheMissValidations, nil
 }
@@ -715,31 +665,9 @@ func (s *CoordinationStore) Result(goalID, taskID, protocolID string) (TaskResul
 }
 
 func matchPlannedDependencies(planned []PlannedDependency, resolved []TaskDependency) error {
-	if len(planned) == 0 {
-		if len(resolved) != 0 {
-			return ErrTaskDependency
-		}
-		return nil
-	}
-	if len(resolved) != len(planned) {
+	res, err := coordcore.TryMatchPlannedDependencies(toCoordPlannedDeps(planned), toCoordTaskDeps(resolved))
+	if err != nil || !res.Ok {
 		return ErrTaskDependency
-	}
-	want := make(map[string]PlannedDependency, len(planned))
-	for _, p := range planned {
-		want[p.Input] = p
-	}
-	seen := make(map[string]bool, len(resolved))
-	for _, rd := range resolved {
-		if !coordinationName(rd.Input) || seen[rd.Input] || !coordinationName(rd.Slot) ||
-			!protocolHash(rd.TaskID) || !validAccordID(rd.ProtocolID) ||
-			!protocolHash(rd.Head) || !protocolHash(rd.Digest) {
-			return ErrTaskDependency
-		}
-		p, ok := want[rd.Input]
-		if !ok || rd.TaskID != p.TaskID || rd.Slot != p.Slot || rd.Outcome != p.Outcome {
-			return fmt.Errorf("%w: %s", ErrTaskDependency, rd.Input)
-		}
-		seen[rd.Input] = true
 	}
 	return nil
 }
@@ -851,27 +779,31 @@ func (s *CoordinationStore) Claim(request ClaimRequest, signature []byte, spec P
 		}
 
 		result, finalized := state.Results[state.Lease.ProtocolID]
-		active := state.Lease.Generation != 0 && height < state.Lease.LeaseUntilHeight && !finalized
-		if active && state.ClaimHash == claimHash {
-			lease = cloneTaskLease(state.Lease)
-			return s.confirm()
-		}
+		hasAnyAccepted := false
 		for _, prior := range state.Results {
 			if prior.Outcome == TaskAccepted {
-				return ErrTaskClosed
+				hasAnyAccepted = true
+				break
 			}
 		}
-		if state.Lease.Generation != request.ExpectedGeneration {
-			return ErrTaskStale
+		dec, derr := coordcore.TryEvalClaimTransition(
+			state.Lease.Generation, state.Lease.LeaseUntilHeight, height, finalized,
+			state.ClaimHash == claimHash, hasAnyAccepted, result.Outcome == TaskAccepted,
+			request.ExpectedGeneration, request.LeaseUntilHeight,
+		)
+		if derr != nil {
+			return ErrTaskResult
 		}
-		if result.Outcome == TaskAccepted {
+		switch dec {
+		case 1:
+			lease = cloneTaskLease(state.Lease)
+			return s.confirm()
+		case 2:
 			return ErrTaskClosed
-		}
-		if active {
-			return ErrTaskBusy
-		}
-		if height >= request.LeaseUntilHeight {
+		case 3:
 			return ErrTaskStale
+		case 4:
+			return ErrTaskBusy
 		}
 
 		// Create the native V3 protocol record first. If the task write is
@@ -964,25 +896,7 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 		if err != nil {
 			return ErrTaskResult
 		}
-		if bundle.Terminal.FinalizedAtHeight > height || bundle.Terminal.FinalizedAtHeight >= lease.LeaseUntilHeight {
-			return ErrTaskStale
-		}
-		if bundle.Authority.ID() != task.Authority.ID() {
-			return ErrTaskResult
-		}
-		if bundle.Terminal.GoalID != "" && bundle.Terminal.GoalID != lease.GoalID {
-			return ErrTaskResult
-		}
-		if bundle.Terminal.TaskID != "" && bundle.Terminal.TaskID != lease.TaskID {
-			return ErrTaskResult
-		}
-		if bundle.Terminal.WorkerID != "" && bundle.Terminal.WorkerID != lease.WorkerID {
-			return ErrTaskResult
-		}
-		if bundle.Terminal.Generation != 0 && bundle.Terminal.Generation != lease.Generation {
-			return ErrTaskResult
-		}
-		result, err = taskResultV3(task, lease, bundle, expectedHead, state.ResolvedDeps[lease.ProtocolID])
+		result, err = taskResultV3(task, lease, bundle, expectedHead, height, state.ResolvedDeps[lease.ProtocolID])
 		if err != nil {
 			return err
 		}
@@ -1015,7 +929,7 @@ func (s *CoordinationStore) Finalize(lease TaskLease, expectedHead string, heigh
 	return result, nil
 }
 
-func taskResultV3(task TaskSpec, lease TaskLease, bundle ProtocolV3EvidenceBundle, head string, resolvedDeps []TaskDependency) (TaskResult, error) {
+func taskResultV3(task TaskSpec, lease TaskLease, bundle ProtocolV3EvidenceBundle, head string, height uint64, resolvedDeps []TaskDependency) (TaskResult, error) {
 	term := bundle.Terminal
 	if err := ValidateTerminalOutcome(term.Outcome, term.WorkOutcome); err != nil {
 		if errors.Is(err, ErrTaskResult) {
@@ -1023,57 +937,37 @@ func taskResultV3(task TaskSpec, lease TaskLease, bundle ProtocolV3EvidenceBundl
 		}
 		return TaskResult{}, fmt.Errorf("%w: %w", ErrTaskResult, err)
 	}
-	result := TaskResult{Lease: cloneTaskLease(lease), Head: head}
-	switch term.Outcome {
-	case TaskIncomplete:
-		if term.ProtocolPhase != "incomplete" {
-			return TaskResult{}, ErrTaskResult
+	var manifestInputs []coordcore.TaskArtifactSpec
+	if term.Manifest != nil {
+		manifestInputs = make([]coordcore.TaskArtifactSpec, len(term.Manifest.Inputs))
+		for i, in := range term.Manifest.Inputs {
+			manifestInputs[i] = coordcore.TaskArtifactSpec{Slot: in.Name, Digest: in.Ref.Digest}
 		}
-		result.Outcome = TaskIncomplete
-	case TaskAccepted:
-		if term.ProtocolPhase != "complete" || term.ResolutionOutcome != "accept" || term.WorkOutcome != WorkCompleted || term.Manifest == nil {
-			return TaskResult{}, ErrTaskResult
+	}
+	slots := make([]string, len(term.Artifacts))
+	for i, a := range term.Artifacts {
+		slots[i] = a.Slot
+	}
+	res, err := coordcore.TryValidateFinalizeTerminal(
+		coordcore.FinalizeTerminalSpec{
+			FinalizedAtHeight: term.FinalizedAtHeight, Height: height, BundleAuthority: bundle.Authority.ID(),
+			TermGoalId: term.GoalID, TermTaskId: term.TaskID, TermWorkerId: term.WorkerID, TermGeneration: term.Generation,
+			Outcome: string(term.Outcome), ProtocolPhase: term.ProtocolPhase, ResolutionOutcome: term.ResolutionOutcome,
+			WorkOutcome: string(term.WorkOutcome), HasManifest: term.Manifest != nil, ManifestInputs: manifestInputs, ArtifactSlots: slots,
+		},
+		toCoordTaskLease(lease), task.Authority.ID(), task.Outputs, task.FailureOutputs,
+		toCoordTaskDeps(task.Dependencies), toCoordPlannedDeps(task.PlannedDependencies), toCoordTaskDeps(resolvedDeps),
+	)
+	if err != nil || !res.Ok {
+		if err == nil && res.Err == 2 {
+			return TaskResult{}, ErrTaskDependency
 		}
-		if err := matchPlannedDependencies(task.PlannedDependencies, resolvedDeps); err != nil {
-			return TaskResult{}, err
+		if err == nil && res.Err == 3 {
+			return TaskResult{}, ErrTaskStale
 		}
-		for _, dep := range task.Dependencies {
-			if !slices.ContainsFunc(term.Manifest.Inputs, func(input NamedArtifact) bool {
-				return input.Name == dep.Input && input.Ref.Digest == dep.Digest
-			}) {
-				return TaskResult{}, fmt.Errorf("%w: report input %s", ErrTaskDependency, dep.Input)
-			}
-		}
-		for _, dep := range resolvedDeps {
-			if !slices.ContainsFunc(term.Manifest.Inputs, func(input NamedArtifact) bool {
-				return input.Name == dep.Input && input.Ref.Digest == dep.Digest
-			}) {
-				return TaskResult{}, fmt.Errorf("%w: report input %s", ErrTaskDependency, dep.Input)
-			}
-		}
-		for _, reqSlot := range task.Outputs {
-			if !slices.ContainsFunc(term.Artifacts, func(a TaskArtifact) bool { return a.Slot == reqSlot }) {
-				return TaskResult{}, ErrTaskResult
-			}
-		}
-		result.Outcome = TaskAccepted
-	case TaskRejected:
-		if term.ProtocolPhase != "complete" || (term.ResolutionOutcome != "reject" && term.ResolutionOutcome != "breach") {
-			return TaskResult{}, ErrTaskResult
-		}
-		for _, reqSlot := range task.FailureOutputs {
-			if !slices.ContainsFunc(term.Artifacts, func(a TaskArtifact) bool { return a.Slot == reqSlot }) {
-				return TaskResult{}, ErrTaskResult
-			}
-		}
-		result.Outcome = TaskRejected
-	default:
 		return TaskResult{}, ErrTaskResult
 	}
-	// Preserve all terminal artifacts unfiltered to stay aligned with BuildTaskHandoffV3
-	// and VerifyTaskHandoffV3 when extra slots (e.g., child_rollup:*, remote_proof_archive:*) exist.
-	result.Artifacts = slices.Clone(term.Artifacts)
-	return result, nil
+	return TaskResult{Lease: cloneTaskLease(lease), Head: head, Outcome: term.Outcome, Artifacts: slices.Clone(term.Artifacts)}, nil
 }
 
 // ExportHandoffV3 exports and self-verifies a native V3 TaskHandoffV3 for a

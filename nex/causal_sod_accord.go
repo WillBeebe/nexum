@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/sodcore"
 )
 
 // AccordRemediationProof carries an offline-verifiable V3AccordExportBundle and
@@ -154,40 +156,24 @@ func verifyAccordVoterIndependence(
 
 	checkVoter := func(voterID string) error {
 		pub, ok := partKey[voterID]
-		if !ok || len(pub) != ed25519.PublicKeySize {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter missing valid participant signing key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
+		hasValidPub := ok && len(pub) == ed25519.PublicKeySize
 		pubKeyStr := string(pub)
-
-		// 1. Fail closed on tainted actor ID or tainted public key.
-		if taint.taintedActorIDs[voterID] || taint.taintedPubs[pubKeyStr] {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "tainted writer, reviewer, or dissenter cannot vote in remediation Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if regPub, exists := actorPubs[voterID]; exists {
-			if len(regPub) != ed25519.PublicKeySize || !bytes.Equal(regPub, pub) {
-				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter signing key conflicts with registered actor PubKey", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-		}
+		regPub, hasRegPub := actorPubs[voterID]
 		regID, inRegistry := taint.registeredByPub[pubKeyStr]
-		if inRegistry && taint.taintedActorIDs[regID] {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "tainted writer, reviewer, or dissenter cannot vote in remediation Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-
-		// 2. Pin Accord voters against policy.TrustedAccordVoters (if configured)
-		//    or registered non-tainted actors in CausalSoDGraph, blocking key
-		//    rotation and ephemeral puppet voters in Spec.Participants.
-		if len(policy.TrustedAccordVoters) > 0 {
-			if pinnedByID, okID := policy.TrustedAccordVoters[voterID]; okID {
-				if !bytes.Equal(pinnedByID, pub) {
-					return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter signing key mismatches policy.TrustedAccordVoters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-				}
-			} else if trustedID, okPub := trustedByPub[pubKeyStr]; !okPub || taint.taintedActorIDs[trustedID] {
-				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter is not pinned in policy.TrustedAccordVoters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-		} else if !inRegistry {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord voter is not pinned to any registered non-tainted actor", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		return nil
+		pinnedByID, okID := policy.TrustedAccordVoters[voterID]
+		trustedID, okPub := trustedByPub[pubKeyStr]
+		res, ferr := sodcore.TryCheckAccordVoter(sodcore.AccordVoterReq{
+			HasValidPartPub:   hasValidPub,
+			TaintedIdOrPub:    taint.taintedActorIDs[voterID] || (hasValidPub && taint.taintedPubs[pubKeyStr]),
+			RegPubConflict:    hasValidPub && hasRegPub && (len(regPub) != ed25519.PublicKeySize || !bytes.Equal(regPub, pub)),
+			RegIdTainted:      hasValidPub && inRegistry && taint.taintedActorIDs[regID],
+			HasTrustedVoters:  len(policy.TrustedAccordVoters) > 0,
+			PinnedById:        okID,
+			PinnedByIdMatches: okID && hasValidPub && bytes.Equal(pinnedByID, pub),
+			PinnedByPubClean:  hasValidPub && okPub && !taint.taintedActorIDs[trustedID],
+			InRegistry:        hasValidPub && inRegistry,
+		})
+		return mapSoDCoreErr(res, ferr, auth.TargetStageID, auth.AuthorizedWorkerID, "", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
 
 	seenVoters := make(map[string]bool)
@@ -211,14 +197,6 @@ func verifyAccordVoterIndependence(
 			}
 		}
 	}
-
-	if len(seenVoters) == 0 || len(approvingVoters) == 0 {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation Accord has no independent approving voters", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if isSealed {
-		if winningOptionID == "" || winningApproveCount == 0 || uint64(len(approvingVoters)) < winningApproveCount {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation sealed Accord lacks verified independent approving tally", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-	}
-	return nil
+	qres, ferr := sodcore.TryCheckAccordVoterQuorum(int64(len(seenVoters)), int64(len(approvingVoters)), isSealed, winningOptionID != "", winningApproveCount)
+	return mapSoDCoreErr(qres, ferr, auth.TargetStageID, auth.AuthorizedWorkerID, "", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 }

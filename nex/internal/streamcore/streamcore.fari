@@ -1,0 +1,1329 @@
+fari 5
+export application streamcore
+
+profile
+  name "nex_streamcore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+end
+
+# Sentinel codes:
+#  0=none, 1=ErrPacket, 2=ErrPacketKind, 3=ErrPacketSeq, 4=ErrPacketPrevHash,
+#  5=ErrPacketPayloadDigest, 6=ErrPacketSignature, 7=ErrPacketMerkleProof,
+#  8=ErrPacketManifest, 9=ErrPacketSeal, 10=ErrPacketStream,
+# 11=ErrStreamingReport, 12=ErrStreamingReportSealed, 13=ErrStreamingSeq,
+# 14=ErrStreamingPrevHash, 15=ErrStreamingChunkDigest, 16=ErrStreamingSignature,
+# 17=ErrStreamingSealIntegrity, 18=ErrCustodyClaim, 19=ErrCustodyPolicy,
+# 20=ErrCustodyUnpinnedWitness, 21=ErrCustodySoDViolation,
+# 22=ErrCustodyDisallowedKind, 23=ErrCustodyExpired,
+# 24=ErrCustodyActionCardRequired, 25=ErrCustodyPayloadMismatch
+
+# Field codes:
+#  1=packet, 2=kind, 3=summary, 4=created_at_utc, 5=payload_bytes, 6=stream_id,
+#  7=author_id, 8=total_packets, 9=seq, 10=version, 11=prev_packet_hash,
+# 12=payload_sha256, 13=author, 14=public_key, 15=signature, 16=leaf_hashes,
+# 17=index, 18=root, 19=leaf_hash, 20=total, 21=siblings, 22=chunk_size,
+# 23=total_bytes, 24=merkle_root, 25=manifest, 26=final_packet_hash,
+# 27=sealed_root_digest, 28=seal, 29=builder, 30=sealed, 31=packets,
+# 32=verifier, 33=received, 34=complete, 35=writer, 36=namespace,
+# 37=min_witnesses, 38=pinned_witnesses, 39=operator_id, 40=allowed_kinds,
+# 41=max_claim_age, 42=claim_id, 43=swarm_id, 44=idempotency_key,
+# 45=payload_kind, 46=execution_receipt_digest, 47=broker_id, 48=author_pub,
+# 49=selected_packets, 50=proofs, 51=reviews, 52=sod_bundle, 53=action_reply,
+# 54=expires_at_utc, 55=now_utc
+
+export record StreamResult
+  ok: Bool
+  sentinel: Int64
+  field_code: Int64
+  has_bound: Bool
+  actual: Int64
+  limit: Int64
+  reason_code: Int64
+end
+
+export record PacketMetaReq
+  check_pub: Bool
+  pub_valid: Bool
+  author_id_matches: Bool
+  version: Int64
+  stream_id_status: Int64
+  stream_id_len: Int64
+  kind: Utf8<0, 64>
+  kind_too_long: Bool
+  seq: UInt64
+  total_packets: UInt64
+  prev_hash_empty: Bool
+  prev_hash_valid: Bool
+  payload_len: Int64
+  payload_sha_valid: Bool
+  payload_sha_match: Bool
+  ts_valid: Bool
+  check_sig_len: Bool
+  sig_len: Int64
+end
+
+export record MerkleProofPreReq
+  mode: Int64
+  root_valid: Bool
+  leaf_valid: Bool
+  total: UInt64
+  index: UInt64
+  siblings_len: Int64
+end
+
+export record ManifestShapeReq
+  check_pub: Bool
+  pub_valid: Bool
+  author_id_matches: Bool
+  stream_id_status: Int64
+  stream_id_len: Int64
+  kind: Utf8<0, 64>
+  kind_too_long: Bool
+  total_packets: UInt64
+  total_bytes: UInt64
+  chunk_size: Int64
+  merkle_root_valid: Bool
+  summary_utf8_ok: Bool
+  summary_len: Int64
+  check_sig_len: Bool
+  sig_len: Int64
+end
+
+export record StreamSealReq
+  check_pub: Bool
+  pub_valid: Bool
+  author_id_matches: Bool
+  stream_id_status: Int64
+  stream_id_len: Int64
+  kind: Utf8<0, 64>
+  kind_too_long: Bool
+  total_packets: UInt64
+  total_bytes: UInt64
+  final_hash_valid: Bool
+  merkle_root_valid: Bool
+  summary_utf8_ok: Bool
+  summary_len: Int64
+  author_id_status: Int64
+  author_id_len: Int64
+  check_sealed_root: Bool
+  sealed_root_valid: Bool
+  sealed_root_match: Bool
+  check_sig_len: Bool
+  sig_len: Int64
+end
+
+export record BuilderInitReq
+  is_chunk_build: Bool
+  author_valid: Bool
+  stream_id_status: Int64
+  stream_id_len: Int64
+  kind: Utf8<0, 64>
+  kind_too_long: Bool
+  total_packets: UInt64
+  chunk_size: Int64
+  payload_len: Int64
+  now_zero: Bool
+end
+
+export record BuilderInitPlan
+  res: StreamResult
+  effective_chunk: Int64
+  explicit_chunk: Bool
+  total_packets: UInt64
+end
+
+export record BuilderAppendReq
+  mode: Int64
+  sealed: Bool
+  now_zero: Bool
+  payload_len: Int64
+  explicit_chunk_size: Bool
+  chunk_size: Int64
+  packets_len: UInt64
+  total_packets: UInt64
+  time_regressed: Bool
+end
+
+export record VerifierInitReq
+  pub_valid: Bool
+  stream_id_status: Int64
+  stream_id_len: Int64
+  kind: Utf8<0, 64>
+  kind_too_long: Bool
+  total_packets: UInt64
+end
+
+export record VerifierStepReq
+  mode: Int64
+  sealed: Bool
+  total_packets: UInt64
+  stream_id_match: Bool
+  kind_match: Bool
+  author_id_match: Bool
+  pkt_total_match: Bool
+  pkt_total_packets: UInt64
+  has_manifest: Bool
+  max_chunk_size: Int64
+  payload_len: Int64
+  seq: UInt64
+  next_seq: UInt64
+  has_seq: Bool
+  proof_index: UInt64
+  proof_total: UInt64
+  leaf_hash_match: Bool
+  has_expected_root: Bool
+  proof_root_match: Bool
+  time_regressed: Bool
+  received: UInt64
+  total_bytes: UInt64
+  expected_bytes: UInt64
+  used_unproven_next: Bool
+end
+
+export record VerifierStepResult
+  res: StreamResult
+  is_final: Bool
+  need_root_check: Bool
+  new_total_bytes: UInt64
+end
+
+export record VerifierSealReq
+  mode: Int64
+  sealed: Bool
+  stream_id_match: Bool
+  kind_match: Bool
+  author_id_match: Bool
+  received: UInt64
+  total_packets: UInt64
+  seal_total_packets: UInt64
+  total_bytes: UInt64
+  seal_total_bytes: UInt64
+  has_manifest: Bool
+  manifest_matches: Bool
+  final_hash_match: Bool
+  merkle_root_match: Bool
+  has_expected_root: Bool
+  expected_root_match: Bool
+end
+
+export record StreamingAppendReq
+  mode: Int64
+  is_sealed_any: Bool
+  ids_valid: Bool
+  cp_count: Int64
+  chunk_len: Int64
+  summary_valid: Bool
+  now_zero: Bool
+  signer_valid: Bool
+  worker_match: Bool
+  time_regressed: Bool
+end
+
+export record StreamingVerifyReq
+  mode: Int64
+  sealed: Bool
+  count: UInt64
+  chunk_len: Int64
+  meta_match: Bool
+  summary_valid: Bool
+  seq: UInt64
+  next_seq: UInt64
+  prev_hash_ok: Bool
+  chunk_sha_valid: Bool
+  chunk_sha_match: Bool
+  ts_valid: Bool
+  time_regressed: Bool
+  sig_len: Int64
+  root_valid: Bool
+  root_match: Bool
+  require_sig: Bool
+  report_sealed: Bool
+  has_seal_artifact: Bool
+end
+
+export record PinnedWitnessEntry
+  pub_valid: Bool
+  key_matches_id: Bool
+  operator_id: Utf8<0, 128>
+  operator_id_status: Int64
+  operator_id_len: Int64
+end
+
+export record CustodyPolicyReq
+  namespace: Utf8<0, 64>
+  namespace_too_long: Bool
+  min_witnesses: Int64
+  pinned_count: Int64
+  require_distinct_operators: Bool
+  witnesses: Seq<PinnedWitnessEntry, 0, 64>
+  allowed_kinds_count: Int64
+  any_invalid_kind: Bool
+  any_dark_kind: Bool
+  max_claim_age_ns: Int64
+end
+
+export record BoundaryClaimReq
+  version: Int64
+  claim_id_status: Int64
+  claim_id_len: Int64
+  swarm_id_status: Int64
+  swarm_id_len: Int64
+  idem_key_status: Int64
+  idem_key_len: Int64
+  namespace: Utf8<0, 64>
+  namespace_too_long: Bool
+  payload_kind: Utf8<0, 64>
+  payload_kind_too_long: Bool
+  payload_sha_valid: Bool
+  receipt_digest_valid: Bool
+  has_broker_id: Bool
+  broker_id_status: Int64
+  broker_id_len: Int64
+  author_pub_valid: Bool
+  selected_packets_len: Int64
+  proofs_len: Int64
+  reviews_len: Int64
+  sod_actors_len: Int64
+  sod_stages_len: Int64
+  action_reply_len: Int64
+  created_ok: Bool
+  expires_ok: Bool
+  expires_after_created: Bool
+end
+
+export record BoundaryVerifyHeaderReq
+  namespace_match: Bool
+  kind_allowed: Bool
+  lifetime_ns: Int64
+  max_claim_age_ns: Int64
+  now_in_window: Bool
+  manifest_seal_match: Bool
+  require_complete_stream: Bool
+  selected_packets_len: UInt64
+  manifest_total_packets: UInt64
+  has_broker_id: Bool
+  broker_matches_author: Bool
+  reviews_len: Int64
+  min_witnesses: Int64
+  require_action_card: Bool
+  action_reply_nonempty: Bool
+end
+
+export record CustodyReviewEntry
+  pinned: Bool
+  reviewer_id: Utf8<0, 128>
+  operator_id: Utf8<0, 128>
+  matches_author: Bool
+  matches_broker: Bool
+  sig_valid: Bool
+  approve: Bool
+  scope_match: Bool
+  target_digest_match: Bool
+  challenge_digest_match: Bool
+end
+
+export record CustodyReviewsReq
+  require_distinct_operators: Bool
+  reviews: Seq<CustodyReviewEntry, 0, 64>
+end
+
+export record CustodySoDStageReq
+  worker_is_reviewer: Bool
+  worker_is_broker: Bool
+  any_delegator_is_reviewer: Bool
+  any_delegator_is_broker: Bool
+  worker_is_author: Bool
+  lineage_matches_payload: Bool
+  all_reviewers_present: Bool
+end
+
+export record CustodySoDStageRes
+  res: StreamResult
+  binds_claim: Bool
+end
+
+pure fn ok_res() -> StreamResult
+  StreamResult {
+    ok: true,
+    sentinel: 0i64,
+    field_code: 0i64,
+    has_bound: false,
+    actual: 0i64,
+    limit: 0i64,
+    reason_code: 0i64
+  }
+end
+
+pure fn err_val(s: Int64, f: Int64, r: Int64) -> StreamResult
+  StreamResult {
+    ok: false,
+    sentinel: s,
+    field_code: f,
+    has_bound: false,
+    actual: 0i64,
+    limit: 0i64,
+    reason_code: r
+  }
+end
+
+pure fn err_bound(s: Int64, f: Int64, act: Int64, lim: Int64, r: Int64) -> StreamResult
+  StreamResult {
+    ok: false,
+    sentinel: s,
+    field_code: f,
+    has_bound: true,
+    actual: act,
+    limit: lim,
+    reason_code: r
+  }
+end
+
+pure fn clamp_u64_i64(u: UInt64) -> Int64
+  if u <= 9223372036854775807u64 then
+    u as Int64
+  else
+    0i64
+  end
+end
+
+pure fn err_bound_u64(s: Int64, f: Int64, act: UInt64, lim: UInt64, r: Int64) -> StreamResult
+  err_bound(s, f, clamp_u64_i64(act), clamp_u64_i64(lim), r)
+end
+
+pure fn is_unicode_control(r: UInt32) -> Bool
+  r <= 0x1Fu32 || (r >= 0x7Fu32 && r <= 0x9Fu32)
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+pure fn check_id_status(sentinel: Int64, field_code: Int64, status: Int64, byte_len: Int64) -> StreamResult
+  if status == 0i64 then
+    return ok_res()
+  end
+  if status == 3i64 then
+    return err_bound(sentinel, field_code, byte_len, 128i64, 13i64)
+  end
+  err_val(sentinel, field_code, 10i64 + status)
+end
+
+pure fn set_add_u128(s: Set<Utf8<0, 128>, 64>, item: Utf8<0, 128>) -> Set<Utf8<0, 128>, 64>
+  let r: Result<Set<Utf8<0, 128>, 64>, Unit> = s.add(item)
+  match r
+    Ok(ns) -> ns
+    Err(_) -> s
+  end
+end
+
+export pure fn valid_packet_kind(k: Utf8<0, 64>) -> Bool
+  k == "work" || k == "review" || k == "audit" || k == "artifact" || k == "bundle" || k == "repl_log" || k == "transcript" || k == "release" || k == "audio"
+end
+
+export pure fn is_dark_packet_kind(k: Utf8<0, 64>) -> Bool
+  k == "transcript" || k == "repl_log"
+end
+
+export pure fn valid_custody_namespace(ns: Utf8<0, 64>) -> Bool
+  ns == "release" || ns == "git_push" || ns == "ci" || ns == "webhook"
+end
+
+export pure fn valid_streaming_id(id: Utf8<0, 256>) -> Bool
+  let blen: UInt64 = id.byte_len()
+  if blen == 0u64 || blen > 256u64 then
+    return false
+  end
+  let n: UInt64 = id.scalar_len()
+  if n == 0u64 then
+    return false
+  end
+  let first: UInt32 = id.scalar_at(0u64).unwrap_or(0x20u32)
+  let last: UInt32 = id.scalar_at(n - 1u64).unwrap_or(0x20u32)
+  if is_unicode_space(first) || is_unicode_space(last) then
+    return false
+  end
+  repeat max_iters 257 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    if is_unicode_control(id.scalar_at(idx).unwrap_or(0u32)) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn expected_merkle_height(total: UInt64) -> Int64
+  repeat max_iters 65 with n: UInt64 = total, h: Int64 = 0i64
+    let cur_n: UInt64 = n
+    let cur_h: Int64 = h
+    if cur_n <= 1u64 then
+      break cur_h
+    end
+    let half: UInt64 = cur_n / 2u64
+    let rem: UInt64 = cur_n % 2u64
+    continue(half + rem, cur_h + 1i64)
+  end
+end
+
+export pure fn validate_packet_seq_bounds(seq: UInt64, total: UInt64) -> StreamResult
+  let max_pkts: UInt64 = 1048576u64
+  if total > max_pkts then
+    return err_bound_u64(3i64, 8i64, total, max_pkts, 21i64)
+  end
+  if total == 0u64 then
+    if seq >= max_pkts then
+      return err_bound_u64(3i64, 9i64, seq, max_pkts - 1u64, 22i64)
+    end
+    return ok_res()
+  end
+  if seq >= total then
+    return err_bound_u64(3i64, 9i64, seq, total, 23i64)
+  end
+  ok_res()
+end
+
+export pure fn validate_packet_meta(req: PacketMetaReq) -> StreamResult
+  if req.check_pub then
+    if !req.pub_valid then
+      return err_val(6i64, 14i64, 30i64)
+    end
+    if !req.author_id_matches then
+      return err_val(6i64, 7i64, 31i64)
+    end
+  end
+  if req.version != 1i64 then
+    return err_bound(1i64, 10i64, req.version, 1i64, 32i64)
+  end
+  let sid_res: StreamResult = check_id_status(1i64, 6i64, req.stream_id_status, req.stream_id_len)
+  if !sid_res.ok then
+    return sid_res
+  end
+  if req.kind_too_long || !valid_packet_kind(req.kind) then
+    return err_val(2i64, 2i64, 33i64)
+  end
+  let seq_res: StreamResult = validate_packet_seq_bounds(req.seq, req.total_packets)
+  if !seq_res.ok then
+    return seq_res
+  end
+  if req.total_packets == 0u64 then
+    if !req.prev_hash_valid then
+      return err_val(4i64, 11i64, 34i64)
+    end
+  else
+    if !req.prev_hash_empty && !req.prev_hash_valid then
+      return err_val(4i64, 11i64, 35i64)
+    end
+  end
+  if req.payload_len > 65536i64 then
+    return err_bound(1i64, 5i64, req.payload_len, 65536i64, 36i64)
+  end
+  if !req.payload_sha_valid then
+    return err_val(5i64, 12i64, 37i64)
+  end
+  if !req.payload_sha_match then
+    return err_val(5i64, 12i64, 38i64)
+  end
+  if !req.ts_valid then
+    return err_val(1i64, 4i64, 39i64)
+  end
+  if req.check_sig_len && req.sig_len != 64i64 then
+    return err_bound(6i64, 15i64, req.sig_len, 64i64, 40i64)
+  end
+  ok_res()
+end
+
+export pure fn validate_merkle_proof_pre(req: MerkleProofPreReq) -> StreamResult
+  let max_pkts: UInt64 = 1048576u64
+  if req.mode == 0i64 then
+    # buildPacketMerkleLeafLevel + optional index check (index_check when mode==1)
+    if req.total == 0u64 then
+      return err_bound(7i64, 16i64, 0i64, 1i64, 41i64)
+    end
+    if req.total > max_pkts then
+      return err_bound_u64(7i64, 16i64, req.total, max_pkts, 42i64)
+    end
+    return ok_res()
+  end
+  if req.mode == 1i64 then
+    if req.index >= req.total then
+      return err_bound_u64(7i64, 17i64, req.index, req.total, 43i64)
+    end
+    return ok_res()
+  end
+  # mode == 2: VerifyPacketMerkleProof header checks
+  if !req.root_valid then
+    return err_val(7i64, 18i64, 44i64)
+  end
+  if !req.leaf_valid then
+    return err_val(7i64, 19i64, 45i64)
+  end
+  if req.total == 0u64 || req.total > max_pkts then
+    return err_bound_u64(7i64, 20i64, req.total, max_pkts, 46i64)
+  end
+  if req.index >= req.total then
+    return err_bound_u64(7i64, 17i64, req.index, req.total, 47i64)
+  end
+  let want_h: Int64 = expected_merkle_height(req.total)
+  if req.siblings_len != want_h then
+    return err_bound(7i64, 21i64, req.siblings_len, want_h, 48i64)
+  end
+  ok_res()
+end
+
+export pure fn validate_manifest_shape(req: ManifestShapeReq) -> StreamResult
+  let max_pkts: UInt64 = 1048576u64
+  if req.check_pub then
+    if !req.pub_valid then
+      return err_val(8i64, 14i64, 30i64)
+    end
+    if !req.author_id_matches then
+      return err_val(8i64, 7i64, 31i64)
+    end
+  end
+  let sid_res: StreamResult = check_id_status(8i64, 6i64, req.stream_id_status, req.stream_id_len)
+  if !sid_res.ok then
+    return sid_res
+  end
+  if req.kind_too_long || !valid_packet_kind(req.kind) then
+    return err_val(2i64, 2i64, 33i64)
+  end
+  if req.total_packets == 0u64 || req.total_packets > max_pkts then
+    return err_bound_u64(8i64, 8i64, req.total_packets, max_pkts, 50i64)
+  end
+  if req.chunk_size <= 0i64 || req.chunk_size > 65536i64 then
+    return err_bound(8i64, 22i64, req.chunk_size, 65536i64, 51i64)
+  end
+  let max_bytes: UInt64 = req.total_packets * (req.chunk_size as UInt64)
+  if req.total_bytes > max_bytes then
+    return err_bound_u64(8i64, 23i64, req.total_bytes, max_bytes, 52i64)
+  end
+  if !req.merkle_root_valid then
+    return err_val(8i64, 24i64, 53i64)
+  end
+  if !req.summary_utf8_ok then
+    return err_val(8i64, 3i64, 54i64)
+  end
+  if req.summary_len > 4096i64 then
+    return err_bound(8i64, 3i64, req.summary_len, 4096i64, 55i64)
+  end
+  if req.check_sig_len && req.sig_len != 64i64 then
+    return err_bound(8i64, 15i64, req.sig_len, 64i64, 40i64)
+  end
+  ok_res()
+end
+
+export pure fn validate_stream_seal(req: StreamSealReq) -> StreamResult
+  let max_pkts: UInt64 = 1048576u64
+  if req.check_pub then
+    if !req.pub_valid then
+      return err_val(9i64, 14i64, 30i64)
+    end
+    if !req.author_id_matches then
+      return err_val(9i64, 7i64, 31i64)
+    end
+  end
+  let sid_res: StreamResult = check_id_status(9i64, 6i64, req.stream_id_status, req.stream_id_len)
+  if !sid_res.ok then
+    return sid_res
+  end
+  if req.kind_too_long || !valid_packet_kind(req.kind) then
+    return err_val(2i64, 2i64, 33i64)
+  end
+  if req.total_packets == 0u64 || req.total_packets > max_pkts then
+    return err_bound_u64(9i64, 8i64, req.total_packets, max_pkts, 50i64)
+  end
+  let max_bytes: UInt64 = req.total_packets * 65536u64
+  if req.total_bytes > max_bytes then
+    return err_bound_u64(9i64, 23i64, req.total_bytes, max_bytes, 56i64)
+  end
+  if !req.final_hash_valid then
+    return err_val(9i64, 26i64, 57i64)
+  end
+  if !req.merkle_root_valid then
+    return err_val(9i64, 24i64, 53i64)
+  end
+  if !req.summary_utf8_ok then
+    return err_val(9i64, 3i64, 54i64)
+  end
+  if req.summary_len > 4096i64 then
+    return err_bound(9i64, 3i64, req.summary_len, 4096i64, 55i64)
+  end
+  let aid_res: StreamResult = check_id_status(9i64, 7i64, req.author_id_status, req.author_id_len)
+  if !aid_res.ok then
+    return aid_res
+  end
+  if req.check_sealed_root then
+    if !req.sealed_root_valid then
+      return err_val(9i64, 27i64, 58i64)
+    end
+    if !req.sealed_root_match then
+      return err_val(9i64, 27i64, 59i64)
+    end
+  end
+  if req.check_sig_len && req.sig_len != 64i64 then
+    return err_bound(9i64, 15i64, req.sig_len, 64i64, 40i64)
+  end
+  ok_res()
+end
+
+export pure fn plan_builder_init(req: BuilderInitReq) -> BuilderInitPlan
+  let max_pkts: UInt64 = 1048576u64
+  if req.is_chunk_build then
+    if req.chunk_size < 0i64 || req.chunk_size > 65536i64 then
+      return BuilderInitPlan {
+        res: err_bound(10i64, 22i64, req.chunk_size, 65536i64, 60i64),
+        effective_chunk: 0i64,
+        explicit_chunk: false,
+        total_packets: 0u64
+      }
+    end
+    if req.now_zero then
+      return BuilderInitPlan {
+        res: err_val(1i64, 4i64, 61i64),
+        effective_chunk: 0i64,
+        explicit_chunk: false,
+        total_packets: 0u64
+      }
+    end
+    let eff: Int64 = if req.chunk_size == 0i64 then 4096i64 else req.chunk_size end
+    let total: UInt64 = if req.payload_len <= 0i64 then
+      1u64
+    else
+      (((req.payload_len - 1i64) / eff) as UInt64) + 1u64
+    end
+    if total > max_pkts then
+      return BuilderInitPlan {
+        res: err_bound_u64(3i64, 8i64, total, max_pkts, 62i64),
+        effective_chunk: eff,
+        explicit_chunk: true,
+        total_packets: total
+      }
+    end
+    return BuilderInitPlan {
+      res: ok_res(),
+      effective_chunk: eff,
+      explicit_chunk: true,
+      total_packets: total
+    }
+  end
+  if !req.author_valid then
+    return BuilderInitPlan {
+      res: err_val(6i64, 13i64, 63i64),
+      effective_chunk: 0i64,
+      explicit_chunk: false,
+      total_packets: 0u64
+    }
+  end
+  let sid_res: StreamResult = check_id_status(10i64, 6i64, req.stream_id_status, req.stream_id_len)
+  if !sid_res.ok then
+    return BuilderInitPlan { res: sid_res, effective_chunk: 0i64, explicit_chunk: false, total_packets: 0u64 }
+  end
+  if req.kind_too_long || !valid_packet_kind(req.kind) then
+    return BuilderInitPlan { res: err_val(2i64, 2i64, 33i64), effective_chunk: 0i64, explicit_chunk: false, total_packets: 0u64 }
+  end
+  if req.total_packets > max_pkts then
+    return BuilderInitPlan {
+      res: err_bound_u64(3i64, 8i64, req.total_packets, max_pkts, 21i64),
+      effective_chunk: 0i64,
+      explicit_chunk: false,
+      total_packets: 0u64
+    }
+  end
+  if req.chunk_size < 0i64 || req.chunk_size > 65536i64 then
+    return BuilderInitPlan {
+      res: err_bound(10i64, 22i64, req.chunk_size, 65536i64, 60i64),
+      effective_chunk: 0i64,
+      explicit_chunk: false,
+      total_packets: 0u64
+    }
+  end
+  let explicit: Bool = req.chunk_size > 0i64
+  let eff: Int64 = if req.chunk_size == 0i64 then 4096i64 else req.chunk_size end
+  BuilderInitPlan {
+    res: ok_res(),
+    effective_chunk: eff,
+    explicit_chunk: explicit,
+    total_packets: req.total_packets
+  }
+end
+
+export pure fn check_builder_append(req: BuilderAppendReq) -> StreamResult
+  let max_pkts: UInt64 = 1048576u64
+  if req.mode == 1i64 then
+    # readyForMetadataLocked
+    if req.packets_len == 0u64 then
+      return err_bound(10i64, 31i64, 0i64, 1i64, 64i64)
+    end
+    if req.total_packets > 0u64 && req.packets_len != req.total_packets then
+      return err_bound_u64(10i64, 31i64, req.packets_len, req.total_packets, 65i64)
+    end
+    return ok_res()
+  end
+  if req.mode == 2i64 then
+    # Seal pre-check
+    if req.sealed then
+      return err_val(9i64, 30i64, 66i64)
+    end
+    if req.packets_len == 0u64 then
+      return err_bound(10i64, 31i64, 0i64, 1i64, 64i64)
+    end
+    if req.total_packets > 0u64 && req.packets_len != req.total_packets then
+      return err_bound_u64(10i64, 31i64, req.packets_len, req.total_packets, 65i64)
+    end
+    return ok_res()
+  end
+  # mode == 0: AppendPacket
+  if req.now_zero then
+    return err_val(1i64, 4i64, 61i64)
+  end
+  if req.sealed then
+    return err_val(9i64, 30i64, 66i64)
+  end
+  if req.payload_len > 65536i64 then
+    return err_bound(1i64, 5i64, req.payload_len, 65536i64, 36i64)
+  end
+  if req.explicit_chunk_size && req.payload_len > req.chunk_size then
+    return err_bound(10i64, 5i64, req.payload_len, req.chunk_size, 67i64)
+  end
+  if req.total_packets > 0u64 && req.packets_len >= req.total_packets then
+    return err_bound_u64(3i64, 9i64, req.packets_len, req.total_packets, 68i64)
+  end
+  if req.packets_len >= max_pkts then
+    return err_bound_u64(3i64, 9i64, req.packets_len, max_pkts, 69i64)
+  end
+  if req.time_regressed then
+    return err_val(1i64, 4i64, 70i64)
+  end
+  ok_res()
+end
+
+export pure fn check_verifier_init(req: VerifierInitReq) -> StreamResult
+  let max_pkts: UInt64 = 1048576u64
+  if !req.pub_valid then
+    return err_val(6i64, 14i64, 30i64)
+  end
+  let sid_res: StreamResult = check_id_status(10i64, 6i64, req.stream_id_status, req.stream_id_len)
+  if !sid_res.ok then
+    return sid_res
+  end
+  if req.kind_too_long || !valid_packet_kind(req.kind) then
+    return err_val(2i64, 2i64, 33i64)
+  end
+  if req.total_packets > max_pkts then
+    return err_bound_u64(3i64, 8i64, req.total_packets, max_pkts, 21i64)
+  end
+  ok_res()
+end
+
+pure fn check_stream_binding(req: VerifierStepReq) -> StreamResult
+  if !req.stream_id_match then
+    return err_val(10i64, 6i64, 71i64)
+  end
+  if !req.kind_match then
+    return err_val(2i64, 2i64, 72i64)
+  end
+  if !req.author_id_match then
+    return err_val(6i64, 7i64, 73i64)
+  end
+  if !req.pkt_total_match then
+    return err_bound_u64(10i64, 8i64, req.pkt_total_packets, req.total_packets, 74i64)
+  end
+  if req.has_manifest && req.payload_len > req.max_chunk_size then
+    return err_bound(10i64, 5i64, req.payload_len, req.max_chunk_size, 75i64)
+  end
+  ok_res()
+end
+
+export pure fn check_verifier_step(req: VerifierStepReq) -> VerifierStepResult
+  if req.mode == 0i64 then
+    # VerifyNext pre-sig
+    if req.sealed then
+      return VerifierStepResult { res: err_val(9i64, 30i64, 66i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    let bind: StreamResult = check_stream_binding(req)
+    if !bind.ok then
+      return VerifierStepResult { res: bind, is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if req.has_seq then
+      return VerifierStepResult { res: err_bound_u64(3i64, 9i64, req.seq, req.next_seq, 76i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if req.seq != req.next_seq then
+      return VerifierStepResult { res: err_bound_u64(3i64, 9i64, req.seq, req.next_seq, 77i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    return VerifierStepResult { res: ok_res(), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+  end
+  if req.mode == 1i64 then
+    # VerifyPacketAt pre-sig
+    if req.sealed then
+      return VerifierStepResult { res: err_val(9i64, 30i64, 66i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if req.total_packets == 0u64 then
+      return VerifierStepResult { res: err_val(10i64, 8i64, 78i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    let bind: StreamResult = check_stream_binding(req)
+    if !bind.ok then
+      return VerifierStepResult { res: bind, is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if req.seq >= req.total_packets then
+      return VerifierStepResult { res: err_bound_u64(3i64, 9i64, req.seq, req.total_packets, 23i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if req.has_seq then
+      return VerifierStepResult { res: err_bound_u64(3i64, 9i64, req.seq, req.total_packets, 76i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    return VerifierStepResult { res: ok_res(), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+  end
+  if req.mode == 2i64 then
+    # VerifyPacketAt proof alignment
+    if req.proof_index != req.seq then
+      return VerifierStepResult { res: err_bound_u64(7i64, 17i64, req.proof_index, req.seq, 79i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if req.proof_total != req.total_packets then
+      return VerifierStepResult { res: err_bound_u64(7i64, 20i64, req.proof_total, req.total_packets, 80i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if !req.leaf_hash_match then
+      return VerifierStepResult { res: err_val(7i64, 19i64, 81i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    if req.has_expected_root && !req.proof_root_match then
+      return VerifierStepResult { res: err_val(7i64, 18i64, 82i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+    end
+    return VerifierStepResult { res: ok_res(), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+  end
+  # mode == 3 (VerifyNext post) or mode == 4 (VerifyPacketAt post)
+  if req.mode == 3i64 && req.time_regressed then
+    return VerifierStepResult { res: err_val(1i64, 4i64, 70i64), is_final: false, need_root_check: false, new_total_bytes: req.total_bytes }
+  end
+  let is_final: Bool = req.total_packets > 0u64 && (req.received + 1u64) == req.total_packets
+  let new_bytes: UInt64 = req.total_bytes + (req.payload_len as UInt64)
+  if req.has_manifest then
+    if new_bytes > req.expected_bytes then
+      return VerifierStepResult { res: err_bound_u64(10i64, 23i64, new_bytes, req.expected_bytes, 83i64), is_final: is_final, need_root_check: false, new_total_bytes: new_bytes }
+    end
+    if is_final && new_bytes != req.expected_bytes then
+      return VerifierStepResult { res: err_bound_u64(10i64, 23i64, new_bytes, req.expected_bytes, 84i64), is_final: is_final, need_root_check: false, new_total_bytes: new_bytes }
+    end
+  end
+  let need_root: Bool = if req.mode == 3i64 then
+    is_final && req.has_expected_root
+  else
+    is_final && req.used_unproven_next
+  end
+  VerifierStepResult { res: ok_res(), is_final: is_final, need_root_check: need_root, new_total_bytes: new_bytes }
+end
+
+export pure fn check_verifier_seal(req: VerifierSealReq) -> StreamResult
+  if req.mode == 0i64 then
+    if req.sealed then
+      return err_val(9i64, 30i64, 66i64)
+    end
+    return ok_res()
+  end
+  if req.mode == 1i64 then
+    if !req.stream_id_match then
+      return err_val(9i64, 6i64, 85i64)
+    end
+    if !req.kind_match then
+      return err_val(2i64, 2i64, 86i64)
+    end
+    if !req.author_id_match then
+      return err_val(9i64, 7i64, 87i64)
+    end
+    if req.received == 0u64 then
+      return err_bound(9i64, 33i64, 0i64, 1i64, 88i64)
+    end
+    if req.total_packets > 0u64 && req.seal_total_packets != req.total_packets then
+      return err_bound_u64(9i64, 8i64, req.seal_total_packets, req.total_packets, 89i64)
+    end
+    if req.received != req.seal_total_packets then
+      return err_bound_u64(9i64, 33i64, req.received, req.seal_total_packets, 90i64)
+    end
+    if req.seal_total_bytes != req.total_bytes then
+      return err_bound_u64(9i64, 23i64, req.seal_total_bytes, req.total_bytes, 91i64)
+    end
+    if req.has_manifest && !req.manifest_matches then
+      return err_val(9i64, 24i64, 92i64)
+    end
+    return ok_res()
+  end
+  # mode == 2: post-leaf Merkle root & final hash match
+  if !req.final_hash_match then
+    return err_val(9i64, 26i64, 93i64)
+  end
+  if !req.merkle_root_match then
+    return err_val(9i64, 24i64, 94i64)
+  end
+  if req.has_expected_root && !req.expected_root_match then
+    return err_val(9i64, 24i64, 95i64)
+  end
+  ok_res()
+end
+
+export pure fn check_streaming_append(req: StreamingAppendReq) -> StreamResult
+  if req.mode == 1i64 then
+    # Seal
+    if req.is_sealed_any then
+      return err_val(12i64, 30i64, 100i64)
+    end
+    if req.cp_count == 0i64 || !req.ids_valid || !req.summary_valid then
+      return err_val(11i64, 1i64, 101i64)
+    end
+    return ok_res()
+  end
+  # mode == 0: AppendCheckpoint
+  if req.is_sealed_any then
+    return err_val(12i64, 30i64, 100i64)
+  end
+  if !req.ids_valid || req.cp_count >= 65536i64 || req.chunk_len > 4194304i64 || !req.summary_valid || req.now_zero then
+    return err_val(11i64, 1i64, 101i64)
+  end
+  if !req.signer_valid || !req.worker_match then
+    return err_val(16i64, 15i64, 102i64)
+  end
+  if req.time_regressed then
+    return err_val(11i64, 4i64, 103i64)
+  end
+  ok_res()
+end
+
+export pure fn check_streaming_verify(req: StreamingVerifyReq) -> StreamResult
+  if req.mode == 0i64 then
+    # VerifyNext pre-hash
+    if req.sealed then
+      return err_val(17i64, 30i64, 104i64)
+    end
+    if req.count >= 65536u64 || req.chunk_len > 4194304i64 || !req.meta_match || !req.summary_valid then
+      return err_val(11i64, 1i64, 105i64)
+    end
+    if req.seq != req.next_seq then
+      return err_val(13i64, 9i64, 106i64)
+    end
+    if !req.prev_hash_ok then
+      return err_val(14i64, 11i64, 107i64)
+    end
+    if !req.chunk_sha_valid then
+      return err_val(15i64, 12i64, 108i64)
+    end
+    return ok_res()
+  end
+  if req.mode == 1i64 then
+    # VerifyNext post-hash
+    if !req.chunk_sha_match then
+      return err_val(15i64, 12i64, 108i64)
+    end
+    if !req.ts_valid || req.time_regressed then
+      return err_val(11i64, 4i64, 103i64)
+    end
+    if req.sig_len != 64i64 then
+      return err_val(16i64, 15i64, 102i64)
+    end
+    return ok_res()
+  end
+  if req.mode == 2i64 then
+    # verifySeal
+    if req.count == 0u64 || req.sealed || !req.summary_valid || !req.root_valid || !req.root_match then
+      return err_val(17i64, 27i64, 109i64)
+    end
+    if (req.require_sig || req.sig_len > 0i64) && req.sig_len != 64i64 then
+      return err_val(17i64, 15i64, 110i64)
+    end
+    return ok_res()
+  end
+  # mode == 3: verifyStreamingWorkReport seal-artifact rule
+  if req.require_sig then
+    if !req.report_sealed then
+      return err_val(17i64, 30i64, 111i64)
+    end
+    return ok_res()
+  end
+  if req.has_seal_artifact && !req.report_sealed then
+    return err_val(17i64, 30i64, 112i64)
+  end
+  ok_res()
+end
+
+export pure fn validate_custody_policy(req: CustodyPolicyReq) -> StreamResult
+  if req.namespace_too_long || !valid_custody_namespace(req.namespace) then
+    return err_val(19i64, 36i64, 120i64)
+  end
+  if req.min_witnesses < 1i64 || req.min_witnesses > 64i64 then
+    return err_bound(19i64, 37i64, req.min_witnesses, 64i64, 121i64)
+  end
+  if req.pinned_count < req.min_witnesses || req.pinned_count > 64i64 then
+    return err_bound(19i64, 38i64, req.pinned_count, 64i64, 122i64)
+  end
+  let n: UInt64 = req.witnesses.len()
+  let mut_ops_res: StreamResult = repeat max_iters 65 with i: UInt64 = 0u64, ops: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+    let idx: UInt64 = i
+    let cur_ops: Set<Utf8<0, 128>, 64> = ops
+    if idx >= n then
+      if req.require_distinct_operators && (cur_ops.len() as Int64) < req.min_witnesses then
+        break err_val(19i64, 38i64, 125i64)
+      end
+      break ok_res()
+    end
+    let w: PinnedWitnessEntry = req.witnesses.get(idx).unwrap_or(PinnedWitnessEntry {
+      pub_valid: false,
+      key_matches_id: false,
+      operator_id: "",
+      operator_id_status: 2i64,
+      operator_id_len: 0i64
+    })
+    if !w.pub_valid then
+      break err_val(19i64, 38i64, 123i64)
+    end
+    if !w.key_matches_id then
+      break err_val(19i64, 38i64, 124i64)
+    end
+    let check_op: Bool = req.require_distinct_operators || w.operator_id.byte_len() > 0u64 || w.operator_id_len > 0i64
+    if check_op then
+      let op_res: StreamResult = check_id_status(19i64, 39i64, w.operator_id_status, w.operator_id_len)
+      if !op_res.ok then
+        break op_res
+      end
+      continue(idx + 1u64, set_add_u128(cur_ops, w.operator_id))
+    end
+    continue(idx + 1u64, cur_ops)
+  end
+  if !mut_ops_res.ok then
+    return mut_ops_res
+  end
+  if req.allowed_kinds_count == 0i64 then
+    return err_val(19i64, 40i64, 126i64)
+  end
+  if req.any_invalid_kind then
+    return err_val(19i64, 2i64, 33i64)
+  end
+  if req.any_dark_kind then
+    return err_val(22i64, 40i64, 127i64)
+  end
+  # MaxCustodyClaimAge = 24h = 86400_000_000_000 ns
+  if req.max_claim_age_ns <= 0i64 || req.max_claim_age_ns > 86400000000000i64 then
+    return err_val(19i64, 41i64, 128i64)
+  end
+  ok_res()
+end
+
+export pure fn validate_boundary_claim(req: BoundaryClaimReq) -> StreamResult
+  if req.version != 1i64 then
+    return err_val(18i64, 10i64, 130i64)
+  end
+  let r1: StreamResult = check_id_status(18i64, 42i64, req.claim_id_status, req.claim_id_len)
+  if !r1.ok then
+    return r1
+  end
+  let r2: StreamResult = check_id_status(18i64, 43i64, req.swarm_id_status, req.swarm_id_len)
+  if !r2.ok then
+    return r2
+  end
+  let r3: StreamResult = check_id_status(18i64, 44i64, req.idem_key_status, req.idem_key_len)
+  if !r3.ok then
+    return r3
+  end
+  if req.namespace_too_long || !valid_custody_namespace(req.namespace) then
+    return err_val(18i64, 36i64, 120i64)
+  end
+  if req.payload_kind_too_long || !valid_packet_kind(req.payload_kind) then
+    return err_val(18i64, 2i64, 33i64)
+  end
+  if is_dark_packet_kind(req.payload_kind) then
+    return err_val(22i64, 45i64, 131i64)
+  end
+  if !req.payload_sha_valid then
+    return err_val(25i64, 12i64, 37i64)
+  end
+  if !req.receipt_digest_valid then
+    return err_val(18i64, 46i64, 132i64)
+  end
+  if req.has_broker_id then
+    let rb: StreamResult = check_id_status(18i64, 47i64, req.broker_id_status, req.broker_id_len)
+    if !rb.ok then
+      return rb
+    end
+  end
+  if !req.author_pub_valid then
+    return err_val(18i64, 48i64, 30i64)
+  end
+  if req.selected_packets_len == 0i64 || req.selected_packets_len > 1048576i64 then
+    return err_bound(18i64, 49i64, req.selected_packets_len, 1048576i64, 133i64)
+  end
+  if req.proofs_len != req.selected_packets_len then
+    return err_val(18i64, 50i64, 134i64)
+  end
+  if req.reviews_len == 0i64 || req.reviews_len > 64i64 then
+    return err_bound(18i64, 51i64, req.reviews_len, 64i64, 135i64)
+  end
+  if req.sod_actors_len == 0i64 || req.sod_stages_len == 0i64 then
+    return err_val(21i64, 52i64, 136i64)
+  end
+  if req.action_reply_len > 10240i64 then
+    return err_bound(18i64, 53i64, req.action_reply_len, 10240i64, 137i64)
+  end
+  if !req.created_ok then
+    return err_val(18i64, 4i64, 39i64)
+  end
+  if !req.expires_ok then
+    return err_val(18i64, 54i64, 39i64)
+  end
+  if !req.expires_after_created then
+    return err_val(23i64, 54i64, 138i64)
+  end
+  ok_res()
+end
+
+export pure fn verify_boundary_claim_header(req: BoundaryVerifyHeaderReq, stage: Int64) -> StreamResult
+  if stage == 0i64 then
+    # Pre-manifest/seal policy checks
+    if !req.namespace_match then
+      return err_val(18i64, 36i64, 140i64)
+    end
+    if !req.kind_allowed then
+      return err_val(22i64, 45i64, 141i64)
+    end
+    if req.lifetime_ns > req.max_claim_age_ns then
+      return err_val(23i64, 54i64, 142i64)
+    end
+    if !req.now_in_window then
+      return err_val(23i64, 55i64, 143i64)
+    end
+    return ok_res()
+  end
+  if stage == 1i64 then
+    # Post-manifest/seal consistency
+    if !req.manifest_seal_match then
+      return err_val(18i64, 25i64, 144i64)
+    end
+    if req.require_complete_stream && req.selected_packets_len != req.manifest_total_packets then
+      return err_val(18i64, 49i64, 145i64)
+    end
+    return ok_res()
+  end
+  if stage == 2i64 then
+    # Pre-review broker SoD & witness count
+    if req.has_broker_id && req.broker_matches_author then
+      return err_val(21i64, 47i64, 146i64)
+    end
+    if req.reviews_len < req.min_witnesses then
+      return err_bound(20i64, 51i64, req.reviews_len, req.min_witnesses, 147i64)
+    end
+    return ok_res()
+  end
+  # stage == 3: ActionCard requirement
+  if req.require_action_card && !req.action_reply_nonempty then
+    return err_val(24i64, 53i64, 148i64)
+  end
+  ok_res()
+end
+
+export pure fn check_custody_reviews(req: CustodyReviewsReq) -> StreamResult
+  let n: UInt64 = req.reviews.len()
+  repeat max_iters 65 with i: UInt64 = 0u64, seen_rev: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>(), seen_op: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+    let idx: UInt64 = i
+    let cur_rev: Set<Utf8<0, 128>, 64> = seen_rev
+    let cur_op: Set<Utf8<0, 128>, 64> = seen_op
+    if idx >= n then
+      break ok_res()
+    end
+    let r: CustodyReviewEntry = req.reviews.get(idx).unwrap_or(CustodyReviewEntry {
+      pinned: false,
+      reviewer_id: "",
+      operator_id: "",
+      matches_author: false,
+      matches_broker: false,
+      sig_valid: false,
+      approve: false,
+      scope_match: false,
+      target_digest_match: false,
+      challenge_digest_match: false
+    })
+    if !r.pinned then
+      break err_val(20i64, 51i64, 150i64)
+    end
+    if r.matches_author then
+      break err_val(21i64, 51i64, 151i64)
+    end
+    if r.matches_broker then
+      break err_val(21i64, 51i64, 152i64)
+    end
+    if cur_rev.has(r.reviewer_id) then
+      break err_val(18i64, 51i64, 153i64)
+    end
+    if req.require_distinct_operators && cur_op.has(r.operator_id) then
+      break err_val(21i64, 51i64, 154i64)
+    end
+    if !r.sig_valid then
+      break err_val(18i64, 51i64, 155i64)
+    end
+    if !r.approve then
+      break err_val(18i64, 51i64, 156i64)
+    end
+    if !r.scope_match then
+      break err_val(18i64, 51i64, 157i64)
+    end
+    if !r.target_digest_match then
+      break err_val(25i64, 51i64, 158i64)
+    end
+    if !r.challenge_digest_match then
+      break err_val(18i64, 51i64, 159i64)
+    end
+    let next_rev: Set<Utf8<0, 128>, 64> = set_add_u128(cur_rev, r.reviewer_id)
+    let next_op: Set<Utf8<0, 128>, 64> = if req.require_distinct_operators then set_add_u128(cur_op, r.operator_id) else cur_op end
+    continue(idx + 1u64, next_rev, next_op)
+  end
+end
+
+export pure fn check_custody_sod_stage(req: CustodySoDStageReq) -> CustodySoDStageRes
+  if req.worker_is_reviewer then
+    return CustodySoDStageRes { res: err_val(21i64, 52i64, 160i64), binds_claim: false }
+  end
+  if req.worker_is_broker then
+    return CustodySoDStageRes { res: err_val(21i64, 52i64, 161i64), binds_claim: false }
+  end
+  if req.any_delegator_is_reviewer then
+    return CustodySoDStageRes { res: err_val(21i64, 52i64, 162i64), binds_claim: false }
+  end
+  if req.any_delegator_is_broker then
+    return CustodySoDStageRes { res: err_val(21i64, 52i64, 163i64), binds_claim: false }
+  end
+  let binds: Bool = req.worker_is_author && req.lineage_matches_payload && req.all_reviewers_present
+  CustodySoDStageRes { res: ok_res(), binds_claim: binds }
+end
+
+export pure fn prop_merkle_height_bounded(total: Int64) -> Bool
+  if total <= 0i64 then
+    return expected_merkle_height(0u64) == 0i64
+  end
+  let u: UInt64 = total as UInt64
+  let h: Int64 = expected_merkle_height(u)
+  if u <= 1u64 then
+    h == 0i64
+  else
+    h >= 1i64 && h <= 64i64
+  end
+end
+
+export pure fn sample_streamcore_lifecycle(seed: Int64) -> Bool
+  let k_ok: Bool = valid_packet_kind("bundle") && !is_dark_packet_kind("bundle") && is_dark_packet_kind("transcript")
+  let ns_ok: Bool = valid_custody_namespace("release") && !valid_custody_namespace("bad")
+  let sid_ok: Bool = valid_streaming_id("task-alpha-1") && !valid_streaming_id(" leading")
+  let h_ok: Bool = expected_merkle_height(1u64) == 0i64 && expected_merkle_height(5u64) == 3i64
+  let seq_ok: Bool = validate_packet_seq_bounds(0u64, 3u64).ok && !validate_packet_seq_bounds(3u64, 3u64).ok
+  let bplan: BuilderInitPlan = plan_builder_init(BuilderInitReq {
+    is_chunk_build: true,
+    author_valid: true,
+    stream_id_status: 0i64,
+    stream_id_len: 8i64,
+    kind: "bundle",
+    kind_too_long: false,
+    total_packets: 0u64,
+    chunk_size: 4096i64,
+    payload_len: 9000i64,
+    now_zero: false
+  })
+  let plan_ok: Bool = bplan.res.ok && bplan.total_packets == 3u64
+  seed >= 0i64 && k_ok && ns_ok && sid_ok && h_ok && seq_ok && plan_ok
+end

@@ -1,0 +1,1524 @@
+fari 5
+export application reviewcore
+
+profile
+  name "nex_reviewcore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 true
+  float_nan canonical
+  float_inf reject
+  float_rounding half_even
+end
+
+# Sentinel codes:
+# 0=none, 1=WireGen, 2=WireSchema, 3=WireKind, 4=Profile, 5=Subject, 6=SubjectMismatch,
+# 7=Transition, 8=Fork, 9=SkippedEpoch, 10=StaleEpoch, 11=TransitionAfterVerdict,
+# 12=DuplicatePrincipal, 13=UnauthorizedEligibility, 14=EligibilityExhausted, 15=GuidedPin,
+# 16=Verdict, 17=VerdictConflict, 18=MissingDissent, 19=LateBlockingConcern,
+# 20=Settlement, 21=DecisionMismatch, 22=StaleSubject, 23=ProtocolV3SoD, 24=WireUnsafeNumber
+export record ReviewErr
+  primary: Int64
+  secondary: Int64
+end
+
+export record ReviewSlotItem
+  slot_id: Utf8<0, 256>
+  pinned_principal_id: Utf8<0, 128>
+  required_model_family: Utf8<0, 256>
+end
+
+export record EligiblePrincipalItem
+  principal_id: Utf8<0, 128>
+  signing_key_hex: Utf8<0, 128>
+  principal_valid: Bool
+  model_family: Utf8<0, 256>
+end
+
+export record ResolvedDepItem
+  input: Utf8<0, 256>
+  task_id: Utf8<0, 128>
+  protocol_id: Utf8<0, 256>
+  head: Utf8<0, 128>
+  slot: Utf8<0, 256>
+  digest: Utf8<0, 128>
+  outcome: Utf8<0, 64>
+end
+
+export record ReviewSubjectSpec
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_profile: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  goal_id: Utf8<0, 128>
+  task_id: Utf8<0, 128>
+  authority_id: Utf8<0, 128>
+  work_generation: UInt64
+  protocol_id: Utf8<0, 256>
+  spec_digest: Utf8<0, 128>
+  stage_id: Utf8<0, 256>
+  worker_id: Utf8<0, 128>
+  worker_model_family: Utf8<0, 256>
+  selected_report_digest: Utf8<0, 128>
+  resolved_deps: Seq<ResolvedDepItem, 0, 65>
+  quorum_total_n: Int64
+  min_avg_score_neg_zero: Bool
+  max_slot_epoch: Int64
+  sod_policy_digest: Utf8<0, 128>
+  policy_digest: Utf8<0, 128>
+  want_policy_digest: Utf8<0, 128>
+  eligibility_digest: Utf8<0, 128>
+  want_eligibility_digest: Utf8<0, 128>
+  slots: Seq<ReviewSlotItem, 0, 65>
+  eligible_principals: Seq<EligiblePrincipalItem, 0, 257>
+end
+
+export record ReviewSubjectMeta
+  authority_id: Utf8<0, 128>
+  subject_digest: Utf8<0, 128>
+  protocol_id: Utf8<0, 256>
+  stage_id: Utf8<0, 256>
+  worker_id: Utf8<0, 128>
+  selected_report_digest: Utf8<0, 128>
+  max_slot_epoch: Int64
+  slots: Seq<ReviewSlotItem, 0, 64>
+  eligible_principals: Seq<EligiblePrincipalItem, 0, 256>
+end
+
+export record AssignmentTransitionSpec
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_profile: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  subject_digest: Utf8<0, 128>
+  slot_id: Utf8<0, 256>
+  prior_assignment_digest: Utf8<0, 128>
+  prior_epoch: UInt64
+  next_epoch: UInt64
+  prior_principal_id: Utf8<0, 128>
+  principal_id: Utf8<0, 128>
+  authority_id: Utf8<0, 128>
+  reason_code: Utf8<0, 64>
+  reason: Utf8<0, 4096>
+  has_evidence_ref: Bool
+  evidence_ref_valid: Bool
+end
+
+export record ReviewSlotVerdictSpec
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_profile: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+  subject_digest: Utf8<0, 128>
+  slot_id: Utf8<0, 256>
+  assignment_digest: Utf8<0, 128>
+  assignment_epoch: UInt64
+  protocol_id: Utf8<0, 256>
+  stage_id: Utf8<0, 256>
+  target_digest: Utf8<0, 128>
+  reviewer_id: Utf8<0, 128>
+  model_family: Utf8<0, 256>
+  severity: Utf8<0, 64>
+  approve: Bool
+  score_is_nan: Bool
+  score_is_inf: Bool
+  score_is_neg_zero: Bool
+  score: Float64
+  assessment: Utf8<0, 4096>
+  assessment_digest: Utf8<0, 128>
+  assessment_stream_id: Utf8<0, 256>
+  challenge_digest: Utf8<0, 128>
+end
+
+export record SessionApplyTransitionInput
+  slot_voted: Bool
+  has_cur: Bool
+  cur_next_epoch: UInt64
+  cur_raw_equal: Bool
+  cur_digest: Utf8<0, 128>
+  cur_principal_id: Utf8<0, 128>
+  tr_next_epoch: UInt64
+  tr_prior_epoch: UInt64
+  tr_prior_digest: Utf8<0, 128>
+  tr_prior_principal_id: Utf8<0, 128>
+  tr_principal_id: Utf8<0, 128>
+  tr_reason_code: Utf8<0, 64>
+  principal_disqualified: Bool
+  principal_voted_other_slot: Bool
+  principal_active_other_slot: Bool
+end
+
+export record SessionApplyTransitionResult
+  idempotent: Bool
+  disqualify_prior: Bool
+end
+
+export record SessionLateAuditDecision
+  idempotent: Bool
+  blocking_concern: Bool
+end
+
+export record SettlementDefaults
+  outcome: Utf8<0, 32>
+  work_outcome: Utf8<0, 64>
+  resolution_outcome: Utf8<0, 32>
+  disposition: Utf8<0, 32>
+  protocol_phase: Utf8<0, 32>
+  finalized_at_height: UInt64
+end
+
+export record VerdictSummaryItem
+  slot_id: Utf8<0, 128>
+  reviewer_id: Utf8<0, 128>
+  approve: Bool
+  severity: Utf8<0, 32>
+end
+
+export record VerdictSummary
+  reviewing: Seq<Utf8<0, 128>, 0, 64>
+  dissenting: Seq<Utf8<0, 128>, 0, 64>
+  missing_slots: Seq<Utf8<0, 128>, 0, 64>
+  has_dissent: Bool
+end
+
+export record ArtifactPair
+  slot: Utf8<0, 256>
+  digest: Utf8<0, 128>
+end
+
+export record TerminalResultSpec
+  goal_id: Utf8<0, 128>
+  task_id: Utf8<0, 128>
+  work_generation: UInt64
+  protocol_id: Utf8<0, 256>
+  spec_digest: Utf8<0, 128>
+  stage_id: Utf8<0, 256>
+  subject_digest: Utf8<0, 128>
+  selected_report_digest: Utf8<0, 128>
+  outcome: Utf8<0, 64>
+  protocol_phase: Utf8<0, 64>
+  work_outcome: Utf8<0, 64>
+  resolution_outcome: Utf8<0, 64>
+  disposition: Utf8<0, 64>
+  artifacts: Seq<ArtifactPair, 0, 65>
+  dissenting_witnesses: Seq<Utf8<0, 128>, 0, 65>
+  reviewing_witnesses: Seq<Utf8<0, 128>, 0, 65>
+  missing_slots: Seq<Utf8<0, 256>, 0, 65>
+  reason_hash: Utf8<0, 128>
+  finalized_at_height: UInt64
+end
+
+export record SettlementPinsCheck
+  expected_profile: Utf8<0, 64>
+  expected_authority: Utf8<0, 128>
+  expected_task_id: Utf8<0, 128>
+  expected_goal_id: Utf8<0, 128>
+  expected_protocol_id: Utf8<0, 256>
+  expected_spec_digest: Utf8<0, 128>
+  expected_work_generation: UInt64
+  expected_subject_digest: Utf8<0, 128>
+  expected_report_digest: Utf8<0, 128>
+  expected_policy_digest: Utf8<0, 128>
+  expected_eligibility_digest: Utf8<0, 128>
+  authority_id: Utf8<0, 128>
+  subject_authority_id: Utf8<0, 128>
+  subject_task_id: Utf8<0, 128>
+  subject_goal_id: Utf8<0, 128>
+  subject_protocol_id: Utf8<0, 256>
+  subject_spec_digest: Utf8<0, 128>
+  subject_work_generation: UInt64
+  subject_digest: Utf8<0, 128>
+  subject_report_digest: Utf8<0, 128>
+  subject_policy_digest: Utf8<0, 128>
+  subject_eligibility_digest: Utf8<0, 128>
+end
+
+export record SettlementSpecReportCheck
+  has_spec: Bool
+  spec_proto_matches: Bool
+  spec_stage_found: Bool
+  spec_worker_allowed: Bool
+  spec_quorum_matches: Bool
+  spec_policy_matches: Bool
+  spec_eligible_witnesses_ok: Bool
+  spec_eligible_participants_ok: Bool
+  worker_pub_conflicts_spec: Bool
+  has_report: Bool
+  report_meta_matches: Bool
+  report_family_matches: Bool
+  report_has_worker_pub: Bool
+  outcome_accepted: Bool
+  report_work_outcome: Utf8<0, 64>
+end
+
+export record SelectedAssignmentCheckItem
+  slot_id: Utf8<0, 128>
+  found_in_map: Bool
+  digest_matches: Bool
+end
+
+export record CountedVerdictCheckItem
+  slot_id: Utf8<0, 128>
+  reviewer_id: Utf8<0, 128>
+  has_selected: Bool
+  verdict_epoch: UInt64
+  selected_epoch: UInt64
+  reviewer_eligible: Bool
+  approve: Bool
+  severity: Utf8<0, 32>
+end
+
+export record SettlementOutcomeCheck
+  meta_matches: Bool
+  tr_has_dissent: Bool
+  tr_dissenting: Seq<Utf8<0, 128>, 0, 64>
+  expected_dissenting: Seq<Utf8<0, 128>, 0, 64>
+  tr_reviewing: Seq<Utf8<0, 128>, 0, 64>
+  expected_reviewing: Seq<Utf8<0, 128>, 0, 64>
+  tr_missing_slots: Seq<Utf8<0, 128>, 0, 64>
+  expected_missing_slots: Seq<Utf8<0, 128>, 0, 64>
+  tr_outcome: Utf8<0, 32>
+  eval_status: Utf8<0, 32>
+  quorum_required_m: Int64
+  quorum_total_n: Int64
+  has_output_manifest: Bool
+  output_manifest_core_matches: Bool
+  input_manifest_has_outputs: Bool
+  output_manifest_outputs_match: Bool
+  tr_artifacts: Seq<ArtifactPair, 0, 64>
+  output_manifest_outputs: Seq<ArtifactPair, 0, 64>
+  has_late_blocking: Bool
+end
+
+pure fn rev_err(p: Int64, s: Int64) -> ReviewErr
+  ReviewErr { primary: p, secondary: s }
+end
+
+pure fn is_unicode_control(r: UInt32) -> Bool
+  r <= 0x1Fu32 || (r >= 0x7Fu32 && r <= 0x9Fu32)
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+pure fn valid_protocol_hash(s: Utf8<0, 128>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 65 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then break true end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_accord_id(s: Utf8<0, 256>) -> Bool
+  let blen: UInt64 = s.byte_len()
+  if blen < 1u64 || blen > 128u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 129 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    if is_unicode_control(r) || is_unicode_space(r) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_coord_name(s: Utf8<0, 256>) -> Bool
+  let blen: UInt64 = s.byte_len()
+  if blen < 1u64 || blen > 128u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  if n == 0u64 then
+    return false
+  end
+  !is_unicode_space(s.scalar_at(0u64).unwrap_or(0x20u32)) && !is_unicode_space(s.scalar_at(n - 1u64).unwrap_or(0x20u32))
+end
+
+pure fn valid_model_family(s: Utf8<0, 256>) -> Bool
+  if s.byte_len() > 128u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 129 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    if is_unicode_control(s.scalar_at(idx).unwrap_or(0u32)) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_accord_text(s: Utf8<0, 4096>) -> Bool
+  let blen: UInt64 = s.byte_len()
+  let n: UInt64 = s.scalar_len()
+  if blen < 1u64 || blen > 4096u64 || n == 0u64 then
+    return false
+  end
+  let first: UInt32 = s.scalar_at(0u64).unwrap_or(0x20u32)
+  let last: UInt32 = s.scalar_at(n - 1u64).unwrap_or(0x20u32)
+  if is_unicode_space(first) || is_unicode_space(last) then
+    return false
+  end
+  repeat max_iters 4097 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    if is_unicode_control(s.scalar_at(idx).unwrap_or(0u32)) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_utf8_text_nonempty(s: Utf8<0, 4096>) -> Bool
+  let blen: UInt64 = s.byte_len()
+  let n: UInt64 = s.scalar_len()
+  if blen < 1u64 || blen > 4096u64 || n == 0u64 then
+    return false
+  end
+  repeat max_iters 4097 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    if is_unicode_control(s.scalar_at(idx).unwrap_or(0u32)) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_task_outcome(o: Utf8<0, 64>) -> Bool
+  o.eq("accepted") || o.eq("rejected") || o.eq("incomplete")
+end
+
+pure fn valid_work_outcome(w: Utf8<0, 64>) -> Bool
+  w.eq("completed") || w.eq("attempted") || w.eq("failed_safely") || w.eq("specification_defect_reported") || w.eq("rejected")
+end
+
+pure fn valid_severity(s: Utf8<0, 64>) -> Bool
+  s.eq("advisory") || s.eq("minor") || s.eq("major") || s.eq("critical") || s.eq("blocking")
+end
+
+pure fn severity_is_blocking(s: Utf8<0, 32>, block_on_critical: Bool) -> Bool
+  s.eq("blocking") || (block_on_critical && s.eq("critical"))
+end
+
+pure fn valid_transition_reason_for_epoch(r: Utf8<0, 64>, next_epoch: UInt64) -> Bool
+  if next_epoch == 1u64 then
+    return r.eq("initial_assignment")
+  end
+  r.eq("confirmed_terminal_loss") || r.eq("explicit_release") || r.eq("authorized_revocation")
+end
+
+pure fn check_wire_header(primary: Int64, gen: Int64, schema: Utf8<0, 64>, wire_prof: Utf8<0, 64>, kind: Utf8<0, 64>, expected_kind: Utf8<0, 64>) -> Result<Unit, ReviewErr>
+  if gen != 3i64 then
+    return Err(rev_err(primary, 1i64))
+  end
+  if !schema.eq("nexum.wire/v3") then
+    return Err(rev_err(primary, 2i64))
+  end
+  if !kind.eq(expected_kind) then
+    return Err(rev_err(primary, 3i64))
+  end
+  if !wire_prof.eq("nexum/review-slot/v1") then
+    return Err(rev_err(primary, 4i64))
+  end
+  Ok(())
+end
+
+pure fn cmp_u128(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Int8
+  if a < b then -1i8 else if a > b then 1i8 else 0i8 end end
+end
+
+pure fn seq_append_u128_64(xs: Seq<Utf8<0, 128>, 0, 64>, x: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 64>
+  let r: Result<Seq<Utf8<0, 128>, 0, 64>, Unit> = xs.append(x)
+  match r
+    Ok(v) -> v
+    Err(_) -> xs
+  end
+end
+
+pure fn set_add_u128_64(s: Set<Utf8<0, 128>, 64>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 64>
+  let r: Result<Set<Utf8<0, 128>, 64>, Unit> = s.add(x)
+  match r
+    Ok(v) -> v
+    Err(_) -> s
+  end
+end
+
+pure fn set_add_u128_256(s: Set<Utf8<0, 128>, 256>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 256>
+  let r: Result<Set<Utf8<0, 128>, 256>, Unit> = s.add(x)
+  match r
+    Ok(v) -> v
+    Err(_) -> s
+  end
+end
+
+pure fn map_put_elig_256(m: Map<Utf8<0, 128>, Utf8<0, 256>, 256>, k: Utf8<0, 128>, v: Utf8<0, 256>) -> Map<Utf8<0, 128>, Utf8<0, 256>, 256>
+  let r: Result<Map<Utf8<0, 128>, Utf8<0, 256>, 256>, Unit> = m.put(k, v)
+  match r
+    Ok(out) -> out
+    Err(_) -> m
+  end
+end
+
+pure fn strictly_sorted_u128_64(xs: Seq<Utf8<0, 128>, 0, 64>) -> Bool
+  let n: UInt64 = xs.len()
+  repeat max_iters 66 with i: UInt64 = 1u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    let prev: Utf8<0, 128> = xs.get(idx - 1u64).unwrap_or("")
+    let cur: Utf8<0, 128> = xs.get(idx).unwrap_or("")
+    if !(prev < cur) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_sorted_manifest_names(
+  inputs: Seq<Utf8<0, 128>, 0, 64>,
+  outputs: Seq<Utf8<0, 128>, 0, 64>,
+  claims: Seq<Utf8<0, 128>, 0, 64>
+) -> Bool
+  strictly_sorted_u128_64(inputs) && strictly_sorted_u128_64(outputs) && strictly_sorted_u128_64(claims)
+end
+
+pure fn to_u64_positive(x: Int64) -> UInt64
+  if x <= 0i64 then
+    return 0u64
+  end
+  repeat max_iters 66 with i: Int64 = 0i64, acc: UInt64 = 0u64
+    let cur: Int64 = i
+    let u: UInt64 = acc
+    if cur >= x then break u end
+    continue(cur + 1i64, u + 1u64)
+  end
+end
+
+pure fn effective_max_epoch(max_slot_epoch: Int64) -> Int64
+  if max_slot_epoch > 0i64 then max_slot_epoch else 64i64 end
+end
+
+export pure fn validate_review_subject_shape(s: ReviewSubjectSpec) -> Result<Unit, ReviewErr>
+  let max_safe: UInt64 = 9007199254740991u64
+  match check_wire_header(5i64, s.wire_generation, s.wire_schema, s.wire_profile, s.wire_kind, "review_subject_v3")
+    Err(e) -> do return Err(e) end
+    Ok(_) -> ()
+  end
+  if !s.goal_id.eq("") && !valid_protocol_hash(s.goal_id) then
+    return Err(rev_err(5i64, 0i64))
+  end
+  if !valid_protocol_hash(s.task_id) || !valid_protocol_hash(s.authority_id) || !valid_protocol_hash(s.spec_digest) || !valid_protocol_hash(s.worker_id) || !valid_protocol_hash(s.selected_report_digest) || !valid_protocol_hash(s.policy_digest) || !valid_protocol_hash(s.eligibility_digest) then
+    return Err(rev_err(5i64, 0i64))
+  end
+  if s.work_generation == 0u64 || s.work_generation > max_safe then
+    return Err(rev_err(5i64, 0i64))
+  end
+  if !valid_accord_id(s.protocol_id) || !valid_accord_id(s.stage_id) || !valid_model_family(s.worker_model_family) then
+    return Err(rev_err(5i64, 0i64))
+  end
+  let dn: UInt64 = s.resolved_deps.len()
+  if dn > 64u64 then
+    return Err(rev_err(5i64, 0i64))
+  end
+  let deps_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64, prev_in: Utf8<0, 256> = ""
+    let idx: UInt64 = i
+    let prev: Utf8<0, 256> = prev_in
+    if idx >= dn then break true end
+    let d: ResolvedDepItem = s.resolved_deps.get(idx).unwrap_or(ResolvedDepItem { input: "", task_id: "", protocol_id: "", head: "", slot: "", digest: "", outcome: "" })
+    if !valid_coord_name(d.input) || !valid_coord_name(d.slot) || !valid_protocol_hash(d.task_id) || !valid_accord_id(d.protocol_id) || !valid_protocol_hash(d.head) || !valid_protocol_hash(d.digest) || !valid_task_outcome(d.outcome) then
+      break false
+    end
+    if idx > 0u64 && !(prev < d.input) then
+      break false
+    end
+    continue(idx + 1u64, d.input)
+  end
+  if !deps_ok then
+    return Err(rev_err(5i64, 0i64))
+  end
+  if s.min_avg_score_neg_zero then
+    return Err(rev_err(5i64, 24i64))
+  end
+  if s.max_slot_epoch < 0i64 || s.max_slot_epoch > 64i64 then
+    return Err(rev_err(5i64, 0i64))
+  end
+  if !s.sod_policy_digest.eq("") && !valid_protocol_hash(s.sod_policy_digest) then
+    return Err(rev_err(5i64, 0i64))
+  end
+  let sn: UInt64 = s.slots.len()
+  if sn == 0u64 || sn > 64u64 || s.quorum_total_n < 0i64 || s.quorum_total_n > 64i64 || sn != to_u64_positive(s.quorum_total_n) then
+    return Err(rev_err(5i64, 0i64))
+  end
+  let en: UInt64 = s.eligible_principals.len()
+  if en < sn || en > 256u64 then
+    return Err(rev_err(5i64, 0i64))
+  end
+  let empty_em: Map<Utf8<0, 128>, Utf8<0, 256>, 256> = map_new<Utf8<0, 128>, Utf8<0, 256>, 256>()
+  let empty_sk: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+  let e_res: Result<Map<Utf8<0, 128>, Utf8<0, 256>, 256>, ReviewErr> = repeat max_iters 258 with i: UInt64 = 0u64, prev_id: Utf8<0, 128> = "", em: Map<Utf8<0, 128>, Utf8<0, 256>, 256> = empty_em, sk: Set<Utf8<0, 128>, 256> = empty_sk
+    let idx: UInt64 = i
+    let prev: Utf8<0, 128> = prev_id
+    let cur_em: Map<Utf8<0, 128>, Utf8<0, 256>, 256> = em
+    let cur_sk: Set<Utf8<0, 128>, 256> = sk
+    if idx >= en then break Ok(cur_em) end
+    let ep: EligiblePrincipalItem = s.eligible_principals.get(idx).unwrap_or(EligiblePrincipalItem { principal_id: "", signing_key_hex: "", principal_valid: false, model_family: "" })
+    if !ep.principal_valid then
+      break Err(rev_err(5i64, 0i64))
+    end
+    if ep.principal_id.eq(s.worker_id) then
+      break Err(rev_err(23i64, 5i64))
+    end
+    if cur_em.has(ep.principal_id) || cur_sk.has(ep.signing_key_hex) then
+      break Err(rev_err(12i64, 0i64))
+    end
+    if !valid_model_family(ep.model_family) then
+      break Err(rev_err(5i64, 0i64))
+    end
+    if idx > 0u64 && !(prev < ep.principal_id) then
+      break Err(rev_err(5i64, 0i64))
+    end
+    continue(idx + 1u64, ep.principal_id, map_put_elig_256(cur_em, ep.principal_id, ep.model_family), set_add_u128_256(cur_sk, ep.signing_key_hex))
+  end
+  let elig_map: Map<Utf8<0, 128>, Utf8<0, 256>, 256> = match e_res
+    Ok(m) -> m
+    Err(e) -> do return Err(e) end
+  end
+  let empty_pin: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  let s_res: Result<Unit, ReviewErr> = repeat max_iters 66 with i: UInt64 = 0u64, prev_sl: Utf8<0, 256> = "", pinned: Set<Utf8<0, 128>, 64> = empty_pin
+    let idx: UInt64 = i
+    let prev: Utf8<0, 256> = prev_sl
+    let cur_pin: Set<Utf8<0, 128>, 64> = pinned
+    if idx >= sn then break Ok(()) end
+    let sl: ReviewSlotItem = s.slots.get(idx).unwrap_or(ReviewSlotItem { slot_id: "", pinned_principal_id: "", required_model_family: "" })
+    if !valid_accord_id(sl.slot_id) then
+      break Err(rev_err(5i64, 0i64))
+    end
+    if idx > 0u64 && !(prev < sl.slot_id) then
+      break Err(rev_err(5i64, 0i64))
+    end
+    if !valid_model_family(sl.required_model_family) then
+      break Err(rev_err(5i64, 0i64))
+    end
+    if !sl.pinned_principal_id.eq("") then
+      if !valid_protocol_hash(sl.pinned_principal_id) then
+        break Err(rev_err(5i64, 0i64))
+      end
+      let fam_opt: Option<Utf8<0, 256>> = elig_map.get(sl.pinned_principal_id)
+      if !fam_opt.is_some() then
+        break Err(rev_err(13i64, 0i64))
+      end
+      if cur_pin.has(sl.pinned_principal_id) then
+        break Err(rev_err(12i64, 0i64))
+      end
+      let fam: Utf8<0, 256> = fam_opt.unwrap_or("")
+      if !sl.required_model_family.eq("") && !fam.eq(sl.required_model_family) then
+        break Err(rev_err(5i64, 0i64))
+      end
+      continue(idx + 1u64, sl.slot_id, set_add_u128_64(cur_pin, sl.pinned_principal_id))
+    else
+      continue(idx + 1u64, sl.slot_id, cur_pin)
+    end
+  end
+  match s_res
+    Err(e) -> do return Err(e) end
+    Ok(_) -> ()
+  end
+  if !s.policy_digest.eq(s.want_policy_digest) || !s.eligibility_digest.eq(s.want_eligibility_digest) then
+    return Err(rev_err(5i64, 0i64))
+  end
+  Ok(())
+end
+
+export pure fn validate_assignment_transition_shape(t: AssignmentTransitionSpec) -> Result<Unit, ReviewErr>
+  match check_wire_header(7i64, t.wire_generation, t.wire_schema, t.wire_profile, t.wire_kind, "assignment_transition_v3")
+    Err(e) -> do return Err(e) end
+    Ok(_) -> ()
+  end
+  if !valid_protocol_hash(t.subject_digest) || !valid_accord_id(t.slot_id) || !valid_protocol_hash(t.principal_id) || !valid_protocol_hash(t.authority_id) then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if t.next_epoch == 0u64 || t.next_epoch > 64u64 || t.prior_epoch > 64u64 || t.next_epoch != t.prior_epoch + 1u64 then
+    if t.next_epoch > t.prior_epoch + 1u64 then
+      return Err(rev_err(9i64, 0i64))
+    end
+    return Err(rev_err(7i64, 0i64))
+  end
+  if t.next_epoch == 1u64 then
+    if !t.prior_assignment_digest.eq("") || !t.prior_principal_id.eq("") || t.prior_epoch != 0u64 then
+      return Err(rev_err(7i64, 0i64))
+    end
+    if t.has_evidence_ref && !t.evidence_ref_valid then
+      return Err(rev_err(7i64, 0i64))
+    end
+  else
+    if !valid_protocol_hash(t.prior_assignment_digest) || !valid_protocol_hash(t.prior_principal_id) then
+      return Err(rev_err(7i64, 0i64))
+    end
+    if t.principal_id.eq(t.prior_principal_id) then
+      return Err(rev_err(12i64, 0i64))
+    end
+    if !t.has_evidence_ref || !t.evidence_ref_valid then
+      return Err(rev_err(7i64, 0i64))
+    end
+  end
+  if !valid_transition_reason_for_epoch(t.reason_code, t.next_epoch) then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if !valid_accord_text(t.reason) then
+    return Err(rev_err(7i64, 0i64))
+  end
+  Ok(())
+end
+
+pure fn find_slot_spec(slots: Seq<ReviewSlotItem, 0, 64>, slot_id: Utf8<0, 256>) -> Option<ReviewSlotItem>
+  let n: UInt64 = slots.len()
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break None<ReviewSlotItem> end
+    let sl: ReviewSlotItem = slots.get(idx).unwrap_or(ReviewSlotItem { slot_id: "", pinned_principal_id: "", required_model_family: "" })
+    if sl.slot_id.eq(slot_id) then break Some(sl) end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn find_eligible_principal(eps: Seq<EligiblePrincipalItem, 0, 256>, pid: Utf8<0, 128>) -> Option<EligiblePrincipalItem>
+  let n: UInt64 = eps.len()
+  repeat max_iters 258 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break None<EligiblePrincipalItem> end
+    let ep: EligiblePrincipalItem = eps.get(idx).unwrap_or(EligiblePrincipalItem { principal_id: "", signing_key_hex: "", principal_valid: false, model_family: "" })
+    if ep.principal_id.eq(pid) then break Some(ep) end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn verify_assignment_transition_against_subject(
+  authority_pub_id: Utf8<0, 128>,
+  subj: ReviewSubjectMeta,
+  tr: AssignmentTransitionSpec
+) -> Result<Unit, ReviewErr>
+  match validate_assignment_transition_shape(tr)
+    Err(e) -> do return Err(e) end
+    Ok(_) -> ()
+  end
+  if !tr.authority_id.eq(authority_pub_id) || !tr.authority_id.eq(subj.authority_id) then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if !tr.subject_digest.eq(subj.subject_digest) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  let max_ep: UInt64 = to_u64_positive(effective_max_epoch(subj.max_slot_epoch))
+  if tr.next_epoch > max_ep then
+    return Err(rev_err(7i64, 0i64))
+  end
+  let sl_opt: Option<ReviewSlotItem> = find_slot_spec(subj.slots, tr.slot_id)
+  if !sl_opt.is_some() then
+    return Err(rev_err(7i64, 0i64))
+  end
+  let sl: ReviewSlotItem = sl_opt.unwrap_or(ReviewSlotItem { slot_id: "", pinned_principal_id: "", required_model_family: "" })
+  if tr.principal_id.eq(subj.worker_id) then
+    return Err(rev_err(23i64, 7i64))
+  end
+  let ep_opt: Option<EligiblePrincipalItem> = find_eligible_principal(subj.eligible_principals, tr.principal_id)
+  if !ep_opt.is_some() then
+    return Err(rev_err(13i64, 0i64))
+  end
+  let ep: EligiblePrincipalItem = ep_opt.unwrap_or(EligiblePrincipalItem { principal_id: "", signing_key_hex: "", principal_valid: false, model_family: "" })
+  if !sl.pinned_principal_id.eq("") && !tr.principal_id.eq(sl.pinned_principal_id) then
+    return Err(rev_err(15i64, 0i64))
+  end
+  if !sl.required_model_family.eq("") && !ep.model_family.eq(sl.required_model_family) then
+    return Err(rev_err(7i64, 0i64))
+  end
+  Ok(())
+end
+
+export pure fn validate_review_slot_verdict_shape(v: ReviewSlotVerdictSpec) -> Result<Unit, ReviewErr>
+  match check_wire_header(16i64, v.wire_generation, v.wire_schema, v.wire_profile, v.wire_kind, "review_slot_verdict_v3")
+    Err(e) -> do return Err(e) end
+    Ok(_) -> ()
+  end
+  if !valid_protocol_hash(v.subject_digest) || !valid_protocol_hash(v.assignment_digest) || !valid_protocol_hash(v.target_digest) || !valid_protocol_hash(v.reviewer_id) || !valid_protocol_hash(v.challenge_digest) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !valid_accord_id(v.slot_id) || v.assignment_epoch == 0u64 || v.assignment_epoch > 64u64 || !valid_accord_id(v.protocol_id) || !valid_accord_id(v.stage_id) || !valid_model_family(v.model_family) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !valid_severity(v.severity) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if v.severity.eq("blocking") && v.approve then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if v.score_is_nan || v.score_is_inf || v.score < 0.0 || v.score > 1.0 then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if v.score_is_neg_zero then
+    return Err(rev_err(16i64, 24i64))
+  end
+  if !valid_utf8_text_nonempty(v.assessment) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !v.assessment_digest.eq("") && !valid_protocol_hash(v.assessment_digest) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !v.assessment_stream_id.eq("") && !valid_accord_id(v.assessment_stream_id) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  Ok(())
+end
+
+export pure fn check_verdict_against_subject_slot(
+  subj: ReviewSubjectMeta,
+  assignment_slot_id: Utf8<0, 256>,
+  v: ReviewSlotVerdictSpec
+) -> Result<Unit, ReviewErr>
+  let sl_opt: Option<ReviewSlotItem> = find_slot_spec(subj.slots, assignment_slot_id)
+  if !sl_opt.is_some() then
+    return Err(rev_err(16i64, 0i64))
+  end
+  let sl: ReviewSlotItem = sl_opt.unwrap_or(ReviewSlotItem { slot_id: "", pinned_principal_id: "", required_model_family: "" })
+  if v.reviewer_id.eq(subj.worker_id) then
+    return Err(rev_err(23i64, 16i64))
+  end
+  let ep_opt: Option<EligiblePrincipalItem> = find_eligible_principal(subj.eligible_principals, v.reviewer_id)
+  if !ep_opt.is_some() then
+    return Err(rev_err(13i64, 0i64))
+  end
+  let ep: EligiblePrincipalItem = ep_opt.unwrap_or(EligiblePrincipalItem { principal_id: "", signing_key_hex: "", principal_valid: false, model_family: "" })
+  if !ep.model_family.eq("") && !v.model_family.eq(ep.model_family) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !sl.pinned_principal_id.eq("") && !v.reviewer_id.eq(sl.pinned_principal_id) then
+    return Err(rev_err(15i64, 0i64))
+  end
+  if !sl.required_model_family.eq("") && !ep.model_family.eq(sl.required_model_family) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !sl.required_model_family.eq("") && !v.model_family.eq(sl.required_model_family) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  Ok(())
+end
+
+export pure fn verify_verdict_precomputed(
+  reviewer_pub_id: Utf8<0, 128>,
+  subj: ReviewSubjectMeta,
+  assignment_slot_id: Utf8<0, 256>,
+  assignment_epoch: UInt64,
+  assignment_digest: Utf8<0, 128>,
+  assignment_principal_id: Utf8<0, 128>,
+  expected_challenge: Utf8<0, 128>,
+  v: ReviewSlotVerdictSpec
+) -> Result<Unit, ReviewErr>
+  match validate_review_slot_verdict_shape(v)
+    Err(e) -> do return Err(e) end
+    Ok(_) -> ()
+  end
+  if !v.subject_digest.eq(subj.subject_digest) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !v.slot_id.eq(assignment_slot_id) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if v.assignment_epoch != assignment_epoch then
+    if v.assignment_epoch < assignment_epoch then
+      return Err(rev_err(10i64, 0i64))
+    end
+    return Err(rev_err(9i64, 0i64))
+  end
+  if !v.assignment_digest.eq(assignment_digest) then
+    return Err(rev_err(8i64, 0i64))
+  end
+  if !v.reviewer_id.eq(reviewer_pub_id) || !v.reviewer_id.eq(assignment_principal_id) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !v.protocol_id.eq(subj.protocol_id) || !v.stage_id.eq(subj.stage_id) || !v.target_digest.eq(subj.selected_report_digest) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !v.challenge_digest.eq(expected_challenge) then
+    return Err(rev_err(16i64, 0i64))
+  end
+  check_verdict_against_subject_slot(subj, assignment_slot_id, v)
+end
+
+# --- ReviewSlotSession State Machine ---
+
+export pure fn session_check_apply_transition(in: SessionApplyTransitionInput) -> Result<SessionApplyTransitionResult, ReviewErr>
+  if in.slot_voted then
+    return Err(rev_err(11i64, 0i64))
+  end
+  if in.has_cur then
+    if in.tr_next_epoch == in.cur_next_epoch then
+      if in.cur_raw_equal then
+        return Ok(SessionApplyTransitionResult { idempotent: true, disqualify_prior: false })
+      end
+      return Err(rev_err(8i64, 0i64))
+    end
+    if in.tr_next_epoch < in.cur_next_epoch then
+      return Err(rev_err(10i64, 0i64))
+    end
+    if in.tr_next_epoch != in.cur_next_epoch + 1u64 then
+      return Err(rev_err(9i64, 0i64))
+    end
+    if !in.tr_prior_digest.eq(in.cur_digest) || in.tr_prior_epoch != in.cur_next_epoch || !in.tr_prior_principal_id.eq(in.cur_principal_id) then
+      return Err(rev_err(8i64, 0i64))
+    end
+  else
+    if in.tr_next_epoch != 1u64 then
+      return Err(rev_err(9i64, 0i64))
+    end
+  end
+  if in.principal_disqualified || in.principal_voted_other_slot || in.principal_active_other_slot then
+    return Err(rev_err(12i64, 0i64))
+  end
+  let disq: Bool = in.has_cur && (in.tr_reason_code.eq("confirmed_terminal_loss") || in.tr_reason_code.eq("authorized_revocation"))
+  Ok(SessionApplyTransitionResult { idempotent: false, disqualify_prior: disq })
+end
+
+export pure fn session_check_replacement_available(
+  slot_id: Utf8<0, 256>,
+  subj: ReviewSubjectMeta,
+  slot_voted: Bool,
+  has_cur: Bool,
+  cur_epoch: UInt64,
+  cur_principal: Utf8<0, 128>,
+  disqualified: Seq<Utf8<0, 128>, 0, 256>,
+  other_active: Seq<Utf8<0, 128>, 0, 64>,
+  other_voted: Seq<Utf8<0, 128>, 0, 64>
+) -> Result<Unit, ReviewErr>
+  let sl_opt: Option<ReviewSlotItem> = find_slot_spec(subj.slots, slot_id)
+  if !sl_opt.is_some() then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if slot_voted then
+    return Err(rev_err(11i64, 0i64))
+  end
+  let sl: ReviewSlotItem = sl_opt.unwrap_or(ReviewSlotItem { slot_id: "", pinned_principal_id: "", required_model_family: "" })
+  if !sl.pinned_principal_id.eq("") then
+    return Err(rev_err(15i64, 0i64))
+  end
+  if !has_cur then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if cur_epoch >= to_u64_positive(effective_max_epoch(subj.max_slot_epoch)) then
+    return Err(rev_err(7i64, 0i64))
+  end
+  let blocked0: Set<Utf8<0, 128>, 256> = set_add_u128_256(set_new<Utf8<0, 128>, 256>(), cur_principal)
+  let dn: UInt64 = disqualified.len()
+  let blocked1: Set<Utf8<0, 128>, 256> = repeat max_iters 258 with i: UInt64 = 0u64, s: Set<Utf8<0, 128>, 256> = blocked0
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 256> = s
+    if idx >= dn then break cur end
+    continue(idx + 1u64, set_add_u128_256(cur, disqualified.get(idx).unwrap_or("")))
+  end
+  let an: UInt64 = other_active.len()
+  let blocked2: Set<Utf8<0, 128>, 256> = repeat max_iters 66 with i: UInt64 = 0u64, s: Set<Utf8<0, 128>, 256> = blocked1
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 256> = s
+    if idx >= an then break cur end
+    continue(idx + 1u64, set_add_u128_256(cur, other_active.get(idx).unwrap_or("")))
+  end
+  let vn: UInt64 = other_voted.len()
+  let blocked3: Set<Utf8<0, 128>, 256> = repeat max_iters 66 with i: UInt64 = 0u64, s: Set<Utf8<0, 128>, 256> = blocked2
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 256> = s
+    if idx >= vn then break cur end
+    continue(idx + 1u64, set_add_u128_256(cur, other_voted.get(idx).unwrap_or("")))
+  end
+  let en: UInt64 = subj.eligible_principals.len()
+  let found: Bool = repeat max_iters 258 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= en then break false end
+    let ep: EligiblePrincipalItem = subj.eligible_principals.get(idx).unwrap_or(EligiblePrincipalItem { principal_id: "", signing_key_hex: "", principal_valid: false, model_family: "" })
+    let ok_fam: Bool = sl.required_model_family.eq("") || ep.model_family.eq(sl.required_model_family)
+    if !blocked3.has(ep.principal_id) && ok_fam then
+      break true
+    end
+    continue(idx + 1u64)
+  end
+  if !found then
+    return Err(rev_err(14i64, 0i64))
+  end
+  Ok(())
+end
+
+export pure fn session_check_submit_verdict(
+  subject_matches: Bool,
+  slot_declared: Bool,
+  has_cur: Bool,
+  has_existing_verdict: Bool,
+  existing_raw_equal: Bool,
+  existing_epoch: UInt64,
+  verdict_epoch: UInt64,
+  reviewer_eligible: Bool,
+  reviewer_voted_other_slot: Bool
+) -> Result<Bool, ReviewErr>
+  if !subject_matches then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !slot_declared then
+    return Err(rev_err(16i64, 0i64))
+  end
+  if !has_cur then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if has_existing_verdict then
+    if existing_raw_equal then
+      return Ok(true)
+    end
+    if verdict_epoch < existing_epoch then
+      return Err(rev_err(10i64, 0i64))
+    end
+    return Err(rev_err(17i64, 0i64))
+  end
+  if !reviewer_eligible then
+    return Err(rev_err(13i64, 0i64))
+  end
+  if reviewer_voted_other_slot then
+    return Err(rev_err(12i64, 0i64))
+  end
+  Ok(false)
+end
+
+export pure fn session_check_late_audit_verdict(
+  subject_matches: Bool,
+  has_cur: Bool,
+  cur_epoch: UInt64,
+  verdict_epoch: UInt64,
+  has_existing: Bool,
+  existing_raw_equal: Bool,
+  hist_found: Bool,
+  reviewer_eligible: Bool,
+  approve: Bool,
+  severity: Utf8<0, 32>,
+  block_on_critical: Bool
+) -> Result<SessionLateAuditDecision, ReviewErr>
+  if !subject_matches then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !has_cur then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if verdict_epoch >= cur_epoch then
+    return Err(rev_err(10i64, 0i64))
+  end
+  if has_existing then
+    if existing_raw_equal then
+      return Ok(SessionLateAuditDecision { idempotent: true, blocking_concern: false })
+    end
+    return Err(rev_err(17i64, 0i64))
+  end
+  if !hist_found then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if !reviewer_eligible then
+    return Err(rev_err(13i64, 0i64))
+  end
+  let blocking: Bool = !approve || severity_is_blocking(severity, block_on_critical)
+  Ok(SessionLateAuditDecision { idempotent: false, blocking_concern: blocking })
+end
+
+# --- ReviewSlotSettlement ---
+
+export pure fn derive_settlement_defaults(
+  eval_status: Utf8<0, 32>,
+  req_outcome: Utf8<0, 32>,
+  req_work_outcome: Utf8<0, 64>,
+  req_res_outcome: Utf8<0, 32>,
+  req_disposition: Utf8<0, 32>,
+  height: UInt64
+) -> Result<SettlementDefaults, ReviewErr>
+  if !req_outcome.eq("") && !valid_task_outcome(req_outcome) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  if !req_work_outcome.eq("") && !valid_work_outcome(req_work_outcome) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let out: Utf8<0, 32> = if !req_outcome.eq("") then
+    req_outcome
+  else
+    if eval_status.eq("accepted") then "accepted" else if eval_status.eq("rejected") then "rejected" else "incomplete" end end
+  end
+  let fh: UInt64 = if height == 0u64 then 1u64 else height end
+  if out.eq("accepted") then
+    let wo: Utf8<0, 64> = if req_work_outcome.eq("") then "completed" else req_work_outcome end
+    let ro: Utf8<0, 32> = if req_res_outcome.eq("") then "accept" else req_res_outcome end
+    let disp: Utf8<0, 32> = if req_disposition.eq("") then "continue" else req_disposition end
+    return Ok(SettlementDefaults { outcome: out, work_outcome: wo, resolution_outcome: ro, disposition: disp, protocol_phase: "complete", finalized_at_height: fh })
+  end
+  if out.eq("rejected") then
+    let wo: Utf8<0, 64> = if req_work_outcome.eq("") then "rejected" else req_work_outcome end
+    let ro: Utf8<0, 32> = if req_res_outcome.eq("") then "reject" else req_res_outcome end
+    let disp: Utf8<0, 32> = if req_disposition.eq("") then "retry" else req_disposition end
+    return Ok(SettlementDefaults { outcome: out, work_outcome: wo, resolution_outcome: ro, disposition: disp, protocol_phase: "complete", finalized_at_height: fh })
+  end
+  if out.eq("incomplete") then
+    let wo: Utf8<0, 64> = if req_work_outcome.eq("") then "attempted" else req_work_outcome end
+    let ro: Utf8<0, 32> = if req_res_outcome.eq("") then "incomplete" else req_res_outcome end
+    return Ok(SettlementDefaults { outcome: out, work_outcome: wo, resolution_outcome: ro, disposition: "", protocol_phase: "incomplete", finalized_at_height: fh })
+  end
+  Err(rev_err(20i64, 0i64))
+end
+
+export pure fn summarize_slot_verdicts(
+  declared_slots: Seq<Utf8<0, 128>, 0, 64>,
+  verdicts: Seq<VerdictSummaryItem, 0, 64>,
+  block_on_critical: Bool
+) -> VerdictSummary
+  let vn: UInt64 = verdicts.len()
+  let empty_seq: Seq<Utf8<0, 128>, 0, 64> = []
+  let empty_set: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  let acc_v: (Set<Utf8<0, 128>, 64>, Seq<Utf8<0, 128>, 0, 64>, Seq<Utf8<0, 128>, 0, 64>) = repeat max_iters 66 with i: UInt64 = 0u64, voted: Set<Utf8<0, 128>, 64> = empty_set, revs: Seq<Utf8<0, 128>, 0, 64> = empty_seq, diss: Seq<Utf8<0, 128>, 0, 64> = empty_seq
+    let idx: UInt64 = i
+    let cur_v: Set<Utf8<0, 128>, 64> = voted
+    let cur_r: Seq<Utf8<0, 128>, 0, 64> = revs
+    let cur_d: Seq<Utf8<0, 128>, 0, 64> = diss
+    if idx >= vn then break (cur_v, cur_r, cur_d) end
+    let item: VerdictSummaryItem = verdicts.get(idx).unwrap_or(VerdictSummaryItem { slot_id: "", reviewer_id: "", approve: true, severity: "" })
+    let next_v: Set<Utf8<0, 128>, 64> = set_add_u128_64(cur_v, item.slot_id)
+    let next_r: Seq<Utf8<0, 128>, 0, 64> = seq_append_u128_64(cur_r, item.reviewer_id)
+    let next_d: Seq<Utf8<0, 128>, 0, 64> = if !item.approve || severity_is_blocking(item.severity, block_on_critical) then
+      seq_append_u128_64(cur_d, item.reviewer_id)
+    else
+      cur_d
+    end
+    continue(idx + 1u64, next_v, next_r, next_d)
+  end
+  let voted_set: Set<Utf8<0, 128>, 64> = acc_v.0
+  let sn: UInt64 = declared_slots.len()
+  let missing: Seq<Utf8<0, 128>, 0, 64> = repeat max_iters 66 with i: UInt64 = 0u64, miss: Seq<Utf8<0, 128>, 0, 64> = empty_seq
+    let idx: UInt64 = i
+    let cur_m: Seq<Utf8<0, 128>, 0, 64> = miss
+    if idx >= sn then break cur_m end
+    let sid: Utf8<0, 128> = declared_slots.get(idx).unwrap_or("")
+    let next_m: Seq<Utf8<0, 128>, 0, 64> = if !voted_set.has(sid) then seq_append_u128_64(cur_m, sid) else cur_m end
+    continue(idx + 1u64, next_m)
+  end
+  let sorted_r: Seq<Utf8<0, 128>, 0, 64> = acc_v.1.sort(cmp_u128)
+  let sorted_d: Seq<Utf8<0, 128>, 0, 64> = acc_v.2.sort(cmp_u128)
+  let sorted_m: Seq<Utf8<0, 128>, 0, 64> = missing.sort(cmp_u128)
+  VerdictSummary { reviewing: sorted_r, dissenting: sorted_d, missing_slots: sorted_m, has_dissent: sorted_d.len() > 0u64 }
+end
+
+export pure fn check_settlement_slot_orderings(
+  selected_slot_ids: Seq<Utf8<0, 128>, 0, 65>,
+  verdict_slot_ids: Seq<Utf8<0, 128>, 0, 65>
+) -> Result<Unit, ReviewErr>
+  let sn: UInt64 = selected_slot_ids.len()
+  let sel_ok: Bool = repeat max_iters 66 with i: UInt64 = 1u64
+    let idx: UInt64 = i
+    if idx >= sn then break true end
+    if !(selected_slot_ids.get(idx - 1u64).unwrap_or("") < selected_slot_ids.get(idx).unwrap_or("")) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+  if !sel_ok then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let vn: UInt64 = verdict_slot_ids.len()
+  repeat max_iters 66 with i: UInt64 = 1u64
+    let idx: UInt64 = i
+    if idx >= vn then break Ok(()) end
+    let prev: Utf8<0, 128> = verdict_slot_ids.get(idx - 1u64).unwrap_or("")
+    let cur: Utf8<0, 128> = verdict_slot_ids.get(idx).unwrap_or("")
+    if prev.eq(cur) then
+      break Err(rev_err(17i64, 0i64))
+    end
+    if !(prev < cur) then
+      break Err(rev_err(20i64, 0i64))
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn check_late_audit_order_step(prev_slot: Utf8<0, 128>, prev_epoch: UInt64, cur_slot: Utf8<0, 128>, cur_epoch: UInt64) -> Bool
+  if prev_slot > cur_slot then
+    return false
+  end
+  if prev_slot.eq(cur_slot) && prev_epoch >= cur_epoch then
+    return false
+  end
+  true
+end
+
+export pure fn validate_terminal_result_shape(tr: TerminalResultSpec) -> Result<Unit, ReviewErr>
+  let max_safe: UInt64 = 9007199254740991u64
+  if !tr.goal_id.eq("") && !valid_protocol_hash(tr.goal_id) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  if !valid_protocol_hash(tr.task_id) || !valid_protocol_hash(tr.spec_digest) || !valid_protocol_hash(tr.subject_digest) || !valid_protocol_hash(tr.selected_report_digest) || !valid_protocol_hash(tr.reason_hash) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  if tr.work_generation == 0u64 || tr.work_generation > max_safe || !valid_accord_id(tr.protocol_id) || !valid_accord_id(tr.stage_id) || tr.finalized_at_height == 0u64 || tr.finalized_at_height > max_safe || !valid_work_outcome(tr.work_outcome) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let an: UInt64 = tr.artifacts.len()
+  if an > 64u64 then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let arts_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64, prev_slot: Utf8<0, 256> = "", prev_dig: Utf8<0, 128> = ""
+    let idx: UInt64 = i
+    let ps: Utf8<0, 256> = prev_slot
+    let pd: Utf8<0, 128> = prev_dig
+    if idx >= an then break true end
+    let a: ArtifactPair = tr.artifacts.get(idx).unwrap_or(ArtifactPair { slot: "", digest: "" })
+    if !valid_coord_name(a.slot) || !valid_protocol_hash(a.digest) then break false end
+    if idx > 0u64 && (ps > a.slot || (ps.eq(a.slot) && !(pd < a.digest))) then break false end
+    continue(idx + 1u64, a.slot, a.digest)
+  end
+  if !arts_ok then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let dn: UInt64 = tr.dissenting_witnesses.len()
+  if dn > 64u64 then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let d_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64, prev: Utf8<0, 128> = ""
+    let idx: UInt64 = i
+    let p: Utf8<0, 128> = prev
+    if idx >= dn then break true end
+    let v: Utf8<0, 128> = tr.dissenting_witnesses.get(idx).unwrap_or("")
+    if !valid_protocol_hash(v) || (idx > 0u64 && !(p < v)) then break false end
+    continue(idx + 1u64, v)
+  end
+  if !d_ok then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let rn: UInt64 = tr.reviewing_witnesses.len()
+  if rn > 64u64 then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let r_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64, prev: Utf8<0, 128> = ""
+    let idx: UInt64 = i
+    let p: Utf8<0, 128> = prev
+    if idx >= rn then break true end
+    let v: Utf8<0, 128> = tr.reviewing_witnesses.get(idx).unwrap_or("")
+    if !valid_protocol_hash(v) || (idx > 0u64 && !(p < v)) then break false end
+    continue(idx + 1u64, v)
+  end
+  if !r_ok then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let mn: UInt64 = tr.missing_slots.len()
+  if mn > 64u64 then
+    return Err(rev_err(20i64, 0i64))
+  end
+  let m_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64, prev: Utf8<0, 256> = ""
+    let idx: UInt64 = i
+    let p: Utf8<0, 256> = prev
+    if idx >= mn then break true end
+    let v: Utf8<0, 256> = tr.missing_slots.get(idx).unwrap_or("")
+    if !valid_accord_id(v) || (idx > 0u64 && !(p < v)) then break false end
+    continue(idx + 1u64, v)
+  end
+  if !m_ok then
+    return Err(rev_err(20i64, 0i64))
+  end
+  Ok(())
+end
+
+export pure fn check_settlement_pins(p: SettlementPinsCheck) -> Result<Unit, ReviewErr>
+  if !p.expected_profile.eq("") && !p.expected_profile.eq("nexum/review-slot/v1") then
+    return Err(rev_err(4i64, 0i64))
+  end
+  if !valid_protocol_hash(p.expected_authority) || !valid_protocol_hash(p.expected_task_id) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  if !p.authority_id.eq(p.expected_authority) || !p.subject_authority_id.eq(p.expected_authority) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  if !p.subject_task_id.eq(p.expected_task_id) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !p.expected_goal_id.eq("") && !p.subject_goal_id.eq(p.expected_goal_id) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !p.expected_protocol_id.eq("") && !p.subject_protocol_id.eq(p.expected_protocol_id) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !p.expected_spec_digest.eq("") && !p.subject_spec_digest.eq(p.expected_spec_digest) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if p.expected_work_generation != 0u64 && p.subject_work_generation != p.expected_work_generation then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !p.expected_subject_digest.eq("") && !p.subject_digest.eq(p.expected_subject_digest) then
+    return Err(rev_err(22i64, 0i64))
+  end
+  if !p.expected_report_digest.eq("") && !p.subject_report_digest.eq(p.expected_report_digest) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !p.expected_policy_digest.eq("") && !p.subject_policy_digest.eq(p.expected_policy_digest) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  if !p.expected_eligibility_digest.eq("") && !p.subject_eligibility_digest.eq(p.expected_eligibility_digest) then
+    return Err(rev_err(6i64, 0i64))
+  end
+  Ok(())
+end
+
+export pure fn check_settlement_spec_and_report(in: SettlementSpecReportCheck) -> Result<Unit, ReviewErr>
+  if in.has_spec then
+    if !in.spec_proto_matches || !in.spec_stage_found || !in.spec_worker_allowed then
+      return Err(rev_err(6i64, 0i64))
+    end
+    if !in.spec_quorum_matches || !in.spec_policy_matches then
+      return Err(rev_err(21i64, 0i64))
+    end
+    if !in.spec_eligible_witnesses_ok || !in.spec_eligible_participants_ok then
+      return Err(rev_err(13i64, 0i64))
+    end
+  end
+  if in.worker_pub_conflicts_spec then
+    return Err(rev_err(20i64, 0i64))
+  end
+  if in.has_report then
+    if !in.report_meta_matches || !in.report_family_matches then
+      return Err(rev_err(6i64, 0i64))
+    end
+    if !in.report_has_worker_pub then
+      return Err(rev_err(20i64, 0i64))
+    end
+    let work_ok: Bool = in.report_work_outcome.eq("") || in.report_work_outcome.eq("completed")
+    if in.outcome_accepted && !work_ok then
+      return Err(rev_err(21i64, 0i64))
+    end
+  end
+  Ok(())
+end
+
+export pure fn check_selected_assignments_match(items: Seq<SelectedAssignmentCheckItem, 0, 64>, transition_slot_count: Int64) -> Result<Unit, ReviewErr>
+  let n: UInt64 = items.len()
+  if transition_slot_count < 0i64 || n != to_u64_positive(transition_slot_count) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break Ok(()) end
+    let it: SelectedAssignmentCheckItem = items.get(idx).unwrap_or(SelectedAssignmentCheckItem { slot_id: "", found_in_map: false, digest_matches: false })
+    if !it.found_in_map then break Err(rev_err(20i64, 0i64)) end
+    if !it.digest_matches then break Err(rev_err(8i64, 0i64)) end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn check_counted_verdicts_batch(
+  declared_slots: Seq<Utf8<0, 128>, 0, 64>,
+  verdicts: Seq<CountedVerdictCheckItem, 0, 64>,
+  block_on_critical: Bool
+) -> Result<VerdictSummary, ReviewErr>
+  let vn: UInt64 = verdicts.len()
+  let empty_set: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  let empty_sum: Seq<VerdictSummaryItem, 0, 64> = []
+  let check_res: Result<Seq<VerdictSummaryItem, 0, 64>, ReviewErr> = repeat max_iters 66 with i: UInt64 = 0u64, seen_rev: Set<Utf8<0, 128>, 64> = empty_set, items: Seq<VerdictSummaryItem, 0, 64> = empty_sum
+    let idx: UInt64 = i
+    let cur_seen: Set<Utf8<0, 128>, 64> = seen_rev
+    let cur_items: Seq<VerdictSummaryItem, 0, 64> = items
+    if idx >= vn then break Ok(cur_items) end
+    let v: CountedVerdictCheckItem = verdicts.get(idx).unwrap_or(CountedVerdictCheckItem { slot_id: "", reviewer_id: "", has_selected: false, verdict_epoch: 0u64, selected_epoch: 0u64, reviewer_eligible: false, approve: true, severity: "" })
+    if !v.has_selected then break Err(rev_err(7i64, 0i64)) end
+    if v.verdict_epoch != v.selected_epoch then
+      if v.verdict_epoch < v.selected_epoch then
+        break Err(rev_err(10i64, 0i64))
+      end
+      break Err(rev_err(9i64, 0i64))
+    end
+    if !v.reviewer_eligible then break Err(rev_err(13i64, 0i64)) end
+    if cur_seen.has(v.reviewer_id) then break Err(rev_err(12i64, 0i64)) end
+    let next_items: Seq<VerdictSummaryItem, 0, 64> = match seq_append_vsum_64(cur_items, VerdictSummaryItem { slot_id: v.slot_id, reviewer_id: v.reviewer_id, approve: v.approve, severity: v.severity })
+      Ok(xs) -> xs
+      Err(_) -> cur_items
+    end
+    continue(idx + 1u64, set_add_u128_64(cur_seen, v.reviewer_id), next_items)
+  end
+  let sum_items: Seq<VerdictSummaryItem, 0, 64> = match check_res
+    Ok(xs) -> xs
+    Err(e) -> do return Err(e) end
+  end
+  Ok(summarize_slot_verdicts(declared_slots, sum_items, block_on_critical))
+end
+
+pure fn seq_append_vsum_64(xs: Seq<VerdictSummaryItem, 0, 64>, x: VerdictSummaryItem) -> Result<Seq<VerdictSummaryItem, 0, 64>, Unit>
+  let r: Result<Seq<VerdictSummaryItem, 0, 64>, Unit> = xs.append(x)
+  r
+end
+
+export pure fn check_late_audit_verdict_step(
+  has_selected: Bool,
+  verdict_epoch: UInt64,
+  selected_epoch: UInt64,
+  hist_found: Bool,
+  reviewer_eligible: Bool,
+  approve: Bool,
+  severity: Utf8<0, 32>,
+  block_on_critical: Bool
+) -> Result<Bool, ReviewErr>
+  if !has_selected then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if verdict_epoch >= selected_epoch then
+    return Err(rev_err(10i64, 0i64))
+  end
+  if !hist_found then
+    return Err(rev_err(7i64, 0i64))
+  end
+  if !reviewer_eligible then
+    return Err(rev_err(13i64, 0i64))
+  end
+  Ok(!approve || severity_is_blocking(severity, block_on_critical))
+end
+
+pure fn seq_u128_64_equal(a: Seq<Utf8<0, 128>, 0, 64>, b: Seq<Utf8<0, 128>, 0, 64>) -> Bool
+  let n: UInt64 = a.len()
+  if n != b.len() then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    if !a.get(idx).unwrap_or("").eq(b.get(idx).unwrap_or("")) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn artifacts_backed(arts: Seq<ArtifactPair, 0, 64>, outputs: Seq<ArtifactPair, 0, 64>) -> Bool
+  let an: UInt64 = arts.len()
+  let on: UInt64 = outputs.len()
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= an then break true end
+    let art: ArtifactPair = arts.get(idx).unwrap_or(ArtifactPair { slot: "", digest: "" })
+    let hit: Bool = repeat max_iters 66 with j: UInt64 = 0u64
+      let jdx: UInt64 = j
+      if jdx >= on then break false end
+      let o: ArtifactPair = outputs.get(jdx).unwrap_or(ArtifactPair { slot: "", digest: "" })
+      if o.slot.eq(art.slot) && o.digest.eq(art.digest) then break true end
+      continue(jdx + 1u64)
+    end
+    if !hit then break false end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn verify_settlement_outcome_and_terminal(in: SettlementOutcomeCheck) -> Result<Unit, ReviewErr>
+  if !in.meta_matches then
+    return Err(rev_err(6i64, 0i64))
+  end
+  let has_dissent: Bool = in.expected_dissenting.len() > 0u64
+  if in.tr_has_dissent != has_dissent || !seq_u128_64_equal(in.tr_dissenting, in.expected_dissenting) then
+    return Err(rev_err(18i64, 0i64))
+  end
+  if !seq_u128_64_equal(in.tr_reviewing, in.expected_reviewing) || !seq_u128_64_equal(in.tr_missing_slots, in.expected_missing_slots) then
+    return Err(rev_err(20i64, 0i64))
+  end
+  if in.tr_outcome.eq("accepted") then
+    if !in.eval_status.eq("accepted") then
+      return Err(rev_err(21i64, 0i64))
+    end
+    if in.quorum_required_m == in.quorum_total_n && in.expected_missing_slots.len() > 0u64 then
+      return Err(rev_err(20i64, 0i64))
+    end
+    if !in.has_output_manifest then
+      return Err(rev_err(20i64, 0i64))
+    end
+    if !in.output_manifest_core_matches then
+      return Err(rev_err(6i64, 0i64))
+    end
+    if in.input_manifest_has_outputs && !in.output_manifest_outputs_match then
+      return Err(rev_err(6i64, 0i64))
+    end
+    if !artifacts_backed(in.tr_artifacts, in.output_manifest_outputs) then
+      return Err(rev_err(20i64, 0i64))
+    end
+    return Ok(())
+  end
+  if in.tr_outcome.eq("rejected") then
+    if !in.eval_status.eq("rejected") then
+      return Err(rev_err(21i64, 0i64))
+    end
+    if in.tr_artifacts.len() > 0u64 then
+      if !in.has_output_manifest || !artifacts_backed(in.tr_artifacts, in.output_manifest_outputs) then
+        return Err(rev_err(20i64, 0i64))
+      end
+    end
+    return Ok(())
+  end
+  if in.tr_outcome.eq("incomplete") then
+    if !in.eval_status.eq("pending") && (!in.has_late_blocking || in.eval_status.eq("rejected")) then
+      return Err(rev_err(21i64, 0i64))
+    end
+    if in.tr_artifacts.len() > 0u64 then
+      return Err(rev_err(20i64, 0i64))
+    end
+    return Ok(())
+  end
+  Ok(())
+end
+
+# --- Verification Spec Entry Points ---
+
+export pure fn sample_review_slot_lifecycle(step: Int64) -> Bool
+  let d_ok: Bool = match derive_settlement_defaults("accepted", "", "", "", "", 0u64)
+    Ok(v) -> v.outcome.eq("accepted") && v.work_outcome.eq("completed") && v.resolution_outcome.eq("accept") && v.disposition.eq("continue") && v.protocol_phase.eq("complete") && v.finalized_at_height == 1u64
+    Err(_) -> false
+  end
+  let apply1: Bool = match session_check_apply_transition(SessionApplyTransitionInput {
+    slot_voted: false, has_cur: false, cur_next_epoch: 0u64, cur_raw_equal: false,
+    cur_digest: "", cur_principal_id: "", tr_next_epoch: 1u64, tr_prior_epoch: 0u64,
+    tr_prior_digest: "", tr_prior_principal_id: "", tr_principal_id: "p1",
+    tr_reason_code: "initial_assignment", principal_disqualified: false,
+    principal_voted_other_slot: false, principal_active_other_slot: false
+  })
+    Ok(r) -> !r.idempotent && !r.disqualify_prior
+    Err(_) -> false
+  end
+  let apply_voted_err: Bool = match session_check_apply_transition(SessionApplyTransitionInput {
+    slot_voted: true, has_cur: true, cur_next_epoch: 1u64, cur_raw_equal: false,
+    cur_digest: "d1", cur_principal_id: "p1", tr_next_epoch: 2u64, tr_prior_epoch: 1u64,
+    tr_prior_digest: "d1", tr_prior_principal_id: "p1", tr_principal_id: "p2",
+    tr_reason_code: "confirmed_terminal_loss", principal_disqualified: false,
+    principal_voted_other_slot: false, principal_active_other_slot: false
+  })
+    Err(e) -> e.primary == 11i64
+    Ok(_) -> false
+  end
+  let late_ok: Bool = match check_late_audit_verdict_step(true, 1u64, 2u64, true, true, false, "major", false)
+    Ok(blocking) -> blocking
+    Err(_) -> false
+  end
+  step >= 0i64 && d_ok && apply1 && apply_voted_err && late_ok
+end
+
+export pure fn prop_epoch_transition_monotonic(cur_ep_i: Int64) -> Bool
+  let cur_ep: UInt64 = to_u64_positive(cur_ep_i)
+  let next_ep: UInt64 = if cur_ep == 0u64 then 1u64 else cur_ep + 1u64 end
+  let ok_next: Bool = match session_check_apply_transition(SessionApplyTransitionInput {
+    slot_voted: false, has_cur: cur_ep > 0u64, cur_next_epoch: cur_ep, cur_raw_equal: false,
+    cur_digest: "d", cur_principal_id: "p1", tr_next_epoch: next_ep, tr_prior_epoch: cur_ep,
+    tr_prior_digest: "d", tr_prior_principal_id: "p1", tr_principal_id: "p2",
+    tr_reason_code: "confirmed_terminal_loss", principal_disqualified: false,
+    principal_voted_other_slot: false, principal_active_other_slot: false
+  })
+    Ok(r) -> !r.idempotent && (r.disqualify_prior == (cur_ep > 0u64))
+    Err(_) -> false
+  end
+  let rej_skip: Bool = match session_check_apply_transition(SessionApplyTransitionInput {
+    slot_voted: false, has_cur: cur_ep > 0u64, cur_next_epoch: cur_ep, cur_raw_equal: false,
+    cur_digest: "d", cur_principal_id: "p1", tr_next_epoch: next_ep + 1u64, tr_prior_epoch: cur_ep,
+    tr_prior_digest: "d", tr_prior_principal_id: "p1", tr_principal_id: "p2",
+    tr_reason_code: "confirmed_terminal_loss", principal_disqualified: false,
+    principal_voted_other_slot: false, principal_active_other_slot: false
+  })
+    Err(e) -> e.primary == 9i64
+    Ok(_) -> false
+  end
+  ok_next && rej_skip
+end

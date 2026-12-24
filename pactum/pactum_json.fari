@@ -1,0 +1,1031 @@
+fari 5
+
+export application pactum_json
+
+profile
+    name "pactum_json"
+    max_loop_steps 4194304
+    max_alloc_bytes 33554432
+    max_call_depth 32
+end
+
+export record StrictJSONOutcome
+    ok: Bool
+    message: Utf8<0, 512>
+end
+
+record JsonFrame
+    is_array: Bool
+    schema: Utf8<0, 32>
+    elem_schema: Utf8<0, 32>
+    elem_type: UInt8
+    # state:
+    #   for object: 0=expect key or }, 1=expect :, 2=expect value, 3=expect , or }
+    #   for array:  0=expect val or ], 1=expect , or ]
+    state: UInt8
+    pending_field_bit: Int64
+    pending_child_schema: Utf8<0, 32>
+    pending_child_elem_schema: Utf8<0, 32>
+    pending_val_type: UInt8
+    seen_mask: UInt64
+    nonnull_mask: UInt64
+    seen_keys: Seq<Utf8<0, 128>, 0, 128>
+    seen_lower_keys: Seq<Utf8<0, 128>, 0, 128>
+end
+
+# Value type codes:
+# 0 = any/object-checked, 1 = string, 2 = int, 3 = bool, 4 = string_array, 5 = object, 6 = approval_array
+
+pure fn cat512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Utf8<0, 512>
+    let r: Result<Utf8<0, 512>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn cat128(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Utf8<0, 128>
+    let r: Result<Utf8<0, 128>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn json_err(msg: Utf8<0, 512>) -> StrictJSONOutcome
+    StrictJSONOutcome { ok: false, message: msg }
+end
+
+pure fn json_ok() -> StrictJSONOutcome
+    StrictJSONOutcome { ok: true, message: "" }
+end
+
+pure fn is_ws(b: UInt8) -> Bool
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+end
+
+pure fn is_digit(b: UInt8) -> Bool
+    b >= 48u8 && b <= 57u8
+end
+
+pure fn is_hex(b: UInt8) -> Bool
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+end
+
+pure fn skip_ws(raw: Utf8<0, 1048576>, pos: UInt64, limit: UInt64) -> UInt64
+    repeat max_iters 1048577 with p: UInt64 = pos
+        if p >= limit then
+            break p
+        end
+        let b: UInt8 = raw.byte_at(p).unwrap_or(0u8)
+        if !is_ws(b) then
+            break p
+        end
+        continue(p + 1u64)
+    end
+end
+
+pure fn to_lower_ascii_char(b: UInt8) -> Utf8<1, 1>
+    let lb: UInt8 = if b >= 65u8 && b <= 90u8 then b + 32u8 else b end
+    # Only ASCII needed for JSON field keys; map common A-Z/a-z/0-9/_/./-/:
+    match lb
+        97u8 -> "a" 98u8 -> "b" 99u8 -> "c" 100u8 -> "d" 101u8 -> "e" 102u8 -> "f"
+        103u8 -> "g" 104u8 -> "h" 105u8 -> "i" 106u8 -> "j" 107u8 -> "k" 108u8 -> "l"
+        109u8 -> "m" 110u8 -> "n" 111u8 -> "o" 112u8 -> "p" 113u8 -> "q" 114u8 -> "r"
+        115u8 -> "s" 116u8 -> "t" 117u8 -> "u" 118u8 -> "v" 119u8 -> "w" 120u8 -> "x"
+        121u8 -> "y" 122u8 -> "z"
+        48u8 -> "0" 49u8 -> "1" 50u8 -> "2" 51u8 -> "3" 52u8 -> "4" 53u8 -> "5"
+        54u8 -> "6" 55u8 -> "7" 56u8 -> "8" 57u8 -> "9"
+        95u8 -> "_" 45u8 -> "-" 46u8 -> "." 58u8 -> ":" 47u8 -> "/"
+        _ -> "?"
+    end
+end
+
+pure fn ascii_byte_to_utf8(b: UInt8) -> Utf8<1, 1>
+    if b >= 65u8 && b <= 90u8 then
+        match b
+            65u8 -> "A" 66u8 -> "B" 67u8 -> "C" 68u8 -> "D" 69u8 -> "E" 70u8 -> "F"
+            71u8 -> "G" 72u8 -> "H" 73u8 -> "I" 74u8 -> "J" 75u8 -> "K" 76u8 -> "L"
+            77u8 -> "M" 78u8 -> "N" 79u8 -> "O" 80u8 -> "P" 81u8 -> "Q" 82u8 -> "R"
+            83u8 -> "S" 84u8 -> "T" 85u8 -> "U" 86u8 -> "V" 87u8 -> "W" 88u8 -> "X"
+            89u8 -> "Y" _ -> "Z"
+        end
+    else
+        if b == 32u8 then
+            " "
+        else
+            to_lower_ascii_char(b)
+        end
+    end
+end
+
+pure fn to_lower_ascii(s: Utf8<0, 128>) -> Utf8<0, 128>
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 130 with i: UInt64 = 0u64, acc: Utf8<0, 128> = ""
+        if i >= n then
+            break acc
+        end
+        let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+        let ch: Utf8<1, 1> = if b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b >= 48u8 && b <= 57u8 || b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8 || b == 47u8 then
+            to_lower_ascii_char(b)
+        else
+            "_"
+        end
+        let nxt: Utf8<0, 128> = cat128(acc, ch)
+        continue(i + 1u64, nxt)
+    end
+end
+
+pure fn seq_has_utf8(xs: Seq<Utf8<0, 128>, 0, 128>, target: Utf8<0, 128>) -> Bool
+    fold xs init false max_steps 130 |acc, x, _idx|
+        if str_eq(x, target) then
+            fold_break(true)
+        else
+            fold_continue(acc)
+        end
+    end
+end
+
+pure fn append_utf8_key(xs: Seq<Utf8<0, 128>, 0, 128>, item: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 128>
+    let r: Result<Seq<Utf8<0, 128>, 0, 128>, Unit> = xs.append(item)
+    match r Ok(v) -> v Err(_) -> xs end
+end
+
+# Scan a JSON string starting AFTER the opening quote '"' at quote_pos + 1.
+# Returns (ok, next_pos_after_closing_quote, ascii_key_or_empty, is_ascii_key, err_msg)
+pure fn scan_json_string(raw: Utf8<0, 1048576>, start: UInt64, limit: UInt64, capture_key: Bool) -> (Bool, UInt64, Utf8<0, 128>, Utf8<0, 512>)
+    repeat max_iters 1048577 with p: UInt64 = start, key_acc: Utf8<0, 128> = ""
+        if p >= limit then
+            break (false, p, "", "unterminated JSON string")
+        end
+        let b: UInt8 = raw.byte_at(p).unwrap_or(0u8)
+        if b < 32u8 then
+            break (false, p, "", "unescaped control character in JSON string")
+        end
+        if b == 34u8 then
+            break (true, p + 1u64, key_acc, "")
+        end
+        if b == 92u8 then
+            if p + 1u64 >= limit then
+                break (false, p, "", "unterminated escape in JSON string")
+            end
+            let e: UInt8 = raw.byte_at(p + 1u64).unwrap_or(0u8)
+            if e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 then
+                let nxt_k: Utf8<0, 128> = if capture_key then cat128(key_acc, "?") else key_acc end
+                continue(p + 2u64, nxt_k)
+            end
+            if e == 117u8 then
+                if p + 5u64 >= limit then
+                    break (false, p, "", "truncated \\uXXXX escape in JSON string")
+                end
+                let h0: Bool = is_hex(raw.byte_at(p + 2u64).unwrap_or(0u8))
+                let h1: Bool = is_hex(raw.byte_at(p + 3u64).unwrap_or(0u8))
+                let h2: Bool = is_hex(raw.byte_at(p + 4u64).unwrap_or(0u8))
+                let h3: Bool = is_hex(raw.byte_at(p + 5u64).unwrap_or(0u8))
+                if !h0 || !h1 || !h2 || !h3 then
+                    break (false, p, "", "invalid hex digit in \\uXXXX escape")
+                end
+                let nxt_k: Utf8<0, 128> = if capture_key then cat128(key_acc, "?") else key_acc end
+                continue(p + 6u64, nxt_k)
+            end
+            break (false, p, "", "invalid escape character in JSON string")
+        end
+        let nxt_k: Utf8<0, 128> = if capture_key && key_acc.byte_len() < 126u64 then
+            if b >= 32u8 && b < 127u8 then
+                cat128(key_acc, ascii_byte_to_utf8(b))
+            else
+                cat128(key_acc, "?")
+            end
+        else
+            key_acc
+        end
+        continue(p + 1u64, nxt_k)
+    end
+end
+
+# Scan a JSON number starting at pos. Returns (ok, next_pos, is_integer, err_msg)
+pure fn scan_json_number(raw: Utf8<0, 1048576>, start: UInt64, limit: UInt64) -> (Bool, UInt64, Bool, Utf8<0, 512>)
+    let p0: UInt64 = if start < limit && raw.byte_at(start).unwrap_or(0u8) == 45u8 then start + 1u64 else start end
+    if p0 >= limit then
+        (false, start, false, "invalid JSON number")
+    else
+        let d0: UInt8 = raw.byte_at(p0).unwrap_or(0u8)
+        if !is_digit(d0) then
+            (false, start, false, "invalid JSON number")
+        else
+            let p1: UInt64 = if d0 == 48u8 then
+                p0 + 1u64
+            else
+                repeat max_iters 64 with q: UInt64 = p0 + 1u64
+                    if q >= limit || !is_digit(raw.byte_at(q).unwrap_or(0u8)) then
+                        break q
+                    end
+                    continue(q + 1u64)
+                end
+            end
+            if d0 == 48u8 && p1 < limit && is_digit(raw.byte_at(p1).unwrap_or(0u8)) then
+                (false, start, false, "invalid leading zero in JSON number")
+            else
+                let has_dot: Bool = p1 < limit && raw.byte_at(p1).unwrap_or(0u8) == 46u8
+                let p2_res: (Bool, UInt64) = if !has_dot then
+                    (true, p1)
+                else
+                    if p1 + 1u64 >= limit || !is_digit(raw.byte_at(p1 + 1u64).unwrap_or(0u8)) then
+                        (false, p1)
+                    else
+                        let pq: UInt64 = repeat max_iters 64 with q: UInt64 = p1 + 2u64
+                            if q >= limit || !is_digit(raw.byte_at(q).unwrap_or(0u8)) then
+                                break q
+                            end
+                            continue(q + 1u64)
+                        end
+                        (true, pq)
+                    end
+                end
+                if !p2_res.0 then
+                    (false, p1, false, "invalid fraction in JSON number")
+                else
+                    let p2: UInt64 = p2_res.1
+                    let eb: UInt8 = if p2 < limit then raw.byte_at(p2).unwrap_or(0u8) else 0u8 end
+                    let has_exp: Bool = eb == 101u8 || eb == 69u8
+                    if !has_exp then
+                        (true, p2, !has_dot, "")
+                    else
+                        let p3: UInt64 = p2 + 1u64
+                        let sb: UInt8 = if p3 < limit then raw.byte_at(p3).unwrap_or(0u8) else 0u8 end
+                        let p4: UInt64 = if sb == 43u8 || sb == 45u8 then p3 + 1u64 else p3 end
+                        if p4 >= limit || !is_digit(raw.byte_at(p4).unwrap_or(0u8)) then
+                            (false, p2, false, "invalid exponent in JSON number")
+                        else
+                            let p5: UInt64 = repeat max_iters 32 with q: UInt64 = p4 + 1u64
+                                if q >= limit || !is_digit(raw.byte_at(q).unwrap_or(0u8)) then
+                                    break q
+                                end
+                                continue(q + 1u64)
+                            end
+                            (true, p5, false, "")
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_policy_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "schema") then
+        (true, 0i64, 1u8, "", "")
+    else
+        if str_eq(key, "party_id") then
+            (true, 1i64, 1u8, "", "")
+        else
+            if str_eq(key, "tools") then
+                (true, 2i64, 5u8, "policy_tools", "")
+            else
+                if str_eq(key, "data_regions") then
+                    (true, 3i64, 4u8, "", "")
+                else
+                    if str_eq(key, "budget") then
+                        (true, 4i64, 5u8, "budget", "")
+                    else
+                        if str_eq(key, "completion_window") then
+                            (true, 5i64, 5u8, "window", "")
+                        else
+                            if str_eq(key, "review") then
+                                (true, 6i64, 5u8, "review", "")
+                            else
+                                (false, -1i64, 0u8, "", "")
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_tools_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "allowed") then
+        (true, 0i64, 4u8, "", "")
+    else
+        if str_eq(key, "required") then
+            (true, 1i64, 4u8, "", "")
+        else
+            (false, -1i64, 0u8, "", "")
+        end
+    end
+end
+
+pure fn lookup_budget_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "currency") then
+        (true, 0i64, 1u8, "", "")
+    else
+        if str_eq(key, "min_cents") then
+            (true, 1i64, 2u8, "", "")
+        else
+            if str_eq(key, "max_cents") then
+                (true, 2i64, 2u8, "", "")
+            else
+                (false, -1i64, 0u8, "", "")
+            end
+        end
+    end
+end
+
+pure fn lookup_window_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "earliest") then
+        (true, 0i64, 1u8, "", "")
+    else
+        if str_eq(key, "latest") then
+            (true, 1i64, 1u8, "", "")
+        else
+            if str_eq(key, "min_duration_seconds") then
+                (true, 2i64, 2u8, "", "")
+            else
+                if str_eq(key, "max_duration_seconds") then
+                    (true, 3i64, 2u8, "", "")
+                else
+                    (false, -1i64, 0u8, "", "")
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_review_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "min_reviewers") then
+        (true, 0i64, 2u8, "", "")
+    else
+        if str_eq(key, "max_reviewers") then
+            (true, 1i64, 2u8, "", "")
+        else
+            if str_eq(key, "require_independent_witness") then
+                (true, 2i64, 3u8, "", "")
+            else
+                if str_eq(key, "require_human_approval") then
+                    (true, 3i64, 3u8, "", "")
+                else
+                    if str_eq(key, "allowed_modes") then
+                        (true, 4i64, 4u8, "", "")
+                    else
+                        if str_eq(key, "required_modes") then
+                            (true, 5i64, 4u8, "", "")
+                        else
+                            (false, -1i64, 0u8, "", "")
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_proposal_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "schema") then
+        (true, 0i64, 1u8, "", "")
+    else
+        if str_eq(key, "revision") then
+            (true, 1i64, 2u8, "", "")
+        else
+            if str_eq(key, "predecessor_digest") then
+                (true, 2i64, 1u8, "", "")
+            else
+                if str_eq(key, "terms") then
+                    (true, 3i64, 5u8, "terms", "")
+                else
+                    if str_eq(key, "terms_digest") then
+                        (true, 4i64, 1u8, "", "")
+                    else
+                        if str_eq(key, "proposal_digest") then
+                            (true, 5i64, 1u8, "", "")
+                        else
+                            (false, -1i64, 0u8, "", "")
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_terms_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "parties") then
+        (true, 0i64, 4u8, "", "")
+    else
+        if str_eq(key, "tools") then
+            (true, 1i64, 5u8, "policy_tools", "")
+        else
+            if str_eq(key, "data_regions") then
+                (true, 2i64, 4u8, "", "")
+            else
+                if str_eq(key, "budget") then
+                    (true, 3i64, 5u8, "budget", "")
+                else
+                    if str_eq(key, "completion_window") then
+                        (true, 4i64, 5u8, "window", "")
+                    else
+                        if str_eq(key, "review") then
+                            (true, 5i64, 5u8, "review", "")
+                        else
+                            (false, -1i64, 0u8, "", "")
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_approval_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "schema") then
+        (true, 0i64, 1u8, "", "")
+    else
+        if str_eq(key, "party_id") then
+            (true, 1i64, 1u8, "", "")
+        else
+            if str_eq(key, "revision") then
+                (true, 2i64, 2u8, "", "")
+            else
+                if str_eq(key, "predecessor_digest") then
+                    (true, 3i64, 1u8, "", "")
+                else
+                    if str_eq(key, "terms_digest") then
+                        (true, 4i64, 1u8, "", "")
+                    else
+                        if str_eq(key, "proposal_digest") then
+                            (true, 5i64, 1u8, "", "")
+                        else
+                            if str_eq(key, "public_key") then
+                                (true, 6i64, 1u8, "", "")
+                            else
+                                if str_eq(key, "signature") then
+                                    (true, 7i64, 1u8, "", "")
+                                else
+                                    if str_eq(key, "approved_at") then
+                                        (true, 8i64, 1u8, "", "")
+                                    else
+                                        (false, -1i64, 0u8, "", "")
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_agreement_field(key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(key, "schema") then
+        (true, 0i64, 1u8, "", "")
+    else
+        if str_eq(key, "revision") then
+            (true, 1i64, 2u8, "", "")
+        else
+            if str_eq(key, "predecessor_digest") then
+                (true, 2i64, 1u8, "", "")
+            else
+                if str_eq(key, "terms") then
+                    (true, 3i64, 5u8, "terms", "")
+                else
+                    if str_eq(key, "terms_digest") then
+                        (true, 4i64, 1u8, "", "")
+                    else
+                        if str_eq(key, "proposal_digest") then
+                            (true, 5i64, 1u8, "", "")
+                        else
+                            if str_eq(key, "approvals") then
+                                (true, 6i64, 6u8, "", "approval")
+                            else
+                                if str_eq(key, "agreement_digest") then
+                                    (true, 7i64, 1u8, "", "")
+                                else
+                                    (false, -1i64, 0u8, "", "")
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn lookup_key_schemas_field(schema: Utf8<0, 32>, key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(schema, "keyring_keys") then
+        (true, -1i64, 1u8, "", "")
+    else
+        if str_eq(schema, "keypair") then
+            if str_eq(key, "schema") then
+                (true, 0i64, 1u8, "", "")
+            else
+                if str_eq(key, "party_id") then
+                    (true, 1i64, 1u8, "", "")
+                else
+                    if str_eq(key, "public_key") then
+                        (true, 2i64, 1u8, "", "")
+                    else
+                        if str_eq(key, "private_key") then
+                            (true, 3i64, 1u8, "", "")
+                        else
+                            (false, -1i64, 0u8, "", "")
+                        end
+                    end
+                end
+            end
+        else
+            if str_eq(schema, "public_key") then
+                if str_eq(key, "schema") then
+                    (true, 0i64, 1u8, "", "")
+                else
+                    if str_eq(key, "party_id") then
+                        (true, 1i64, 1u8, "", "")
+                    else
+                        if str_eq(key, "public_key") then
+                            (true, 2i64, 1u8, "", "")
+                        else
+                            (false, -1i64, 0u8, "", "")
+                        end
+                    end
+                end
+            else
+                if str_eq(schema, "keyring") then
+                    if str_eq(key, "schema") then
+                        (true, 0i64, 1u8, "", "")
+                    else
+                        if str_eq(key, "keys") then
+                            (true, 1i64, 5u8, "keyring_keys", "")
+                        else
+                            (false, -1i64, 0u8, "", "")
+                        end
+                    end
+                else
+                    (false, -1i64, 0u8, "", "")
+                end
+            end
+        end
+    end
+end
+
+# Field lookup result: (known, bit_idx, val_type, child_schema, child_elem_schema)
+pure fn lookup_schema_field(schema: Utf8<0, 32>, key: Utf8<0, 128>) -> (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>)
+    if str_eq(schema, "policy") then
+        lookup_policy_field(key)
+    else
+        if str_eq(schema, "policy_tools") then
+            lookup_tools_field(key)
+        else
+            if str_eq(schema, "budget") then
+                lookup_budget_field(key)
+            else
+                if str_eq(schema, "window") then
+                    lookup_window_field(key)
+                else
+                    if str_eq(schema, "review") then
+                        lookup_review_field(key)
+                    else
+                        if str_eq(schema, "proposal") then
+                            lookup_proposal_field(key)
+                        else
+                            if str_eq(schema, "terms") then
+                                lookup_terms_field(key)
+                            else
+                                if str_eq(schema, "approval") then
+                                    lookup_approval_field(key)
+                                else
+                                    if str_eq(schema, "agreement") then
+                                        lookup_agreement_field(key)
+                                    else
+                                        lookup_key_schemas_field(schema, key)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn schema_required_count(schema: Utf8<0, 32>) -> Int64
+    if str_eq(schema, "policy_tools") || str_eq(schema, "keyring") then
+        2i64
+    else
+        if str_eq(schema, "budget") || str_eq(schema, "public_key") then
+            3i64
+        else
+            if str_eq(schema, "window") || str_eq(schema, "keypair") then
+                4i64
+            else
+                if str_eq(schema, "review") || str_eq(schema, "terms") || str_eq(schema, "proposal") then
+                    6i64
+                else
+                    if str_eq(schema, "policy") then
+                        7i64
+                    else
+                        if str_eq(schema, "approval") || str_eq(schema, "agreement") then
+                            8i64
+                        else
+                            0i64
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn schema_field_name_by_bit(schema: Utf8<0, 32>, bit: Int64) -> Utf8<0, 64>
+    if str_eq(schema, "policy_tools") then
+        match bit 0i64 -> "allowed" _ -> "required" end
+    else
+        if str_eq(schema, "budget") then
+            match bit 0i64 -> "currency" 1i64 -> "min_cents" _ -> "max_cents" end
+        else
+            if str_eq(schema, "window") then
+                match bit 0i64 -> "earliest" 1i64 -> "latest" 2i64 -> "min_duration_seconds" _ -> "max_duration_seconds" end
+            else
+                if str_eq(schema, "review") then
+                    match bit 0i64 -> "min_reviewers" 1i64 -> "max_reviewers" 2i64 -> "require_independent_witness" 3i64 -> "require_human_approval" 4i64 -> "allowed_modes" _ -> "required_modes" end
+                else
+                    if str_eq(schema, "proposal") then
+                        match bit 0i64 -> "schema" 1i64 -> "revision" 2i64 -> "predecessor_digest" 3i64 -> "terms" 4i64 -> "terms_digest" _ -> "proposal_digest" end
+                    else
+                        if str_eq(schema, "terms") then
+                            match bit 0i64 -> "parties" 1i64 -> "tools" 2i64 -> "data_regions" 3i64 -> "budget" 4i64 -> "completion_window" _ -> "review" end
+                        else
+                            if str_eq(schema, "approval") then
+                                match bit 0i64 -> "schema" 1i64 -> "party_id" 2i64 -> "revision" 3i64 -> "predecessor_digest" 4i64 -> "terms_digest" 5i64 -> "proposal_digest" 6i64 -> "public_key" _ -> "signature" end
+                            else
+                                if str_eq(schema, "agreement") then
+                                    match bit 0i64 -> "schema" 1i64 -> "revision" 2i64 -> "predecessor_digest" 3i64 -> "terms" 4i64 -> "terms_digest" 5i64 -> "proposal_digest" 6i64 -> "approvals" _ -> "agreement_digest" end
+                                else
+                                    if str_eq(schema, "keypair") then
+                                        match bit 0i64 -> "schema" 1i64 -> "party_id" 2i64 -> "public_key" _ -> "private_key" end
+                                    else
+                                        if str_eq(schema, "public_key") then
+                                            match bit 0i64 -> "schema" 1i64 -> "party_id" _ -> "public_key" end
+                                        else
+                                            if str_eq(schema, "keyring") then
+                                                match bit 0i64 -> "schema" _ -> "keys" end
+                                            else
+                                                "field"
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn bit_is_set(mask: UInt64, bit: Int64) -> Bool
+    if bit < 0i64 || bit >= 63i64 then
+        false
+    else
+        let shift: UInt64 = (bit as UInt64)
+        ((mask >> shift) & 1u64) != 0u64
+    end
+end
+
+pure fn set_bit(mask: UInt64, bit: Int64) -> UInt64
+    if bit < 0i64 || bit >= 63i64 then
+        mask
+    else
+        let shift: UInt64 = (bit as UInt64)
+        mask | (1u64 << shift)
+    end
+end
+
+pure fn check_required_fields_on_close(f: JsonFrame) -> StrictJSONOutcome
+    let cnt: Int64 = schema_required_count(f.schema)
+    let base_ok: StrictJSONOutcome = repeat max_iters 16 with i: Int64 = 0i64
+        if i >= cnt then
+            break json_ok()
+        end
+        let fname: Utf8<0, 64> = schema_field_name_by_bit(f.schema, i)
+        if !bit_is_set(f.seen_mask, i) then
+            break json_err(cat512(cat512("missing required field \"", fname), "\""))
+        end
+        if !bit_is_set(f.nonnull_mask, i) then
+            break json_err(cat512(cat512("required field \"", fname), "\" cannot be null"))
+        end
+        continue(i + 1i64)
+    end
+    if !base_ok.ok then
+        base_ok
+    else
+        if str_eq(f.schema, "approval") && bit_is_set(f.seen_mask, 8i64) && !bit_is_set(f.nonnull_mask, 8i64) then
+            json_err("field \"approved_at\" cannot be null")
+        else
+            json_ok()
+        end
+    end
+end
+
+pure fn push_frame(stk: Seq<JsonFrame, 0, 32>, f: JsonFrame) -> (Bool, Seq<JsonFrame, 0, 32>)
+    let r: Result<Seq<JsonFrame, 0, 32>, Unit> = stk.append(f)
+    match r
+        Ok(nxt) -> (true, nxt)
+        Err(_) -> (false, stk)
+    end
+end
+
+pure fn replace_top_frame(stk: Seq<JsonFrame, 0, 32>, f: JsonFrame) -> Seq<JsonFrame, 0, 32>
+    let n: UInt64 = stk.len()
+    if n == 0u64 then
+        stk
+    else
+        let base: Seq<JsonFrame, 0, 32> = stk.slice(0u64, n - 1u64)
+        let r: Result<Seq<JsonFrame, 0, 32>, Unit> = base.append(f)
+        match r Ok(v) -> v Err(_) -> stk end
+    end
+end
+
+pure fn pop_frame(stk: Seq<JsonFrame, 0, 32>) -> Seq<JsonFrame, 0, 32>
+    let n: UInt64 = stk.len()
+    if n == 0u64 then stk else stk.slice(0u64, n - 1u64) end
+end
+
+export pure fn validate_strict_schema_json(raw: Utf8<0, 1048576>, schema_kind: Utf8<0, 32>, require_all: Bool) -> StrictJSONOutcome
+    let limit: UInt64 = raw.byte_len()
+    let p0: UInt64 = skip_ws(raw, 0u64, limit)
+    if p0 >= limit then
+        json_err("empty JSON input")
+    else
+        if raw.byte_at(p0).unwrap_or(0u8) != 123u8 then
+            json_err("expected top-level JSON object")
+        else
+            let empty_keys: Seq<Utf8<0, 128>, 0, 128> = []
+            let root: JsonFrame = JsonFrame {
+                is_array: false,
+                schema: schema_kind,
+                elem_schema: "",
+                elem_type: 0u8,
+                state: 0u8,
+                pending_field_bit: -1i64,
+                pending_child_schema: "",
+                pending_child_elem_schema: "",
+                pending_val_type: 0u8,
+                seen_mask: 0u64,
+                nonnull_mask: 0u64,
+                seen_keys: empty_keys,
+                seen_lower_keys: empty_keys
+            }
+            let init_stk: Seq<JsonFrame, 0, 32> = [root]
+            repeat max_iters 100000 with pos: UInt64 = p0 + 1u64, stk: Seq<JsonFrame, 0, 32> = init_stk
+                let slen: UInt64 = stk.len()
+                let p: UInt64 = skip_ws(raw, pos, limit)
+                if slen == 0u64 then
+                    if p < limit then
+                        break json_err("trailing data after top-level JSON object")
+                    end
+                    break json_ok()
+                end
+                if p >= limit then
+                    break json_err("unexpected end of JSON input")
+                end
+                let top: JsonFrame = stk.get(slen - 1u64).unwrap_or(root)
+                let b: UInt8 = raw.byte_at(p).unwrap_or(0u8)
+
+                if !top.is_array && top.state == 0u8 then
+                    if b == 125u8 then
+                        if top.seen_keys.len() > 0u64 then
+                            break json_err("trailing comma in JSON object")
+                        end
+                        let rc: StrictJSONOutcome = if require_all then check_required_fields_on_close(top) else json_ok() end
+                        if !rc.ok then
+                            break rc
+                        end
+                        continue(p + 1u64, pop_frame(stk))
+                    end
+                    if b != 34u8 then
+                        break json_err("expected object key string in JSON")
+                    end
+                    let sr: (Bool, UInt64, Utf8<0, 128>, Utf8<0, 512>) = scan_json_string(raw, p + 1u64, limit, true)
+                    if !sr.0 then
+                        break json_err(sr.3)
+                    end
+                    let key: Utf8<0, 128> = sr.2
+                    if seq_has_utf8(top.seen_keys, key) then
+                        break json_err(cat512(cat512("duplicate JSON key \"", key), "\""))
+                    end
+                    let lkey: Utf8<0, 128> = to_lower_ascii(key)
+                    if seq_has_utf8(top.seen_lower_keys, lkey) then
+                        break json_err(cat512(cat512("duplicate or case-variant JSON key \"", key), "\""))
+                    end
+                    let flook: (Bool, Int64, UInt8, Utf8<0, 32>, Utf8<0, 32>) = lookup_schema_field(top.schema, key)
+                    if !flook.0 then
+                        break json_err(cat512(cat512("unknown field \"", key), "\""))
+                    end
+                    let nxt_top: JsonFrame = JsonFrame {
+                        ..top,
+                        state: 1u8,
+                        pending_field_bit: flook.1,
+                        pending_val_type: flook.2,
+                        pending_child_schema: flook.3,
+                        pending_child_elem_schema: flook.4,
+                        seen_mask: set_bit(top.seen_mask, flook.1),
+                        seen_keys: append_utf8_key(top.seen_keys, key),
+                        seen_lower_keys: append_utf8_key(top.seen_lower_keys, lkey)
+                    }
+                    continue(sr.1, replace_top_frame(stk, nxt_top))
+                end
+                if !top.is_array && top.state == 1u8 then
+                    if b != 58u8 then
+                        break json_err("expected ':' after object key")
+                    end
+                    continue(p + 1u64, replace_top_frame(stk, JsonFrame { ..top, state: 2u8 }))
+                end
+                if !top.is_array && top.state == 3u8 then
+                    if b == 44u8 then
+                        continue(p + 1u64, replace_top_frame(stk, JsonFrame { ..top, state: 0u8 }))
+                    end
+                    if b == 125u8 then
+                        let rc: StrictJSONOutcome = if require_all then check_required_fields_on_close(top) else json_ok() end
+                        if !rc.ok then
+                            break rc
+                        end
+                        continue(p + 1u64, pop_frame(stk))
+                    end
+                    break json_err("expected ',' or '}' in JSON object")
+                end
+                if top.is_array && top.state == 1u8 then
+                    if b == 44u8 then
+                        continue(p + 1u64, replace_top_frame(stk, JsonFrame { ..top, state: 0u8 }))
+                    end
+                    if b == 93u8 then
+                        continue(p + 1u64, pop_frame(stk))
+                    end
+                    break json_err("expected ',' or ']' in JSON array")
+                end
+                if top.is_array && b == 93u8 then
+                    if top.pending_val_type == 1u8 then
+                        break json_err("trailing comma in JSON array")
+                    end
+                    continue(p + 1u64, pop_frame(stk))
+                end
+
+                # Value position (for object top.state==2 or array top.state==0):
+                let expected_vt: UInt8 = if top.is_array then top.elem_type else top.pending_val_type end
+                let next_parent: JsonFrame = if top.is_array then
+                    JsonFrame { ..top, state: 1u8, pending_val_type: 1u8 }
+                else
+                    top
+                end
+
+                if b == 110u8 then
+                    # null literal
+                    if p + 4u64 > limit || raw.byte_at(p + 1u64).unwrap_or(0u8) != 117u8 || raw.byte_at(p + 2u64).unwrap_or(0u8) != 108u8 || raw.byte_at(p + 3u64).unwrap_or(0u8) != 108u8 then
+                        break json_err("invalid JSON literal starting with 'n'")
+                    end
+                    if top.is_array then
+                        break json_err("array elements cannot be null")
+                    end
+                    let updated: JsonFrame = JsonFrame { ..top, state: 3u8 }
+                    continue(p + 4u64, replace_top_frame(stk, updated))
+                end
+                if b == 116u8 then
+                    if p + 4u64 > limit || raw.byte_at(p + 1u64).unwrap_or(0u8) != 114u8 || raw.byte_at(p + 2u64).unwrap_or(0u8) != 117u8 || raw.byte_at(p + 3u64).unwrap_or(0u8) != 101u8 then
+                        break json_err("invalid JSON literal starting with 't'")
+                    end
+                    if expected_vt != 3u8 then
+                        break json_err("unexpected boolean value for JSON field")
+                    end
+                    let updated: JsonFrame = if top.is_array then
+                        next_parent
+                    else
+                        JsonFrame { ..top, state: 3u8, nonnull_mask: set_bit(top.nonnull_mask, top.pending_field_bit) }
+                    end
+                    continue(p + 4u64, replace_top_frame(stk, updated))
+                end
+                if b == 102u8 then
+                    if p + 5u64 > limit || raw.byte_at(p + 1u64).unwrap_or(0u8) != 97u8 || raw.byte_at(p + 2u64).unwrap_or(0u8) != 108u8 || raw.byte_at(p + 3u64).unwrap_or(0u8) != 115u8 || raw.byte_at(p + 4u64).unwrap_or(0u8) != 101u8 then
+                        break json_err("invalid JSON literal starting with 'f'")
+                    end
+                    if expected_vt != 3u8 then
+                        break json_err("unexpected boolean value for JSON field")
+                    end
+                    let updated: JsonFrame = if top.is_array then
+                        next_parent
+                    else
+                        JsonFrame { ..top, state: 3u8, nonnull_mask: set_bit(top.nonnull_mask, top.pending_field_bit) }
+                    end
+                    continue(p + 5u64, replace_top_frame(stk, updated))
+                end
+                if b == 34u8 then
+                    let sr: (Bool, UInt64, Utf8<0, 128>, Utf8<0, 512>) = scan_json_string(raw, p + 1u64, limit, false)
+                    if !sr.0 then
+                        break json_err(sr.3)
+                    end
+                    if expected_vt != 1u8 then
+                        break json_err("unexpected string value for JSON field")
+                    end
+                    let updated: JsonFrame = if top.is_array then
+                        next_parent
+                    else
+                        JsonFrame { ..top, state: 3u8, nonnull_mask: set_bit(top.nonnull_mask, top.pending_field_bit) }
+                    end
+                    continue(sr.1, replace_top_frame(stk, updated))
+                end
+                if b == 45u8 || is_digit(b) then
+                    let nr: (Bool, UInt64, Bool, Utf8<0, 512>) = scan_json_number(raw, p, limit)
+                    if !nr.0 then
+                        break json_err(nr.3)
+                    end
+                    if expected_vt != 2u8 || !nr.2 then
+                        break json_err("expected integer value for JSON field")
+                    end
+                    let updated: JsonFrame = if top.is_array then
+                        next_parent
+                    else
+                        JsonFrame { ..top, state: 3u8, nonnull_mask: set_bit(top.nonnull_mask, top.pending_field_bit) }
+                    end
+                    continue(nr.1, replace_top_frame(stk, updated))
+                end
+                if b == 123u8 then
+                    let child_schema: Utf8<0, 32> = if top.is_array then top.elem_schema else top.pending_child_schema end
+                    if expected_vt != 5u8 || child_schema.byte_len() == 0u64 then
+                        break json_err("unexpected object value for JSON field")
+                    end
+                    let updated: JsonFrame = if top.is_array then
+                        next_parent
+                    else
+                        JsonFrame { ..top, state: 3u8, nonnull_mask: set_bit(top.nonnull_mask, top.pending_field_bit) }
+                    end
+                    let stk1: Seq<JsonFrame, 0, 32> = replace_top_frame(stk, updated)
+                    let child: JsonFrame = JsonFrame {
+                        is_array: false,
+                        schema: child_schema,
+                        elem_schema: "",
+                        elem_type: 0u8,
+                        state: 0u8,
+                        pending_field_bit: -1i64,
+                        pending_child_schema: "",
+                        pending_child_elem_schema: "",
+                        pending_val_type: 0u8,
+                        seen_mask: 0u64,
+                        nonnull_mask: 0u64,
+                        seen_keys: empty_keys,
+                        seen_lower_keys: empty_keys
+                    }
+                    let pr: (Bool, Seq<JsonFrame, 0, 32>) = push_frame(stk1, child)
+                    if !pr.0 then
+                        break json_err("JSON nesting exceeds maximum depth")
+                    end
+                    continue(p + 1u64, pr.1)
+                end
+                if b == 91u8 then
+                    if top.is_array || (expected_vt != 4u8 && expected_vt != 6u8) then
+                        break json_err("unexpected array value for JSON field")
+                    end
+                    let et: UInt8 = if expected_vt == 4u8 then 1u8 else 5u8 end
+                    let updated: JsonFrame = JsonFrame { ..top, state: 3u8, nonnull_mask: set_bit(top.nonnull_mask, top.pending_field_bit) }
+                    let stk1: Seq<JsonFrame, 0, 32> = replace_top_frame(stk, updated)
+                    let child: JsonFrame = JsonFrame {
+                        is_array: true,
+                        schema: "",
+                        elem_schema: top.pending_child_elem_schema,
+                        elem_type: et,
+                        state: 0u8,
+                        pending_field_bit: -1i64,
+                        pending_child_schema: "",
+                        pending_child_elem_schema: "",
+                        pending_val_type: 0u8,
+                        seen_mask: 0u64,
+                        nonnull_mask: 0u64,
+                        seen_keys: empty_keys,
+                        seen_lower_keys: empty_keys
+                    }
+                    let pr: (Bool, Seq<JsonFrame, 0, 32>) = push_frame(stk1, child)
+                    if !pr.0 then
+                        break json_err("JSON nesting exceeds maximum depth")
+                    end
+                    continue(p + 1u64, pr.1)
+                end
+                break json_err("unexpected character in JSON value")
+            end
+        end
+    end
+end
+
+export pure fn strict_json_ok(raw: Utf8<0, 1048576>, schema_kind: Utf8<0, 32>, require_all: Bool) -> Bool
+    validate_strict_schema_json(raw, schema_kind, require_all).ok
+end
+
+export pure fn policy_json_ok(raw: Utf8<0, 1048576>) -> Bool
+    validate_strict_schema_json(raw, "policy", false).ok
+end
+
+export pure fn public_key_json_ok(raw: Utf8<0, 1048576>) -> Bool
+    validate_strict_schema_json(raw, "public_key", true).ok
+end
+
+export pure fn keyring_json_ok(raw: Utf8<0, 1048576>) -> Bool
+    validate_strict_schema_json(raw, "keyring", true).ok
+end
+
+export pure fn sample_full_policy_json_ok() -> Bool
+    let sample: Utf8<0, 1048576> = "{\"schema\":\"pactum-policy/v1\",\"party_id\":\"a\",\"tools\":{\"allowed\":[\"go-test\"],\"required\":[]},\"data_regions\":[\"us-west\"],\"budget\":{\"currency\":\"USD\",\"min_cents\":1,\"max_cents\":2},\"completion_window\":{\"earliest\":\"2026-12-14T09:00:00Z\",\"latest\":\"2026-12-15T09:00:00Z\",\"min_duration_seconds\":10,\"max_duration_seconds\":20},\"review\":{\"min_reviewers\":1,\"max_reviewers\":2,\"require_independent_witness\":true,\"require_human_approval\":false,\"allowed_modes\":[\"w\"],\"required_modes\":[]}}"
+    validate_strict_schema_json(sample, "policy", false).ok
+end

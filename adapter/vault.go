@@ -17,8 +17,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"unicode/utf8"
 	"weak"
+
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
 )
 
 const vaultHeader = "NEXADAPT1"
@@ -153,18 +154,31 @@ func recordID(tenant, operationID string) string {
 }
 
 func validateID(id string) error {
-	if len(id) < 1 || len(id) > 128 || strings.TrimSpace(id) != id || !utf8.ValidString(id) || strings.ContainsAny(id, "/\\\x00") {
+	s, ok := boundUTF8(id, 256)
+	if !ok {
 		return ErrItem
+	}
+	res, err := adaptercore.TryValidateId(s)
+	if err != nil {
+		return ErrItem
+	}
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrItem)
 	}
 	return nil
 }
 
 func validateVaultFilename(filename string) error {
-	if len(filename) < 1 || len(filename) > 200 || strings.TrimSpace(filename) != filename || !utf8.ValidString(filename) {
+	s, ok := boundUTF8(filename, 256)
+	if !ok {
 		return ErrItem
 	}
-	if filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\\x00") || strings.HasPrefix(filename, ".pending-") || strings.HasSuffix(filename, ".lock") {
+	res, err := adaptercore.TryValidateVaultFilename(s)
+	if err != nil {
 		return ErrItem
+	}
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrItem)
 	}
 	return nil
 }

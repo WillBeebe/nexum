@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"strings"
 
 	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
+	"github.com/WillBeebe/nexum/v3/nex/internal/reviewcore"
 )
 
 // ReviewSlotTerminalResult commits the canonical task/stage outcome, artifacts,
@@ -230,13 +232,15 @@ type ReviewSlotSettlementParams struct {
 // BuildSettlement constructs, signs, and self-verifies a ReviewSlotSettlement
 // from the session's immutable ReviewSubject, ordered transition history,
 // counted verdicts, late audit verdicts, and deterministic quorum evaluation.
+func declaredSlotIDs(slots []ReviewSlotSpec) []string {
+	out := make([]string, len(slots))
+	for i, sl := range slots {
+		out[i] = sl.SlotID
+	}
+	return out
+}
+
 func (s *ReviewSlotSession) BuildSettlement(authority Identity, params ReviewSlotSettlementParams) (ReviewSlotSettlement, error) {
-	if params.Outcome != "" && !ValidTaskOutcome(params.Outcome) {
-		return ReviewSlotSettlement{}, newValidationError(ErrReviewSlotSettlement, "outcome", fmt.Sprintf("invalid outcome %q", params.Outcome), "use accepted, rejected, or incomplete")
-	}
-	if params.WorkOutcome != "" && !ValidWorkOutcome(params.WorkOutcome) {
-		return ReviewSlotSettlement{}, newValidationError(ErrReviewSlotSettlement, "work_outcome", fmt.Sprintf("invalid work_outcome %q", params.WorkOutcome), "provide a valid canonical WorkOutcome")
-	}
 	s.mu.Lock()
 	subject := cloneReviewSubject(s.subject)
 	subjectDigest := s.subjectDigest
@@ -250,85 +254,28 @@ func (s *ReviewSlotSession) BuildSettlement(authority Identity, params ReviewSlo
 	if err != nil {
 		return ReviewSlotSettlement{}, err
 	}
-
-	outcome := params.Outcome
-	if outcome == "" {
-		switch eval.Status {
-		case QuorumAccepted:
-			outcome = TaskAccepted
-		case QuorumRejected:
-			outcome = TaskRejected
-		default:
-			outcome = TaskIncomplete
-		}
+	defRes, derr := reviewcore.TryDeriveSettlementDefaults(string(eval.Status), string(params.Outcome), string(params.WorkOutcome), params.ResolutionOutcome, params.Disposition, params.FinalizedAtHeight)
+	if derr != nil {
+		return ReviewSlotSettlement{}, ErrReviewSlotSettlement
 	}
-	workOutcome := params.WorkOutcome
-	resolutionOutcome := params.ResolutionOutcome
-	disposition := params.Disposition
-	switch outcome {
-	case TaskAccepted:
-		if workOutcome == "" {
-			workOutcome = WorkCompleted
-		}
-		if resolutionOutcome == "" {
-			resolutionOutcome = "accept"
-		}
-		if disposition == "" {
-			disposition = DispositionContinue
-		}
-	case TaskRejected:
-		if workOutcome == "" {
-			workOutcome = WorkRejected
-		}
-		if resolutionOutcome == "" {
-			resolutionOutcome = "reject"
-		}
-		if disposition == "" {
-			disposition = DispositionRetry
-		}
-	case TaskIncomplete:
-		if workOutcome == "" {
-			workOutcome = WorkAttempted
-		}
-		if resolutionOutcome == "" {
-			resolutionOutcome = "incomplete"
-		}
-		disposition = ""
-	default:
-		return ReviewSlotSettlement{}, newValidationError(ErrReviewSlotSettlement, "outcome", fmt.Sprintf("invalid outcome %q", outcome), "use accepted, rejected, or incomplete")
+	if !defRes.Ok {
+		return ReviewSlotSettlement{}, mapReviewErr(defRes.Err, ErrReviewSlotSettlement)
 	}
-
-	votedSlots := make(map[string]bool, len(verdicts))
-	reviewing := make([]string, 0, len(verdicts))
-	dissenting := make([]string, 0)
-	for _, v := range verdicts {
-		votedSlots[v.SlotID] = true
-		reviewing = append(reviewing, v.ReviewerID)
-		if !v.Approve || v.Severity.IsBlocking(subject.ReviewPolicy) {
-			dissenting = append(dissenting, v.ReviewerID)
-		}
+	def := defRes.Val
+	outcome := TaskOutcome(def.Outcome)
+	vItems := make([]reviewcore.VerdictSummaryItem, len(verdicts))
+	for i, v := range verdicts {
+		vItems[i] = reviewcore.VerdictSummaryItem{SlotId: v.SlotID, ReviewerId: v.ReviewerID, Approve: v.Approve, Severity: string(v.Severity)}
 	}
-	slices.Sort(reviewing)
-	slices.Sort(dissenting)
-	var missingSlots []string
-	for _, sl := range subject.Slots {
-		if !votedSlots[sl.SlotID] {
-			missingSlots = append(missingSlots, sl.SlotID)
-		}
+	vSum, serr := reviewcore.TrySummarizeSlotVerdicts(declaredSlotIDs(subject.Slots), vItems, subject.ReviewPolicy.BlockOnCritical)
+	if serr != nil {
+		return ReviewSlotSettlement{}, ErrReviewSlotSettlement
 	}
-	slices.Sort(missingSlots)
-
 	reasonHash := params.ReasonHash
 	if reasonHash == "" {
 		reasonHash = Hash("review-slot-settlement:" + subjectDigest + ":" + string(outcome))
 	}
-	height := params.FinalizedAtHeight
-	if height == 0 {
-		height = 1
-	}
-
 	requireSoD := subject.RequireCausalSoD || params.SoDContext.RequireCausalSoD || subject.SoDPolicyDigest != "" || params.SoDContext.ExpectedPolicyDigest != "" || params.SoDProof != nil || params.SoDContext.FallbackValidator != nil
-
 	var outputManifest *EvidenceManifest
 	if params.OutputManifest != nil {
 		m := normalizeEvidenceManifest(*params.OutputManifest)
@@ -337,7 +284,6 @@ func (s *ReviewSlotSession) BuildSettlement(authority Identity, params ReviewSlo
 		m := normalizeEvidenceManifest(subject.ReviewInputManifest)
 		outputManifest = &m
 	}
-
 	var specCopy *ProtocolSpecV3
 	if params.Spec != nil {
 		sp := cloneProtocolSpecV3(*params.Spec)
@@ -354,60 +300,27 @@ func (s *ReviewSlotSession) BuildSettlement(authority Identity, params ReviewSlo
 		rp.Signature = slices.Clone(params.Report.Signature)
 		reportCopy = &rp
 	}
-
 	settlement := ReviewSlotSettlement{
-		WireGeneration:      WireGenerationV3,
-		WireSchema:          WireSchemaV3,
-		WireProfile:         ReviewSlotProfile,
-		WireKind:            WireKindReviewSlotSettlement,
-		Authority:           authorityPub,
-		Subject:             subject,
-		Spec:                specCopy,
-		WorkerPublic:        workerPubCopy,
-		Report:              reportCopy,
-		Transitions:         transitions,
-		SelectedAssignments: selected,
-		Verdicts:            verdicts,
-		LateAuditVerdicts:   lateAudit,
-		QuorumDecision:      eval,
-		SoDProof:            cloneCausalSoDProofBundle(params.SoDProof),
-		SoDVerified:         requireSoD,
-		OutputManifest:      outputManifest,
+		WireGeneration: WireGenerationV3, WireSchema: WireSchemaV3, WireProfile: ReviewSlotProfile, WireKind: WireKindReviewSlotSettlement,
+		Authority: authorityPub, Subject: subject, Spec: specCopy, WorkerPublic: workerPubCopy, Report: reportCopy,
+		Transitions: transitions, SelectedAssignments: selected, Verdicts: verdicts, LateAuditVerdicts: lateAudit,
+		QuorumDecision: eval, SoDProof: cloneCausalSoDProofBundle(params.SoDProof), SoDVerified: requireSoD, OutputManifest: outputManifest,
 		TerminalResult: ReviewSlotTerminalResult{
-			GoalID:               subject.GoalID,
-			TaskID:               subject.TaskID,
-			WorkGeneration:       subject.WorkGeneration,
-			ProtocolID:           subject.ProtocolID,
-			SpecDigest:           subject.SpecDigest,
-			StageID:              subject.StageID,
-			SubjectDigest:        subjectDigest,
-			SelectedReportDigest: subject.SelectedReportDigest,
-			Outcome:              outcome,
-			ProtocolPhase:        "complete",
-			WorkOutcome:          workOutcome,
-			ResolutionOutcome:    resolutionOutcome,
-			Disposition:          disposition,
-			Artifacts:            slices.Clone(params.Artifacts),
-			HasWitnessDissent:    len(dissenting) > 0,
-			DissentingWitnesses:  dissenting,
-			ReviewingWitnesses:   reviewing,
-			MissingSlots:         missingSlots,
-			ReasonHash:           reasonHash,
-			FinalizedAtHeight:    height,
+			GoalID: subject.GoalID, TaskID: subject.TaskID, WorkGeneration: subject.WorkGeneration,
+			ProtocolID: subject.ProtocolID, SpecDigest: subject.SpecDigest, StageID: subject.StageID,
+			SubjectDigest: subjectDigest, SelectedReportDigest: subject.SelectedReportDigest,
+			Outcome: outcome, ProtocolPhase: def.ProtocolPhase, WorkOutcome: WorkOutcome(def.WorkOutcome),
+			ResolutionOutcome: def.ResolutionOutcome, Disposition: def.Disposition,
+			Artifacts: slices.Clone(params.Artifacts), HasWitnessDissent: vSum.HasDissent,
+			DissentingWitnesses: vSum.Dissenting, ReviewingWitnesses: vSum.Reviewing, MissingSlots: vSum.MissingSlots,
+			ReasonHash: reasonHash, FinalizedAtHeight: def.FinalizedAtHeight,
 		},
-	}
-	if outcome == TaskIncomplete {
-		settlement.TerminalResult.ProtocolPhase = "incomplete"
 	}
 	if len(settlement.TerminalResult.Artifacts) == 0 && outcome == TaskAccepted && outputManifest != nil {
 		for _, na := range outputManifest.Outputs {
-			settlement.TerminalResult.Artifacts = append(settlement.TerminalResult.Artifacts, TaskArtifact{
-				Slot:   na.Name,
-				Digest: na.Ref.Digest,
-			})
+			settlement.TerminalResult.Artifacts = append(settlement.TerminalResult.Artifacts, TaskArtifact{Slot: na.Name, Digest: na.Ref.Digest})
 		}
 	}
-
 	signed, err := SignReviewSlotSettlement(authority, settlement)
 	if err != nil {
 		return ReviewSlotSettlement{}, err
@@ -417,13 +330,8 @@ func (s *ReviewSlotSession) BuildSettlement(authority Identity, params ReviewSlo
 		return ReviewSlotSettlement{}, err
 	}
 	if _, err := VerifyReviewSlotSettlement(signed, ReviewSlotSettlementPins{
-		ExpectedProfile:       ReviewSlotProfile,
-		ExpectedAuthority:     authorityPub.ID(),
-		ExpectedTaskID:        subject.TaskID,
-		ExpectedSubjectDigest: subjectDigest,
-		ExpectedHead:          head,
-		ExpectedResultHash:    Hash(signed.TerminalResult),
-		SoDContext:            params.SoDContext,
+		ExpectedProfile: ReviewSlotProfile, ExpectedAuthority: authorityPub.ID(), ExpectedTaskID: subject.TaskID,
+		ExpectedSubjectDigest: subjectDigest, ExpectedHead: head, ExpectedResultHash: Hash(signed.TerminalResult), SoDContext: params.SoDContext,
 	}); err != nil {
 		return ReviewSlotSettlement{}, err
 	}
@@ -573,25 +481,25 @@ func validateReviewSlotSettlementShape(s ReviewSlotSettlement) error {
 			return fmt.Errorf("transitions[%d]: %w", i, err)
 		}
 	}
+	selSlots := make([]string, len(s.SelectedAssignments))
 	for i, tr := range s.SelectedAssignments {
 		if err := validateAssignmentTransitionShape(tr); err != nil {
 			return fmt.Errorf("selected_assignments[%d]: %w", i, err)
 		}
-		if i > 0 && s.SelectedAssignments[i-1].SlotID >= tr.SlotID {
-			return newValidationError(ErrReviewSlotSettlement, fmt.Sprintf("selected_assignments[%d].slot_id", i), "selected_assignments must be unique and sorted by slot_id", "sort selected_assignments by SlotID")
-		}
+		selSlots[i] = tr.SlotID
 	}
+	verSlots := make([]string, len(s.Verdicts))
 	for i, v := range s.Verdicts {
 		if err := validateReviewSlotVerdictShape(v); err != nil {
 			return fmt.Errorf("verdicts[%d]: %w", i, err)
 		}
-		if i > 0 && s.Verdicts[i-1].SlotID >= v.SlotID {
-			sentinel := ErrReviewSlotSettlement
-			if s.Verdicts[i-1].SlotID == v.SlotID {
-				sentinel = ErrReviewSlotVerdictConflict
-			}
-			return newValidationError(sentinel, fmt.Sprintf("verdicts[%d].slot_id", i), "verdicts must have unique slot_id and be sorted by slot_id", "include at most one counted verdict per slot sorted by SlotID")
+		verSlots[i] = v.SlotID
+	}
+	if ordRes, oerr := reviewcore.TryCheckSettlementSlotOrderings(selSlots, verSlots); oerr != nil || !ordRes.Ok {
+		if oerr == nil {
+			return mapReviewErr(ordRes.Err, ErrReviewSlotSettlement)
 		}
+		return ErrReviewSlotSettlement
 	}
 	for i, lv := range s.LateAuditVerdicts {
 		if err := validateReviewSlotVerdictShape(lv); err != nil {
@@ -599,8 +507,8 @@ func validateReviewSlotSettlementShape(s ReviewSlotSettlement) error {
 		}
 		if i > 0 {
 			prev := s.LateAuditVerdicts[i-1]
-			if prev.SlotID > lv.SlotID || (prev.SlotID == lv.SlotID && prev.AssignmentEpoch >= lv.AssignmentEpoch) {
-				return newValidationError(ErrReviewSlotSettlement, fmt.Sprintf("late_audit_verdicts[%d]", i), "late_audit_verdicts must be unique and sorted by (slot_id, assignment_epoch)", "sort late_audit_verdicts canonically")
+			if ok, oerr := reviewcore.TryCheckLateAuditOrderStep(prev.SlotID, prev.AssignmentEpoch, lv.SlotID, lv.AssignmentEpoch); oerr != nil || !ok {
+				return ErrReviewSlotSettlement
 			}
 		}
 	}
@@ -654,82 +562,33 @@ func validateQuorumEvalFields(q QuorumEvaluation) error {
 	return nil
 }
 
-func validateReviewSlotTerminalResultShape(tr ReviewSlotTerminalResult) error {
-	if tr.GoalID != "" {
-		if err := validateProtocolHashField(ErrReviewSlotSettlement, "terminal_result.goal_id", tr.GoalID, "set goal_id to a 64-char SHA-256 or leave empty"); err != nil {
-			return err
-		}
+func toArtifactPairs(arts []TaskArtifact) []reviewcore.ArtifactPair {
+	out := make([]reviewcore.ArtifactPair, len(arts))
+	for i, a := range arts {
+		out[i] = reviewcore.ArtifactPair{Slot: a.Slot, Digest: a.Digest}
 	}
-	for _, f := range []struct{ name, val string }{
-		{"terminal_result.task_id", tr.TaskID},
-		{"terminal_result.spec_digest", tr.SpecDigest},
-		{"terminal_result.subject_digest", tr.SubjectDigest},
-		{"terminal_result.selected_report_digest", tr.SelectedReportDigest},
-		{"terminal_result.reason_hash", tr.ReasonHash},
-	} {
-		if err := validateProtocolHashField(ErrReviewSlotSettlement, f.name, f.val, "provide a 64-char lowercase hex SHA-256 digest"); err != nil {
-			return err
-		}
-	}
-	if tr.WorkGeneration == 0 || tr.WorkGeneration > MaxSafeJSONUint {
-		return newBoundValidationError(ErrReviewSlotSettlement, "terminal_result.work_generation", int64(tr.WorkGeneration), int64(MaxSafeJSONUint), "work_generation must be in [1, 2^53-1]", "set work_generation >= 1")
-	}
-	if err := validateAccordIDField(ErrReviewSlotSettlement, "terminal_result.protocol_id", tr.ProtocolID, "provide a valid protocol_id"); err != nil {
-		return err
-	}
-	if err := validateAccordIDField(ErrReviewSlotSettlement, "terminal_result.stage_id", tr.StageID, "provide a valid stage_id"); err != nil {
-		return err
-	}
-	if tr.FinalizedAtHeight == 0 || tr.FinalizedAtHeight > MaxSafeJSONUint {
-		return newBoundValidationError(ErrReviewSlotSettlement, "terminal_result.finalized_at_height", int64(tr.FinalizedAtHeight), int64(MaxSafeJSONUint), "finalized_at_height must be in [1, 2^53-1]", "set finalized_at_height >= 1")
-	}
-	if !ValidWorkOutcome(tr.WorkOutcome) {
-		return newValidationError(ErrReviewSlotSettlement, "terminal_result.work_outcome", fmt.Sprintf("invalid work_outcome %q", tr.WorkOutcome), "provide a valid WorkOutcome")
-	}
-	if len(tr.Artifacts) > 64 {
-		return newBoundValidationError(ErrReviewSlotSettlement, "terminal_result.artifacts", int64(len(tr.Artifacts)), 64, "artifacts count exceeds 64", "keep artifacts <= 64")
-	}
-	for i, a := range tr.Artifacts {
-		if !coordinationName(a.Slot) || !protocolHash(a.Digest) {
-			return newValidationError(ErrReviewSlotSettlement, fmt.Sprintf("terminal_result.artifacts[%d]", i), "invalid artifact slot or digest", "use valid slot name and 64-char SHA-256 digest")
-		}
-		if i > 0 {
-			if tr.Artifacts[i-1].Slot > a.Slot || (tr.Artifacts[i-1].Slot == a.Slot && tr.Artifacts[i-1].Digest >= a.Digest) {
-				return newValidationError(ErrReviewSlotSettlement, fmt.Sprintf("terminal_result.artifacts[%d]", i), "artifacts must be unique and sorted by (slot, digest)", "sort artifacts canonically")
-			}
-		}
-	}
-	if err := validateUniqueSortedStrings(ErrReviewSlotSettlement, "terminal_result.dissenting_witnesses", tr.DissentingWitnesses, protocolHash); err != nil {
-		return err
-	}
-	if err := validateUniqueSortedStrings(ErrReviewSlotSettlement, "terminal_result.reviewing_witnesses", tr.ReviewingWitnesses, protocolHash); err != nil {
-		return err
-	}
-	if err := validateUniqueSortedStrings(ErrReviewSlotSettlement, "terminal_result.missing_slots", tr.MissingSlots, validAccordID); err != nil {
-		return err
-	}
-	if len(tr.Outcome) > 32 || len(tr.ProtocolPhase) > 32 || len(tr.ResolutionOutcome) > 32 || len(tr.WorkOutcome) > 32 || len(tr.Disposition) > 32 ||
-		!validUTF8NoControl(string(tr.Outcome)) || !validUTF8NoControl(tr.ProtocolPhase) || !validUTF8NoControl(tr.ResolutionOutcome) || !validUTF8NoControl(string(tr.WorkOutcome)) || !validUTF8NoControl(tr.Disposition) {
-		return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", "invalid terminal outcome fields", "align terminal result outcome fields")
-	}
-	mres, merr := protov3.TryValidateTerminalOutcomeMatrix(string(tr.Outcome), tr.ProtocolPhase, tr.ResolutionOutcome, string(tr.WorkOutcome), tr.Disposition, false, false, false, false, false, false)
-	if merr != nil {
-		return newValidationError(ErrReviewSlotSettlement, "terminal_result.outcome", merr.Error(), "align terminal result outcome fields")
-	}
-	if !mres.Ok {
-		return newValidationError(ErrReviewSlotSettlement, mres.Err.Field, mres.Err.Reason, mres.Err.Hint)
-	}
-	return nil
+	return out
 }
 
-func validateUniqueSortedStrings(sentinel error, field string, ss []string, valid func(string) bool) error {
-	for i, s := range ss {
-		if !valid(s) {
-			return newValidationError(sentinel, fmt.Sprintf("%s[%d]", field, i), fmt.Sprintf("invalid entry %q", s), "provide valid canonical identifiers")
-		}
-		if i > 0 && ss[i-1] >= s {
-			return newValidationError(sentinel, fmt.Sprintf("%s[%d]", field, i), "entries must be unique and sorted ascending", "deduplicate and sort ascending")
-		}
+func validateReviewSlotTerminalResultShape(tr ReviewSlotTerminalResult) error {
+	res, err := reviewcore.TryValidateTerminalResultShape(reviewcore.TerminalResultSpec{
+		GoalId: tr.GoalID, TaskId: tr.TaskID, WorkGeneration: tr.WorkGeneration, ProtocolId: tr.ProtocolID,
+		SpecDigest: tr.SpecDigest, StageId: tr.StageID, SubjectDigest: tr.SubjectDigest,
+		SelectedReportDigest: tr.SelectedReportDigest, Outcome: string(tr.Outcome), ProtocolPhase: tr.ProtocolPhase,
+		WorkOutcome: string(tr.WorkOutcome), ResolutionOutcome: tr.ResolutionOutcome, Disposition: tr.Disposition,
+		Artifacts: toArtifactPairs(tr.Artifacts), DissentingWitnesses: tr.DissentingWitnesses,
+		ReviewingWitnesses: tr.ReviewingWitnesses, MissingSlots: tr.MissingSlots,
+		ReasonHash: tr.ReasonHash, FinalizedAtHeight: tr.FinalizedAtHeight,
+	})
+	if err != nil {
+		return ErrReviewSlotSettlement
+	}
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotSettlement)
+	}
+	mres, merr := protov3.TryValidateTerminalOutcomeMatrix(string(tr.Outcome), tr.ProtocolPhase, tr.ResolutionOutcome, string(tr.WorkOutcome), tr.Disposition, false, false, false, false, false, false)
+	if merr != nil || !mres.Ok {
+		return ErrReviewSlotSettlement
 	}
 	return nil
 }
@@ -880,37 +739,28 @@ func VerifyReviewSlotSettlementFreshness(
 }
 
 func checkSettlementPins(s ReviewSlotSettlement, subjectDigest string, pins ReviewSlotSettlementPins) error {
-	if s.Subject.TaskID != pins.ExpectedTaskID {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "task_id", "subject task_id does not match ExpectedTaskID", "verify against matching task")
+	res, err := reviewcore.TryCheckSettlementPins(reviewcore.SettlementPinsCheck{
+		ExpectedProfile: pins.ExpectedProfile, ExpectedAuthority: pins.ExpectedAuthority, ExpectedTaskId: pins.ExpectedTaskID,
+		ExpectedGoalId: pins.ExpectedGoalID, ExpectedProtocolId: pins.ExpectedProtocolID, ExpectedSpecDigest: pins.ExpectedSpecDigest,
+		ExpectedWorkGeneration: pins.ExpectedWorkGeneration, ExpectedSubjectDigest: pins.ExpectedSubjectDigest,
+		ExpectedReportDigest: pins.ExpectedReportDigest, ExpectedPolicyDigest: pins.ExpectedPolicyDigest,
+		ExpectedEligibilityDigest: pins.ExpectedEligibilityDigest, AuthorityId: s.Authority.ID(),
+		SubjectAuthorityId: s.Subject.AuthorityID, SubjectTaskId: s.Subject.TaskID, SubjectGoalId: s.Subject.GoalID,
+		SubjectProtocolId: s.Subject.ProtocolID, SubjectSpecDigest: s.Subject.SpecDigest, SubjectWorkGeneration: s.Subject.WorkGeneration,
+		SubjectDigest: subjectDigest, SubjectReportDigest: s.Subject.SelectedReportDigest,
+		SubjectPolicyDigest: s.Subject.PolicyDigest, SubjectEligibilityDigest: s.Subject.EligibilityDigest,
+	})
+	if err != nil {
+		return ErrReviewSlotSettlement
 	}
-	if pins.ExpectedGoalID != "" && s.Subject.GoalID != pins.ExpectedGoalID {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "goal_id", "subject goal_id does not match ExpectedGoalID", "verify against matching goal")
-	}
-	if pins.ExpectedProtocolID != "" && s.Subject.ProtocolID != pins.ExpectedProtocolID {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "protocol_id", "subject protocol_id does not match ExpectedProtocolID", "verify against matching protocol")
-	}
-	if pins.ExpectedSpecDigest != "" && s.Subject.SpecDigest != pins.ExpectedSpecDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "spec_digest", "subject spec_digest does not match ExpectedSpecDigest", "verify against matching spec")
-	}
-	if pins.ExpectedWorkGeneration != 0 && s.Subject.WorkGeneration != pins.ExpectedWorkGeneration {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "work_generation", fmt.Sprintf("work_generation %d != pinned %d", s.Subject.WorkGeneration, pins.ExpectedWorkGeneration), "verify against matching work_generation")
-	}
-	if pins.ExpectedSubjectDigest != "" && subjectDigest != pins.ExpectedSubjectDigest {
-		return newValidationError(ErrReviewSlotStaleSubject, "subject_digest", fmt.Sprintf("historical subject %s does not match current expected subject %s", subjectDigest, pins.ExpectedSubjectDigest), "re-verify against current subject")
-	}
-	if pins.ExpectedReportDigest != "" && s.Subject.SelectedReportDigest != pins.ExpectedReportDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "selected_report_digest", "selected_report_digest does not match ExpectedReportDigest", "verify against matching report")
-	}
-	if pins.ExpectedPolicyDigest != "" && s.Subject.PolicyDigest != pins.ExpectedPolicyDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "policy_digest", "policy_digest does not match ExpectedPolicyDigest", "verify against matching policy")
-	}
-	if pins.ExpectedEligibilityDigest != "" && s.Subject.EligibilityDigest != pins.ExpectedEligibilityDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "eligibility_digest", "eligibility_digest does not match ExpectedEligibilityDigest", "verify against matching eligibility set")
+	if !res.Ok {
+		return mapReviewErr(res.Err, ErrReviewSlotSettlement)
 	}
 	return nil
 }
 
 func checkSettlementSpecAndReport(s ReviewSlotSettlement) error {
+	in := reviewcore.SettlementSpecReportCheck{HasSpec: s.Spec != nil, HasReport: s.Report != nil, OutcomeAccepted: s.TerminalResult.Outcome == TaskAccepted}
 	var specWorkerPub *Public
 	if s.Spec != nil {
 		spec := *s.Spec
@@ -918,9 +768,7 @@ func checkSettlementSpecAndReport(s ReviewSlotSettlement) error {
 		if err != nil {
 			return err
 		}
-		if spec.ProtocolID != s.Subject.ProtocolID || specDigest != s.Subject.SpecDigest {
-			return newValidationError(ErrReviewSlotSubjectMismatch, "spec", "attached ProtocolSpecV3 does not match subject protocol_id/spec_digest", "attach matching ProtocolSpecV3")
-		}
+		in.SpecProtoMatches = spec.ProtocolID == s.Subject.ProtocolID && specDigest == s.Subject.SpecDigest
 		var stSpec *StageSpec
 		for i := range spec.Stages {
 			if spec.Stages[i].ID == s.Subject.StageID {
@@ -928,98 +776,86 @@ func checkSettlementSpecAndReport(s ReviewSlotSettlement) error {
 				break
 			}
 		}
-		if stSpec == nil {
-			return newValidationError(ErrReviewSlotSubjectMismatch, "stage_id", fmt.Sprintf("stage %q not declared in attached ProtocolSpecV3", s.Subject.StageID), "reference declared stage")
-		}
-		if len(stSpec.AllowedWorkers) > 0 && !slices.Contains(stSpec.AllowedWorkers, s.Subject.WorkerID) {
-			return newValidationError(ErrReviewSlotSubjectMismatch, "worker_id", "subject worker_id not in stage allowed_workers", "use allowed worker")
-		}
-		if stSpec.Quorum != nil && *stSpec.Quorum != s.Subject.Quorum {
-			return newValidationError(ErrReviewSlotDecisionMismatch, "quorum", "subject quorum does not match stage quorum", "preserve signed spec quorum")
-		}
-		specPolicy := spec.ReviewPolicy
-		if stSpec.ReviewPolicy != nil {
-			specPolicy = *stSpec.ReviewPolicy
-		}
-		specPolicy.MinAverageScore = normalizeScore(specPolicy.MinAverageScore)
-		if specPolicy != s.Subject.ReviewPolicy {
-			return newValidationError(ErrReviewSlotDecisionMismatch, "review_policy", "subject review_policy does not match stage policy", "preserve signed spec review policy")
-		}
-
-		partByID := make(map[string]Public, len(spec.Participants))
-		for _, p := range spec.Participants {
-			partByID[p.ID()] = p
-		}
-		if wp, ok := partByID[s.Subject.WorkerID]; ok {
-			specWorkerPub = &wp
-		}
-		for _, ep := range s.Subject.EligiblePrincipals {
-			pid := ep.Principal.ID()
-			if len(stSpec.AllowedWitnesses) > 0 && !slices.Contains(stSpec.AllowedWitnesses, pid) {
-				return newValidationError(ErrReviewSlotUnauthorizedEligibility, "eligible_principals", fmt.Sprintf("eligible principal %s not in spec stage allowed_witnesses", pid), "do not expand eligibility beyond spec allowed_witnesses")
+		in.SpecStageFound = stSpec != nil
+		if stSpec != nil {
+			in.SpecWorkerAllowed = len(stSpec.AllowedWorkers) == 0 || slices.Contains(stSpec.AllowedWorkers, s.Subject.WorkerID)
+			in.SpecQuorumMatches = stSpec.Quorum == nil || *stSpec.Quorum == s.Subject.Quorum
+			specPolicy := spec.ReviewPolicy
+			if stSpec.ReviewPolicy != nil {
+				specPolicy = *stSpec.ReviewPolicy
 			}
-			if len(partByID) > 0 {
-				spPub, ok := partByID[pid]
-				if !ok || !slices.Equal(spPub.Signing, ep.Principal.Signing) {
-					return newValidationError(ErrReviewSlotUnauthorizedEligibility, "eligible_principals", fmt.Sprintf("eligible principal %s missing or mismatched in spec.participants", pid), "bind eligible principals to spec participants")
+			specPolicy.MinAverageScore = normalizeScore(specPolicy.MinAverageScore)
+			in.SpecPolicyMatches = specPolicy == s.Subject.ReviewPolicy
+			partByID := make(map[string]Public, len(spec.Participants))
+			for _, p := range spec.Participants {
+				partByID[p.ID()] = p
+			}
+			if wp, ok := partByID[s.Subject.WorkerID]; ok {
+				specWorkerPub = &wp
+			}
+			in.SpecEligibleWitnessesOk, in.SpecEligibleParticipantsOk = true, true
+			for _, ep := range s.Subject.EligiblePrincipals {
+				pid := ep.Principal.ID()
+				if len(stSpec.AllowedWitnesses) > 0 && !slices.Contains(stSpec.AllowedWitnesses, pid) {
+					in.SpecEligibleWitnessesOk = false
+				}
+				if len(partByID) > 0 {
+					if spPub, ok := partByID[pid]; !ok || !slices.Equal(spPub.Signing, ep.Principal.Signing) {
+						in.SpecEligibleParticipantsOk = false
+					}
 				}
 			}
 		}
 	}
-
-	if s.WorkerPublic != nil && specWorkerPub != nil && !slices.Equal(s.WorkerPublic.Signing, specWorkerPub.Signing) {
-		return newValidationError(ErrReviewSlotSettlement, "worker_public", "worker_public conflicts with spec participant key", "align worker public keys")
-	}
-
+	in.WorkerPubConflictsSpec = s.WorkerPublic != nil && specWorkerPub != nil && !slices.Equal(s.WorkerPublic.Signing, specWorkerPub.Signing)
+	var workerPub Public
 	if s.Report != nil {
 		rep := *s.Report
-		if rep.ProtocolID != s.Subject.ProtocolID || rep.SpecDigest != s.Subject.SpecDigest ||
-			rep.StageID != s.Subject.StageID || rep.WorkerID != s.Subject.WorkerID ||
-			rep.Digest != s.Subject.SelectedReportDigest {
-			return newValidationError(ErrReviewSlotSubjectMismatch, "report", "attached StageReport metadata or digest does not match ReviewSubject", "bind report to subject selected_report_digest")
+		in.ReportMetaMatches = rep.ProtocolID == s.Subject.ProtocolID && rep.SpecDigest == s.Subject.SpecDigest &&
+			rep.StageID == s.Subject.StageID && rep.WorkerID == s.Subject.WorkerID && rep.Digest == s.Subject.SelectedReportDigest
+		in.ReportFamilyMatches = s.Subject.WorkerModelFamily == "" || rep.ModelFamily == "" || rep.ModelFamily == s.Subject.WorkerModelFamily
+		in.ReportWorkOutcome = string(rep.WorkOutcome)
+		if s.WorkerPublic != nil {
+			workerPub, in.ReportHasWorkerPub = *s.WorkerPublic, true
+		} else if specWorkerPub != nil {
+			workerPub, in.ReportHasWorkerPub = *specWorkerPub, true
 		}
-		if s.Subject.WorkerModelFamily != "" && rep.ModelFamily != "" && rep.ModelFamily != s.Subject.WorkerModelFamily {
-			return newValidationError(ErrReviewSlotSubjectMismatch, "report.model_family", "report model_family conflicts with subject worker_model_family", "preserve worker model family")
+	}
+	if res, err := reviewcore.TryCheckSettlementSpecAndReport(in); err != nil || !res.Ok {
+		if err == nil {
+			return mapReviewErr(res.Err, ErrReviewSlotSettlement)
 		}
-		var workerPub Public
-		switch {
-		case s.WorkerPublic != nil:
-			workerPub = *s.WorkerPublic
-		case specWorkerPub != nil:
-			workerPub = *specWorkerPub
-		default:
-			return newValidationError(ErrReviewSlotSettlement, "worker_public", "attached StageReport requires worker_public or spec.participants entry", "supply worker Public key to verify report")
-		}
-		if err := VerifyStageReport(workerPub, rep); err != nil {
-			return err
-		}
-		if s.TerminalResult.Outcome == TaskAccepted && !acceptedReportWorkOutcomeOK(rep.WorkOutcome) {
-			return newValidationError(ErrReviewSlotDecisionMismatch, "report.work_outcome", fmt.Sprintf("accepted settlement conflicts with stage report work_outcome %q", rep.WorkOutcome), "do not settle non-completed report as accepted")
-		}
+		return ErrReviewSlotSettlement
+	}
+	if s.Report != nil {
+		return VerifyStageReport(workerPub, *s.Report)
 	}
 	return nil
 }
 
-func checkSelectedAssignmentsMatch(subject ReviewSubject, selectedSlice []AssignmentTransition, selectedMap map[string]AssignmentTransition) error {
-	if len(selectedSlice) != len(selectedMap) {
-		return newValidationError(ErrReviewSlotSettlement, "selected_assignments", fmt.Sprintf("selected_assignments count %d does not match transition slot count %d", len(selectedSlice), len(selectedMap)), "include exact terminal selected assignment for every assigned slot")
-	}
+func checkSelectedAssignmentsMatch(_ ReviewSubject, selectedSlice []AssignmentTransition, selectedMap map[string]AssignmentTransition) error {
+	items := make([]reviewcore.SelectedAssignmentCheckItem, len(selectedSlice))
 	for i, sel := range selectedSlice {
 		want, ok := selectedMap[sel.SlotID]
-		if !ok {
-			return newValidationError(ErrReviewSlotSettlement, fmt.Sprintf("selected_assignments[%d]", i), fmt.Sprintf("selected assignment for slot %q has no transition history", sel.SlotID), "record initial and replacement transitions")
+		digOK := false
+		if ok {
+			d1, e1 := sel.Digest()
+			if e1 != nil {
+				return e1
+			}
+			d2, e2 := want.Digest()
+			if e2 != nil {
+				return e2
+			}
+			digOK = d1 == d2
 		}
-		selDigest, err := sel.Digest()
-		if err != nil {
-			return err
+		items[i] = reviewcore.SelectedAssignmentCheckItem{SlotId: sel.SlotID, FoundInMap: ok, DigestMatches: digOK}
+	}
+	if res, err := reviewcore.TryCheckSelectedAssignmentsMatch(items, int64(len(selectedMap))); err != nil || !res.Ok {
+		if err == nil {
+			return mapReviewErr(res.Err, ErrReviewSlotSettlement)
 		}
-		wantDigest, err := want.Digest()
-		if err != nil {
-			return err
-		}
-		if selDigest != wantDigest {
-			return newValidationError(ErrReviewSlotFork, fmt.Sprintf("selected_assignments[%d]", i), fmt.Sprintf("selected assignment for slot %q (epoch %d) does not match latest transition (epoch %d)", sel.SlotID, sel.NextEpoch, want.NextEpoch), "select the terminal assignment from ordered transitions")
-		}
+		return ErrReviewSlotSettlement
 	}
 	return nil
 }
@@ -1029,67 +865,43 @@ func verifyCountedSlotVerdicts(
 	subjectDigest string,
 	selectedMap map[string]AssignmentTransition,
 	eligibleByID map[string]ReviewEligiblePrincipal,
-) (
-	graded []GradedReview,
-	receipts []ReviewSlotVerdictReceipt,
-	reviewing []string,
-	dissenting []string,
-	missingSlots []string,
-	err error,
-) {
-	graded = make([]GradedReview, 0, len(s.Verdicts))
-	receipts = make([]ReviewSlotVerdictReceipt, 0, len(s.Verdicts))
-	seenReviewers := make(map[string]string, len(s.Verdicts))
-	votedSlots := make(map[string]bool, len(s.Verdicts))
-
+) ([]GradedReview, []ReviewSlotVerdictReceipt, []string, []string, []string, error) {
+	items := make([]reviewcore.CountedVerdictCheckItem, len(s.Verdicts))
 	for i, v := range s.Verdicts {
-		sel, ok := selectedMap[v.SlotID]
-		if !ok {
-			return nil, nil, nil, nil, nil, newValidationError(ErrReviewSlotTransition, fmt.Sprintf("verdicts[%d].slot_id", i), fmt.Sprintf("verdict references slot %q without selected assignment", v.SlotID), "record assignment transition before verdict")
+		sel, hasSel := selectedMap[v.SlotID]
+		_, eligOK := eligibleByID[v.ReviewerID]
+		items[i] = reviewcore.CountedVerdictCheckItem{
+			SlotId: v.SlotID, ReviewerId: v.ReviewerID, HasSelected: hasSel,
+			VerdictEpoch: v.AssignmentEpoch, SelectedEpoch: sel.NextEpoch,
+			ReviewerEligible: eligOK, Approve: v.Approve, Severity: string(v.Severity),
 		}
-		if v.AssignmentEpoch != sel.NextEpoch {
-			if v.AssignmentEpoch < sel.NextEpoch {
-				return nil, nil, nil, nil, nil, newValidationError(ErrReviewSlotStaleEpoch, fmt.Sprintf("verdicts[%d].assignment_epoch", i), fmt.Sprintf("counted verdict on slot %q binds stale epoch %d (selected epoch %d)", v.SlotID, v.AssignmentEpoch, sel.NextEpoch), "reject stale-epoch votes and transitions after counted verdicts")
-			}
-			return nil, nil, nil, nil, nil, newValidationError(ErrReviewSlotSkippedEpoch, fmt.Sprintf("verdicts[%d].assignment_epoch", i), fmt.Sprintf("counted verdict epoch %d exceeds selected epoch %d", v.AssignmentEpoch, sel.NextEpoch), "bind verdict to selected assignment epoch")
-		}
+	}
+	sumRes, serr := reviewcore.TryCheckCountedVerdictsBatch(declaredSlotIDs(s.Subject.Slots), items, s.Subject.ReviewPolicy.BlockOnCritical)
+	if serr != nil {
+		return nil, nil, nil, nil, nil, ErrReviewSlotVerdict
+	}
+	if !sumRes.Ok {
+		return nil, nil, nil, nil, nil, mapReviewErr(sumRes.Err, ErrReviewSlotVerdict)
+	}
+	graded := make([]GradedReview, 0, len(s.Verdicts))
+	receipts := make([]ReviewSlotVerdictReceipt, 0, len(s.Verdicts))
+	for i, v := range s.Verdicts {
+		sel := selectedMap[v.SlotID]
 		selDigest, err := sel.Digest()
 		if err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
-		ep, ok := eligibleByID[v.ReviewerID]
-		if !ok {
-			return nil, nil, nil, nil, nil, newValidationError(ErrReviewSlotUnauthorizedEligibility, fmt.Sprintf("verdicts[%d].reviewer_id", i), fmt.Sprintf("reviewer %s not in subject.eligible_principals", v.ReviewerID), "use preauthorized principal")
-		}
-		if prevSlot, dup := seenReviewers[v.ReviewerID]; dup {
-			return nil, nil, nil, nil, nil, newValidationError(ErrReviewSlotDuplicatePrincipal, fmt.Sprintf("verdicts[%d].reviewer_id", i), fmt.Sprintf("principal %s voted on both %q and %q", v.ReviewerID, prevSlot, v.SlotID), "reject duplicate principals across slots")
-		}
-		if err := verifyReviewSlotVerdictPrecomputed(ep.Principal, s.Subject, subjectDigest, sel, selDigest, v); err != nil {
+		if err := verifyReviewSlotVerdictPrecomputed(eligibleByID[v.ReviewerID].Principal, s.Subject, subjectDigest, sel, selDigest, v); err != nil {
 			return nil, nil, nil, nil, nil, fmt.Errorf("verdicts[%d]: %w", i, err)
 		}
 		rawV, err := EncodeReviewSlotVerdictCanonical(v)
 		if err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
-		seenReviewers[v.ReviewerID] = v.SlotID
-		votedSlots[v.SlotID] = true
 		graded = append(graded, v.toGradedReview())
 		receipts = append(receipts, computeReviewSlotVerdictReceipt(subjectDigest, v, rawV, true))
-		reviewing = append(reviewing, v.ReviewerID)
-		if !v.Approve || v.Severity.IsBlocking(s.Subject.ReviewPolicy) {
-			dissenting = append(dissenting, v.ReviewerID)
-		}
 	}
-
-	slices.Sort(reviewing)
-	slices.Sort(dissenting)
-	for _, sl := range s.Subject.Slots {
-		if !votedSlots[sl.SlotID] {
-			missingSlots = append(missingSlots, sl.SlotID)
-		}
-	}
-	slices.Sort(missingSlots)
-	return graded, receipts, reviewing, dissenting, missingSlots, nil
+	return graded, receipts, sumRes.Val.Reviewing, sumRes.Val.Dissenting, sumRes.Val.MissingSlots, nil
 }
 
 func verifyLateAuditSlotVerdicts(
@@ -1105,31 +917,26 @@ func verifyLateAuditSlotVerdicts(
 	var hasBlocking bool
 	var blockingPrincipals []string
 	for i, lv := range s.LateAuditVerdicts {
-		sel, ok := selectedMap[lv.SlotID]
-		if !ok {
-			return false, nil, newValidationError(ErrReviewSlotTransition, fmt.Sprintf("late_audit_verdicts[%d].slot_id", i), "late audit verdict references unassigned slot", "reference assigned slot")
-		}
-		if lv.AssignmentEpoch >= sel.NextEpoch {
-			return false, nil, newValidationError(ErrReviewSlotStaleEpoch, fmt.Sprintf("late_audit_verdicts[%d].assignment_epoch", i), fmt.Sprintf("late audit epoch %d must be strictly less than selected epoch %d", lv.AssignmentEpoch, sel.NextEpoch), "only fenced prior-epoch verdicts belong in late_audit_verdicts")
-		}
+		sel, hasSel := selectedMap[lv.SlotID]
 		hist := bySlot[lv.SlotID]
 		idx := slices.IndexFunc(hist, func(t AssignmentTransition) bool { return t.NextEpoch == lv.AssignmentEpoch })
-		if idx < 0 {
-			return false, nil, newValidationError(ErrReviewSlotTransition, fmt.Sprintf("late_audit_verdicts[%d].assignment_epoch", i), "historical transition missing for late audit verdict", "include complete transition history")
+		ep, eligOK := eligibleByID[lv.ReviewerID]
+		stepRes, serr := reviewcore.TryCheckLateAuditVerdictStep(hasSel, lv.AssignmentEpoch, sel.NextEpoch, idx >= 0, eligOK, lv.Approve, string(lv.Severity), s.Subject.ReviewPolicy.BlockOnCritical)
+		if serr != nil {
+			return false, nil, ErrReviewSlotVerdict
+		}
+		if !stepRes.Ok {
+			return false, nil, mapReviewErr(stepRes.Err, ErrReviewSlotVerdict)
 		}
 		histTr := hist[idx]
 		histDigest, err := histTr.Digest()
 		if err != nil {
 			return false, nil, err
 		}
-		ep, ok := eligibleByID[lv.ReviewerID]
-		if !ok {
-			return false, nil, newValidationError(ErrReviewSlotUnauthorizedEligibility, fmt.Sprintf("late_audit_verdicts[%d].reviewer_id", i), "late reviewer not in subject.eligible_principals", "use preauthorized principal")
-		}
 		if err := verifyReviewSlotVerdictPrecomputed(ep.Principal, s.Subject, subjectDigest, histTr, histDigest, lv); err != nil {
 			return false, nil, fmt.Errorf("late_audit_verdicts[%d]: %w", i, err)
 		}
-		if !lv.Approve || lv.Severity.IsBlocking(s.Subject.ReviewPolicy) {
+		if stepRes.Val {
 			hasBlocking = true
 			if !slices.Contains(blockingPrincipals, lv.ReviewerID) {
 				blockingPrincipals = append(blockingPrincipals, lv.ReviewerID)
@@ -1167,76 +974,55 @@ func verifySettlementOutcomeAndTerminal(
 	hasLateBlocking bool,
 ) error {
 	tr := s.TerminalResult
-	if tr.GoalID != s.Subject.GoalID || tr.TaskID != s.Subject.TaskID ||
-		tr.WorkGeneration != s.Subject.WorkGeneration || tr.ProtocolID != s.Subject.ProtocolID ||
-		tr.SpecDigest != s.Subject.SpecDigest || tr.StageID != s.Subject.StageID ||
-		tr.SubjectDigest != subjectDigest || tr.SelectedReportDigest != s.Subject.SelectedReportDigest {
-		return newValidationError(ErrReviewSlotSubjectMismatch, "terminal_result", "terminal_result metadata does not match ReviewSubject", "bind terminal_result to subject")
+	inManifest := normalizeEvidenceManifest(s.Subject.ReviewInputManifest)
+	var outPairs []reviewcore.ArtifactPair
+	coreMatch, outputsMatch := false, false
+	if s.OutputManifest != nil {
+		coreMatch = s.OutputManifest.MethodHash == inManifest.MethodHash &&
+			slices.Equal(s.OutputManifest.Inputs, inManifest.Inputs) &&
+			slices.Equal(s.OutputManifest.Claims, inManifest.Claims)
+		outputsMatch = slices.Equal(s.OutputManifest.Outputs, inManifest.Outputs)
+		outPairs = make([]reviewcore.ArtifactPair, len(s.OutputManifest.Outputs))
+		for i, na := range s.OutputManifest.Outputs {
+			outPairs[i] = reviewcore.ArtifactPair{Slot: na.Name, Digest: na.Ref.Digest}
+		}
 	}
-
-	hasDissent := len(dissenting) > 0
-	if tr.HasWitnessDissent != hasDissent || !slices.Equal(tr.DissentingWitnesses, dissenting) {
-		return newValidationError(ErrReviewSlotMissingDissent, "terminal_result.dissenting_witnesses", "terminal_result dissent summary omits or mismatches verified dissenting verdicts", "preserve exact dissenting witness IDs")
+	res, err := reviewcore.TryVerifySettlementOutcomeAndTerminal(reviewcore.SettlementOutcomeCheck{
+		MetaMatches: tr.GoalID == s.Subject.GoalID && tr.TaskID == s.Subject.TaskID &&
+			tr.WorkGeneration == s.Subject.WorkGeneration && tr.ProtocolID == s.Subject.ProtocolID &&
+			tr.SpecDigest == s.Subject.SpecDigest && tr.StageID == s.Subject.StageID &&
+			tr.SubjectDigest == subjectDigest && tr.SelectedReportDigest == s.Subject.SelectedReportDigest,
+		TrHasDissent: tr.HasWitnessDissent, TrDissenting: tr.DissentingWitnesses, ExpectedDissenting: dissenting,
+		TrReviewing: tr.ReviewingWitnesses, ExpectedReviewing: reviewing,
+		TrMissingSlots: tr.MissingSlots, ExpectedMissingSlots: missingSlots,
+		TrOutcome: string(tr.Outcome), EvalStatus: string(eval.Status),
+		QuorumRequiredM: int64(s.Subject.Quorum.RequiredM), QuorumTotalN: int64(s.Subject.Quorum.TotalN),
+		HasOutputManifest: s.OutputManifest != nil, OutputManifestCoreMatches: coreMatch,
+		InputManifestHasOutputs: len(inManifest.Outputs) > 0, OutputManifestOutputsMatch: outputsMatch,
+		TrArtifacts: toArtifactPairs(tr.Artifacts), OutputManifestOutputs: outPairs, HasLateBlocking: hasLateBlocking,
+	})
+	if err != nil {
+		return ErrReviewSlotSettlement
 	}
-	if !slices.Equal(tr.ReviewingWitnesses, reviewing) {
-		return newValidationError(ErrReviewSlotSettlement, "terminal_result.reviewing_witnesses", "terminal_result.reviewing_witnesses does not match counted verdicts", "list all counted reviewing principals")
-	}
-	if !slices.Equal(tr.MissingSlots, missingSlots) {
-		return newValidationError(ErrReviewSlotSettlement, "terminal_result.missing_slots", "terminal_result.missing_slots does not match unreviewed subject slots", "record exact missing slots")
-	}
-
-	switch tr.Outcome {
-	case TaskAccepted:
-		if eval.Status != QuorumAccepted {
-			return newValidationError(ErrReviewSlotDecisionMismatch, "terminal_result.outcome", fmt.Sprintf("accepted outcome conflicts with quorum status %q (%s)", eval.Status, eval.Reason), "set outcome=accepted only when QuorumAccepted holds")
-		}
-		if s.Subject.Quorum.RequiredM == s.Subject.Quorum.TotalN && len(missingSlots) > 0 {
-			return newValidationError(ErrReviewSlotSettlement, "verdicts", fmt.Sprintf("unanimous quorum missing slot verdicts: %v", missingSlots), "include all required slot verdicts")
-		}
-		if s.OutputManifest == nil {
-			return newValidationError(ErrReviewSlotSettlement, "output_manifest", "accepted settlement requires output_manifest", "attach validated EvidenceManifest")
-		}
-		inManifest := normalizeEvidenceManifest(s.Subject.ReviewInputManifest)
-		if s.OutputManifest.MethodHash != inManifest.MethodHash ||
-			!slices.Equal(s.OutputManifest.Inputs, inManifest.Inputs) ||
-			!slices.Equal(s.OutputManifest.Claims, inManifest.Claims) {
-			return newValidationError(ErrReviewSlotSubjectMismatch, "output_manifest", "output_manifest method/inputs/claims diverge from reviewed ReviewInputManifest", "do not mutate reviewed manifest inputs or method")
-		}
-		if len(inManifest.Outputs) > 0 && !slices.Equal(s.OutputManifest.Outputs, inManifest.Outputs) {
-			return newValidationError(ErrReviewSlotSubjectMismatch, "output_manifest.Outputs", "output_manifest outputs diverge from reviewed ReviewInputManifest.Outputs", "cannot swap unreviewed outputs after review")
-		}
-		for _, art := range tr.Artifacts {
-			if !slices.ContainsFunc(s.OutputManifest.Outputs, func(na NamedArtifact) bool {
-				return na.Name == art.Slot && na.Ref.Digest == art.Digest
-			}) {
-				return newValidationError(ErrReviewSlotSettlement, "terminal_result.artifacts", fmt.Sprintf("artifact %q not backed by output_manifest.Outputs", art.Slot), "back every returned artifact in output_manifest")
-			}
-		}
-
-	case TaskRejected:
-		if eval.Status != QuorumRejected {
-			return newValidationError(ErrReviewSlotDecisionMismatch, "terminal_result.outcome", fmt.Sprintf("rejected outcome conflicts with quorum status %q (%s)", eval.Status, eval.Reason), "set outcome=rejected only when QuorumRejected holds")
-		}
-		if len(tr.Artifacts) > 0 {
-			if s.OutputManifest == nil {
-				return newValidationError(ErrReviewSlotSettlement, "output_manifest", "rejected artifacts require output_manifest", "attach output_manifest backing failure artifacts")
-			}
-			for _, art := range tr.Artifacts {
-				if !slices.ContainsFunc(s.OutputManifest.Outputs, func(na NamedArtifact) bool {
-					return na.Name == art.Slot && na.Ref.Digest == art.Digest
-				}) {
-					return newValidationError(ErrReviewSlotSettlement, "terminal_result.artifacts", fmt.Sprintf("rejected artifact %q not backed by output_manifest.Outputs", art.Slot), "back every artifact in output_manifest")
+	if !res.Ok {
+		base := mapReviewErr(res.Err, ErrReviewSlotSettlement)
+		if errors.Is(base, ErrReviewSlotDecisionMismatch) {
+			switch tr.Outcome {
+			case TaskAccepted:
+				if eval.Status != QuorumAccepted {
+					return newValidationError(ErrReviewSlotDecisionMismatch, "terminal_result.outcome", fmt.Sprintf("accepted outcome conflicts with quorum status %q (%s)", eval.Status, eval.Reason), "set outcome=accepted only when QuorumAccepted holds")
+				}
+			case TaskRejected:
+				if eval.Status != QuorumRejected {
+					return newValidationError(ErrReviewSlotDecisionMismatch, "terminal_result.outcome", fmt.Sprintf("rejected outcome conflicts with quorum status %q (%s)", eval.Status, eval.Reason), "set outcome=rejected only when QuorumRejected holds")
+				}
+			case TaskIncomplete:
+				if eval.Status != QuorumPending && (!hasLateBlocking || eval.Status == QuorumRejected) {
+					return newValidationError(ErrReviewSlotDecisionMismatch, "terminal_result.outcome", fmt.Sprintf("incomplete outcome conflicts with quorum status %q (%s)", eval.Status, eval.Reason), "use incomplete only for pending quorum or late-blocking hold")
 				}
 			}
 		}
-
-	case TaskIncomplete:
-		if eval.Status != QuorumPending && (!hasLateBlocking || eval.Status == QuorumRejected) {
-			return newValidationError(ErrReviewSlotDecisionMismatch, "terminal_result.outcome", fmt.Sprintf("incomplete outcome conflicts with quorum status %q (%s)", eval.Status, eval.Reason), "use incomplete only for pending quorum or late-blocking hold")
-		}
-		if len(tr.Artifacts) > 0 {
-			return newValidationError(ErrReviewSlotSettlement, "terminal_result.artifacts", "incomplete review-slot settlement must not publish terminal artifacts", "clear terminal artifacts when incomplete")
-		}
+		return base
 	}
 	return nil
 }

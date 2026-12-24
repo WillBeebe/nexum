@@ -3,7 +3,9 @@ package adapter
 import (
 	"errors"
 	"time"
+	"unicode/utf8"
 
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -78,14 +80,50 @@ type RetryPolicy struct {
 	MaxBackoff     time.Duration
 }
 
+var adapterCoreErrs = map[string]error{
+	"ErrQuota":              ErrQuota,
+	"ErrDefinitive":         ErrDefinitive,
+	"ErrTenant":             ErrTenant,
+	"ErrForeign":            ErrForeign,
+	"ErrLostResponse":       ErrLostResponse,
+	"ErrFenced":             ErrFenced,
+	"ErrActivation":         ErrActivation,
+	"ErrEffectUnknown":      ErrEffectUnknown,
+	"ErrAdmissionStopped":   ErrAdmissionStopped,
+	"ErrCorrupt":            ErrCorrupt,
+	"ErrNotFound":           ErrNotFound,
+	"ErrConflict":           ErrConflict,
+	"ErrUnresolved":         ErrUnresolved,
+	"ErrVersion":            ErrVersion,
+	"ErrItem":               ErrItem,
+	"ErrResponse":           ErrResponse,
+	"ErrEffectReexecute":    ErrEffectReexecute,
+	"ErrConcurrentOwner":    ErrConcurrentOwner,
+	"ErrNotDue":             ErrNotDue,
+	"ErrGenerationOverflow": ErrGenerationOverflow,
+	"ErrWireKindMismatch":   nex.ErrWireKindMismatch,
+}
+
+func mapAdapterErr(code string, fallback error) error {
+	if err, ok := adapterCoreErrs[code]; ok {
+		return err
+	}
+	return fallback
+}
+
+func boundUTF8(s string, maxLen int) (string, bool) {
+	if !utf8.ValidString(s) || len(s) > maxLen {
+		return "", false
+	}
+	return s, true
+}
+
 func (p RetryPolicy) normalized() RetryPolicy {
-	if p.InitialBackoff <= 0 {
-		p.InitialBackoff = 50 * time.Millisecond
+	res, err := adaptercore.TryRetryNormalizeAndBackoffNs(int64(p.InitialBackoff), int64(p.MaxBackoff), 1)
+	if err != nil {
+		return RetryPolicy{InitialBackoff: 50 * time.Millisecond, MaxBackoff: 2 * time.Second}
 	}
-	if p.MaxBackoff <= 0 {
-		p.MaxBackoff = 2 * time.Second
-	}
-	return p
+	return RetryPolicy{InitialBackoff: time.Duration(res.F0), MaxBackoff: time.Duration(res.F1)}
 }
 
 // OutboundItem is persisted before send. It never contains signing or storage keys.
@@ -126,7 +164,13 @@ type AuthenticatedResponse struct {
 // WorkSucceeded is a convenience predicate over an already validated index.
 // It is not authentication of caller-built JSON.
 func WorkSucceeded(v nex.ProtocolV3DerivedIndex) bool {
-	return v.Outcome == nex.TaskAccepted && v.ProtocolPhase == "complete" && v.TerminalHead != ""
+	out, ok1 := boundUTF8(string(v.Outcome), 32)
+	ph, ok2 := boundUTF8(v.ProtocolPhase, 32)
+	if !ok1 || !ok2 {
+		return false
+	}
+	ok, err := adaptercore.TryWorkSucceeded(out, ph, v.TerminalHead != "")
+	return err == nil && ok
 }
 
 type ViewSnapshot struct {

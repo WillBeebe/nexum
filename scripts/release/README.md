@@ -28,9 +28,10 @@ tools=$(mktemp -d)
 for project in nexum comlink nectere; do
   (cd "$repos/$project" && GOWORK=off go mod download)
 done
-for tool in speculum vestigium fabrica legatus; do
+for tool in speculum vestigium fabrica; do
   (cd "$repos/$tool" && GOWORK=off go build -o "$tools/$tool" "./cmd/$tool")
 done
+(cd "$repos/nectere" && GOWORK=off go build -o "$tools/dag-ctl" ./cmd/dag-ctl)
 ```
 
 From Nexum, run the checks using a new output directory. Pass tags or full
@@ -64,7 +65,7 @@ replacement removed.
   proof and the conclusion must become stale. The original graph stays
   intact. The 24-hour claim expiry applies to reuse decisions. Use the
   evaluation time in `graph/vestigium.json` to inspect the historical result.
-- **Legatus** renders the six reports. The dashboard is a local summary.
+- **dag-ctl export** (`dag-ctl export --html`) renders the six reports. The dashboard is a local summary.
   Keep the original evidence and independently retain the pins for later
   verification. Reports from an untrusted directory can be replaced together.
 
@@ -98,7 +99,7 @@ and compile to `scripts/release/policy_fari_gen.go` via `faric go -package relea
 ## Test the runner
 
 ```sh
-VESTIGIUM="$tools/vestigium" LEGATUS="$tools/legatus" \
+VESTIGIUM="$tools/vestigium" DAG_CTL="$tools/dag-ctl" \
   go test -v ./scripts/release/...
 ```
 

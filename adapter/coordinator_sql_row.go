@@ -9,7 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
+
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
 )
 
 func (c *SQLCoordinator) initSchemaAndRow(ctx context.Context) error {
@@ -150,38 +151,18 @@ func (c *SQLCoordinator) openToken(row sqlLeaseRow) ([]byte, error) {
 }
 
 func (c *SQLCoordinator) validateRow(row sqlLeaseRow) error {
-	if row.version != Version {
-		return ErrVersion
-	}
-	switch row.admission {
-	case coordAdmissionOpen, coordAdmissionStopped:
-	default:
+	st, ok := row.toLeaseState()
+	if !ok {
 		return ErrCorrupt
 	}
-	switch row.state {
-	case coordStateUnissued:
-		if row.generation != 0 || row.ownerID != "" || len(row.tokenSHA256) != 0 || len(row.sealedToken) == 0 || row.fenceProof || row.admission != coordAdmissionStopped || row.checkpointSet {
-			return ErrCorrupt
-		}
-	case coordStateActive:
-		if row.generation == 0 || validateID(row.ownerID) != nil || len(row.tokenSHA256) != 32 || len(row.sealedToken) == 0 || row.fenceProof {
-			return ErrCorrupt
-		}
-	case coordStateFencedUnproven:
-		if row.generation == 0 || validateID(row.ownerID) != nil || len(row.tokenSHA256) != 32 || len(row.sealedToken) == 0 || row.fenceProof || row.admission != coordAdmissionStopped {
-			return ErrCorrupt
-		}
-	case coordStateFencedProven:
-		if row.generation == 0 || validateID(row.ownerID) != nil || len(row.tokenSHA256) != 32 || len(row.sealedToken) == 0 || !row.fenceProof || row.admission != coordAdmissionStopped {
-			return ErrCorrupt
-		}
-	default:
+	res, fErr := adaptercore.TryLeaseValidateRecord(
+		int64(row.version), st, 0, int64(len(row.tokenSHA256)), true, len(row.sealedToken) > 0, false,
+	)
+	if fErr != nil {
 		return ErrCorrupt
 	}
-	if row.checkpointSet {
-		if row.checkpointHead == "" || strings.TrimSpace(row.checkpointHead) == "" || row.checkpointGen != row.generation {
-			return ErrCorrupt
-		}
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrCorrupt)
 	}
 	plain, err := c.openToken(row)
 	if err != nil {

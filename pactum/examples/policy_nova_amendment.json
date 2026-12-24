@@ -1,0 +1,28 @@
+{
+  "schema": "pactum-policy/v1",
+  "party_id": "nova-executor",
+  "tools": {
+    "allowed": ["go-test", "read-file", "static-check", "write-patch"],
+    "required": ["static-check"]
+  },
+  "data_regions": ["ap-northeast", "us-west"],
+  "budget": {
+    "currency": "USD",
+    "min_cents": 12000,
+    "max_cents": 20000
+  },
+  "completion_window": {
+    "earliest": "2026-12-14T12:00:00Z",
+    "latest": "2026-12-16T12:00:00Z",
+    "min_duration_seconds": 7200,
+    "max_duration_seconds": 86400
+  },
+  "review": {
+    "min_reviewers": 2,
+    "max_reviewers": 3,
+    "require_independent_witness": true,
+    "require_human_approval": false,
+    "allowed_modes": ["repro_check", "witness_attestation"],
+    "required_modes": ["repro_check"]
+  }
+}

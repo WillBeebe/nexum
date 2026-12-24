@@ -1,0 +1,1043 @@
+fari 5
+export application adaptercore
+
+profile
+  name "nex_adaptercore"
+  max_loop_steps 262144
+  max_alloc_bytes 67108864
+  max_call_depth 64
+  allow_float64 false
+end
+
+export record LeaseState
+  state: Utf8<0, 32>
+  generation: UInt64
+  owner_id: Utf8<0, 256>
+  admission: Utf8<0, 32>
+  checkpoint_set: Bool
+  checkpoint_gen: UInt64
+  checkpoint_head_nonblank: Bool
+  fence_proof: Bool
+  inflight: Int64
+  has_token: Bool
+end
+
+export record EffectMeta
+  version: Int64
+  tenant: Utf8<0, 256>
+  effect_id: Utf8<0, 256>
+  agreement_id: Utf8<0, 256>
+  digest: Utf8<0, 128>
+  phase: Utf8<0, 32>
+  status: Utf8<0, 32>
+  attempts: Int64
+  confirmed: Bool
+  has_confirm_evidence: Bool
+  clear_confirm_evidence: Bool
+  set_legacy_evidence: Bool
+  legacy: Bool
+  reconcile: Bool
+end
+
+export record EffectNormalizeOut
+  rec: EffectMeta
+  rewrite: Bool
+end
+
+export record EffectQueryClass
+  lookup: Utf8<0, 32>
+  gate_current: Bool
+  host_disposition: Utf8<0, 32>
+end
+
+export record EffectActionOut
+  action: Utf8<0, 32>
+  next_phase: Utf8<0, 32>
+  evidence: Utf8<0, 256>
+  err_code: Utf8<0, 64>
+  retry_dispatch: Bool
+end
+
+export record MemDestMutateOut
+  outcome: Utf8<0, 32>
+  err_code: Utf8<0, 64>
+  arm: Bool
+  next_count: Int64
+  next_confirmed: Bool
+  next_known: Bool
+  clear_lose_next: Bool
+  store_entry: Bool
+end
+
+export record OutboxDecision
+  next_status: Utf8<0, 32>
+  set_original: Bool
+  clear_candidate: Bool
+  set_candidate: Bool
+  clear_next_try: Bool
+  err_code: Utf8<0, 64>
+end
+
+pure fn cat256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Utf8<0, 256>
+  let r: Result<Utf8<0, 256>, Unit> = a.concat(b)
+  match r Ok(s) -> s Err(_) -> a end
+end
+
+pure fn has_forbidden_id_byte(s: Utf8<0, 256>) -> Bool
+  let n: UInt64 = s.byte_len()
+  repeat max_iters 257 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if b == 47u8 || b == 92u8 || b == 0u8 then
+      break true
+    end
+    let next_i: UInt64 = i + 1u64
+    continue(next_i)
+  end
+end
+
+export pure fn validate_id(id: Utf8<0, 256>) -> Result<Unit, Utf8<0, 32>>
+  let bl: UInt64 = id.byte_len()
+  if bl < 1u64 || bl > 128u64 then
+    return Err("ErrItem")
+  end
+  if !id.trim().eq(id) then
+    return Err("ErrItem")
+  end
+  if has_forbidden_id_byte(id) then
+    return Err("ErrItem")
+  end
+  Ok(())
+end
+
+export pure fn validate_vault_filename(name: Utf8<0, 256>) -> Result<Unit, Utf8<0, 32>>
+  let bl: UInt64 = name.byte_len()
+  if bl < 1u64 || bl > 200u64 then
+    return Err("ErrItem")
+  end
+  if !name.trim().eq(name) then
+    return Err("ErrItem")
+  end
+  if name.eq(".") || name.eq("..") || has_forbidden_id_byte(name) then
+    return Err("ErrItem")
+  end
+  if name.starts_with(".pending-") || name.ends_with(".lock") then
+    return Err("ErrItem")
+  end
+  Ok(())
+end
+
+export pure fn lease_validate_record(
+  version: Int64,
+  st: LeaseState,
+  token_len: Int64,
+  token_sha_len: Int64,
+  require_sealed_token: Bool,
+  has_sealed_token: Bool,
+  token_hash_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if version != 1i64 then
+    return Err("ErrVersion")
+  end
+  if !st.admission.eq("open") && !st.admission.eq("stopped") then
+    return Err("ErrCorrupt")
+  end
+  if st.state.eq("unissued") then
+    if st.generation != 0u64 || !st.owner_id.eq("") || st.fence_proof || !st.admission.eq("stopped") || st.checkpoint_set then
+      return Err("ErrCorrupt")
+    end
+    if require_sealed_token then
+      if token_sha_len != 0i64 || !has_sealed_token then
+        return Err("ErrCorrupt")
+      end
+    else
+      if token_len != 0i64 then
+        return Err("ErrCorrupt")
+      end
+    end
+  else
+    if !st.state.eq("active") && !st.state.eq("fenced_unproven") && !st.state.eq("fenced_proven") then
+      return Err("ErrCorrupt")
+    end
+    if st.generation == 0u64 then
+      return Err("ErrCorrupt")
+    end
+    match validate_id(st.owner_id)
+      Ok(_) -> ()
+      Err(_) -> do return Err("ErrCorrupt") end
+    end
+    if require_sealed_token then
+      if token_sha_len != 32i64 || !has_sealed_token then
+        return Err("ErrCorrupt")
+      end
+    else
+      if token_len != 32i64 || !token_hash_matches then
+        return Err("ErrCorrupt")
+      end
+    end
+    if st.state.eq("active") then
+      if st.fence_proof then
+        return Err("ErrCorrupt")
+      end
+    else
+      if st.state.eq("fenced_unproven") then
+        if st.fence_proof || !st.admission.eq("stopped") then
+          return Err("ErrCorrupt")
+        end
+      else
+        if !st.fence_proof || !st.admission.eq("stopped") then
+          return Err("ErrCorrupt")
+        end
+      end
+    end
+  end
+  if st.checkpoint_set then
+    if !st.checkpoint_head_nonblank || st.checkpoint_gen != st.generation then
+      return Err("ErrCorrupt")
+    end
+  end
+  Ok(())
+end
+
+export pure fn lease_effective_admission(st: LeaseState) -> Utf8<0, 32>
+  if st.admission.eq("draining") then
+    return "draining"
+  end
+  if st.admission.eq("stopped") then
+    return "stopped"
+  end
+  if !st.state.eq("active") then
+    return "stopped"
+  end
+  "open"
+end
+
+export pure fn lease_check_current(st: LeaseState) -> Result<Unit, Utf8<0, 32>>
+  if !st.state.eq("active") || st.generation == 0u64 || !st.has_token || st.owner_id.eq("") then
+    return Err("ErrFenced")
+  end
+  Ok(())
+end
+
+export pure fn lease_check_historical(st: LeaseState) -> Result<Unit, Utf8<0, 32>>
+  if !st.state.eq("fenced_proven") && !st.state.eq("fenced_unproven") then
+    return Err("ErrFenced")
+  end
+  if st.generation == 0u64 || !st.has_token then
+    return Err("ErrFenced")
+  end
+  Ok(())
+end
+
+export pure fn lease_step_issue(st: LeaseState, owner: Utf8<0, 256>, max_gen: UInt64) -> Result<LeaseState, Utf8<0, 32>>
+  validate_id(owner)?
+  if st.state.eq("active") then
+    return Err("ErrConcurrentOwner")
+  end
+  if !st.state.eq("unissued") || st.generation != 0u64 then
+    return Err("ErrActivation")
+  end
+  if st.generation >= max_gen then
+    return Err("ErrGenerationOverflow")
+  end
+  Ok(LeaseState {
+    state: "active",
+    generation: st.generation + 1u64,
+    owner_id: owner,
+    admission: "open",
+    checkpoint_set: false,
+    checkpoint_gen: 0u64,
+    checkpoint_head_nonblank: false,
+    fence_proof: false,
+    inflight: 0i64,
+    has_token: true
+  })
+end
+
+export pure fn lease_step_record_checkpoint(st: LeaseState, head_nonblank: Bool) -> Result<LeaseState, Utf8<0, 32>>
+  if !head_nonblank then
+    return Err("ErrActivation")
+  end
+  if !st.state.eq("active") || st.generation == 0u64 then
+    return Err("ErrFenced")
+  end
+  Ok(LeaseState {
+    state: st.state,
+    generation: st.generation,
+    owner_id: st.owner_id,
+    admission: st.admission,
+    checkpoint_set: true,
+    checkpoint_gen: st.generation,
+    checkpoint_head_nonblank: true,
+    fence_proof: st.fence_proof,
+    inflight: st.inflight,
+    has_token: st.has_token
+  })
+end
+
+export pure fn lease_step_stop_admission(st: LeaseState) -> Result<(LeaseState, Bool), Utf8<0, 32>>
+  if st.state.eq("unissued") || st.generation == 0u64 then
+    return Err("ErrFenced")
+  end
+  if st.admission.eq("stopped") && st.inflight == 0i64 then
+    return Ok((st, false))
+  end
+  if st.inflight != 0i64 then
+    return Err("ErrActivation")
+  end
+  Ok((LeaseState {
+    state: st.state,
+    generation: st.generation,
+    owner_id: st.owner_id,
+    admission: "stopped",
+    checkpoint_set: st.checkpoint_set,
+    checkpoint_gen: st.checkpoint_gen,
+    checkpoint_head_nonblank: st.checkpoint_head_nonblank,
+    fence_proof: st.fence_proof,
+    inflight: 0i64,
+    has_token: st.has_token
+  }, true))
+end
+
+export pure fn lease_step_resume(st: LeaseState) -> Result<LeaseState, Utf8<0, 32>>
+  if !st.state.eq("active") || st.generation == 0u64 then
+    return Err("ErrFenced")
+  end
+  if !st.admission.eq("stopped") || st.inflight != 0i64 then
+    return Err("ErrActivation")
+  end
+  Ok(LeaseState {
+    state: st.state,
+    generation: st.generation,
+    owner_id: st.owner_id,
+    admission: "open",
+    checkpoint_set: st.checkpoint_set,
+    checkpoint_gen: st.checkpoint_gen,
+    checkpoint_head_nonblank: st.checkpoint_head_nonblank,
+    fence_proof: st.fence_proof,
+    inflight: 0i64,
+    has_token: st.has_token
+  })
+end
+
+export pure fn lease_step_stop_and_fence(st: LeaseState, owner: Utf8<0, 256>, has_sealer: Bool) -> Result<LeaseState, Utf8<0, 32>>
+  validate_id(owner)?
+  if !st.state.eq("active") || st.generation == 0u64 || !st.owner_id.eq(owner) then
+    return Err("ErrFenced")
+  end
+  if st.inflight != 0i64 then
+    return Err("ErrActivation")
+  end
+  let next_state: Utf8<0, 32> = if has_sealer then "fenced_unproven" else "fenced_proven" end
+  let next_proof: Bool = !has_sealer
+  Ok(LeaseState {
+    state: next_state,
+    generation: st.generation,
+    owner_id: st.owner_id,
+    admission: "stopped",
+    checkpoint_set: st.checkpoint_set,
+    checkpoint_gen: st.checkpoint_gen,
+    checkpoint_head_nonblank: st.checkpoint_head_nonblank,
+    fence_proof: next_proof,
+    inflight: 0i64,
+    has_token: st.has_token
+  })
+end
+
+export pure fn lease_step_confirm_fence_check(
+  st: LeaseState,
+  owner: Utf8<0, 256>,
+  check_expected_gen: Bool,
+  expected_gen: UInt64,
+  require_stopped: Bool,
+  err_on_fail: Utf8<0, 32>
+) -> Result<(LeaseState, Bool), Utf8<0, 32>>
+  validate_id(owner)?
+  if st.generation == 0u64 || !st.owner_id.eq(owner) then
+    return Err(err_on_fail)
+  end
+  if check_expected_gen && st.generation != expected_gen then
+    return Err(err_on_fail)
+  end
+  if require_stopped && !st.admission.eq("stopped") then
+    return Err(err_on_fail)
+  end
+  if st.state.eq("fenced_proven") && st.fence_proof then
+    return Ok((st, true))
+  end
+  if !st.state.eq("fenced_unproven") then
+    return Err(err_on_fail)
+  end
+  Ok((LeaseState {
+    state: "fenced_proven",
+    generation: st.generation,
+    owner_id: st.owner_id,
+    admission: st.admission,
+    checkpoint_set: st.checkpoint_set,
+    checkpoint_gen: st.checkpoint_gen,
+    checkpoint_head_nonblank: st.checkpoint_head_nonblank,
+    fence_proof: true,
+    inflight: st.inflight,
+    has_token: st.has_token
+  }, false))
+end
+
+export pure fn lease_step_disable_fence_proof(st: LeaseState) -> LeaseState
+  let next_state: Utf8<0, 32> = if st.state.eq("fenced_proven") then "fenced_unproven" else st.state end
+  LeaseState {
+    state: next_state,
+    generation: st.generation,
+    owner_id: st.owner_id,
+    admission: st.admission,
+    checkpoint_set: st.checkpoint_set,
+    checkpoint_gen: st.checkpoint_gen,
+    checkpoint_head_nonblank: st.checkpoint_head_nonblank,
+    fence_proof: false,
+    inflight: st.inflight,
+    has_token: st.has_token
+  }
+end
+
+export pure fn lease_ready_for_handoff(st: LeaseState) -> Result<Unit, Utf8<0, 32>>
+  if !st.state.eq("fenced_proven") || !st.fence_proof then
+    return Err("ErrActivation")
+  end
+  if !st.admission.eq("stopped") || st.inflight != 0i64 then
+    return Err("ErrActivation")
+  end
+  if !st.checkpoint_set || !st.checkpoint_head_nonblank || st.checkpoint_gen != st.generation then
+    return Err("ErrActivation")
+  end
+  Ok(())
+end
+
+export pure fn lease_step_activate(
+  st: LeaseState,
+  new_owner: Utf8<0, 256>,
+  observed_nonempty: Bool,
+  observed_matches: Bool,
+  max_gen: UInt64
+) -> Result<LeaseState, Utf8<0, 32>>
+  validate_id(new_owner)?
+  if st.generation == 0u64 || st.state.eq("unissued") then
+    return Err("ErrActivation")
+  end
+  lease_ready_for_handoff(st)?
+  if !observed_nonempty || !observed_matches then
+    return Err("ErrActivation")
+  end
+  if st.generation >= max_gen then
+    return Err("ErrGenerationOverflow")
+  end
+  Ok(LeaseState {
+    state: "active",
+    generation: st.generation + 1u64,
+    owner_id: new_owner,
+    admission: "open",
+    checkpoint_set: false,
+    checkpoint_gen: 0u64,
+    checkpoint_head_nonblank: false,
+    fence_proof: false,
+    inflight: 0i64,
+    has_token: true
+  })
+end
+
+export pure fn lease_check_admit(
+  st: LeaseState,
+  fence_gen: UInt64,
+  fence_owner: Utf8<0, 256>,
+  token_match: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !st.state.eq("active") || st.generation == 0u64 || !st.has_token then
+    return Err("ErrFenced")
+  end
+  if fence_gen != st.generation || !fence_owner.eq(st.owner_id) || !token_match then
+    return Err("ErrFenced")
+  end
+  if !st.admission.eq("open") then
+    return Err("ErrAdmissionStopped")
+  end
+  Ok(())
+end
+
+pure fn valid_effect_phase(phase: Utf8<0, 32>) -> Bool
+  phase.eq("intended") || phase.eq("dispatching") || phase.eq("unknown") || phase.eq("confirmed") || phase.eq("quarantined")
+end
+
+export pure fn effect_seal(rec: EffectMeta) -> EffectMeta
+  let is_conf: Bool = rec.phase.eq("confirmed")
+  let need_rec: Bool = rec.phase.eq("dispatching") || rec.phase.eq("unknown") || rec.phase.eq("quarantined")
+  let has_ev: Bool = is_conf && (rec.has_confirm_evidence || rec.set_legacy_evidence)
+  EffectMeta {
+    version: 1i64,
+    tenant: rec.tenant,
+    effect_id: rec.effect_id,
+    agreement_id: rec.agreement_id,
+    digest: rec.digest,
+    phase: rec.phase,
+    status: rec.phase,
+    attempts: rec.attempts,
+    confirmed: is_conf,
+    has_confirm_evidence: has_ev,
+    clear_confirm_evidence: !is_conf,
+    set_legacy_evidence: is_conf && rec.set_legacy_evidence,
+    legacy: rec.legacy,
+    reconcile: need_rec
+  }
+end
+
+pure fn effect_proj_equal(a: EffectMeta, b: EffectMeta) -> Bool
+  a.version == b.version && a.phase.eq(b.phase) && a.status.eq(b.status) && a.confirmed == b.confirmed && !b.set_legacy_evidence && (!b.clear_confirm_evidence || !a.has_confirm_evidence) && a.reconcile == b.reconcile && a.legacy == b.legacy && a.digest.eq(b.digest) && a.attempts == b.attempts
+end
+
+pure fn effect_quarantine(stored: EffectMeta, computed_digest: Utf8<0, 128>) -> EffectMeta
+  let dig: Utf8<0, 128> = if stored.digest.eq("") && !stored.effect_id.eq("") then computed_digest else stored.digest end
+  effect_seal(EffectMeta {
+    version: 1i64,
+    tenant: stored.tenant,
+    effect_id: stored.effect_id,
+    agreement_id: stored.agreement_id,
+    digest: dig,
+    phase: "quarantined",
+    status: "quarantined",
+    attempts: stored.attempts,
+    confirmed: false,
+    has_confirm_evidence: false,
+    clear_confirm_evidence: true,
+    set_legacy_evidence: false,
+    legacy: stored.legacy || stored.version == 0i64,
+    reconcile: true
+  })
+end
+
+pure fn effect_migrate_legacy(stored: EffectMeta, computed_digest: Utf8<0, 128>) -> EffectMeta
+  let mut phase: Utf8<0, 32> = "quarantined"
+  let mut set_leg: Bool = false
+  if stored.status.eq("confirmed") && stored.confirmed && stored.phase.eq("") then
+    phase = "confirmed"
+    set_leg = true
+  else
+    if stored.status.eq("pending") && !stored.confirmed && stored.phase.eq("") then
+      phase = "unknown"
+    else
+      if stored.status.eq("effect_unknown") && !stored.confirmed && stored.phase.eq("") then
+        phase = "unknown"
+      end
+    end
+  end
+  effect_seal(EffectMeta {
+    version: 1i64,
+    tenant: stored.tenant,
+    effect_id: stored.effect_id,
+    agreement_id: stored.agreement_id,
+    digest: computed_digest,
+    phase: phase,
+    status: phase,
+    attempts: stored.attempts,
+    confirmed: phase.eq("confirmed"),
+    has_confirm_evidence: set_leg,
+    clear_confirm_evidence: !set_leg,
+    set_legacy_evidence: set_leg,
+    legacy: true,
+    reconcile: false
+  })
+end
+
+export pure fn effect_validate_intent(tenant: Utf8<0, 256>, effect_id: Utf8<0, 256>, agreement_id: Utf8<0, 256>) -> Result<Unit, Utf8<0, 32>>
+  validate_id(tenant)?
+  validate_id(effect_id)?
+  validate_id(agreement_id)
+end
+
+export pure fn effect_normalize(
+  stored: EffectMeta,
+  tenant: Utf8<0, 256>,
+  effect_id: Utf8<0, 256>,
+  computed_digest: Utf8<0, 128>
+) -> Result<EffectNormalizeOut, Utf8<0, 32>>
+  if stored.version > 1i64 || stored.version < 0i64 then
+    return Err("ErrVersion")
+  end
+  match effect_validate_intent(stored.tenant, stored.effect_id, stored.agreement_id)
+    Ok(_) -> ()
+    Err(_) -> do
+      let q: EffectMeta = effect_quarantine(stored, computed_digest)
+      return Ok(EffectNormalizeOut { rec: q, rewrite: !effect_proj_equal(stored, q) })
+    end
+  end
+  if !stored.tenant.eq(tenant) then
+    return Err("ErrTenant")
+  end
+  if !stored.effect_id.eq(effect_id) then
+    let q: EffectMeta = effect_quarantine(stored, computed_digest)
+    return Ok(EffectNormalizeOut { rec: q, rewrite: !effect_proj_equal(stored, q) })
+  end
+  if stored.version == 0i64 then
+    let m: EffectMeta = effect_migrate_legacy(stored, computed_digest)
+    return Ok(EffectNormalizeOut { rec: m, rewrite: true })
+  end
+  if stored.version != 1i64 then
+    return Err("ErrVersion")
+  end
+  let c1: Bool = !stored.digest.eq(computed_digest) || stored.attempts < 0i64 || !valid_effect_phase(stored.phase)
+  let c2: Bool = stored.confirmed != stored.phase.eq("confirmed")
+  let c3: Bool = stored.phase.eq("confirmed") && !stored.has_confirm_evidence
+  let c4: Bool = stored.phase.eq("intended") && stored.legacy
+  let c5: Bool = !stored.phase.eq("confirmed") && stored.has_confirm_evidence
+  if c1 || c2 || c3 || c4 || c5 then
+    let q0: EffectMeta = effect_quarantine(stored, computed_digest)
+    let q: EffectMeta = EffectMeta {
+      version: q0.version, tenant: q0.tenant, effect_id: q0.effect_id, agreement_id: q0.agreement_id,
+      digest: computed_digest, phase: q0.phase, status: q0.status,
+      attempts: q0.attempts, confirmed: q0.confirmed,
+      has_confirm_evidence: q0.has_confirm_evidence,
+      clear_confirm_evidence: q0.clear_confirm_evidence,
+      set_legacy_evidence: q0.set_legacy_evidence,
+      legacy: q0.legacy, reconcile: q0.reconcile
+    }
+    return Ok(EffectNormalizeOut { rec: q, rewrite: !effect_proj_equal(stored, q) })
+  end
+  let sealed: EffectMeta = effect_seal(stored)
+  Ok(EffectNormalizeOut { rec: sealed, rewrite: !effect_proj_equal(stored, sealed) })
+end
+
+export pure fn effect_classify_query(
+  outcome: Utf8<0, 32>,
+  has_err: Bool,
+  is_fenced_or_stopped: Bool,
+  legacy: Bool,
+  durable_idempotent: Bool
+) -> EffectQueryClass
+  let mut lookup: Utf8<0, 32> = "uncertain"
+  let mut gate_cur: Bool = true
+  if has_err then
+    if outcome.eq("not_dispatched") && !is_fenced_or_stopped then
+      lookup = "proven_absent"
+      gate_cur = true
+    else
+      lookup = "uncertain"
+      gate_cur = false
+    end
+  else
+    if outcome.eq("confirmed") then
+      lookup = "applied"
+    else
+      if outcome.eq("not_dispatched") then
+        lookup = "proven_absent"
+      end
+    end
+  end
+  let mut disp: Utf8<0, 32> = "hold"
+  if has_err && (!outcome.eq("not_dispatched") || is_fenced_or_stopped) then
+    disp = "hold"
+  else
+    if outcome.eq("confirmed") then
+      disp = if has_err then "hold" else "record_applied" end
+    else
+      if outcome.eq("not_dispatched") then
+        disp = "retry_same"
+      else
+        disp = if legacy || !durable_idempotent then "hold" else "retry_same" end
+      end
+    end
+  end
+  EffectQueryClass { lookup: lookup, gate_current: gate_cur, host_disposition: disp }
+end
+
+export pure fn effect_reconcile_action(
+  disposition: Utf8<0, 32>,
+  lookup: Utf8<0, 32>,
+  has_qerr: Bool,
+  digest: Utf8<0, 128>
+) -> EffectActionOut
+  if disposition.eq("record_applied") then
+    if has_qerr then
+      return EffectActionOut { action: "mark_unknown", next_phase: "unknown", evidence: "", err_code: "qerr", retry_dispatch: false }
+    end
+    return EffectActionOut { action: "mark_confirmed", next_phase: "confirmed", evidence: cat256("query:", digest), err_code: "", retry_dispatch: false }
+  end
+  if disposition.eq("retry_same") then
+    if lookup.eq("proven_absent") then
+      return EffectActionOut { action: "mark_intended", next_phase: "intended", evidence: "", err_code: "", retry_dispatch: true }
+    end
+    return EffectActionOut { action: "noop", next_phase: "", evidence: "", err_code: "", retry_dispatch: true }
+  end
+  EffectActionOut { action: "mark_unknown", next_phase: "unknown", evidence: "", err_code: if has_qerr then "qerr" else "ErrEffectReexecute" end, retry_dispatch: false }
+end
+
+export pure fn effect_persist_outcome(
+  outcome: Utf8<0, 32>,
+  has_exec_err: Bool,
+  is_fenced_or_stopped: Bool,
+  is_lost_response: Bool,
+  prior_uncertain: Bool,
+  digest: Utf8<0, 128>
+) -> EffectActionOut
+  let ambiguous: Bool = is_fenced_or_stopped || (outcome.eq("confirmed") && has_exec_err) || (!outcome.eq("confirmed") && !outcome.eq("not_dispatched"))
+  if ambiguous then
+    let ec: Utf8<0, 64> = if is_lost_response || !has_exec_err then "ErrEffectUnknown" else "exec_err" end
+    return EffectActionOut { action: "mark_unknown", next_phase: "unknown", evidence: "", err_code: ec, retry_dispatch: false }
+  end
+  if outcome.eq("not_dispatched") then
+    let act: Utf8<0, 32> = if prior_uncertain then "mark_unknown" else "mark_intended" end
+    let ph: Utf8<0, 32> = if prior_uncertain then "unknown" else "intended" end
+    let ec: Utf8<0, 64> = if has_exec_err then "exec_err" else "ErrEffectUnknown" end
+    return EffectActionOut { action: act, next_phase: ph, evidence: "", err_code: ec, retry_dispatch: false }
+  end
+  EffectActionOut { action: "mark_confirmed", next_phase: "confirmed", evidence: cat256("execute:", digest), err_code: "", retry_dispatch: false }
+end
+
+export pure fn mem_dest_mutate_step(
+  has_cur: Bool,
+  same_ref: Bool,
+  idempotent: Bool,
+  cur_confirmed: Bool,
+  cur_count: Int64,
+  cur_known: Bool,
+  lose_next: Bool
+) -> MemDestMutateOut
+  if has_cur && !same_ref then
+    return MemDestMutateOut { outcome: "unknown", err_code: "ErrConflict", arm: false, next_count: cur_count, next_confirmed: cur_confirmed, next_known: cur_known, clear_lose_next: false, store_entry: false }
+  end
+  if idempotent && has_cur && cur_confirmed then
+    return MemDestMutateOut { outcome: "confirmed", err_code: "", arm: false, next_count: cur_count, next_confirmed: cur_confirmed, next_known: cur_known, clear_lose_next: false, store_entry: false }
+  end
+  if !idempotent && has_cur && cur_count > 0i64 && !cur_known then
+    return MemDestMutateOut { outcome: "unknown", err_code: "ErrEffectReexecute", arm: false, next_count: cur_count, next_confirmed: cur_confirmed, next_known: cur_known, clear_lose_next: false, store_entry: false }
+  end
+  if lose_next then
+    let nc: Bool = if idempotent then true else cur_confirmed end
+    let nk: Bool = if idempotent then true else cur_known end
+    return MemDestMutateOut { outcome: "unknown", err_code: "ErrLostResponse", arm: true, next_count: cur_count + 1i64, next_confirmed: nc, next_known: nk, clear_lose_next: true, store_entry: true }
+  end
+  MemDestMutateOut { outcome: "confirmed", err_code: "", arm: true, next_count: cur_count + 1i64, next_confirmed: true, next_known: true, clear_lose_next: false, store_entry: true }
+end
+
+export pure fn mem_dest_query_step(
+  restarted: Bool,
+  idempotent: Bool,
+  has_cur: Bool,
+  same_ref: Bool,
+  cur_confirmed: Bool,
+  cur_known: Bool
+) -> (Utf8<0, 32>, Utf8<0, 64>)
+  if restarted && !idempotent then
+    return ("unknown", "")
+  end
+  if !has_cur then
+    return ("unknown", "")
+  end
+  if !same_ref then
+    return ("unknown", "ErrConflict")
+  end
+  if cur_confirmed && cur_known then
+    return ("confirmed", "")
+  end
+  ("unknown", "")
+end
+
+export pure fn retry_normalize_and_backoff_ns(initial_ns: Int64, max_ns: Int64, attempts: Int64) -> (Int64, Int64, Int64)
+  let init_n: Int64 = if initial_ns <= 0i64 then 50000000i64 else initial_ns end
+  let max_n: Int64 = if max_ns <= 0i64 then 2000000000i64 else max_ns end
+  let steps: Int64 = if attempts <= 1i64 then 0i64 else if attempts > 65i64 then 64i64 else attempts - 1i64 end
+  let d0: Int64 = repeat max_iters 66 with i: Int64 = 0i64, d: Int64 = init_n
+    if i >= steps then
+      break d
+    end
+    if d >= (max_n / 2i64) then
+      break max_n
+    end
+    let next_d: Int64 = d * 2i64
+    let next_i: Int64 = i + 1i64
+    continue(next_i, next_d)
+  end
+  let d_final: Int64 = if d0 > max_n then max_n else d0 end
+  (init_n, max_n, d_final)
+end
+
+export pure fn outbox_is_terminal(status: Utf8<0, 32>) -> Bool
+  status.eq("resolved") || status.eq("conflict") || status.eq("refused")
+end
+
+export pure fn outbox_check_bounds(quota: Int64, history_limit: Int64, pending: Int64, total: Int64) -> Result<Unit, Utf8<0, 32>>
+  let ql: Int64 = if quota <= 0i64 then 64i64 else quota end
+  let hl: Int64 = if history_limit <= 0i64 then 256i64 else history_limit end
+  if pending >= ql || total >= hl then
+    return Err("ErrQuota")
+  end
+  Ok(())
+end
+
+export pure fn outbox_max_signed_bytes(
+  kind: Utf8<0, 32>,
+  protocol_action: Utf8<0, 32>,
+  accord_wire_kind: Utf8<0, 64>,
+  public_has_attests: Bool,
+  max_wire_spec: Int64,
+  max_wire_bundle: Int64,
+  max_wire_attest: Int64
+) -> Int64
+  let overhead: Int64 = 65536i64
+  if kind.eq("protocol") then
+    if protocol_action.eq("transcript") || protocol_action.eq("finalize") then
+      return max_wire_bundle + overhead
+    end
+    if protocol_action.eq("create") then
+      return max_wire_spec + overhead
+    end
+    return max_wire_bundle + overhead
+  end
+  if kind.eq("accord") then
+    if accord_wire_kind.eq("accord_public_v3") && !public_has_attests then
+      return max_wire_attest + overhead
+    end
+    if accord_wire_kind.eq("") then
+      return max_wire_bundle + overhead
+    end
+    if accord_wire_kind.eq("accord_two_phase_sealed_v3") || accord_wire_kind.eq("accord_threshold_v3") || public_has_attests then
+      return max_wire_bundle + overhead
+    end
+    return max_wire_attest + overhead
+  end
+  overhead
+end
+
+export pure fn outbox_response_matches_kind(kind: Utf8<0, 32>, has_result: Bool, result_head_nonempty: Bool, result_head_eq_receipt: Bool, receipt_head_nonempty: Bool) -> Bool
+  if kind.eq("agreement") then
+    return has_result && result_head_nonempty && result_head_eq_receipt
+  end
+  if kind.eq("protocol") || kind.eq("accord") then
+    return !has_result && receipt_head_nonempty
+  end
+  false
+end
+
+export pure fn outbox_status_for(resp_kind: Utf8<0, 32>, resp_definitive: Bool, is_conflict_err: Bool) -> Utf8<0, 32>
+  if resp_kind.eq("conflict") || is_conflict_err then
+    return "conflict"
+  end
+  if resp_kind.eq("refused") && resp_definitive then
+    return "refused"
+  end
+  "unknown"
+end
+
+export pure fn outbox_reconcile_precheck(status: Utf8<0, 32>, has_original: Bool, enforce_due: Bool, before_next_try: Bool) -> Utf8<0, 32>
+  if status.eq("resolved") && has_original then
+    return "return_original"
+  end
+  if status.eq("conflict") then
+    return "ErrConflict"
+  end
+  if status.eq("refused") then
+    return "ErrDefinitive"
+  end
+  if enforce_due && before_next_try then
+    return "ErrNotDue"
+  end
+  "proceed"
+end
+
+export pure fn outbox_reconcile_outcome(
+  has_err: Bool,
+  is_conflict_err: Bool,
+  resp_kind: Utf8<0, 32>,
+  resp_definitive: Bool,
+  candidate_valid: Bool
+) -> OutboxDecision
+  if has_err then
+    let st: Utf8<0, 32> = outbox_status_for(resp_kind, resp_definitive, is_conflict_err)
+    let term: Bool = outbox_is_terminal(st)
+    return OutboxDecision { next_status: st, set_original: term, clear_candidate: true, set_candidate: false, clear_next_try: term, err_code: "apply_err" }
+  end
+  if resp_kind.eq("uncertain") || resp_kind.eq("refused") then
+    return OutboxDecision { next_status: "unknown", set_original: false, clear_candidate: true, set_candidate: false, clear_next_try: false, err_code: "ErrUnresolved" }
+  end
+  if resp_kind.eq("conflict") then
+    return OutboxDecision { next_status: "conflict", set_original: true, clear_candidate: true, set_candidate: false, clear_next_try: true, err_code: "ErrConflict" }
+  end
+  if !candidate_valid then
+    return OutboxDecision { next_status: "unknown", set_original: false, clear_candidate: true, set_candidate: false, clear_next_try: false, err_code: "ErrResponse" }
+  end
+  OutboxDecision { next_status: "awaiting-verification", set_original: false, clear_candidate: false, set_candidate: true, clear_next_try: false, err_code: "" }
+end
+
+export pure fn outbox_validate_stored_status(
+  version: Int64,
+  status: Utf8<0, 32>,
+  has_original: Bool,
+  original_has_err: Bool,
+  has_sig: Bool,
+  has_auth_key: Bool,
+  sig_verified: Bool,
+  has_candidate: Bool,
+  candidate_valid: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if version != 1i64 then
+    return Err("ErrVersion")
+  end
+  let valid_st: Bool = status.eq("pending") || status.eq("unknown") || status.eq("awaiting-verification") || status.eq("resolved") || status.eq("conflict") || status.eq("refused")
+  if !valid_st then
+    return Err("ErrCorrupt")
+  end
+  if status.eq("resolved") then
+    if !has_original || original_has_err then
+      return Err("ErrCorrupt")
+    end
+    if has_sig != has_auth_key then
+      return Err("ErrCorrupt")
+    end
+    if has_sig && !sig_verified then
+      return Err("ErrCorrupt")
+    end
+  end
+  if status.eq("awaiting-verification") then
+    if !has_candidate || !candidate_valid then
+      return Err("ErrCorrupt")
+    end
+  end
+  Ok(())
+end
+
+export pure fn outbox_record_verified_check(
+  stored_status: Utf8<0, 32>,
+  has_candidate: Bool,
+  candidate_matches: Bool,
+  has_original: Bool,
+  original_matches: Bool
+) -> Utf8<0, 32>
+  if has_candidate && !candidate_matches then
+    return "ErrConflict"
+  end
+  if stored_status.eq("resolved") && has_original then
+    if original_matches then
+      return "idempotent_ok"
+    end
+    return "ErrConflict"
+  end
+  if stored_status.eq("conflict") || stored_status.eq("refused") then
+    return "ErrConflict"
+  end
+  "commit_resolved"
+end
+
+export pure fn encode_expected_protocol_wire_kind(action: Utf8<0, 32>) -> Result<Utf8<0, 64>, Utf8<0, 32>>
+  if action.eq("create") then
+    return Ok("protocol_spec_v3")
+  end
+  if action.eq("transcript") then
+    return Ok("protocol_transcript_v3")
+  end
+  if action.eq("finalize") then
+    return Ok("task_terminal_binding_v3")
+  end
+  Err("ErrWireKindMismatch")
+end
+
+export pure fn encode_validate_protocol_body(
+  action: Utf8<0, 32>,
+  req_nonempty: Bool,
+  proto_nonempty: Bool,
+  has_spec: Bool,
+  has_transcript: Bool,
+  has_authority: Bool,
+  has_terminal: Bool,
+  has_sod_proof: Bool,
+  body_proto_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !req_nonempty || !proto_nonempty then
+    return Err("ErrItem")
+  end
+  if action.eq("create") then
+    if !has_spec || has_transcript || has_authority || has_terminal || has_sod_proof then
+      return Err("ErrItem")
+    end
+    if !body_proto_matches then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if action.eq("transcript") then
+    if !has_transcript || has_spec || has_authority || has_terminal then
+      return Err("ErrItem")
+    end
+    if !body_proto_matches then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  if action.eq("finalize") then
+    if !has_authority || !has_terminal || has_spec || has_transcript then
+      return Err("ErrItem")
+    end
+    if !body_proto_matches then
+      return Err("ErrForeign")
+    end
+    return Ok(())
+  end
+  Err("ErrWireKindMismatch")
+end
+
+export pure fn encode_validate_payload_shape(
+  version: Int64,
+  kind: Utf8<0, 32>,
+  has_op: Bool,
+  op_id_nonempty: Bool,
+  has_proto: Bool,
+  has_accord: Bool,
+  has_sig: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if version != 1i64 || !has_sig then
+    return Err("ErrItem")
+  end
+  let c_op: Int64 = if has_op then 1i64 else 0i64 end
+  let c_pr: Int64 = if has_proto then 1i64 else 0i64 end
+  let c_ac: Int64 = if has_accord then 1i64 else 0i64 end
+  if (c_op + c_pr + c_ac) != 1i64 then
+    return Err("ErrItem")
+  end
+  if kind.eq("agreement") then
+    if !has_op || !op_id_nonempty then
+      return Err("ErrItem")
+    end
+    return Ok(())
+  end
+  if kind.eq("protocol") then
+    if !has_proto then
+      return Err("ErrItem")
+    end
+    return Ok(())
+  end
+  if kind.eq("accord") then
+    if !has_accord then
+      return Err("ErrItem")
+    end
+    return Ok(())
+  end
+  Err("ErrItem")
+end
+
+export pure fn work_succeeded(outcome: Utf8<0, 32>, phase: Utf8<0, 32>, terminal_head_nonempty: Bool) -> Bool
+  outcome.eq("accepted") && phase.eq("complete") && terminal_head_nonempty
+end
+
+export pure fn prop_backoff_bounded(attempts: Int64) -> Bool
+  let r: (Int64, Int64, Int64) = retry_normalize_and_backoff_ns(50000000i64, 2000000000i64, attempts)
+  r.2 >= 50000000i64 && r.2 <= 2000000000i64
+end
+
+export pure fn sample_lease_handoff_lifecycle(_tick: Int64) -> Bool
+  let st0: LeaseState = LeaseState {
+    state: "unissued", generation: 0u64, owner_id: "", admission: "stopped",
+    checkpoint_set: false, checkpoint_gen: 0u64, checkpoint_head_nonblank: false,
+    fence_proof: false, inflight: 0i64, has_token: false
+  }
+  let st1: LeaseState = match lease_step_issue(st0, "host-α", 1000u64) Ok(s) -> s Err(_) -> st0 end
+  let st2: LeaseState = match lease_step_record_checkpoint(st1, true) Ok(s) -> s Err(_) -> st1 end
+  let st3: LeaseState = match lease_step_stop_and_fence(st2, "host-α", false) Ok(s) -> s Err(_) -> st2 end
+  let st4: LeaseState = match lease_step_activate(st3, "host-β", true, true, 1000u64) Ok(s) -> s Err(_) -> st3 end
+  st4.state.eq("active") && st4.generation == 2u64 && st4.owner_id.eq("host-β") && lease_effective_admission(st4).eq("open")
+end

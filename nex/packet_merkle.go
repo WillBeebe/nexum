@@ -6,7 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"math"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/streamcore"
 )
 
 // PacketMerkleProof proves inclusion of a packet LeafHash at 0-indexed position
@@ -62,44 +63,24 @@ func bindPacketMerkleRoot(total uint64, treeRoot [32]byte) [32]byte {
 }
 
 func expectedPacketMerkleHeight(total uint64) int {
-	height := 0
-	n := total
-	for n > 1 {
-		n = (n + 1) / 2
-		height++
+	h, err := streamcore.TryExpectedMerkleHeight(total)
+	if err != nil {
+		return 0
 	}
-	return height
+	return int(h)
 }
 
 func buildPacketMerkleLeafLevel(leafHashes []string) ([][32]byte, error) {
-	if len(leafHashes) == 0 {
-		return nil, newBoundValidationError(
-			ErrPacketMerkleProof,
-			"leaf_hashes",
-			0,
-			1,
-			"must contain at least 1 packet leaf hash",
-			"provide at least one valid 64-char hex packet hash",
-		)
-	}
-	if len(leafHashes) > MaxPacketStreamPackets {
-		return nil, newBoundValidationError(
-			ErrPacketMerkleProof,
-			"leaf_hashes",
-			int64(len(leafHashes)),
-			MaxPacketStreamPackets,
-			"exceeds max packet stream length",
-			fmt.Sprintf("keep leaf_hashes <= %d", MaxPacketStreamPackets),
-		)
+	res, err := streamcore.TryValidateMerkleProofPre(streamcore.MerkleProofPreReq{
+		Mode:  0,
+		Total: uint64(len(leafHashes)),
+	})
+	if err := mapStreamCoreErr(res, err, ErrPacketMerkleProof); err != nil {
+		return nil, err
 	}
 	level := make([][32]byte, len(leafHashes))
 	for i, lh := range leafHashes {
-		raw, err := decodeProtocolHash32(
-			ErrPacketMerkleProof,
-			fmt.Sprintf("leaf_hashes[%d]", i),
-			lh,
-			"provide valid 64-char lowercase hex SHA-256 packet hashes",
-		)
+		raw, err := decodeProtocolHash32(ErrPacketMerkleProof, fmt.Sprintf("leaf_hashes[%d]", i), lh, "64-char hex SHA-256")
 		if err != nil {
 			return nil, err
 		}
@@ -143,15 +124,10 @@ func BuildPacketMerkleProof(leafHashes []string, index uint64) (PacketMerkleProo
 		return PacketMerkleProof{}, err
 	}
 	total := uint64(len(leafHashes))
-	if index >= total {
-		return PacketMerkleProof{}, boundUint64Error(
-			ErrPacketMerkleProof,
-			"index",
-			index,
-			total,
-			fmt.Sprintf("index %d out of range [0, %d)", index, total),
-			"use 0 <= index < len(leafHashes)",
-		)
+	if res, ferr := streamcore.TryValidateMerkleProofPre(streamcore.MerkleProofPreReq{
+		Mode: 1, Total: total, Index: index,
+	}); mapStreamCoreErr(res, ferr, ErrPacketMerkleProof) != nil {
+		return PacketMerkleProof{}, mapStreamCoreErr(res, ferr, ErrPacketMerkleProof)
 	}
 
 	height := expectedPacketMerkleHeight(total)
@@ -199,86 +175,30 @@ func BuildPacketMerkleProof(leafHashes []string, index uint64) (PacketMerkleProo
 // proof fail-closed, enforcing 1 <= total <= MaxPacketStreamPackets,
 // index < total, exact sibling height, and trailing-node duplication consistency.
 func VerifyPacketMerkleProof(root, leafHash string, index, total uint64, siblings []string) error {
-	rootBytes, err := decodeProtocolHash32(
-		ErrPacketMerkleProof,
-		"root",
-		root,
-		"provide a valid 64-char lowercase hex SHA-256 Merkle root",
-	)
-	if err != nil {
+	rootBytes, rootErr := decodeProtocolHash32(ErrPacketMerkleProof, "root", root, "64-char hex SHA-256")
+	leafBytes, leafErr := decodeProtocolHash32(ErrPacketMerkleProof, "leaf_hash", leafHash, "64-char hex SHA-256")
+	res, ferr := streamcore.TryValidateMerkleProofPre(streamcore.MerkleProofPreReq{
+		Mode:        2,
+		RootValid:   rootErr == nil,
+		LeafValid:   leafErr == nil,
+		Total:       total,
+		Index:       index,
+		SiblingsLen: int64(len(siblings)),
+	})
+	if err := mapStreamCoreErr(res, ferr, ErrPacketMerkleProof); err != nil {
 		return err
-	}
-	leafBytes, err := decodeProtocolHash32(
-		ErrPacketMerkleProof,
-		"leaf_hash",
-		leafHash,
-		"provide a valid 64-char lowercase hex SHA-256 packet hash",
-	)
-	if err != nil {
-		return err
-	}
-	if total == 0 || total > MaxPacketStreamPackets {
-		var act64 int64
-		if total <= math.MaxInt64 {
-			act64 = int64(total)
-		}
-		return newBoundValidationError(
-			ErrPacketMerkleProof,
-			"total",
-			act64,
-			MaxPacketStreamPackets,
-			fmt.Sprintf("total %d must be in [1, %d]", total, MaxPacketStreamPackets),
-			fmt.Sprintf("set total in [1, %d]", MaxPacketStreamPackets),
-		)
-	}
-	if index >= total {
-		return boundUint64Error(
-			ErrPacketMerkleProof,
-			"index",
-			index,
-			total,
-			fmt.Sprintf("index %d must be < total (%d)", index, total),
-			"ensure 0 <= index < total",
-		)
-	}
-
-	wantHeight := expectedPacketMerkleHeight(total)
-	if len(siblings) != wantHeight {
-		return newBoundValidationError(
-			ErrPacketMerkleProof,
-			"siblings",
-			int64(len(siblings)),
-			int64(wantHeight),
-			fmt.Sprintf("sibling count %d does not match expected tree height %d for total=%d", len(siblings), wantHeight, total),
-			fmt.Sprintf("provide exactly %d sibling hashes", wantHeight),
-		)
 	}
 
 	cur := hashPacketMerkleLeaf(leafBytes)
-	idx := index
-	n := total
-
+	idx, n := index, total
 	for i, sibHex := range siblings {
-		sib, err := decodeProtocolHash32(
-			ErrPacketMerkleProof,
-			fmt.Sprintf("siblings[%d]", i),
-			sibHex,
-			"provide valid 64-char lowercase hex SHA-256 sibling hashes",
-		)
+		sib, err := decodeProtocolHash32(ErrPacketMerkleProof, fmt.Sprintf("siblings[%d]", i), sibHex, "64-char hex SHA-256")
 		if err != nil {
 			return err
 		}
 		if idx%2 == 0 {
-			// When idx is the odd trailing node at this level, BuildPacketMerkleProof
-			// duplicates the node itself; rejecting non-self siblings blocks forged
-			// shorter-tree proofs against a larger tree root.
 			if idx+1 == n && subtle.ConstantTimeCompare(sib[:], cur[:]) != 1 {
-				return newValidationError(
-					ErrPacketMerkleProof,
-					fmt.Sprintf("siblings[%d]", i),
-					"odd trailing node sibling does not match duplicated self node",
-					"use exact proof generated for total leaves",
-				)
+				return newValidationError(ErrPacketMerkleProof, fmt.Sprintf("siblings[%d]", i), "odd trailing node sibling mismatch", "use exact proof")
 			}
 			cur = hashPacketMerkleNode(cur, sib)
 		} else {
@@ -287,15 +207,9 @@ func VerifyPacketMerkleProof(root, leafHash string, index, total uint64, sibling
 		idx /= 2
 		n = (n + 1) / 2
 	}
-
 	boundRoot := bindPacketMerkleRoot(total, cur)
 	if subtle.ConstantTimeCompare(boundRoot[:], rootBytes[:]) != 1 {
-		return newValidationError(
-			ErrPacketMerkleProof,
-			"root",
-			"computed Merkle root does not match expected root",
-			"verify leaf_hash, index, total, siblings, and root belong to the same packet stream",
-		)
+		return newValidationError(ErrPacketMerkleProof, "root", "computed Merkle root does not match expected root", "verify proof fields")
 	}
 	return nil
 }

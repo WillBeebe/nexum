@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/sodcore"
 )
 
 // TrustedSoDContextV3 supplies independently trusted Separation-of-Duties
@@ -47,52 +49,42 @@ func ReconstructSoDValidatorV3(
 	expectedPolicyDigest string,
 	trusted TrustedSoDContextV3,
 ) (SoDValidator, *CausalSoDValidator, error) {
-	mustEnforce := requireSoD || trusted.RequireCausalSoD || expectedPolicyDigest != "" || trusted.ExpectedPolicyDigest != ""
-	if expectedPolicyDigest != "" && !protocolHash(expectedPolicyDigest) {
-		return nil, nil, fmt.Errorf("%w: %w: malformed expected policy digest", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3)
+	cvFallback, fallbackIsCausal := trusted.FallbackValidator.(*CausalSoDValidator)
+	plan, ferr := sodcore.TryPlanSodReconstruct(sodcore.SoDReconstructReq{
+		RequireSod:          requireSoD,
+		TrustedRequireSod:   trusted.RequireCausalSoD,
+		HasExpectedDigest:   expectedPolicyDigest != "",
+		ExpectedDigestValid: expectedPolicyDigest == "" || protocolHash(expectedPolicyDigest),
+		HasTrustedDigest:    trusted.ExpectedPolicyDigest != "",
+		TrustedDigestValid:  trusted.ExpectedPolicyDigest == "" || protocolHash(trusted.ExpectedPolicyDigest),
+		DigestsConflict:     expectedPolicyDigest != "" && trusted.ExpectedPolicyDigest != "" && expectedPolicyDigest != trusted.ExpectedPolicyDigest,
+		HasProof:            proof != nil,
+		HasFallback:         trusted.FallbackValidator != nil,
+		FallbackIsCausal:    fallbackIsCausal,
+		FallbackGraphValid:  fallbackIsCausal && cvFallback.Graph() != nil,
+		HasPolicyOverride:   trusted.PolicyOverride != nil,
+	})
+	if err := mapSoDCoreErr(plan.Res, ferr, "", "", "", ErrProtocolV3SoD); err != nil {
+		return nil, nil, err
 	}
-	if trusted.ExpectedPolicyDigest != "" && !protocolHash(trusted.ExpectedPolicyDigest) {
-		return nil, nil, fmt.Errorf("%w: %w: malformed trusted policy digest", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3)
-	}
-	if expectedPolicyDigest != "" && trusted.ExpectedPolicyDigest != "" && expectedPolicyDigest != trusted.ExpectedPolicyDigest {
-		return nil, nil, fmt.Errorf("%w: %w: bound policy digest differs from trusted pin", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3)
+	switch plan.Action {
+	case 0:
+		return nil, nil, nil
+	case 1:
+		return cvFallback, cvFallback, nil
+	case 2:
+		return trusted.FallbackValidator, nil, nil
+	case 3:
+		b, err := cvFallback.Graph().ExportProofBundle()
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
+		}
+		if err := checkReconstructedSoDPolicy(b.Policy, expectedPolicyDigest, trusted); err != nil {
+			return nil, nil, err
+		}
+		return cvFallback, cvFallback, nil
 	}
 
-	if proof == nil {
-		if !mustEnforce {
-			if trusted.FallbackValidator != nil {
-				if cv, ok := trusted.FallbackValidator.(*CausalSoDValidator); ok {
-					return cv, cv, nil
-				}
-				return trusted.FallbackValidator, nil, nil
-			}
-			return nil, nil, nil
-		}
-		if trusted.FallbackValidator != nil {
-			if cv, ok := trusted.FallbackValidator.(*CausalSoDValidator); ok {
-				if cv.Graph() == nil {
-					return nil, nil, fmt.Errorf("%w: %w", ErrProtocolV3SoD, ErrSoDContextMissingV3)
-				}
-				b, err := cv.Graph().ExportProofBundle()
-				if err != nil {
-					return nil, nil, fmt.Errorf("%w: %w", ErrProtocolV3SoD, err)
-				}
-				if err := checkReconstructedSoDPolicy(b.Policy, expectedPolicyDigest, trusted); err != nil {
-					return nil, nil, err
-				}
-				return cv, cv, nil
-			}
-			// Non-CausalSoD fallback cannot satisfy a pinned CausalSoDPolicy digest.
-			if expectedPolicyDigest != "" || trusted.ExpectedPolicyDigest != "" || trusted.PolicyOverride != nil {
-				return nil, nil, fmt.Errorf("%w: %w", ErrProtocolV3SoD, ErrSoDContextMissingV3)
-			}
-			return trusted.FallbackValidator, nil, nil
-		}
-		return nil, nil, fmt.Errorf("%w: %w", ErrProtocolV3SoD, ErrSoDContextMissingV3)
-	}
-
-	// Proof bundle supplied: ALWAYS validate it against trusted overrides even
-	// if requireSoD was false (never silently ignore an attached SoD proof).
 	effectivePolicy := cloneCausalSoDPolicy(proof.Policy)
 	if err := checkReconstructedSoDPolicy(effectivePolicy, expectedPolicyDigest, trusted); err != nil {
 		return nil, nil, err
@@ -105,7 +97,6 @@ func ReconstructSoDValidatorV3(
 			effectivePolicy.TrustedAccordVoters = cloneEd25519KeyMap(trusted.PolicyOverride.TrustedAccordVoters)
 		}
 	}
-
 	graph := NewEmptyCausalSoDGraph(effectivePolicy)
 	for _, a := range proof.Actors {
 		if err := graph.RegisterActor(a); err != nil {
@@ -135,43 +126,41 @@ func ReconstructSoDValidatorV3(
 	return cv, cv, nil
 }
 
-func checkReconstructedSoDPolicy(got CausalSoDPolicy, expectedPolicyDigest string, trusted TrustedSoDContextV3) error {
-	if trusted.PolicyOverride != nil {
-		ov := trusted.PolicyOverride
-		if ov.RequireCrossFamilyAllStages && !got.RequireCrossFamilyAllStages {
-			return fmt.Errorf("%w: %w: proof relaxes require_cross_family_all_stages", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3)
-		}
-		if ov.RequireCrossFamilyRemediation && !got.RequireCrossFamilyRemediation {
-			return fmt.Errorf("%w: %w: proof relaxes require_cross_family_remediation", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3)
-		}
-		if len(ov.TrustedAuthorizers) > 0 {
-			for id, key := range got.TrustedAuthorizers {
-				wantKey, ok := ov.TrustedAuthorizers[id]
-				if !ok || !bytes.Equal(key, wantKey) {
-					return fmt.Errorf("%w: %w: untrusted authorizer %q in proof policy", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3, id)
-				}
-			}
-		}
-		if len(ov.TrustedAccordVoters) > 0 {
-			for id, key := range got.TrustedAccordVoters {
-				wantKey, ok := ov.TrustedAccordVoters[id]
-				if !ok || !bytes.Equal(key, wantKey) {
-					return fmt.Errorf("%w: %w: untrusted accord voter %q in proof policy", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3, id)
-				}
-			}
+func keyMapSubsetMatch(got, allowed map[string]ed25519.PublicKey) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for id, key := range got {
+		if want, ok := allowed[id]; !ok || !bytes.Equal(key, want) {
+			return false
 		}
 	}
+	return true
+}
+
+func checkReconstructedSoDPolicy(got CausalSoDPolicy, expectedPolicyDigest string, trusted TrustedSoDContextV3) error {
+	ov := trusted.PolicyOverride
 	pin := expectedPolicyDigest
 	if pin == "" {
 		pin = trusted.ExpectedPolicyDigest
 	}
+	digestMatch := true
 	if pin != "" {
 		actualDigest, err := ComputeSoDPolicyDigest(got)
-		if err != nil || actualDigest != pin {
-			return fmt.Errorf("%w: %w: policy digest %q != pinned %q", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3, actualDigest, pin)
-		}
+		digestMatch = err == nil && actualDigest == pin
 	}
-	return nil
+	res, ferr := sodcore.TryCheckReconstructedPolicy(sodcore.SoDPolicyCheckReq{
+		HasOverride:            ov != nil,
+		OvAllStages:            ov != nil && ov.RequireCrossFamilyAllStages,
+		GotAllStages:           got.RequireCrossFamilyAllStages,
+		OvRemediation:          ov != nil && ov.RequireCrossFamilyRemediation,
+		GotRemediation:         got.RequireCrossFamilyRemediation,
+		AnyUntrustedAuthorizer: ov != nil && !keyMapSubsetMatch(got.TrustedAuthorizers, ov.TrustedAuthorizers),
+		AnyUntrustedVoter:      ov != nil && !keyMapSubsetMatch(got.TrustedAccordVoters, ov.TrustedAccordVoters),
+		HasDigestPin:           pin != "",
+		DigestMatches:          digestMatch,
+	})
+	return mapSoDCoreErr(res, ferr, "", "", "", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3)
 }
 
 func cloneEd25519KeyMap(in map[string]ed25519.PublicKey) map[string]ed25519.PublicKey {

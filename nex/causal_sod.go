@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/sodcore"
 )
 
 // RemediationAuthDomain is the domain separation prefix (including trailing NUL)
@@ -191,33 +193,81 @@ type CausalSoDProofBundle struct {
 }
 
 func validCausalID(s string) bool {
-	return len(s) > 0 && len(s) <= maxCausalSoDActorIDLen && validUTF8NoControl(s) && strings.TrimSpace(s) == s
+	ok, err := sodcore.TryValidCausalId(s)
+	return err == nil && ok
 }
 
 func validCausalOptField(s string) bool {
-	return len(s) <= maxCausalSoDFieldLen && validUTF8NoControl(s)
+	ok, err := sodcore.TryValidCausalOptField(s)
+	return err == nil && ok
+}
+
+func mapSoDCoreErr(res sodcore.SoDResult, ferr error, stageID, actorID, role string, fallback ...error) error {
+	if ferr != nil {
+		return newCausalErr(stageID, actorID, role, ferr.Error(), fallback...)
+	}
+	if res.Ok {
+		return nil
+	}
+	m := res.KindMask
+	if m&16 != 0 {
+		if m&32 != 0 {
+			return fmt.Errorf("%w: %w (code %d)", ErrProtocolV3SoD, ErrSoDPolicyMismatchV3, res.DetailCode)
+		}
+		if m&64 != 0 {
+			return fmt.Errorf("%w: %w", ErrProtocolV3SoD, ErrSoDContextMissingV3)
+		}
+	}
+	switch m {
+	case 128:
+		return ErrProtocolV3Review
+	case 256:
+		return ErrProtocolV3Stage
+	case 512:
+		return ErrProtocolV3Signature
+	case 1024:
+		return ErrProtocolV3Transcript
+	case 2048:
+		return ErrProtocolV3Transition
+	}
+	var kinds []error
+	if m&1 != 0 {
+		kinds = append(kinds, ErrCausalSoDViolation)
+	}
+	if m&8 != 0 {
+		kinds = append(kinds, ErrDissentSeizeViolation)
+	}
+	if m&2 != 0 {
+		kinds = append(kinds, ErrForkTaintViolation)
+	}
+	if m&4 != 0 {
+		kinds = append(kinds, ErrLatentTaintViolation)
+	}
+	if len(kinds) == 0 {
+		kinds = fallback
+	}
+	return newCausalErr(stageID, actorID, role, fmt.Sprintf("causal SoD check failed (code %d)", res.DetailCode), kinds...)
 }
 
 func validateActorIdentity(a ActorIdentity) error {
-	if !validCausalID(a.ID) {
-		return newCausalErr("", a.ID, "", "invalid actor ID", ErrCausalSoDViolation)
-	}
-	if len(a.PubKey) != 0 && len(a.PubKey) != ed25519.PublicKeySize {
-		return newCausalErr("", a.ID, "", "invalid Ed25519 public key length", ErrCausalSoDViolation)
-	}
-	if !validCausalOptField(a.ModelFamily) || !validCausalOptField(a.ConvID) ||
-		!validCausalOptField(a.ForkSourceConvID) || !validCausalOptField(a.ForkRootConvID) {
-		return newCausalErr("", a.ID, "", "invalid actor metadata field", ErrCausalSoDViolation)
-	}
-	if len(a.LatentTaintIDs) > maxActorLatentTaintIDs {
-		return newCausalErr("", a.ID, "", fmt.Sprintf("too many latent taint IDs (%d > %d)", len(a.LatentTaintIDs), maxActorLatentTaintIDs), ErrCausalSoDViolation, ErrLatentTaintViolation)
-	}
+	allLatentValid := true
 	for _, tid := range a.LatentTaintIDs {
 		if !validCausalID(tid) {
-			return newCausalErr("", a.ID, "", "invalid latent taint ID", ErrCausalSoDViolation, ErrLatentTaintViolation)
+			allLatentValid = false
+			break
 		}
 	}
-	return nil
+	res, ferr := sodcore.TryValidateActorIdentity(sodcore.ActorIdentityReq{
+		IdValid:           validCausalID(a.ID),
+		PubKeyLen:         int64(len(a.PubKey)),
+		ModelFamilyValid:  validCausalOptField(a.ModelFamily),
+		ConvIdValid:       validCausalOptField(a.ConvID),
+		ForkSourceValid:   validCausalOptField(a.ForkSourceConvID),
+		ForkRootValid:     validCausalOptField(a.ForkRootConvID),
+		LatentTaintCount:  int64(len(a.LatentTaintIDs)),
+		AllLatentIdsValid: allLatentValid,
+	})
+	return mapSoDCoreErr(res, ferr, "", a.ID, "", ErrCausalSoDViolation)
 }
 
 func cloneActorIdentity(a ActorIdentity) ActorIdentity {
@@ -292,35 +342,30 @@ type remediationAuthCanonicalPayload struct {
 // RemediationAuthSigningBytes returns the deterministic domain-separated
 // byte string signed by Ed25519 for a RemediationAuthorization.
 func RemediationAuthSigningBytes(auth RemediationAuthorization) ([]byte, error) {
-	if !validCausalID(auth.TargetStageID) || !validCausalID(auth.FromStageID) ||
-		!validCausalID(auth.AuthorizedWorkerID) || !validCausalID(auth.AuthorizerID) ||
-		!validCausalOptField(auth.AccordCommitHash) {
-		return nil, newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "invalid remediation authorization identifiers", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+	kindStr, kindTooLong := streamClipUTF8(auth.Kind, 32)
+	res, ferr := sodcore.TryValidateRemediationAuthShape(sodcore.RemAuthShapeReq{
+		TargetValid:     validCausalID(auth.TargetStageID),
+		FromValid:       validCausalID(auth.FromStageID),
+		WorkerValid:     validCausalID(auth.AuthorizedWorkerID),
+		AuthorizerValid: validCausalID(auth.AuthorizerID),
+		CommitHashValid: validCausalOptField(auth.AccordCommitHash),
+		TargetEqFrom:    auth.TargetStageID == auth.FromStageID,
+		Kind:            kindStr,
+		KindTooLong:     kindTooLong,
+		CommitHashEmpty: auth.AccordCommitHash == "",
+		PubKeyLen:       int64(len(auth.AuthorizerPub)),
+	})
+	if err := mapSoDCoreErr(res, ferr, auth.TargetStageID, auth.AuthorizedWorkerID, "", ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+		return nil, err
 	}
-	if auth.TargetStageID == auth.FromStageID {
-		return nil, newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "remediation authorization cannot self-target the same stage", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if auth.Kind != "coordinator" && auth.Kind != "accord" {
-		return nil, newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("unsupported remediation authorization kind %q", auth.Kind), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if auth.Kind == "accord" && auth.AccordCommitHash == "" {
-		return nil, newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord remediation authorization requires non-empty accord_commit_hash", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if len(auth.AuthorizerPub) != ed25519.PublicKeySize {
-		return nil, newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "invalid authorizer Ed25519 public key", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	payload := remediationAuthCanonicalPayload{
-		TargetStageID:      auth.TargetStageID,
-		FromStageID:        auth.FromStageID,
-		AuthorizedWorkerID: auth.AuthorizedWorkerID,
-		Kind:               auth.Kind,
-		AuthorizerID:       auth.AuthorizerID,
-		AuthorizerPubHex:   hex.EncodeToString(auth.AuthorizerPub),
-		AccordCommitHash:   auth.AccordCommitHash,
-	}
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(remediationAuthCanonicalPayload{
+		TargetStageID: auth.TargetStageID, FromStageID: auth.FromStageID,
+		AuthorizedWorkerID: auth.AuthorizedWorkerID, Kind: auth.Kind,
+		AuthorizerID: auth.AuthorizerID, AuthorizerPubHex: hex.EncodeToString(auth.AuthorizerPub),
+		AccordCommitHash: auth.AccordCommitHash,
+	})
 	if err != nil {
-		return nil, newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("marshal remediation payload: %v", err), ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		return nil, newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", err.Error(), ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
 	msg := make([]byte, len(RemediationAuthDomain)+len(raw))
 	copy(msg, RemediationAuthDomain)
@@ -352,11 +397,13 @@ func SignRemediationAuthorization(priv ed25519.PrivateKey, auth *RemediationAuth
 }
 
 func isDesignatedCoordinatorID(id string) bool {
-	return id == "@coordinator" || id == "coordinator"
+	ok, err := sodcore.TryIsDesignatedCoordinator(id, false)
+	return err == nil && ok
 }
 
 func isDesignatedCoordinatorActor(a ActorIdentity) bool {
-	return a.IsCoordinator || isDesignatedCoordinatorID(a.ID)
+	ok, err := sodcore.TryIsDesignatedCoordinator(a.ID, a.IsCoordinator)
+	return err == nil && ok
 }
 
 // VerifyRemediationAuthorization validates structure, fail-closed authority
@@ -416,56 +463,32 @@ func verifyRemediationAuthorizationInternal(
 	if err != nil {
 		return err
 	}
-	if len(auth.Signature) != ed25519.SignatureSize {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "invalid remediation signature length", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+	trustedPinned, okTrusted := policy.TrustedAuthorizers[auth.AuthorizerID]
+	regPub, okReg := actorPubs[auth.AuthorizerID]
+	coordPinned, okCoord := coordPubs[auth.AuthorizerID]
+	res, ferr := sodcore.TryCheckRemediationAuthVerify(sodcore.RemAuthVerifyReq{
+		Mode:                  0,
+		SelfAuth:              auth.AuthorizerID == auth.AuthorizedWorkerID,
+		SigLen:                int64(len(auth.Signature)),
+		AuthorizerTainted:     taint.taintedActorIDs[auth.AuthorizerID] || taint.taintedPubs[string(auth.AuthorizerPub)],
+		HasTrustedAuthorizers: len(policy.TrustedAuthorizers) > 0,
+		TrustedMatch:          okTrusted && len(trustedPinned) == ed25519.PublicKeySize && bytes.Equal(trustedPinned, auth.AuthorizerPub),
+		RegPubConflict:        okReg && len(regPub) > 0 && !bytes.Equal(regPub, auth.AuthorizerPub),
+		IsAccordKind:          auth.Kind == "accord",
+		CoordMatch:            okCoord && len(coordPinned) == ed25519.PublicKeySize && bytes.Equal(coordPinned, auth.AuthorizerPub),
+		RegMatch:              !okCoord && okReg && len(regPub) == ed25519.PublicKeySize && bytes.Equal(regPub, auth.AuthorizerPub),
+		AccordAuthorityMatch:  auth.AccordProof != nil && bytes.Equal(auth.AccordProof.Task.Authority.Signing, auth.AuthorizerPub),
+	})
+	if err := mapSoDCoreErr(res, ferr, auth.TargetStageID, auth.AuthorizedWorkerID, "", ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+		return err
 	}
-	if taint.taintedActorIDs[auth.AuthorizerID] || taint.taintedPubs[string(auth.AuthorizerPub)] {
-		return newCausalErr(auth.TargetStageID, auth.AuthorizerID, "", "remediation authorizer identity or public key belongs to a tainted writer, reviewer, or dissenter", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-
-	// Mandatory fail-closed key pinning (never accept an unpinned attacker-supplied pubkey).
-	if len(policy.TrustedAuthorizers) > 0 {
-		pinned, ok := policy.TrustedAuthorizers[auth.AuthorizerID]
-		if !ok || len(pinned) != ed25519.PublicKeySize || !bytes.Equal(pinned, auth.AuthorizerPub) {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("untrusted authorizer %q", auth.AuthorizerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if regPub, ok := actorPubs[auth.AuthorizerID]; ok && len(regPub) > 0 && !bytes.Equal(regPub, auth.AuthorizerPub) {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("authorizer %q public key mismatch against actor registry", auth.AuthorizerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-	} else {
-		switch auth.Kind {
-		case "coordinator":
-			pinned, ok := coordPubs[auth.AuthorizerID]
-			if !ok || len(pinned) != ed25519.PublicKeySize || !bytes.Equal(pinned, auth.AuthorizerPub) {
-				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("unpinned or non-coordinator authorizer %q (register coordinator PubKey or set TrustedAuthorizers)", auth.AuthorizerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-		case "accord":
-			// For Kind="accord" under empty TrustedAuthorizers, pin against a registered
-			// coordinator OR a registered actor matching the verified Accord Task.Authority.
-			coordPinned, okCoord := coordPubs[auth.AuthorizerID]
-			regPinned, okReg := actorPubs[auth.AuthorizerID]
-			if okCoord {
-				if len(coordPinned) != ed25519.PublicKeySize || !bytes.Equal(coordPinned, auth.AuthorizerPub) {
-					return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("accord authorizer %q public key mismatch", auth.AuthorizerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-				}
-			} else if okReg && len(regPinned) == ed25519.PublicKeySize && bytes.Equal(regPinned, auth.AuthorizerPub) {
-				if auth.AccordProof == nil || !bytes.Equal(auth.AccordProof.Task.Authority.Signing, auth.AuthorizerPub) {
-					return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("accord authorizer %q does not match Accord Task.Authority", auth.AuthorizerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-				}
-			} else {
-				return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("unpinned accord authorizer %q (register coordinator/authority PubKey or set TrustedAuthorizers)", auth.AuthorizerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-		}
-	}
-
 	if !ed25519.Verify(auth.AuthorizerPub, msg, auth.Signature) {
 		return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "invalid Ed25519 signature on remediation authorization", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
-
-	// Kind="accord" ALWAYS requires an offline-verifiable AccordProof via AuthorizeTaskFromV3Accord.
 	if auth.Kind == "accord" {
 		if auth.AccordProof == nil {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord remediation authorization requires non-nil AccordProof verified by AuthorizeTaskFromV3Accord", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+			res2, ferr2 := sodcore.TryCheckRemediationAuthVerify(sodcore.RemAuthVerifyReq{Mode: 1, HasAccordProof: false})
+			return mapSoDCoreErr(res2, ferr2, auth.TargetStageID, auth.AuthorizedWorkerID, "", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 		if _, err := AuthorizeTaskFromV3Accord(auth.AccordProof.Bundle, auth.AccordProof.ExpectedAccordID, auth.AccordProof.ExpectedHead, TrustedSoDContextV3{}, auth.AccordProof.Task); err != nil {
 			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("accord remediation proof failed: %v", err), ErrCausalSoDViolation, ErrDissentSeizeViolation)
@@ -474,11 +497,13 @@ func verifyRemediationAuthorizationInternal(
 		if err != nil {
 			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", fmt.Sprintf("accord remediation verify failed: %v", err), ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
-		taskID := auth.AccordProof.Task.ID()
-		if auth.AccordCommitHash != auth.AccordProof.ExpectedHead && auth.AccordCommitHash != taskID {
-			return newCausalErr(auth.TargetStageID, auth.AuthorizedWorkerID, "", "accord_commit_hash does not match verified Accord commitment", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		commitMatch := auth.AccordCommitHash == auth.AccordProof.ExpectedHead || auth.AccordCommitHash == auth.AccordProof.Task.ID()
+		res2, ferr2 := sodcore.TryCheckRemediationAuthVerify(sodcore.RemAuthVerifyReq{
+			Mode: 1, HasAccordProof: true, AccordCommitMatch: commitMatch,
+		})
+		if err := mapSoDCoreErr(res2, ferr2, auth.TargetStageID, auth.AuthorizedWorkerID, "", ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+			return err
 		}
-		// Reject puppet Accords controlled by tainted writers/dissenters or unpinned/rotated keys.
 		if err := verifyAccordVoterIndependence(auth, verified, policy, actorPubs, taint); err != nil {
 			return err
 		}
@@ -532,13 +557,11 @@ func (uf *forkUnionFind) union(a, b int) {
 }
 
 func isActorForked(a ActorIdentity) bool {
-	if a.ForkSourceConvID != "" {
-		return true
+	ok, err := sodcore.TryIsActorForked(a.ConvID, a.ForkSourceConvID, a.ForkRootConvID)
+	if err != nil {
+		return a.ForkSourceConvID != "" || (a.ForkRootConvID != "" && a.ForkRootConvID != a.ConvID)
 	}
-	if a.ForkRootConvID != "" && a.ForkRootConvID != a.ConvID {
-		return true
-	}
-	return false
+	return ok
 }
 
 func isActorLatentTainted(a ActorIdentity) bool {
@@ -1052,53 +1075,58 @@ func sharesParentStage(a, b StageArtifactEvent) bool {
 	return false
 }
 
-func (c *compiledCausalSoD) taintClassErr(stageID, actorID, role, label string, sIdx, aIdx int) error {
-	if len(c.forkOnlyClass) > 0 {
+func (c *compiledCausalSoD) checkActorOverlap(stageID, actorID, role string, sIdx, aIdx int) error {
+	causal := c.row(c.causalWriters, sIdx)
+	if !bitsetGet(causal, aIdx) {
+		return nil
+	}
+	inBase := bitsetGet(c.row(c.baseWriters, sIdx), aIdx)
+	forkLinked := true
+	if !inBase && len(c.forkOnlyClass) > 0 {
 		fCls := c.forkOnlyClass[aIdx]
 		base := c.row(c.baseWriters, sIdx)
-		forkLinked := false
+		forkLinked = false
 		for _, mIdx := range c.classMembers[c.actorClass[aIdx]] {
 			if bitsetGet(base, mIdx) && c.forkOnlyClass[mIdx] == fCls {
 				forkLinked = true
 				break
 			}
 		}
-		if !forkLinked {
-			return newCausalErr(stageID, actorID, role, label+" shares latent-state taint lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation, ErrLatentTaintViolation)
+	}
+	res, ferr := sodcore.TryClassifyRoleOverlap(true, inBase, len(c.forkOnlyClass) > 0, forkLinked)
+	return mapSoDCoreErr(res, ferr, stageID, actorID, role, ErrCausalSoDViolation)
+}
+
+func (c *compiledCausalSoD) verifyStageRoleDisjoint(sIdx int, checkDissenters bool) error {
+	st := c.stages[sIdx]
+	for _, rID := range st.Reviewers {
+		if err := c.checkActorOverlap(st.StageID, rID, StageRoleReviewer, sIdx, c.actorIdx[rID]); err != nil {
+			return err
 		}
 	}
-	return newCausalErr(stageID, actorID, role, label+" shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation)
+	for _, dID := range st.Deciders {
+		if err := c.checkActorOverlap(st.StageID, dID, StageRoleDecider, sIdx, c.actorIdx[dID]); err != nil {
+			return err
+		}
+	}
+	if checkDissenters {
+		for _, disID := range st.BlockingDissenters {
+			if err := c.checkActorOverlap(st.StageID, disID, StageRoleReviewer, sIdx, c.actorIdx[disID]); err != nil {
+				return err
+			}
+		}
+	}
+	if c.policy.RequireCrossFamilyAllStages {
+		return c.checkCrossFamily(sIdx, st.Reviewers, false)
+	}
+	return nil
 }
 
 func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 	if !c.hasAnyRemOrDis {
 		for _, sIdx := range c.topoOrder {
-			st := c.stages[sIdx]
-			base := c.row(c.baseWriters, sIdx)
-			causal := c.row(c.causalWriters, sIdx)
-
-			for _, rID := range st.Reviewers {
-				aIdx := c.actorIdx[rID]
-				if bitsetGet(causal, aIdx) {
-					if bitsetGet(base, aIdx) {
-						return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation)
-					}
-					return c.taintClassErr(st.StageID, rID, StageRoleReviewer, "reviewer", sIdx, aIdx)
-				}
-			}
-			for _, dID := range st.Deciders {
-				aIdx := c.actorIdx[dID]
-				if bitsetGet(causal, aIdx) {
-					if bitsetGet(base, aIdx) {
-						return newCausalErr(st.StageID, dID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation)
-					}
-					return c.taintClassErr(st.StageID, dID, StageRoleDecider, "decider", sIdx, aIdx)
-				}
-			}
-			if c.policy.RequireCrossFamilyAllStages {
-				if err := c.checkCrossFamily(sIdx, st.Reviewers, false); err != nil {
-					return err
-				}
+			if err := c.verifyStageRoleDisjoint(sIdx, false); err != nil {
+				return err
 			}
 		}
 		c.baseVerified = true
@@ -1139,8 +1167,6 @@ func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 
 	for _, sIdx := range c.topoOrder {
 		st := c.stages[sIdx]
-		base := c.row(c.baseWriters, sIdx)
-		causal := c.row(c.causalWriters, sIdx)
 		sAncMask := c.row(ancDisMask, sIdx)
 
 		var ancDis []int32
@@ -1202,39 +1228,8 @@ func (c *compiledCausalSoD) verifyAll(requireRemediationReviewers bool) error {
 		}
 
 		// 2. Kernel SoD Invariant: CausalWriters(e) ∩ (Reviewers(e) ∪ Deciders(e)) = ∅
-		for _, rID := range st.Reviewers {
-			aIdx := c.actorIdx[rID]
-			if bitsetGet(causal, aIdx) {
-				if bitsetGet(base, aIdx) {
-					return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation)
-				}
-				return c.taintClassErr(st.StageID, rID, StageRoleReviewer, "reviewer", sIdx, aIdx)
-			}
-		}
-		for _, dID := range st.Deciders {
-			aIdx := c.actorIdx[dID]
-			if bitsetGet(causal, aIdx) {
-				if bitsetGet(base, aIdx) {
-					return newCausalErr(st.StageID, dID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation)
-				}
-				return c.taintClassErr(st.StageID, dID, StageRoleDecider, "decider", sIdx, aIdx)
-			}
-		}
-		for _, disID := range st.BlockingDissenters {
-			aIdx := c.actorIdx[disID]
-			if bitsetGet(causal, aIdx) {
-				if bitsetGet(base, aIdx) {
-					return newCausalErr(st.StageID, disID, StageRoleReviewer, "blocking dissenter cannot be in CausalWriters(stage)", ErrCausalSoDViolation)
-				}
-				return c.taintClassErr(st.StageID, disID, StageRoleReviewer, "blocking dissenter", sIdx, aIdx)
-			}
-		}
-
-		// Optional cross-family check across all stages.
-		if c.policy.RequireCrossFamilyAllStages {
-			if err := c.checkCrossFamily(sIdx, st.Reviewers, false); err != nil {
-				return err
-			}
+		if err := c.verifyStageRoleDisjoint(sIdx, true); err != nil {
+			return err
 		}
 
 		// If this stage validly remediated FromStageID for AuthorizedWorkerID,
@@ -1294,15 +1289,24 @@ func (c *compiledCausalSoD) isAncestorStage(stageIdx, targetAncestorIdx int) boo
 }
 
 func (c *compiledCausalSoD) stageGenerationBlocksSeize(stageIdx, dissentStageIdx int) bool {
-	// A strict causal ancestor of the dissenting stage happened BEFORE the
-	// dissent and cannot be a post-dissent seizure.
-	if c.isAncestorStage(dissentStageIdx, stageIdx) {
-		return false
+	ok, err := sodcore.TryStageGenBlocksSeize(
+		c.isAncestorStage(dissentStageIdx, stageIdx),
+		int64(c.stages[stageIdx].Generation),
+		int64(c.stages[dissentStageIdx].Generation),
+	)
+	return err != nil || ok
+}
+
+func (c *compiledCausalSoD) hasBlockingOtherDissent(sIdx, aIdx, skipSrc int, ancRem map[remediatedKey]bool, dissentStagesByActor [][]int) bool {
+	for _, srcIdx := range dissentStagesByActor[aIdx] {
+		if srcIdx == sIdx || srcIdx == skipSrc || ancRem[remediatedKey{actorIdx: aIdx, fromStageIdx: srcIdx}] {
+			continue
+		}
+		if c.stageGenerationBlocksSeize(sIdx, srcIdx) {
+			return true
+		}
 	}
-	stGen := c.stages[stageIdx].Generation
-	srcGen := c.stages[dissentStageIdx].Generation
-	// Block same-or-higher generation claims as well as self-asserted Gen 0 spoofing.
-	return stGen >= srcGen || stGen == 0
+	return false
 }
 
 func (c *compiledCausalSoD) verifyStageRemediation(
@@ -1315,35 +1319,23 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 	st := c.stages[sIdx]
 	causal := c.row(c.causalWriters, sIdx)
 
-	// Unconditional scan over ALL CausalWriters(sIdx) for any unresolved
-	// blocking dissent — whether RemediationAuth is nil or non-nil!
-	// This closes D2 (second unauthorized dissenter joining via DelegatorChain,
-	// SubLeaseEdge, AdmitStageAction, or fork taint) and D3 (dummy-parent
-	// bypass via unrelated ParentStageIDs).
 	if st.RemediationAuth == nil {
 		for wIdx, w := range causal {
 			for w != 0 {
-				tz := bits.TrailingZeros64(w)
-				aIdx := (wIdx << 6) + tz
+				aIdx := (wIdx << 6) + bits.TrailingZeros64(w)
 				w &= w - 1
+				srcIdx := -1
 				if ancDis != nil {
-					if srcIdx := int(ancDis[aIdx]); srcIdx != -1 {
-						if srcIdx == multiDissentSentinel {
-							return newCausalErr(st.StageID, c.actors[aIdx].ID, StageRoleWorker, "unilateral dissent-to-seize across multiple dissenting ancestor stages without signed RemediationAuthorization", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-						}
-						return newCausalErr(st.StageID, c.actors[aIdx].ID, StageRoleWorker, fmt.Sprintf("unilateral dissent-to-seize remediation from stage %q without signed RemediationAuthorization", c.stages[srcIdx].StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-					}
+					srcIdx = int(ancDis[aIdx])
 				}
-				for _, srcIdx := range dissentStagesByActor[aIdx] {
-					if srcIdx == sIdx {
-						continue
-					}
-					if ancRem[remediatedKey{actorIdx: aIdx, fromStageIdx: srcIdx}] {
-						continue
-					}
-					if c.stageGenerationBlocksSeize(sIdx, srcIdx) {
-						return newCausalErr(st.StageID, c.actors[aIdx].ID, StageRoleWorker, fmt.Sprintf("unilateral dissent-to-seize remediation from stage %q without signed RemediationAuthorization", c.stages[srcIdx].StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-					}
+				res, ferr := sodcore.TryCheckRemediationD2Actor(sodcore.RemD2ActorReq{
+					HasAuth:             false,
+					AncDisSet:           srcIdx != -1,
+					AncDisMulti:         srcIdx == multiDissentSentinel,
+					HasBlockingOtherSrc: c.hasBlockingOtherDissent(sIdx, aIdx, -1, ancRem, dissentStagesByActor),
+				})
+				if err := mapSoDCoreErr(res, ferr, st.StageID, c.actors[aIdx].ID, StageRoleWorker, ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+					return err
 				}
 			}
 		}
@@ -1351,90 +1343,64 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 	}
 
 	auth := *st.RemediationAuth
-	fromIdx, ok := c.stageIdx[auth.FromStageID]
-	if !ok {
-		return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, fmt.Sprintf("remediation authorization references unknown from_stage_id %q", auth.FromStageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
+	fromIdx, okFrom := c.stageIdx[auth.FromStageID]
+	var srcStage StageArtifactEvent
+	var srcCausal, srcRev, srcDis []uint64
+	if okFrom {
+		srcStage = c.stages[fromIdx]
+		srcCausal = c.row(c.causalWriters, fromIdx)
+		srcRev = c.row(c.reviewersMask, fromIdx)
+		srcDis = c.row(c.dissentersMask, fromIdx)
 	}
-	srcStage := c.stages[fromIdx]
-	srcCausal := c.row(c.causalWriters, fromIdx)
-	srcRev := c.row(c.reviewersMask, fromIdx)
-	srcDis := c.row(c.dissentersMask, fromIdx)
-
-	// Condition (a): Signed authorization targeting this exact stage & worker,
-	// advancing generation, bound to a stage where AuthorizedWorkerID actually
-	// cast a blocking dissent.
-	if auth.TargetStageID != st.StageID {
-		return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, fmt.Sprintf("remediation auth target_stage_id %q != stage %q", auth.TargetStageID, st.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if auth.FromStageID != srcStage.StageID {
-		return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, fmt.Sprintf("remediation auth from_stage_id %q != source stage %q", auth.FromStageID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if len(st.ParentStageIDs) > 0 && !c.isAncestorStage(sIdx, fromIdx) && !sharesParentStage(st, srcStage) {
-		return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, fmt.Sprintf("remediation stage lineage does not descend from or retry from_stage_id %q", auth.FromStageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if st.Generation <= srcStage.Generation {
-		return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, fmt.Sprintf("remediation stage generation %d must exceed source stage generation %d", st.Generation, srcStage.Generation), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if auth.AuthorizedWorkerID != st.WorkerID {
-		return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, fmt.Sprintf("remediation worker %q != authorized_worker_id %q", st.WorkerID, auth.AuthorizedWorkerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-
-	wIdx, ok := c.actorIdx[auth.AuthorizedWorkerID]
-	if !ok || !bitsetGet(causal, wIdx) {
-		return newCausalErr(st.StageID, auth.AuthorizedWorkerID, StageRoleWorker, "authorized remediator missing from CausalWriters(stage)", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if !bitsetGet(srcDis, wIdx) {
-		return newCausalErr(st.StageID, auth.AuthorizedWorkerID, StageRoleWorker, fmt.Sprintf("authorized_worker_id %q did not cast a blocking dissent on from_stage_id %q", auth.AuthorizedWorkerID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
+	wIdx, okW := c.actorIdx[auth.AuthorizedWorkerID]
 	ancDisW := int32(-1)
-	if ancDis != nil {
+	if okW && ancDis != nil {
 		ancDisW = ancDis[wIdx]
 	}
-	if ancDisW == multiDissentSentinel || (ancDisW != -1 && int(ancDisW) != fromIdx) {
-		return newCausalErr(st.StageID, auth.AuthorizedWorkerID, StageRoleWorker, fmt.Sprintf("authorized_worker_id %q has unresolved blocking dissent on a stage other than %q", auth.AuthorizedWorkerID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
+	condARes, ferr := sodcore.TryCheckRemediationCondA(sodcore.RemCondAReq{
+		FromExists:     okFrom,
+		TargetMatches:  auth.TargetStageID == st.StageID,
+		FromMatches:    okFrom && auth.FromStageID == srcStage.StageID,
+		HasParents:     len(st.ParentStageIDs) > 0,
+		IsAncestor:     okFrom && c.isAncestorStage(sIdx, fromIdx),
+		SharesParent:   okFrom && sharesParentStage(st, srcStage),
+		StageGen:       int64(st.Generation),
+		SrcGen:         int64(srcStage.Generation),
+		WorkerMatches:  auth.AuthorizedWorkerID == st.WorkerID,
+		WorkerInCausal: okW && bitsetGet(causal, wIdx),
+		WorkerInSrcDis: okFrom && okW && bitsetGet(srcDis, wIdx),
+		AncDisConflict: ancDisW == multiDissentSentinel || (ancDisW != -1 && int(ancDisW) != fromIdx),
+	})
+	if err := mapSoDCoreErr(condARes, ferr, st.StageID, st.WorkerID, StageRoleWorker, ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+		return err
 	}
 
-	// D2 enforcement: check EVERY actor in CausalWriters(sIdx) so no second
-	// unauthorized dissenter can co-write, delegate, sublease, or fork-taint
-	// into the remediation stage, and w cannot piggyback another unremediated dissent.
 	for wordIdx, w := range causal {
 		for w != 0 {
-			tz := bits.TrailingZeros64(w)
-			aIdx := (wordIdx << 6) + tz
+			aIdx := (wordIdx << 6) + bits.TrailingZeros64(w)
 			w &= w - 1
-			if aIdx != wIdx {
-				if bitsetGet(srcDis, aIdx) {
-					return newCausalErr(st.StageID, c.actors[aIdx].ID, StageRoleDelegator, fmt.Sprintf("unauthorized second blocking dissenter %q from stage %q cannot join remediation CausalWriters", c.actors[aIdx].ID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-				}
-				if ancDis != nil && ancDis[aIdx] != -1 {
-					return newCausalErr(st.StageID, c.actors[aIdx].ID, StageRoleDelegator, fmt.Sprintf("unauthorized ancestor blocking dissenter %q cannot join remediation CausalWriters", c.actors[aIdx].ID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-				}
-				for _, otherSrc := range dissentStagesByActor[aIdx] {
-					if otherSrc == sIdx || ancRem[remediatedKey{actorIdx: aIdx, fromStageIdx: otherSrc}] {
-						continue
-					}
-					if c.stageGenerationBlocksSeize(sIdx, otherSrc) {
-						return newCausalErr(st.StageID, c.actors[aIdx].ID, StageRoleDelegator, fmt.Sprintf("unauthorized blocking dissenter %q from stage %q cannot join remediation CausalWriters", c.actors[aIdx].ID, c.stages[otherSrc].StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-					}
-				}
-			} else {
-				for _, otherSrc := range dissentStagesByActor[wIdx] {
-					if otherSrc == fromIdx || otherSrc == sIdx || ancRem[remediatedKey{actorIdx: wIdx, fromStageIdx: otherSrc}] {
-						continue
-					}
-					if c.stageGenerationBlocksSeize(sIdx, otherSrc) {
-						return newCausalErr(st.StageID, auth.AuthorizedWorkerID, StageRoleWorker, fmt.Sprintf("remediator %q has another unremediated blocking dissent on stage %q", auth.AuthorizedWorkerID, c.stages[otherSrc].StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-					}
-				}
+			isAuthW := aIdx == wIdx
+			skipSrc := -1
+			role := StageRoleDelegator
+			if isAuthW {
+				skipSrc = fromIdx
+				role = StageRoleWorker
+			}
+			d2Res, ferr := sodcore.TryCheckRemediationD2Actor(sodcore.RemD2ActorReq{
+				HasAuth:             true,
+				IsAuthWorker:        isAuthW,
+				InSrcDis:            bitsetGet(srcDis, aIdx),
+				AncDisSet:           ancDis != nil && ancDis[aIdx] != -1,
+				HasBlockingOtherSrc: c.hasBlockingOtherDissent(sIdx, aIdx, skipSrc, ancRem, dissentStagesByActor),
+			})
+			if err := mapSoDCoreErr(d2Res, ferr, st.StageID, c.actors[aIdx].ID, role, ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+				return err
 			}
 		}
 	}
 
-	// Build fork-taint classes, tainted actor IDs, and tainted pubkeys for e1
-	// writers/reviewers/dissenters and e2 writers (including w) in O(|P|).
-	wClass := c.actorClass[wIdx]
 	bannedClasses := make(map[int]bool, len(srcStage.Reviewers)+len(srcStage.BlockingDissenters)+2)
-	bannedClasses[wClass] = true
+	bannedClasses[c.actorClass[wIdx]] = true
 	taint := remediationTaintContext{
 		taintedActorIDs: make(map[string]bool),
 		taintedPubs:     make(map[string]bool),
@@ -1457,14 +1423,12 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 	for wordIdx := 0; wordIdx < c.wordsPerStage; wordIdx++ {
 		comb := srcCausal[wordIdx] | causal[wordIdx] | srcRev[wordIdx] | srcDis[wordIdx]
 		for comb != 0 {
-			tz := bits.TrailingZeros64(comb)
-			aIdx := (wordIdx << 6) + tz
+			aIdx := (wordIdx << 6) + bits.TrailingZeros64(comb)
 			bannedClasses[c.actorClass[aIdx]] = true
 			recordTainted(aIdx)
 			comb &= comb - 1
 		}
 	}
-	// Also include identities and pubkeys of any actor sharing a banned fork class.
 	for cls := range bannedClasses {
 		for _, aIdx := range c.classMembers[cls] {
 			recordTainted(aIdx)
@@ -1473,15 +1437,13 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 
 	if authActorIdx, ok := c.actorIdx[auth.AuthorizerID]; ok {
 		if bitsetGet(srcCausal, authActorIdx) || bitsetGet(causal, authActorIdx) || bitsetGet(srcRev, authActorIdx) || bitsetGet(srcDis, authActorIdx) || bannedClasses[c.actorClass[authActorIdx]] {
-			return newCausalErr(st.StageID, auth.AuthorizerID, "", "remediation authorizer cannot be a causal writer, reviewer, dissenter, or fork-tainted relative", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+			return newCausalErr(st.StageID, auth.AuthorizerID, "", "remediation authorizer cannot be tainted", ErrCausalSoDViolation, ErrDissentSeizeViolation)
 		}
 	}
 	if err := verifyRemediationAuthorizationInternal(auth, c.policy, c.coordPubs, c.actorPubs, taint); err != nil {
 		return err
 	}
 
-	// Condition (b): w (and CausalWriters(e2), CausalWriters(e1), BlockingDissenters(e1)
-	// and their fork-taint classes) permanently excluded from Reviewers(e2) ∪ Deciders(e2).
 	for _, rID := range st.Reviewers {
 		if rID == auth.AuthorizedWorkerID {
 			return newCausalErr(st.StageID, rID, StageRoleReviewer, "authorized remediator cannot review remediation stage", ErrCausalSoDViolation, ErrDissentSeizeViolation)
@@ -1489,144 +1451,72 @@ func (c *compiledCausalSoD) verifyStageRemediation(
 	}
 	for _, dID := range st.Deciders {
 		dIdx := c.actorIdx[dID]
-		if dID == auth.AuthorizedWorkerID {
-			return newCausalErr(st.StageID, dID, StageRoleDecider, "authorized remediator cannot decide remediation stage", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if bitsetGet(causal, dIdx) {
-			if c.isBaseWriter(sIdx, dIdx) {
-				return newCausalErr(st.StageID, dID, StageRoleDecider, "remediation decider belongs to CausalWriters(stage)", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-			return newCausalErr(st.StageID, dID, StageRoleDecider, "remediation decider shares fork taint with CausalWriters(stage)", ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation)
-		}
-		if bitsetGet(srcCausal, dIdx) || bitsetGet(srcDis, dIdx) {
-			return newCausalErr(st.StageID, dID, StageRoleDecider, fmt.Sprintf("remediation decider %q belongs to prior stage %s writers or dissenters", dID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if bannedClasses[c.actorClass[dIdx]] {
-			return newCausalErr(st.StageID, dID, StageRoleDecider, fmt.Sprintf("remediation decider %q shares fork taint with remediator or prior stage %s participants", dID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation)
+		res, ferr := sodcore.TryCheckRemediationOversight(sodcore.RemOversightReq{
+			Mode: 1, IsAuthWorker: dID == auth.AuthorizedWorkerID,
+			InCausal: bitsetGet(causal, dIdx), InBase: c.isBaseWriter(sIdx, dIdx),
+			InSrcCausal: bitsetGet(srcCausal, dIdx), InSrcDis: bitsetGet(srcDis, dIdx),
+			InBannedClass: bannedClasses[c.actorClass[dIdx]],
+		})
+		if err := mapSoDCoreErr(res, ferr, st.StageID, dID, StageRoleDecider, ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+			return err
 		}
 	}
-
-	// Condition (c): Remediation stage e2 MUST be reviewed ONLY by fresh,
-	// unforked witnesses disjoint from BOTH CausalWriters(e1) ∪ {w} AND
-	// original Reviewers(e1) (including their fork-taint closures), plus
-	// cross-family when configured. A remediation stage also cannot admit a
-	// decider before at least one fresh witness has reviewed it.
-	if (requireReviewers || len(st.Deciders) > 0) && len(st.Reviewers) == 0 {
-		return newCausalErr(st.StageID, "", StageRoleReviewer, "remediation stage requires at least one fresh unforked reviewer", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+	if res, ferr := sodcore.TryCheckRemediationOversight(sodcore.RemOversightReq{
+		Mode: 0, RequireReviewers: requireReviewers,
+		DeciderCount: int64(len(st.Deciders)), ReviewerCount: int64(len(st.Reviewers)),
+	}); mapSoDCoreErr(res, ferr, st.StageID, "", StageRoleReviewer, ErrCausalSoDViolation, ErrDissentSeizeViolation) != nil {
+		return mapSoDCoreErr(res, ferr, st.StageID, "", StageRoleReviewer, ErrCausalSoDViolation, ErrDissentSeizeViolation)
 	}
-
 	for _, rID := range st.Reviewers {
 		rIdx := c.actorIdx[rID]
 		rActor := c.actors[rIdx]
-		if bitsetGet(srcCausal, rIdx) {
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q belongs to CausalWriters(%s)", rID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if bitsetGet(srcRev, rIdx) || bitsetGet(srcDis, rIdx) {
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q participated in prior stage %s review/dissent", rID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if bannedClasses[c.actorClass[rIdx]] {
-			if isActorLatentTainted(rActor) {
-				return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q shares latent/fork taint with remediator or prior stage %s reviewers", rID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation, ErrLatentTaintViolation)
-			}
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q shares fork taint with remediator or prior stage %s reviewers", rID, srcStage.StageID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation)
-		}
-		if isActorForked(rActor) {
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q is not an unforked identity", rID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation)
-		}
-		if isActorLatentTainted(rActor) {
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer %q carries latent-state taint and is not a fresh identity", rID), ErrCausalSoDViolation, ErrDissentSeizeViolation, ErrForkTaintViolation, ErrLatentTaintViolation)
-		}
-	}
-
-	if c.policy.RequireCrossFamilyRemediation {
-		if err := c.checkCrossFamily(sIdx, st.Reviewers, true); err != nil {
+		res, ferr := sodcore.TryCheckRemediationOversight(sodcore.RemOversightReq{
+			Mode: 2, IsAuthWorker: rID == auth.AuthorizedWorkerID,
+			InSrcCausal: bitsetGet(srcCausal, rIdx), InSrcRev: bitsetGet(srcRev, rIdx),
+			InSrcDis: bitsetGet(srcDis, rIdx), InBannedClass: bannedClasses[c.actorClass[rIdx]],
+			IsForked: isActorForked(rActor), IsLatentTainted: isActorLatentTainted(rActor),
+		})
+		if err := mapSoDCoreErr(res, ferr, st.StageID, rID, StageRoleReviewer, ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
 			return err
 		}
+	}
+	if c.policy.RequireCrossFamilyRemediation {
+		return c.checkCrossFamily(sIdx, st.Reviewers, true)
 	}
 	return nil
 }
 
 func (c *compiledCausalSoD) checkCrossFamilyActor(sIdx int, rID string, remediation bool) error {
-	st := c.stages[sIdx]
-	causal := c.row(c.causalWriters, sIdx)
-	if st.WorkerID != "" {
-		wIdx := c.actorIdx[st.WorkerID]
-		if strings.TrimSpace(c.actors[wIdx].ModelFamily) == "" {
-			if remediation {
-				return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, "remediation worker missing ModelFamily under cross-family policy", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-			return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, "worker missing ModelFamily under cross-family policy", ErrCausalSoDViolation)
-		}
-	}
-	rIdx := c.actorIdx[rID]
-	rFam := strings.TrimSpace(c.actors[rIdx].ModelFamily)
-	if rFam == "" {
-		if remediation {
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, "remediation reviewer missing ModelFamily under cross-family policy", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer missing ModelFamily under cross-family policy", ErrCausalSoDViolation)
-	}
-	for wordIdx, w := range causal {
-		for w != 0 {
-			tz := bits.TrailingZeros64(w)
-			aIdx := (wordIdx << 6) + tz
-			w &= w - 1
-			aFam := strings.TrimSpace(c.actors[aIdx].ModelFamily)
-			if aFam != "" && strings.EqualFold(aFam, rFam) {
-				if remediation {
-					return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer model family %q collides with CausalWriters", c.actors[rIdx].ModelFamily), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-				}
-				return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("reviewer model family %q collides with CausalWriters", c.actors[rIdx].ModelFamily), ErrCausalSoDViolation)
-			}
-		}
-	}
-	return nil
+	return c.checkCrossFamily(sIdx, []string{rID}, remediation)
 }
 
 func (c *compiledCausalSoD) checkCrossFamily(sIdx int, reviewers []string, remediation bool) error {
-	if len(reviewers) == 1 {
-		return c.checkCrossFamilyActor(sIdx, reviewers[0], remediation)
-	}
 	st := c.stages[sIdx]
-	causal := c.row(c.causalWriters, sIdx)
-	if st.WorkerID != "" {
-		wIdx := c.actorIdx[st.WorkerID]
-		if strings.TrimSpace(c.actors[wIdx].ModelFamily) == "" {
-			if remediation {
-				return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, "remediation worker missing ModelFamily under cross-family policy", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-			return newCausalErr(st.StageID, st.WorkerID, StageRoleWorker, "worker missing ModelFamily under cross-family policy", ErrCausalSoDViolation)
-		}
-	}
+	hasWorker := st.WorkerID != ""
+	workerFamEmpty := hasWorker && strings.TrimSpace(c.actors[c.actorIdx[st.WorkerID]].ModelFamily) == ""
 	if len(reviewers) == 0 {
-		return nil
+		res, ferr := sodcore.TryCheckCrossFamily(hasWorker, workerFamEmpty, false, false, remediation)
+		return mapSoDCoreErr(res, ferr, st.StageID, st.WorkerID, StageRoleWorker, ErrCausalSoDViolation)
 	}
 	writerFamilies := make(map[string]bool, 4)
-	for wordIdx, w := range causal {
+	for wordIdx, w := range c.row(c.causalWriters, sIdx) {
 		for w != 0 {
-			tz := bits.TrailingZeros64(w)
-			aIdx := (wordIdx << 6) + tz
+			aIdx := (wordIdx << 6) + bits.TrailingZeros64(w)
 			w &= w - 1
-			fam := strings.ToLower(strings.TrimSpace(c.actors[aIdx].ModelFamily))
-			if fam != "" {
+			if fam := strings.ToLower(strings.TrimSpace(c.actors[aIdx].ModelFamily)); fam != "" {
 				writerFamilies[fam] = true
 			}
 		}
 	}
 	for _, rID := range reviewers {
-		rIdx := c.actorIdx[rID]
-		rFam := strings.ToLower(strings.TrimSpace(c.actors[rIdx].ModelFamily))
-		if rFam == "" {
-			if remediation {
-				return newCausalErr(st.StageID, rID, StageRoleReviewer, "remediation reviewer missing ModelFamily under cross-family policy", ErrCausalSoDViolation, ErrDissentSeizeViolation)
+		rFam := strings.ToLower(strings.TrimSpace(c.actors[c.actorIdx[rID]].ModelFamily))
+		res, ferr := sodcore.TryCheckCrossFamily(hasWorker, workerFamEmpty, rFam == "", rFam != "" && writerFamilies[rFam], remediation)
+		if !res.Ok || ferr != nil {
+			actor, role := rID, StageRoleReviewer
+			if res.DetailCode == 70 {
+				actor, role = st.WorkerID, StageRoleWorker
 			}
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, "reviewer missing ModelFamily under cross-family policy", ErrCausalSoDViolation)
-		}
-		if writerFamilies[rFam] {
-			if remediation {
-				return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("remediation reviewer model family %q collides with CausalWriters", c.actors[rIdx].ModelFamily), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-			return newCausalErr(st.StageID, rID, StageRoleReviewer, fmt.Sprintf("reviewer model family %q collides with CausalWriters", c.actors[rIdx].ModelFamily), ErrCausalSoDViolation)
+			return mapSoDCoreErr(res, ferr, st.StageID, actor, role, ErrCausalSoDViolation)
 		}
 	}
 	return nil
@@ -1859,34 +1749,28 @@ func (g *CausalSoDGraph) AreForkTainted(actorA, actorB string) bool {
 // placing them in the same latent-state taint equivalence class without checking
 // downstream invariants prematurely (use Validate or AdmitStageAction to enforce).
 func (g *CausalSoDGraph) RecordLatentTaint(actorA, actorB, taintID string) error {
-	if !validCausalID(taintID) {
-		return newCausalErr("", actorA, "", "invalid latent taint ID", ErrCausalSoDViolation, ErrLatentTaintViolation)
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.initLocked()
 	a, okA := g.actors[actorA]
-	if !okA {
-		return newCausalErr("", actorA, "", "unregistered actor in latent taint record", ErrCausalSoDViolation, ErrLatentTaintViolation)
-	}
 	b, okB := g.actors[actorB]
-	if !okB {
-		return newCausalErr("", actorB, "", "unregistered actor in latent taint record", ErrCausalSoDViolation, ErrLatentTaintViolation)
+	plan, ferr := sodcore.TryPlanLatentTaint(sodcore.LatentTaintReq{
+		TaintIdValid: validCausalID(taintID),
+		HasActorA:    okA, HasActorB: okB, SameActor: actorA == actorB,
+		AHasTaint:    okA && slices.Contains(a.LatentTaintIDs, taintID),
+		BHasTaint:    okB && slices.Contains(b.LatentTaintIDs, taintID),
+		ATaintCount:  int64(len(a.LatentTaintIDs)),
+		BTaintCount:  int64(len(b.LatentTaintIDs)),
+	})
+	if err := mapSoDCoreErr(plan.Res, ferr, "", actorA, "", ErrCausalSoDViolation, ErrLatentTaintViolation); err != nil {
+		return err
 	}
-	addA := !slices.Contains(a.LatentTaintIDs, taintID)
-	addB := actorA != actorB && !slices.Contains(b.LatentTaintIDs, taintID)
-	if addA && len(a.LatentTaintIDs) >= maxActorLatentTaintIDs {
-		return newCausalErr("", actorA, "", fmt.Sprintf("latent taint ID limit reached (%d)", maxActorLatentTaintIDs), ErrCausalSoDViolation, ErrLatentTaintViolation)
-	}
-	if addB && len(b.LatentTaintIDs) >= maxActorLatentTaintIDs {
-		return newCausalErr("", actorB, "", fmt.Sprintf("latent taint ID limit reached (%d)", maxActorLatentTaintIDs), ErrCausalSoDViolation, ErrLatentTaintViolation)
-	}
-	if addA {
+	if plan.AddA {
 		a.LatentTaintIDs = append(slices.Clone(a.LatentTaintIDs), taintID)
 		g.actors[actorA] = a
 		g.dirty = true
 	}
-	if addB {
+	if plan.AddB {
 		b.LatentTaintIDs = append(slices.Clone(b.LatentTaintIDs), taintID)
 		g.actors[actorB] = b
 		g.dirty = true
@@ -1927,32 +1811,28 @@ func (g *CausalSoDGraph) AuthorizeRemediationTransition(fromStageID string, targ
 	defer g.mu.Unlock()
 	g.initLocked()
 
-	if _, ok := g.stages[fromStageID]; !ok {
-		return newCausalErr(target.StageID, auth.AuthorizedWorkerID, StageRoleWorker, fmt.Sprintf("unknown source stage %q", fromStageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if auth.FromStageID != fromStageID {
-		return newCausalErr(target.StageID, auth.AuthorizedWorkerID, StageRoleWorker, fmt.Sprintf("auth from_stage_id %q != %q", auth.FromStageID, fromStageID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-	if target.WorkerID != "" && target.WorkerID != auth.AuthorizedWorkerID {
-		return newCausalErr(target.StageID, target.WorkerID, StageRoleWorker, fmt.Sprintf("target worker %q conflicts with authorized_worker_id %q", target.WorkerID, auth.AuthorizedWorkerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
-
+	_, fromExists := g.stages[fromStageID]
 	cand := cloneStageArtifactEvent(*target)
-	cand.WorkerID = auth.AuthorizedWorkerID
+	w := auth.AuthorizedWorkerID
+	hadReviewers := len(cand.Reviewers) > 0
+	cand.Reviewers = slices.DeleteFunc(cand.Reviewers, func(id string) bool { return id == w })
+	cand.Deciders = slices.DeleteFunc(cand.Deciders, func(id string) bool { return id == w })
+	res, ferr := sodcore.TryCheckRemediationTransitionPre(sodcore.RemTransPreReq{
+		FromExists:         fromExists,
+		AuthFromMatches:    auth.FromStageID == fromStageID,
+		WorkerEmpty:        target.WorkerID == "",
+		WorkerMatches:      target.WorkerID == auth.AuthorizedWorkerID,
+		HadReviewers:       hadReviewers,
+		RemainingReviewers: int64(len(cand.Reviewers)),
+	})
+	if err := mapSoDCoreErr(res, ferr, target.StageID, w, StageRoleWorker, ErrCausalSoDViolation, ErrDissentSeizeViolation); err != nil {
+		return err
+	}
+	cand.WorkerID = w
 	if len(cand.ParentStageIDs) == 0 {
 		cand.ParentStageIDs = []string{fromStageID}
 	}
-	authCopy := cloneRemediationAuth(&auth)
-	cand.RemediationAuth = authCopy
-
-	// Permanently strip w from Reviewers(e2) ∪ Deciders(e2).
-	hadReviewers := len(cand.Reviewers) > 0
-	w := auth.AuthorizedWorkerID
-	cand.Reviewers = slices.DeleteFunc(cand.Reviewers, func(id string) bool { return id == w })
-	cand.Deciders = slices.DeleteFunc(cand.Deciders, func(id string) bool { return id == w })
-	if hadReviewers && len(cand.Reviewers) == 0 {
-		return newCausalErr(cand.StageID, w, StageRoleReviewer, "stripping authorized remediator left zero fresh reviewers", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-	}
+	cand.RemediationAuth = cloneRemediationAuth(&auth)
 
 	// Stage candidate non-destructively, compile, and verify before committing.
 	actors, stages, edges := g.snapshotInputsLocked()
@@ -2012,21 +1892,73 @@ func (g *CausalSoDGraph) ExportProofBundle() (CausalSoDProofBundle, error) {
 	}, nil
 }
 
-func normalizeStageActionRole(role string) (StageActionRole, bool) {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "worker", "work", "remediator":
-		return StageRoleWorker, true
-	case "reviewer", "review", "witness":
-		return StageRoleReviewer, true
-	case "blocking_dissenter", "blocking_dissent", "dissenter", "dissent":
-		return StageRoleBlockingDissenter, true
-	case "decider", "decide":
-		return StageRoleDecider, true
-	case "delegator", "delegate":
-		return StageRoleDelegator, true
+var stageRoleByCode = [...]StageActionRole{
+	1: StageRoleWorker,
+	2: StageRoleReviewer,
+	3: StageRoleBlockingDissenter,
+	4: StageRoleDecider,
+	5: StageRoleDelegator,
+}
+
+func stageRoleCode(normRole StageActionRole) int64 {
+	switch normRole {
+	case StageRoleWorker:
+		return 1
+	case StageRoleReviewer:
+		return 2
+	case StageRoleBlockingDissenter:
+		return 3
+	case StageRoleDecider:
+		return 4
+	case StageRoleDelegator:
+		return 5
 	default:
+		return 0
+	}
+}
+
+func normalizeStageActionRole(role string) (StageActionRole, bool) {
+	if len(role) > 64 {
+		role = strings.TrimSpace(role)
+	}
+	rn, err := sodcore.TryNormalizeStageActionRole(role)
+	if err != nil || !rn.Ok || rn.RoleCode < 1 || int(rn.RoleCode) >= len(stageRoleByCode) {
 		return "", false
 	}
+	return stageRoleByCode[rn.RoleCode], true
+}
+
+func applyStageAction(cand *StageArtifactEvent, stageID, actorID string, normRole StageActionRole) error {
+	plan, ferr := sodcore.TryPlanStageActionMutation(sodcore.StageActionMutReq{
+		RoleCode:             stageRoleCode(normRole),
+		WorkerEmpty:          cand.WorkerID == "",
+		WorkerIsActor:        cand.WorkerID == actorID,
+		HasRemAuth:           cand.RemediationAuth != nil,
+		RemAuthWorkerIsActor: cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID == actorID,
+		InDelegators:         slices.Contains(cand.DelegatorChain, actorID),
+		InReviewers:          slices.Contains(cand.Reviewers, actorID),
+		InDissenters:         slices.Contains(cand.BlockingDissenters, actorID),
+		InDeciders:           slices.Contains(cand.Deciders, actorID),
+	})
+	if err := mapSoDCoreErr(plan.Res, ferr, stageID, actorID, string(normRole), ErrCausalSoDViolation); err != nil {
+		return err
+	}
+	if plan.SetWorker {
+		cand.WorkerID = actorID
+	}
+	if plan.AddDelegator {
+		cand.DelegatorChain = append(cand.DelegatorChain, actorID)
+	}
+	if plan.AddReviewer {
+		cand.Reviewers = append(cand.Reviewers, actorID)
+	}
+	if plan.AddDissenter {
+		cand.BlockingDissenters = append(cand.BlockingDissenters, actorID)
+	}
+	if plan.AddDecider {
+		cand.Deciders = append(cand.Deciders, actorID)
+	}
+	return nil
 }
 
 // RecordBlockingDissent atomically records actorID as a blocking dissenting
@@ -2067,47 +1999,8 @@ func (g *CausalSoDGraph) AdmitStageAction(stageID, actorID, role string) error {
 	}
 
 	cand := cloneStageArtifactEvent(orig)
-	switch normRole {
-	case StageRoleWorker:
-		if cand.WorkerID == "" {
-			cand.WorkerID = actorID
-		} else if cand.WorkerID != actorID {
-			if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID != actorID {
-				return newCausalErr(stageID, actorID, string(normRole), fmt.Sprintf("worker %q conflicts with authorized_worker_id %q", actorID, cand.RemediationAuth.AuthorizedWorkerID), ErrCausalSoDViolation, ErrDissentSeizeViolation)
-			}
-			// Additional co-worker / sub-actor must still satisfy SoD & dissent checks.
-			if !slices.Contains(cand.DelegatorChain, actorID) {
-				cand.DelegatorChain = append(cand.DelegatorChain, actorID)
-			}
-		}
-	case StageRoleDelegator:
-		if !slices.Contains(cand.DelegatorChain, actorID) {
-			cand.DelegatorChain = append(cand.DelegatorChain, actorID)
-		}
-	case StageRoleReviewer:
-		if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID == actorID {
-			return newCausalErr(stageID, actorID, string(normRole), "authorized remediator is permanently stripped from Reviewers", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if !slices.Contains(cand.Reviewers, actorID) {
-			cand.Reviewers = append(cand.Reviewers, actorID)
-		}
-	case StageRoleBlockingDissenter:
-		if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID == actorID {
-			return newCausalErr(stageID, actorID, string(normRole), "authorized remediator is permanently stripped from Reviewers", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if !slices.Contains(cand.Reviewers, actorID) {
-			cand.Reviewers = append(cand.Reviewers, actorID)
-		}
-		if !slices.Contains(cand.BlockingDissenters, actorID) {
-			cand.BlockingDissenters = append(cand.BlockingDissenters, actorID)
-		}
-	case StageRoleDecider:
-		if cand.RemediationAuth != nil && cand.RemediationAuth.AuthorizedWorkerID == actorID {
-			return newCausalErr(stageID, actorID, string(normRole), "authorized remediator is permanently stripped from Deciders", ErrCausalSoDViolation, ErrDissentSeizeViolation)
-		}
-		if !slices.Contains(cand.Deciders, actorID) {
-			cand.Deciders = append(cand.Deciders, actorID)
-		}
+	if err := applyStageAction(&cand, stageID, actorID, normRole); err != nil {
+		return err
 	}
 
 	// Validate candidate stage transition across full compiled DAG.
@@ -2142,11 +2035,8 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 
 	switch normRole {
 	case StageRoleReviewer:
-		if c.isCausalWriter(sIdx, aIdx) {
-			if c.isBaseWriter(sIdx, aIdx) {
-				return newCausalErr(stageID, actorID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation), true
-			}
-			return c.taintClassErr(stageID, actorID, StageRoleReviewer, "reviewer", sIdx, aIdx), true
+		if err := c.checkActorOverlap(stageID, actorID, StageRoleReviewer, sIdx, aIdx); err != nil {
+			return err, true
 		}
 		if c.policy.RequireCrossFamilyAllStages {
 			if err := c.checkCrossFamilyActor(sIdx, actorID, false); err != nil {
@@ -2163,11 +2053,8 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 		return nil, true
 
 	case StageRoleDecider:
-		if c.isCausalWriter(sIdx, aIdx) {
-			if c.isBaseWriter(sIdx, aIdx) {
-				return newCausalErr(stageID, actorID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation), true
-			}
-			return c.taintClassErr(stageID, actorID, StageRoleDecider, "decider", sIdx, aIdx), true
+		if err := c.checkActorOverlap(stageID, actorID, StageRoleDecider, sIdx, aIdx); err != nil {
+			return err, true
 		}
 		if !slices.Contains(orig.Deciders, actorID) {
 			updated := cloneStageArtifactEvent(orig)
@@ -2185,8 +2072,6 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 		if settingWorker && c.policy.RequireCrossFamilyAllStages && strings.TrimSpace(c.actors[aIdx].ModelFamily) == "" {
 			return newCausalErr(stageID, actorID, StageRoleWorker, "worker missing ModelFamily under cross-family policy", ErrCausalSoDViolation), true
 		}
-
-		// Collect sIdx and all downstream stages reachable along taint-propagating / shared-lineage edges.
 		affected := make([]int, 1, 4)
 		affected[0] = sIdx
 		if !c.isBaseWriter(sIdx, aIdx) {
@@ -2209,24 +2094,15 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 			for _, tIdx := range affected {
 				tst := c.stages[tIdx]
 				for _, mIdx := range members {
+					forkLinked := len(c.forkOnlyClass) == 0 || c.forkOnlyClass[mIdx] == c.forkOnlyClass[aIdx]
 					if c.isReviewer(tIdx, mIdx) {
-						if mIdx == aIdx {
-							return newCausalErr(tst.StageID, c.actors[mIdx].ID, StageRoleReviewer, "reviewer is in CausalWriters(stage)", ErrCausalSoDViolation), true
-						}
-						if len(c.forkOnlyClass) > 0 && c.forkOnlyClass[mIdx] != c.forkOnlyClass[aIdx] {
-							return newCausalErr(tst.StageID, c.actors[mIdx].ID, StageRoleReviewer, "reviewer shares latent-state taint lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation, ErrLatentTaintViolation), true
-						}
-						return newCausalErr(tst.StageID, c.actors[mIdx].ID, StageRoleReviewer, "reviewer shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation), true
+						res, ferr := sodcore.TryClassifyRoleOverlap(true, mIdx == aIdx, len(c.forkOnlyClass) > 0, forkLinked)
+						return mapSoDCoreErr(res, ferr, tst.StageID, c.actors[mIdx].ID, StageRoleReviewer, ErrCausalSoDViolation), true
 					}
 					for _, dID := range tst.Deciders {
 						if c.actorIdx[dID] == mIdx {
-							if mIdx == aIdx {
-								return newCausalErr(tst.StageID, dID, StageRoleDecider, "decider is in CausalWriters(stage)", ErrCausalSoDViolation), true
-							}
-							if len(c.forkOnlyClass) > 0 && c.forkOnlyClass[mIdx] != c.forkOnlyClass[aIdx] {
-								return newCausalErr(tst.StageID, dID, StageRoleDecider, "decider shares latent-state taint lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation, ErrLatentTaintViolation), true
-							}
-							return newCausalErr(tst.StageID, dID, StageRoleDecider, "decider shares ForkRootConvID / fork lineage with CausalWriters(stage)", ErrCausalSoDViolation, ErrForkTaintViolation), true
+							res, ferr := sodcore.TryClassifyRoleOverlap(true, mIdx == aIdx, len(c.forkOnlyClass) > 0, forkLinked)
+							return mapSoDCoreErr(res, ferr, tst.StageID, dID, StageRoleDecider, ErrCausalSoDViolation), true
 						}
 					}
 				}
@@ -2237,10 +2113,9 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 							continue
 						}
 						for _, rID := range tst.Reviewers {
-							rIdx := c.actorIdx[rID]
-							rFam := strings.TrimSpace(c.actors[rIdx].ModelFamily)
+							rFam := strings.TrimSpace(c.actors[c.actorIdx[rID]].ModelFamily)
 							if rFam != "" && strings.EqualFold(mFam, rFam) {
-								return newCausalErr(tst.StageID, rID, StageRoleReviewer, fmt.Sprintf("reviewer model family %q collides with CausalWriters", c.actors[rIdx].ModelFamily), ErrCausalSoDViolation), true
+								return newCausalErr(tst.StageID, rID, StageRoleReviewer, "reviewer model family collides with CausalWriters", ErrCausalSoDViolation), true
 							}
 						}
 					}
@@ -2254,26 +2129,13 @@ func (g *CausalSoDGraph) admitIncrementalLocked(stageID, actorID string, normRol
 				c.causalListCache[tIdx] = nil
 			}
 		}
-
 		updated := cloneStageArtifactEvent(orig)
-		changed := false
-		if normRole == StageRoleWorker {
-			if updated.WorkerID == "" {
-				updated.WorkerID = actorID
-				changed = true
-			} else if updated.WorkerID != actorID && !slices.Contains(updated.DelegatorChain, actorID) {
-				updated.DelegatorChain = append(updated.DelegatorChain, actorID)
-				changed = true
-			}
-		} else if !slices.Contains(updated.DelegatorChain, actorID) {
-			updated.DelegatorChain = append(updated.DelegatorChain, actorID)
-			changed = true
+		if err := applyStageAction(&updated, stageID, actorID, normRole); err != nil {
+			return err, true
 		}
-		if changed {
-			g.stages[stageID] = updated
-			c.stages[sIdx].WorkerID = updated.WorkerID
-			c.stages[sIdx].DelegatorChain = slices.Clone(updated.DelegatorChain)
-		}
+		g.stages[stageID] = updated
+		c.stages[sIdx].WorkerID = updated.WorkerID
+		c.stages[sIdx].DelegatorChain = slices.Clone(updated.DelegatorChain)
 		return nil, true
 	}
 

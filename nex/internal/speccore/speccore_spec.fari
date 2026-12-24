@@ -1,0 +1,20 @@
+generator gen_attempts
+  kind int_range
+  output Int64
+  min_int -4
+  max_int 72
+end
+
+property prop_speculative_max_attempts_is_bounded
+  forall n: Int64 from gen_attempts
+  invariant prop_speculative_max_attempts_valid(n)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario speccore_lifecycle
+  entry sample_speccore_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_speccore_lifecycle(0) "speccore_lifecycle_ok"
+end

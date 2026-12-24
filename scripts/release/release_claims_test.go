@@ -553,7 +553,7 @@ func TestCLIRejectsNonexistentVestigiumAndFileOut(t *testing.T) {
 	}
 }
 
-func runEndToEndClaimsTest(t *testing.T, vestigiumBin, legatusBin string) {
+func runEndToEndClaimsTest(t *testing.T, vestigiumBin, dagCtlBin string) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	evDir := filepath.Join(tmpDir, "evidence")
@@ -653,11 +653,11 @@ func runEndToEndClaimsTest(t *testing.T, vestigiumBin, legatusBin string) {
 		t.Fatal("expected no vestigium.json on error report")
 	}
 
-	if legatusBin != "" {
-		if info, err := os.Stat(legatusBin); err == nil && info.Mode().IsRegular() {
-			cmd := exec.Command(legatusBin, "validate", repPath)
+	if dagCtlBin != "" {
+		if info, err := os.Stat(dagCtlBin); err == nil && info.Mode().IsRegular() {
+			cmd := exec.Command(dagCtlBin, "export", "--validate", repPath)
 			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("legatus validate failed: %v\n%s", err, string(out))
+				t.Fatalf("dag-ctl export --validate failed: %v\n%s", err, string(out))
 			}
 		}
 	}
@@ -676,7 +676,7 @@ func TestCLIEndToEndRealVestigiumIfPresent(t *testing.T) {
 	if info, err := os.Stat(vestigiumBin); err != nil || !info.Mode().IsRegular() {
 		t.Skipf("vestigium binary not present at %s", vestigiumBin)
 	}
-	runEndToEndClaimsTest(t, vestigiumBin, os.Getenv("LEGATUS"))
+	runEndToEndClaimsTest(t, vestigiumBin, os.Getenv("DAG_CTL"))
 }
 
 // Keep slices import referenced when needed in helper assertions.

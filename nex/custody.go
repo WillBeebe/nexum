@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/WillBeebe/nexum/v3/internal/he"
+	"github.com/WillBeebe/nexum/v3/nex/internal/speccore"
 )
 
 // HEProviderProfile identifies the security review posture of an HE backend.
@@ -112,44 +113,15 @@ type HECustodyRequirement struct {
 // bitmask from req's V3 privacy mode and local custody flags. Public mode
 // requires zero secret ops; retired V2 or unknown modes fail closed.
 func (req HECustodyRequirement) RequiredSecretOps() (HESecretOp, error) {
-	switch req.Mode {
-	case BallotPrivacyPublic:
-		if req.RequiredOps != 0 {
-			return 0, ErrAccordSpec
-		}
-		return 0, nil
-	case BallotPrivacyTwoPhaseSealed:
-		if req.RequiredOps != 0 {
-			return req.RequiredOps, nil
-		}
-		var ops HESecretOp
-		if req.LocalCustody {
-			ops |= HESecretOpPaillierKeyGen | HESecretOpPaillierDecryptAndProve
-		}
-		if req.LocalVoterEncrypt {
-			ops |= HESecretOpPaillierEncrypt | HESecretOpPaillierProveBit
-		}
-		return ops, nil
-	case BallotPrivacyThresholdPaillier:
-		if req.RequiredOps != 0 {
-			return req.RequiredOps, nil
-		}
-		var ops HESecretOp
-		if req.LocalCustody {
-			ops |= HESecretOpThresholdKeyGen | HESecretOpThresholdShareVerify | HESecretOpThresholdPartialDecrypt
-		}
-		if req.LocalVoterEncrypt {
-			ops |= HESecretOpPaillierEncrypt | HESecretOpPaillierProveBit
-		}
-		return ops, nil
-	case "":
-		if req.RequiredOps != 0 {
-			return req.RequiredOps, nil
-		}
-		return 0, ErrAccordSpec
-	default:
+	modeStr, tooLong := streamClipUTF8(string(req.Mode), 64)
+	if tooLong {
 		return 0, ErrAccordSpec
 	}
+	res, err := speccore.TryRequiredHeSecretOps(modeStr, req.LocalCustody, req.LocalVoterEncrypt, uint64(req.RequiredOps))
+	if err != nil || !res.Ok {
+		return 0, ErrAccordSpec
+	}
+	return HESecretOp(res.Ops), nil
 }
 
 func heIdentityFromInternal(id he.ProviderIdentity) HEProviderIdentity {
@@ -641,11 +613,10 @@ func (h *ThresholdDealerHandle) BindAuthorities(authorities []Public) error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.dealer == nil || h.dealer.IsAborted() {
-		return ErrHEKeyWiped
-	}
-	if h.bound {
-		return ErrHEDealerAlreadyBound
+	if res, ferr := speccore.TryCheckDealerState(speccore.DealerStateReq{
+		Mode: 0, HasDealer: h.dealer != nil, Aborted: h.dealer != nil && h.dealer.IsAborted(), Bound: h.bound,
+	}); mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped) != nil {
+		return mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped)
 	}
 	params := h.dealer.Params()
 	roster, idxMap, err := validateThresholdAuthorityPublics(authorities, params.Threshold, params.Total)
@@ -668,14 +639,11 @@ func (h *ThresholdDealerHandle) Authorities() ([]ThresholdAuthority, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.abortedExplicit {
-		return nil, ErrHEKeyWiped
-	}
-	if !h.bound {
-		if h.dealer == nil || h.dealer.IsAborted() {
-			return nil, ErrHEKeyWiped
-		}
-		return nil, ErrHEDealerUnbound
+	if res, ferr := speccore.TryCheckDealerState(speccore.DealerStateReq{
+		Mode: 1, HasDealer: h.dealer != nil, Aborted: h.dealer != nil && h.dealer.IsAborted(),
+		AbortedExplicit: h.abortedExplicit, Bound: h.bound,
+	}); mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped) != nil {
+		return nil, mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped)
 	}
 	return cloneThresholdAuthoritySlice(h.authorities), nil
 }
@@ -687,22 +655,13 @@ func (h *ThresholdDealerHandle) DetachShare(actor string) (*ThresholdShareHandle
 		return nil, ErrHEKeyWiped
 	}
 	h.mu.Lock()
-	if h.dealer == nil || h.dealer.IsAborted() {
+	idx, okActor := h.indexByActor[actor]
+	if res, ferr := speccore.TryCheckDealerState(speccore.DealerStateReq{
+		Mode: 2, HasDealer: h.dealer != nil, Aborted: h.dealer != nil && h.dealer.IsAborted(),
+		Bound: h.bound, ActorFound: okActor, AlreadyDetached: h.detached[actor],
+	}); mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped) != nil {
 		h.mu.Unlock()
-		return nil, ErrHEKeyWiped
-	}
-	if !h.bound {
-		h.mu.Unlock()
-		return nil, ErrHEDealerUnbound
-	}
-	idx, ok := h.indexByActor[actor]
-	if !ok {
-		h.mu.Unlock()
-		return nil, ErrTwoPhaseAuthority
-	}
-	if h.detached[actor] {
-		h.mu.Unlock()
-		return nil, ErrHEKeyWiped
+		return nil, mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped)
 	}
 	sh, err := h.dealer.DetachShare(idx)
 	if err != nil {
@@ -881,18 +840,14 @@ func (s *ThresholdShareHandle) ComputePartial(roster []ThresholdAuthority, snap 
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.wiped.Load() || s.share == nil || s.share.IsWiped() || s.provider == nil {
-		return TwoPhaseThresholdPartialDecryption{}, ErrHEKeyWiped
-	}
-	if createdAt <= 0 || !protocolHash(snap.SpecDigest) {
-		return TwoPhaseThresholdPartialDecryption{}, ErrTwoPhaseTally
-	}
-	authPub, err := auth.Public()
-	if err != nil || len(auth.Signing) != ed25519.PrivateKeySize {
-		return TwoPhaseThresholdPartialDecryption{}, ErrTwoPhaseSignature
-	}
-	if authPub.ID() != s.actor || !bytes.Equal(authPub.Signing, s.public.Signing) {
-		return TwoPhaseThresholdPartialDecryption{}, ErrTwoPhaseAuthority
+	authPub, aErr := auth.Public()
+	signerOK := aErr == nil && len(auth.Signing) == ed25519.PrivateKeySize
+	if res, ferr := speccore.TryCheckDealerState(speccore.DealerStateReq{
+		Mode: 3, Wiped: s.wiped.Load() || s.share == nil || s.share.IsWiped(), HasDealer: s.provider != nil,
+		CreatedAt: createdAt, SpecDigestValid: protocolHash(snap.SpecDigest), SignerValid: signerOK,
+		ActorMatches: signerOK && authPub.ID() == s.actor && bytes.Equal(authPub.Signing, s.public.Signing),
+	}); mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped) != nil {
+		return TwoPhaseThresholdPartialDecryption{}, mapSpecCoreErr(res, ferr, "", ErrHEKeyWiped)
 	}
 
 	canonRoster, err := validateThresholdAuthorityRoster(s.share.Public, roster)

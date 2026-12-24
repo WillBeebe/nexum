@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 nexum_root=$(cd "$here/../.." && pwd -P)
 repos=$(cd "$1" && pwd -P)
 tools=$(cd "$2" && pwd -P)
-for tool in fabrica speculum vestigium legatus; do
+for tool in fabrica speculum vestigium dag-ctl; do
   [[ -x "$tools/$tool" ]] || { echo "Missing executable: $tool" >&2; exit 1; }
 done
 python3 -B -c 'import sys, importlib.metadata as m; sys.exit(0 if sys.version_info >= (3,11) and m.version("github-copilot-sdk") else 1)'
@@ -141,6 +141,6 @@ fi
 
 "$base/scratch/bin/compare_builds" --root builds --speculum "$tools/speculum" --out evidence/speculum.json >/dev/null
 "$base/scratch/bin/release_claims" --vestigium "$tools/vestigium" --evidence evidence --out graph
-"$tools/legatus" render -strict -title 'Nexum release checks' -out index.html \
+"$tools/dag-ctl" export --html -strict -title 'Nexum release checks' -out index.html \
   evidence/{nexum,comlink,nectere,speculum,fabrica}.json graph/vestigium.json
 echo "$base/index.html"

@@ -16,60 +16,40 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/internal/consensus/internal/consensuscore"
 )
 
 const (
-	// ProposalDomain separates Ed25519 proposal transcripts from all other Nexum signatures.
-	ProposalDomain = "nexum/consensus/proposal/v3\x00"
-	// VoteDomain separates Ed25519 vote transcripts from all other Nexum signatures.
-	VoteDomain = "nexum/consensus/vote/v3\x00"
-	// CommitDomain separates canonical EpochCommit header hashes.
-	CommitDomain = "nexum/consensus/commit/v3\x00"
-	// ValueDomain separates view-independent epoch value commitments.
-	ValueDomain = "nexum/consensus/value/v3\x00"
-	// QCDomain separates canonical QuorumCertificate header hashes.
-	QCDomain = "nexum/consensus/qc/v3\x00"
-	// ViewChangeDomain separates Ed25519 view-change vote transcripts.
-	ViewChangeDomain = "nexum/consensus/view-change/v3\x00"
-	// EquivocationDomain separates canonical EquivocationEvidence proof hashes.
-	EquivocationDomain = "nexum/consensus/equivocation/v3\x00"
-	// AuthoritySetDomain separates canonical AuthoritySet identity hashes.
-	AuthoritySetDomain = "nexum/consensus/authority-set/v3\x00"
-
-	// GenesisPrevCommitHash is the mandatory PrevCommitHash for height-1 commits.
-	GenesisPrevCommitHash = "0000000000000000000000000000000000000000000000000000000000000000"
-
-	// MaxAuthorityMembers bounds the authority set size to prevent quadratic DoS.
-	MaxAuthorityMembers = 256
-	// MaxClusterIDLen bounds cluster identifiers.
-	MaxClusterIDLen = 128
-	// MaxAuthorityIDLen bounds authority member identifiers.
-	MaxAuthorityIDLen = 128
-	// MaxJustifyChainDepth bounds recursive JustifyQC verification to prevent stack/CPU DoS.
-	MaxJustifyChainDepth = 64
-	// DefaultEquivocationWindowHeights bounds retained height history in EquivocationDetector.
-	DefaultEquivocationWindowHeights uint64 = 256
+	ProposalDomain                   = "nexum/consensus/proposal/v3\x00"
+	VoteDomain                       = "nexum/consensus/vote/v3\x00"
+	CommitDomain                     = "nexum/consensus/commit/v3\x00"
+	ValueDomain                      = "nexum/consensus/value/v3\x00"
+	QCDomain                         = "nexum/consensus/qc/v3\x00"
+	ViewChangeDomain                 = "nexum/consensus/view-change/v3\x00"
+	EquivocationDomain               = "nexum/consensus/equivocation/v3\x00"
+	AuthoritySetDomain               = "nexum/consensus/authority-set/v3\x00"
+	GenesisPrevCommitHash            = "0000000000000000000000000000000000000000000000000000000000000000"
+	MaxAuthorityMembers              = 256
+	MaxClusterIDLen                  = 128
+	MaxAuthorityIDLen                = 128
+	MaxJustifyChainDepth             = 64
+	DefaultEquivocationWindowHeights = uint64(256)
 )
 
-// QuorumMode selects the fault-tolerance quorum formula for an AuthoritySet.
 type QuorumMode string
 
 const (
-	// QuorumMajority enforces Raft crash-fault majority: floor(n/2) + 1.
 	QuorumMajority QuorumMode = "raft_majority"
-	// QuorumBFT enforces HotStuff-style Byzantine quorum: ceil((2n+1)/3) = n - floor((n-1)/3).
-	QuorumBFT QuorumMode = "hotstuff_bft"
+	QuorumBFT      QuorumMode = "hotstuff_bft"
 )
 
-// VotePhase identifies the two consensus phases required for cross-view safety:
-//   - PhasePrepare locks authorities on a PrepareQC before anyone can commit.
-//   - PhaseCommit finalizes an EpochCommit bound to a verified PrepareQC.
 type VotePhase string
 
 const (
@@ -110,81 +90,110 @@ var (
 	ErrInvalidEquivocation = errors.New("consensus: invalid equivocation evidence")
 )
 
-// Validate checks that m is a supported QuorumMode.
+var sentinelMap = map[string]error{
+	"ErrInvalidQuorumMode":   ErrInvalidQuorumMode,
+	"ErrInvalidPhase":        ErrInvalidPhase,
+	"ErrEmptyAuthoritySet":   ErrEmptyAuthoritySet,
+	"ErrInvalidAuthority":    ErrInvalidAuthority,
+	"ErrInvalidClusterID":    ErrInvalidClusterID,
+	"ErrInvalidHash":         ErrInvalidHash,
+	"ErrInvalidTimestamp":    ErrInvalidTimestamp,
+	"ErrInvalidProposal":     ErrInvalidProposal,
+	"ErrInvalidVote":         ErrInvalidVote,
+	"ErrInvalidViewChange":   ErrInvalidViewChange,
+	"ErrInvalidSignature":    ErrInvalidSignature,
+	"ErrUnknownAuthority":    ErrUnknownAuthority,
+	"ErrDuplicateSigner":     ErrDuplicateSigner,
+	"ErrUnsortedSigners":     ErrUnsortedSigners,
+	"ErrInsufficientQuorum":  ErrInsufficientQuorum,
+	"ErrInvalidQuorumCert":   ErrInvalidQuorumCert,
+	"ErrInvalidEpochCommit":  ErrInvalidEpochCommit,
+	"ErrBrokenEpochChain":    ErrBrokenEpochChain,
+	"ErrEmptyEpochChain":     ErrEmptyEpochChain,
+	"ErrNotLeader":           ErrNotLeader,
+	"ErrStaleView":           ErrStaleView,
+	"ErrStaleHeight":         ErrStaleHeight,
+	"ErrPrevCommitMismatch":  ErrPrevCommitMismatch,
+	"ErrProposalMismatch":    ErrProposalMismatch,
+	"ErrProposalConflict":    ErrProposalConflict,
+	"ErrNoActiveProposal":    ErrNoActiveProposal,
+	"ErrMissingPrepareQC":    ErrMissingPrepareQC,
+	"ErrSafetyLockViolation": ErrSafetyLockViolation,
+	"ErrEquivocation":        ErrEquivocation,
+	"ErrInvalidEquivocation": ErrInvalidEquivocation,
+}
+
+func mapConsensusErr(e consensuscore.ConsensusErr) error {
+	if e.Sentinel == "ErrHeader" {
+		return errors.New(e.Reason)
+	}
+	base := sentinelMap[e.Sentinel]
+	if base == nil {
+		return errors.New(e.Reason)
+	}
+	for k, inner := range sentinelMap {
+		if inner != base && strings.Contains(e.Reason, k+":") {
+			return fmt.Errorf("%w: %w: %s", base, inner, e.Reason)
+		}
+	}
+	return fmt.Errorf("%w: %s", base, e.Reason)
+}
+
+func unitResult(res consensuscore.F5Result[consensuscore.F5Unit, consensuscore.ConsensusErr], trap error, fallback error) error {
+	if trap != nil {
+		return fmt.Errorf("%w: %v", fallback, trap)
+	}
+	if !res.Ok {
+		return mapConsensusErr(res.Err)
+	}
+	return nil
+}
+
 func (m QuorumMode) Validate() error {
-	switch m {
-	case QuorumMajority, QuorumBFT:
-		return nil
-	default:
-		return fmt.Errorf("%w: %q", ErrInvalidQuorumMode, string(m))
-	}
+	res, err := consensuscore.TryValidateQuorumMode(string(m))
+	return unitResult(res, err, ErrInvalidQuorumMode)
 }
 
-// Validate checks that p is PhasePrepare or PhaseCommit.
 func (p VotePhase) Validate() error {
-	switch p {
-	case PhasePrepare, PhaseCommit:
-		return nil
-	default:
-		return fmt.Errorf("%w: %q", ErrInvalidPhase, string(p))
-	}
+	res, err := consensuscore.TryValidateVotePhase(string(p))
+	return unitResult(res, err, ErrInvalidPhase)
 }
 
-// QuorumSizeFor computes the required quorum threshold for n authorities under mode.
-//   - QuorumMajority (Raft): floor(n/2) + 1
-//   - QuorumBFT (HotStuff): ceil((2n+1)/3) = n - floor((n-1)/3)
 func QuorumSizeFor(n int, mode QuorumMode) (int, error) {
-	if n <= 0 {
-		return 0, ErrEmptyAuthoritySet
+	res, err := consensuscore.TryQuorumSizeFor(int64(n), string(mode))
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrInvalidQuorumMode, err)
 	}
-	switch mode {
-	case QuorumMajority:
-		return n/2 + 1, nil
-	case QuorumBFT:
-		return n - (n-1)/3, nil
-	default:
-		return 0, fmt.Errorf("%w: %q", ErrInvalidQuorumMode, string(mode))
+	if !res.Ok {
+		return 0, mapConsensusErr(res.Err)
 	}
+	return int(res.Val), nil
 }
 
-// MaxFaultsFor returns the maximum tolerable faults f for n authorities under mode.
-//   - QuorumMajority (crash faults): floor((n-1)/2)
-//   - QuorumBFT (Byzantine faults): floor((n-1)/3)
 func MaxFaultsFor(n int, mode QuorumMode) (int, error) {
-	if n <= 0 {
-		return 0, ErrEmptyAuthoritySet
+	res, err := consensuscore.TryMaxFaultsFor(int64(n), string(mode))
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrInvalidQuorumMode, err)
 	}
-	switch mode {
-	case QuorumMajority:
-		return (n - 1) / 2, nil
-	case QuorumBFT:
-		return (n - 1) / 3, nil
-	default:
-		return 0, fmt.Errorf("%w: %q", ErrInvalidQuorumMode, string(mode))
+	if !res.Ok {
+		return 0, mapConsensusErr(res.Err)
 	}
+	return int(res.Val), nil
 }
 
-// AuthorityMember identifies one consensus authority by stable ID and Ed25519 public key.
 type AuthorityMember struct {
 	ID     string            `json:"id"`
 	PubKey ed25519.PublicKey `json:"pub_key"`
 }
 
-// Clone returns a deep copy of m.
 func (m AuthorityMember) Clone() AuthorityMember {
-	return AuthorityMember{
-		ID:     m.ID,
-		PubKey: slices.Clone(m.PubKey),
-	}
+	return AuthorityMember{ID: m.ID, PubKey: slices.Clone(m.PubKey)}
 }
 
-// AuthoritySet is a canonically sorted set of unique Ed25519 authorities.
 type AuthoritySet struct {
 	Members []AuthorityMember `json:"members"`
 }
 
-// NewAuthoritySet validates, clones, and canonically sorts members by ID.
-// Duplicate IDs, duplicate public keys, empty IDs, and malformed Ed25519 keys are rejected.
 func NewAuthoritySet(members []AuthorityMember) (AuthoritySet, error) {
 	if len(members) == 0 {
 		return AuthoritySet{}, ErrEmptyAuthoritySet
@@ -202,9 +211,7 @@ func NewAuthoritySet(members []AuthorityMember) (AuthoritySet, error) {
 		}
 		cloned[i] = m.Clone()
 	}
-	slices.SortFunc(cloned, func(a, b AuthorityMember) int {
-		return cmp.Compare(a.ID, b.ID)
-	})
+	slices.SortFunc(cloned, func(a, b AuthorityMember) int { return cmp.Compare(a.ID, b.ID) })
 	set := AuthoritySet{Members: cloned}
 	if err := set.Validate(); err != nil {
 		return AuthoritySet{}, err
@@ -212,8 +219,6 @@ func NewAuthoritySet(members []AuthorityMember) (AuthoritySet, error) {
 	return set, nil
 }
 
-// Validate checks that s is non-empty, within bounds, strictly sorted by ID,
-// and free of duplicate IDs, duplicate public keys, or invalid keys.
 func (s AuthoritySet) Validate() error {
 	if len(s.Members) == 0 {
 		return ErrEmptyAuthoritySet
@@ -221,46 +226,35 @@ func (s AuthoritySet) Validate() error {
 	if len(s.Members) > MaxAuthorityMembers {
 		return fmt.Errorf("%w: %d exceeds max %d", ErrInvalidAuthority, len(s.Members), MaxAuthorityMembers)
 	}
-	const linearScanCutoff = 16
-	var seenKeys map[[ed25519.PublicKeySize]byte]string
-	if len(s.Members) > linearScanCutoff {
-		seenKeys = make(map[[ed25519.PublicKeySize]byte]string, len(s.Members))
-	}
+	ids := make([]string, len(s.Members))
+	seenKeys := make(map[[ed25519.PublicKeySize]byte]string, len(s.Members))
 	for i, m := range s.Members {
-		if err := validateAuthorityID(m.ID); err != nil {
-			return err
+		if len(m.ID) > 1024 {
+			return fmt.Errorf("%w: invalid authority ID %q", ErrInvalidAuthority, m.ID)
 		}
+		ids[i] = m.ID
 		if err := validateEd25519PubKey(m.PubKey); err != nil {
 			return fmt.Errorf("%w: member %q: %v", ErrInvalidAuthority, m.ID, err)
 		}
-		if i > 0 {
-			prev := s.Members[i-1].ID
-			if m.ID == prev {
-				return fmt.Errorf("%w: duplicate authority ID %q", ErrInvalidAuthority, m.ID)
-			}
-			if m.ID < prev {
-				return fmt.Errorf("%w: authority set is not canonically sorted (%q before %q)", ErrInvalidAuthority, prev, m.ID)
-			}
+		var keyArr [ed25519.PublicKeySize]byte
+		copy(keyArr[:], m.PubKey)
+		if existing, dup := seenKeys[keyArr]; dup {
+			return fmt.Errorf("%w: duplicate public key shared by %q and %q", ErrInvalidAuthority, existing, m.ID)
 		}
-		if seenKeys != nil {
-			var keyArr [ed25519.PublicKeySize]byte
-			copy(keyArr[:], m.PubKey)
-			if existing, dup := seenKeys[keyArr]; dup {
-				return fmt.Errorf("%w: duplicate public key shared by %q and %q", ErrInvalidAuthority, existing, m.ID)
-			}
-			seenKeys[keyArr] = m.ID
-		} else {
-			for j := 0; j < i; j++ {
-				if bytes.Equal(s.Members[j].PubKey, m.PubKey) {
-					return fmt.Errorf("%w: duplicate public key shared by %q and %q", ErrInvalidAuthority, s.Members[j].ID, m.ID)
-				}
-			}
-		}
+		seenKeys[keyArr] = m.ID
 	}
-	return nil
+	res, err := consensuscore.TryValidateAuthorityIds(ids)
+	return unitResult(res, err, ErrInvalidAuthority)
 }
 
-// Clone returns a deep copy of s.
+func (s AuthoritySet) authorityIDs() []string {
+	ids := make([]string, len(s.Members))
+	for i, m := range s.Members {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
 func (s AuthoritySet) Clone() AuthoritySet {
 	if len(s.Members) == 0 {
 		return AuthoritySet{}
@@ -272,27 +266,16 @@ func (s AuthoritySet) Clone() AuthoritySet {
 	return AuthoritySet{Members: out}
 }
 
-// Len returns the number of members in s.
-func (s AuthoritySet) Len() int {
-	return len(s.Members)
-}
+func (s AuthoritySet) Len() int { return len(s.Members) }
 
 func (s AuthoritySet) memberByID(id string) (AuthorityMember, bool) {
-	idx, ok := slices.BinarySearchFunc(s.Members, id, func(m AuthorityMember, target string) int {
-		return cmp.Compare(m.ID, target)
-	})
+	idx, ok := slices.BinarySearchFunc(s.Members, id, func(m AuthorityMember, target string) int { return cmp.Compare(m.ID, target) })
 	if ok {
 		return s.Members[idx], true
-	}
-	for _, m := range s.Members {
-		if m.ID == id {
-			return m, true
-		}
 	}
 	return AuthorityMember{}, false
 }
 
-// Lookup returns a cloned AuthorityMember matching id, if present.
 func (s AuthoritySet) Lookup(id string) (AuthorityMember, bool) {
 	m, ok := s.memberByID(id)
 	if !ok {
@@ -301,13 +284,11 @@ func (s AuthoritySet) Lookup(id string) (AuthorityMember, bool) {
 	return m.Clone(), true
 }
 
-// Contains reports whether id is a member of s.
 func (s AuthoritySet) Contains(id string) bool {
 	_, ok := s.memberByID(id)
 	return ok
 }
 
-// QuorumSize returns the required quorum size for s under mode.
 func (s AuthoritySet) QuorumSize(mode QuorumMode) (int, error) {
 	if err := s.Validate(); err != nil {
 		return 0, err
@@ -315,7 +296,6 @@ func (s AuthoritySet) QuorumSize(mode QuorumMode) (int, error) {
 	return QuorumSizeFor(len(s.Members), mode)
 }
 
-// MaxFaults returns the maximum tolerable faults for s under mode.
 func (s AuthoritySet) MaxFaults(mode QuorumMode) (int, error) {
 	if err := s.Validate(); err != nil {
 		return 0, err
@@ -327,27 +307,30 @@ func (s AuthoritySet) leaderIDForView(view uint64) (string, error) {
 	if err := s.Validate(); err != nil {
 		return "", err
 	}
-	idx := view % uint64(len(s.Members))
-	return s.Members[idx].ID, nil
+	res, err := consensuscore.TryLeaderIdForView(s.authorityIDs(), view)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrEmptyAuthoritySet, err)
+	}
+	if !res.Ok {
+		return "", mapConsensusErr(res.Err)
+	}
+	return res.Val, nil
 }
 
-// LeaderForView deterministically selects the leader for view using canonical round-robin order.
 func (s AuthoritySet) LeaderForView(view uint64) (AuthorityMember, error) {
-	if err := s.Validate(); err != nil {
+	id, err := s.leaderIDForView(view)
+	if err != nil {
 		return AuthorityMember{}, err
 	}
-	idx := view % uint64(len(s.Members))
-	return s.Members[idx].Clone(), nil
+	m, _ := s.memberByID(id)
+	return m.Clone(), nil
 }
 
-// Hash returns the domain-separated SHA-256 hex digest of the canonical AuthoritySet.
 func (s AuthoritySet) Hash() (string, error) {
 	if err := s.Validate(); err != nil {
 		return "", err
 	}
-	var stack [1024]byte
-	buf := stack[:0]
-	buf = append(buf, AuthoritySetDomain...)
+	buf := append(make([]byte, 0, 1024), AuthoritySetDomain...)
 	buf = append(buf, `{"members":[`...)
 	for i, m := range s.Members {
 		if i > 0 {
@@ -363,9 +346,6 @@ func (s AuthoritySet) Hash() (string, error) {
 	return encodeDigestHex(sha256.Sum256(buf)), nil
 }
 
-// Proposal is a leader-signed consensus proposal for a monotonic (View, Height) epoch.
-// When re-proposing a value locked by a prior PrepareQC (highQC from view change),
-// JustifyQC carries that PrepareQC and is cryptographically bound into the signature.
 type Proposal struct {
 	ClusterID      string             `json:"cluster_id"`
 	QuorumMode     QuorumMode         `json:"quorum_mode"`
@@ -380,7 +360,6 @@ type Proposal struct {
 	Signature      []byte             `json:"signature"`
 }
 
-// Clone returns a deep copy of p.
 func (p Proposal) Clone() Proposal {
 	out := p
 	out.TimestampUTC = normalizeTimeIfUTC(p.TimestampUTC)
@@ -392,8 +371,6 @@ func (p Proposal) Clone() Proposal {
 	return out
 }
 
-// ValueDigest returns the view-independent SHA-256 digest of p's epoch value
-// (ClusterID, QuorumMode, Height, PrevCommitHash, StateRoot, PayloadHash, TimestampUTC).
 func (p Proposal) ValueDigest() (string, error) {
 	sum, err := p.valueDigestBytes()
 	if err != nil {
@@ -406,10 +383,9 @@ func (p Proposal) valueDigestBytes() ([sha256.Size]byte, error) {
 	if err := validateProposalHeader(p); err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	return hashValueHeader(p.ClusterID, p.QuorumMode, p.Height, p.PrevCommitHash, p.StateRoot, p.PayloadHash, p.TimestampUTC), nil
+	return hashValueHeader(p.ClusterID, p.QuorumMode, p.Height, p.PrevCommitHash, p.StateRoot, p.PayloadHash, p.TimestampUTC)
 }
 
-// TargetDigest returns the view- and justification-bound SHA-256 digest of p's proposal target.
 func (p Proposal) TargetDigest() (string, error) {
 	sum, err := p.targetDigestBytes()
 	if err != nil {
@@ -426,14 +402,9 @@ func (p Proposal) targetDigestBytes() ([sha256.Size]byte, error) {
 	if err != nil {
 		return [sha256.Size]byte{}, fmt.Errorf("%w: justify_qc: %v", ErrInvalidProposal, err)
 	}
-	return hashQCHeader(p.ClusterID, p.QuorumMode, PhasePrepare, p.View, p.Height, p.PrevCommitHash, p.StateRoot, p.PayloadHash, p.TimestampUTC, jView, jHash), nil
+	return hashQCHeader(p.ClusterID, p.QuorumMode, PhasePrepare, p.View, p.Height, p.PrevCommitHash, p.StateRoot, p.PayloadHash, p.TimestampUTC, jView, jHash)
 }
 
-// Vote is an authority's Ed25519-signed vote in either PhasePrepare or PhaseCommit.
-//   - PhasePrepare votes bind JustifyView/JustifyQCHash to a cryptographically verified
-//     PrepareQC carried in JustifyQC (both zero/empty when JustifyQC == nil).
-//   - PhaseCommit votes MUST carry the verified PrepareQC in JustifyQC with
-//     JustifyView == View and JustifyQCHash == PrepareQC.Hash().
 type Vote struct {
 	ClusterID      string             `json:"cluster_id"`
 	QuorumMode     QuorumMode         `json:"quorum_mode"`
@@ -451,7 +422,6 @@ type Vote struct {
 	Signature      []byte             `json:"signature"`
 }
 
-// Clone returns a deep copy of v.
 func (v Vote) Clone() Vote {
 	out := v
 	out.TimestampUTC = normalizeTimeIfUTC(v.TimestampUTC)
@@ -463,7 +433,6 @@ func (v Vote) Clone() Vote {
 	return out
 }
 
-// ValueDigest returns the view-independent SHA-256 digest of the epoch value voted on.
 func (v Vote) ValueDigest() (string, error) {
 	sum, err := v.valueDigestBytes()
 	if err != nil {
@@ -476,10 +445,9 @@ func (v Vote) valueDigestBytes() ([sha256.Size]byte, error) {
 	if err := validateVoteHeader(v); err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	return hashValueHeader(v.ClusterID, v.QuorumMode, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC), nil
+	return hashValueHeader(v.ClusterID, v.QuorumMode, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC)
 }
 
-// TargetDigest returns the canonical SHA-256 digest of v's full phase/view/value/justification target.
 func (v Vote) TargetDigest() (string, error) {
 	sum, err := v.targetDigestBytes()
 	if err != nil {
@@ -492,13 +460,9 @@ func (v Vote) targetDigestBytes() ([sha256.Size]byte, error) {
 	if err := validateVoteHeader(v); err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	return hashQCHeader(v.ClusterID, v.QuorumMode, v.Phase, v.View, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC, v.JustifyView, v.JustifyQCHash), nil
+	return hashQCHeader(v.ClusterID, v.QuorumMode, v.Phase, v.View, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC, v.JustifyView, v.JustifyQCHash)
 }
 
-// ViewChangeVote is an authority's signed vote to advance the cluster to NewView.
-// LockedQC carries the voter's highest verified PrepareQC for CommittedHeight+1 (if any),
-// and its view + canonical hash are cryptographically bound into the signature so a
-// malicious relay cannot strip a voter's lock during view change.
 type ViewChangeVote struct {
 	ClusterID       string             `json:"cluster_id"`
 	QuorumMode      QuorumMode         `json:"quorum_mode"`
@@ -510,7 +474,6 @@ type ViewChangeVote struct {
 	Signature       []byte             `json:"signature"`
 }
 
-// Clone returns a deep copy of v.
 func (v ViewChangeVote) Clone() ViewChangeVote {
 	out := v
 	if v.LockedQC != nil {
@@ -521,24 +484,15 @@ func (v ViewChangeVote) Clone() ViewChangeVote {
 	return out
 }
 
-// AuthoritySignature binds a member authority ID to its Ed25519 vote signature.
 type AuthoritySignature struct {
 	AuthorityID string `json:"authority_id"`
 	Signature   []byte `json:"signature"`
 }
 
-// Clone returns a deep copy of s.
 func (s AuthoritySignature) Clone() AuthoritySignature {
-	return AuthoritySignature{
-		AuthorityID: s.AuthorityID,
-		Signature:   slices.Clone(s.Signature),
-	}
+	return AuthoritySignature{AuthorityID: s.AuthorityID, Signature: slices.Clone(s.Signature)}
 }
 
-// QuorumCertificate proves that a valid quorum of authorities signed the exact
-// domain-separated vote transcript for a PhasePrepare or PhaseCommit target.
-// Any non-zero justification (JustifyView/JustifyQCHash) MUST be backed by a
-// recursively verified quorum-certified JustifyQC.
 type QuorumCertificate struct {
 	ClusterID      string               `json:"cluster_id"`
 	QuorumMode     QuorumMode           `json:"quorum_mode"`
@@ -555,10 +509,7 @@ type QuorumCertificate struct {
 	Signatures     []AuthoritySignature `json:"signatures"`
 }
 
-// Clone returns a deep copy of qc.
-func (qc QuorumCertificate) Clone() QuorumCertificate {
-	return qc.cloneDepth(0)
-}
+func (qc QuorumCertificate) Clone() QuorumCertificate { return qc.cloneDepth(0) }
 
 func (qc QuorumCertificate) cloneDepth(depth int) QuorumCertificate {
 	out := qc
@@ -573,7 +524,6 @@ func (qc QuorumCertificate) cloneDepth(depth int) QuorumCertificate {
 	return out
 }
 
-// ValueDigest returns the view-independent SHA-256 digest of qc's epoch value.
 func (qc QuorumCertificate) ValueDigest() (string, error) {
 	sum, err := qc.valueDigestBytes()
 	if err != nil {
@@ -586,10 +536,9 @@ func (qc QuorumCertificate) valueDigestBytes() ([sha256.Size]byte, error) {
 	if err := validateCommitHeaderFields(qc.ClusterID, qc.QuorumMode, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC); err != nil {
 		return [sha256.Size]byte{}, fmt.Errorf("%w: %v", ErrInvalidQuorumCert, err)
 	}
-	return hashValueHeader(qc.ClusterID, qc.QuorumMode, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC), nil
+	return hashValueHeader(qc.ClusterID, qc.QuorumMode, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC)
 }
 
-// Hash returns the canonical signer-subset-independent SHA-256 hex digest of qc's header.
 func (qc QuorumCertificate) Hash() (string, error) {
 	sum, err := qc.hashBytes()
 	if err != nil {
@@ -602,11 +551,48 @@ func (qc QuorumCertificate) hashBytes() ([sha256.Size]byte, error) {
 	if err := validateQCHeader(qc); err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	return hashQCHeader(qc.ClusterID, qc.QuorumMode, qc.Phase, qc.View, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC, qc.JustifyView, qc.JustifyQCHash), nil
+	return hashQCHeader(qc.ClusterID, qc.QuorumMode, qc.Phase, qc.View, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC, qc.JustifyView, qc.JustifyQCHash)
 }
 
-// NewEpochCommit assembles a hash-chained EpochCommit from a matching pair of
-// verified PrepareQC (PhasePrepare) and CommitQC (PhaseCommit bound to PrepareQC).
+func (qc QuorumCertificate) toSummary() (consensuscore.QCSummary, error) {
+	val, err := qc.ValueDigest()
+	if err != nil {
+		return consensuscore.QCSummary{}, err
+	}
+	h, err := qc.Hash()
+	if err != nil {
+		return consensuscore.QCSummary{}, err
+	}
+	return consensuscore.QCSummary{
+		Valid:            true,
+		ClusterId:        qc.ClusterID,
+		QuorumMode:       string(qc.QuorumMode),
+		Phase:            string(qc.Phase),
+		View:             qc.View,
+		Height:           qc.Height,
+		PrevCommitHash:   qc.PrevCommitHash,
+		StateRoot:        qc.StateRoot,
+		PayloadHash:      qc.PayloadHash,
+		TimestampRfc3339: qc.TimestampUTC.UTC().Format(time.RFC3339Nano),
+		ValDigest:        val,
+		QcHash:           h,
+	}, nil
+}
+
+type EpochCommit struct {
+	ClusterID      string               `json:"cluster_id"`
+	QuorumMode     QuorumMode           `json:"quorum_mode"`
+	View           uint64               `json:"view"`
+	Height         uint64               `json:"height"`
+	PrevCommitHash string               `json:"prev_commit_hash"`
+	StateRoot      string               `json:"state_root"`
+	PayloadHash    string               `json:"payload_hash"`
+	TimestampUTC   time.Time            `json:"timestamp_utc"`
+	PrepareQC      QuorumCertificate    `json:"prepare_qc"`
+	Signatures     []AuthoritySignature `json:"signatures"`
+	CommitHash     string               `json:"commit_hash"`
+}
+
 func NewEpochCommit(prepareQC, commitQC QuorumCertificate) (EpochCommit, error) {
 	if prepareQC.Phase != PhasePrepare {
 		return EpochCommit{}, fmt.Errorf("%w: prepareQC phase must be %q", ErrInvalidEpochCommit, PhasePrepare)
@@ -652,26 +638,6 @@ func NewEpochCommit(prepareQC, commitQC QuorumCertificate) (EpochCommit, error) 
 	return c, nil
 }
 
-// EpochCommit is a hash-chained, two-phase quorum-certified state commitment at (View, Height).
-// PrepareQC proves a quorum locked on this value prior to commit; Signatures are the sorted
-// unique PhaseCommit quorum signatures bound to PrepareQC. CommitHash is view-independent over
-// the canonical committed value so replicas finalizing the same locked value across a view
-// change converge to the identical hash chain.
-type EpochCommit struct {
-	ClusterID      string               `json:"cluster_id"`
-	QuorumMode     QuorumMode           `json:"quorum_mode"`
-	View           uint64               `json:"view"`
-	Height         uint64               `json:"height"`
-	PrevCommitHash string               `json:"prev_commit_hash"`
-	StateRoot      string               `json:"state_root"`
-	PayloadHash    string               `json:"payload_hash"`
-	TimestampUTC   time.Time            `json:"timestamp_utc"`
-	PrepareQC      QuorumCertificate    `json:"prepare_qc"`
-	Signatures     []AuthoritySignature `json:"signatures"`
-	CommitHash     string               `json:"commit_hash"`
-}
-
-// Clone returns a deep copy of c.
 func (c EpochCommit) Clone() EpochCommit {
 	out := c
 	out.TimestampUTC = normalizeTimeIfUTC(c.TimestampUTC)
@@ -680,7 +646,6 @@ func (c EpochCommit) Clone() EpochCommit {
 	return out
 }
 
-// ValueDigest returns the view-independent SHA-256 digest of c's committed epoch value.
 func (c EpochCommit) ValueDigest() (string, error) {
 	sum, err := c.valueDigestBytes()
 	if err != nil {
@@ -693,10 +658,9 @@ func (c EpochCommit) valueDigestBytes() ([sha256.Size]byte, error) {
 	if err := validateCommitHeaderFields(c.ClusterID, c.QuorumMode, c.Height, c.PrevCommitHash, c.StateRoot, c.PayloadHash, c.TimestampUTC); err != nil {
 		return [sha256.Size]byte{}, fmt.Errorf("%w: %v", ErrInvalidEpochCommit, err)
 	}
-	return hashValueHeader(c.ClusterID, c.QuorumMode, c.Height, c.PrevCommitHash, c.StateRoot, c.PayloadHash, c.TimestampUTC), nil
+	return hashValueHeader(c.ClusterID, c.QuorumMode, c.Height, c.PrevCommitHash, c.StateRoot, c.PayloadHash, c.TimestampUTC)
 }
 
-// QC extracts the PhaseCommit QuorumCertificate bound to c.PrepareQC.
 func (c EpochCommit) QC() QuorumCertificate {
 	prepCopy := c.PrepareQC.Clone()
 	prepHash, _ := prepCopy.Hash()
@@ -717,8 +681,6 @@ func (c EpochCommit) QC() QuorumCertificate {
 	}
 }
 
-// EquivocationKind distinguishes same-view vote equivocation, same-view proposal
-// equivocation, and cross-view HotStuff/Raft lock-violation equivocation proofs.
 type EquivocationKind string
 
 const (
@@ -727,11 +689,6 @@ const (
 	EquivocationLockViolation EquivocationKind = "lock_violation"
 )
 
-// EquivocationEvidence is a self-contained, offline-verifiable slashing proof showing:
-//   - EquivocationVote: one authority signed two distinct Votes at the same (ClusterID, Phase, View, Height).
-//   - EquivocationProposal: one authority signed two distinct Proposals at the same (ClusterID, View, Height).
-//   - EquivocationLockViolation: one authority signed VoteA (PhaseCommit at v1, h, value A, proving lock at v1)
-//     and VoteB (PhasePrepare or PhaseCommit at v2 > v1, h, value B != A) with JustifyView <= v1 (no higher PrepareQC).
 type EquivocationEvidence struct {
 	Kind        EquivocationKind `json:"kind"`
 	ClusterID   string           `json:"cluster_id"`
@@ -745,7 +702,6 @@ type EquivocationEvidence struct {
 	ProofHash   string           `json:"proof_hash"`
 }
 
-// Clone returns a deep copy of e.
 func (e EquivocationEvidence) Clone() EquivocationEvidence {
 	out := e
 	if e.VoteA != nil {
@@ -767,7 +723,6 @@ func (e EquivocationEvidence) Clone() EquivocationEvidence {
 	return out
 }
 
-// EquivocationError wraps ErrEquivocation together with the offline-verifiable EquivocationEvidence.
 type EquivocationError struct {
 	Evidence EquivocationEvidence
 }
@@ -778,34 +733,9 @@ func (e *EquivocationError) Error() string {
 		e.Evidence.ClusterID, e.Evidence.View, e.Evidence.Height, e.Evidence.ProofHash)
 }
 
-func (e *EquivocationError) Unwrap() error {
-	return ErrEquivocation
-}
+func (e *EquivocationError) Unwrap() error { return ErrEquivocation }
 
-type valueHeader struct {
-	ClusterID      string     `json:"cluster_id"`
-	QuorumMode     QuorumMode `json:"quorum_mode"`
-	Height         uint64     `json:"height"`
-	PrevCommitHash string     `json:"prev_commit_hash"`
-	StateRoot      string     `json:"state_root"`
-	PayloadHash    string     `json:"payload_hash"`
-	TimestampUTC   string     `json:"timestamp_utc"`
-}
-
-type qcHeader struct {
-	ClusterID      string     `json:"cluster_id"`
-	QuorumMode     QuorumMode `json:"quorum_mode"`
-	Phase          VotePhase  `json:"phase"`
-	View           uint64     `json:"view"`
-	Height         uint64     `json:"height"`
-	PrevCommitHash string     `json:"prev_commit_hash"`
-	StateRoot      string     `json:"state_root"`
-	PayloadHash    string     `json:"payload_hash"`
-	TimestampUTC   string     `json:"timestamp_utc"`
-	JustifyView    uint64     `json:"justify_view,omitempty"`
-	JustifyQCHash  string     `json:"justify_qc_hash,omitempty"`
-}
-
+// Used by canonical transcript tests in consensus_test.go.
 type proposalTranscriptPayload struct {
 	ClusterID      string     `json:"cluster_id"`
 	QuorumMode     QuorumMode `json:"quorum_mode"`
@@ -846,19 +776,6 @@ type viewChangeTranscriptPayload struct {
 	VoterID         string     `json:"voter_id"`
 }
 
-type equivocationHashPayload struct {
-	Kind        EquivocationKind `json:"kind"`
-	ClusterID   string           `json:"cluster_id"`
-	AuthorityID string           `json:"authority_id"`
-	View        uint64           `json:"view"`
-	Height      uint64           `json:"height"`
-	DigestA     string           `json:"digest_a"`
-	DigestB     string           `json:"digest_b"`
-}
-
-// ComputeCommitHash returns the deterministic, view-independent domain-separated SHA-256 hex
-// CommitHash for c. Replicas finalizing the exact same locked value across a view change
-// derive the identical CommitHash, preserving hash-chain continuity.
 func ComputeCommitHash(c EpochCommit) (string, error) {
 	sum, err := computeCommitHashBytes(c)
 	if err != nil {
@@ -871,26 +788,21 @@ func computeCommitHashBytes(c EpochCommit) ([sha256.Size]byte, error) {
 	if err := validateCommitHeaderFields(c.ClusterID, c.QuorumMode, c.Height, c.PrevCommitHash, c.StateRoot, c.PayloadHash, c.TimestampUTC); err != nil {
 		return [sha256.Size]byte{}, fmt.Errorf("%w: %v", ErrInvalidEpochCommit, err)
 	}
-	return hashDomainValueHeader(CommitDomain, c.ClusterID, c.QuorumMode, c.Height, c.PrevCommitHash, c.StateRoot, c.PayloadHash, c.TimestampUTC), nil
+	return hashDomainValueHeader(CommitDomain, c.ClusterID, c.QuorumMode, c.Height, c.PrevCommitHash, c.StateRoot, c.PayloadHash, c.TimestampUTC)
 }
 
 func appendJSONString(dst []byte, s string) []byte {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
-			encoded, _ := json.Marshal(s)
-			return append(dst, encoded...)
+	if utf8.ValidString(s) && len(s) <= 1024 {
+		if q, err := consensuscore.TryFormatJsonStringAscii(s); err == nil && q.Ok {
+			return append(dst, q.Val...)
 		}
 	}
-	dst = append(dst, '"')
-	dst = append(dst, s...)
-	return append(dst, '"')
+	encoded, _ := json.Marshal(s)
+	return append(dst, encoded...)
 }
 
-func appendTimestampJSON(dst []byte, ts time.Time) []byte {
-	dst = append(dst, '"')
-	dst = ts.UTC().AppendFormat(dst, time.RFC3339Nano)
-	return append(dst, '"')
+func jsonToken(s string) string {
+	return string(appendJSONString(make([]byte, 0, len(s)+8), s))
 }
 
 func encodeDigestHex(sum [sha256.Size]byte) string {
@@ -900,155 +812,67 @@ func encodeDigestHex(sum [sha256.Size]byte) string {
 }
 
 func digestHexEqual(sum [sha256.Size]byte, hexStr string) bool {
-	var buf [sha256.Size * 2]byte
-	hex.Encode(buf[:], sum[:])
-	return string(buf[:]) == hexStr
+	return encodeDigestHex(sum) == hexStr
 }
 
-func appendValueHeaderJSON(dst []byte, clusterID string, mode QuorumMode, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time) []byte {
-	dst = append(dst, `{"cluster_id":`...)
-	dst = appendJSONString(dst, clusterID)
-	dst = append(dst, `,"quorum_mode":`...)
-	dst = appendJSONString(dst, string(mode))
-	dst = append(dst, `,"height":`...)
-	dst = strconv.AppendUint(dst, height, 10)
-	dst = append(dst, `,"prev_commit_hash":`...)
-	dst = appendJSONString(dst, prevHash)
-	dst = append(dst, `,"state_root":`...)
-	dst = appendJSONString(dst, stateRoot)
-	dst = append(dst, `,"payload_hash":`...)
-	dst = appendJSONString(dst, payloadHash)
-	dst = append(dst, `,"timestamp_utc":`...)
-	dst = appendTimestampJSON(dst, ts)
-	return append(dst, '}')
-}
-
-func hashValueHeader(clusterID string, mode QuorumMode, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time) [sha256.Size]byte {
+func hashValueHeader(clusterID string, mode QuorumMode, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time) ([sha256.Size]byte, error) {
 	return hashDomainValueHeader(ValueDomain, clusterID, mode, height, prevHash, stateRoot, payloadHash, ts)
 }
 
-func hashDomainValueHeader(domain, clusterID string, mode QuorumMode, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time) [sha256.Size]byte {
-	var stack [1024]byte
-	buf := append(stack[:0], domain...)
-	buf = appendValueHeaderJSON(buf, clusterID, mode, height, prevHash, stateRoot, payloadHash, ts)
-	return sha256.Sum256(buf)
+func hashDomainValueHeader(domain, clusterID string, mode QuorumMode, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time) ([sha256.Size]byte, error) {
+	res, err := consensuscore.TryFormatValueHeaderPayload(
+		domain,
+		jsonToken(clusterID),
+		jsonToken(string(mode)),
+		height,
+		jsonToken(prevHash),
+		jsonToken(stateRoot),
+		jsonToken(payloadHash),
+		ts.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil || !res.Ok {
+		return [sha256.Size]byte{}, fmt.Errorf("consensus: failed to format value header payload")
+	}
+	return sha256.Sum256([]byte(res.Val)), nil
 }
 
-func appendQCHeaderJSON(dst []byte, clusterID string, mode QuorumMode, phase VotePhase, view, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time, justifyView uint64, justifyQCHash string) []byte {
-	dst = append(dst, `{"cluster_id":`...)
-	dst = appendJSONString(dst, clusterID)
-	dst = append(dst, `,"quorum_mode":`...)
-	dst = appendJSONString(dst, string(mode))
-	dst = append(dst, `,"phase":`...)
-	dst = appendJSONString(dst, string(phase))
-	dst = append(dst, `,"view":`...)
-	dst = strconv.AppendUint(dst, view, 10)
-	dst = append(dst, `,"height":`...)
-	dst = strconv.AppendUint(dst, height, 10)
-	dst = append(dst, `,"prev_commit_hash":`...)
-	dst = appendJSONString(dst, prevHash)
-	dst = append(dst, `,"state_root":`...)
-	dst = appendJSONString(dst, stateRoot)
-	dst = append(dst, `,"payload_hash":`...)
-	dst = appendJSONString(dst, payloadHash)
-	dst = append(dst, `,"timestamp_utc":`...)
-	dst = appendTimestampJSON(dst, ts)
-	if justifyView != 0 {
-		dst = append(dst, `,"justify_view":`...)
-		dst = strconv.AppendUint(dst, justifyView, 10)
+func hashQCHeader(clusterID string, mode QuorumMode, phase VotePhase, view, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time, justifyView uint64, justifyQCHash string) ([sha256.Size]byte, error) {
+	res, err := consensuscore.TryFormatQcHeaderPayload(
+		QCDomain,
+		jsonToken(clusterID),
+		jsonToken(string(mode)),
+		jsonToken(string(phase)),
+		view,
+		height,
+		jsonToken(prevHash),
+		jsonToken(stateRoot),
+		jsonToken(payloadHash),
+		ts.UTC().Format(time.RFC3339Nano),
+		justifyView,
+		jsonToken(justifyQCHash),
+		justifyQCHash != "",
+	)
+	if err != nil || !res.Ok {
+		return [sha256.Size]byte{}, fmt.Errorf("consensus: failed to format QC header payload")
 	}
-	if justifyQCHash != "" {
-		dst = append(dst, `,"justify_qc_hash":`...)
-		dst = appendJSONString(dst, justifyQCHash)
-	}
-	return append(dst, '}')
+	return sha256.Sum256([]byte(res.Val)), nil
 }
 
-func hashQCHeader(clusterID string, mode QuorumMode, phase VotePhase, view, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time, justifyView uint64, justifyQCHash string) [sha256.Size]byte {
-	var stack [1024]byte
-	buf := append(stack[:0], QCDomain...)
-	buf = appendQCHeaderJSON(buf, clusterID, mode, phase, view, height, prevHash, stateRoot, payloadHash, ts, justifyView, justifyQCHash)
-	return sha256.Sum256(buf)
-}
-
-func appendVoteTranscriptPrefixJSON(dst []byte, clusterID string, mode QuorumMode, phase VotePhase, view, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time, justifyView uint64, justifyQCHash string) []byte {
-	dst = appendQCHeaderJSON(dst, clusterID, mode, phase, view, height, prevHash, stateRoot, payloadHash, ts, justifyView, justifyQCHash)
-	return dst[:len(dst)-1] // strip trailing '}' so caller can append `,"voter_id":...}`
-}
-
-func appendProposalTranscriptJSON(dst []byte, p Proposal, jView uint64, jHash string) []byte {
-	dst = append(dst, `{"cluster_id":`...)
-	dst = appendJSONString(dst, p.ClusterID)
-	dst = append(dst, `,"quorum_mode":`...)
-	dst = appendJSONString(dst, string(p.QuorumMode))
-	dst = append(dst, `,"view":`...)
-	dst = strconv.AppendUint(dst, p.View, 10)
-	dst = append(dst, `,"height":`...)
-	dst = strconv.AppendUint(dst, p.Height, 10)
-	dst = append(dst, `,"prev_commit_hash":`...)
-	dst = appendJSONString(dst, p.PrevCommitHash)
-	dst = append(dst, `,"state_root":`...)
-	dst = appendJSONString(dst, p.StateRoot)
-	dst = append(dst, `,"payload_hash":`...)
-	dst = appendJSONString(dst, p.PayloadHash)
-	dst = append(dst, `,"timestamp_utc":`...)
-	dst = appendTimestampJSON(dst, p.TimestampUTC)
-	if jView != 0 {
-		dst = append(dst, `,"justify_view":`...)
-		dst = strconv.AppendUint(dst, jView, 10)
+func hashEquivocationPayload(kind EquivocationKind, clusterID, authorityID string, view, height uint64, digestA, digestB string) ([sha256.Size]byte, error) {
+	res, err := consensuscore.TryFormatEquivocationPayload(
+		EquivocationDomain,
+		jsonToken(string(kind)),
+		jsonToken(clusterID),
+		jsonToken(authorityID),
+		view,
+		height,
+		jsonToken(digestA),
+		jsonToken(digestB),
+	)
+	if err != nil || !res.Ok {
+		return [sha256.Size]byte{}, fmt.Errorf("consensus: failed to format equivocation payload")
 	}
-	if jHash != "" {
-		dst = append(dst, `,"justify_qc_hash":`...)
-		dst = appendJSONString(dst, jHash)
-	}
-	dst = append(dst, `,"proposer_id":`...)
-	dst = appendJSONString(dst, p.ProposerID)
-	return append(dst, '}')
-}
-
-func appendViewChangeTranscriptJSON(dst []byte, v ViewChangeVote, lView uint64, lHash string) []byte {
-	dst = append(dst, `{"cluster_id":`...)
-	dst = appendJSONString(dst, v.ClusterID)
-	dst = append(dst, `,"quorum_mode":`...)
-	dst = appendJSONString(dst, string(v.QuorumMode))
-	dst = append(dst, `,"new_view":`...)
-	dst = strconv.AppendUint(dst, v.NewView, 10)
-	dst = append(dst, `,"committed_height":`...)
-	dst = strconv.AppendUint(dst, v.CommittedHeight, 10)
-	dst = append(dst, `,"head_commit_hash":`...)
-	dst = appendJSONString(dst, v.HeadCommitHash)
-	if lView != 0 {
-		dst = append(dst, `,"locked_qc_view":`...)
-		dst = strconv.AppendUint(dst, lView, 10)
-	}
-	if lHash != "" {
-		dst = append(dst, `,"locked_qc_hash":`...)
-		dst = appendJSONString(dst, lHash)
-	}
-	dst = append(dst, `,"voter_id":`...)
-	dst = appendJSONString(dst, v.VoterID)
-	return append(dst, '}')
-}
-
-func hashEquivocationPayload(kind EquivocationKind, clusterID, authorityID string, view, height uint64, digestA, digestB string) [sha256.Size]byte {
-	var stack [1024]byte
-	buf := append(stack[:0], EquivocationDomain...)
-	buf = append(buf, `{"kind":`...)
-	buf = appendJSONString(buf, string(kind))
-	buf = append(buf, `,"cluster_id":`...)
-	buf = appendJSONString(buf, clusterID)
-	buf = append(buf, `,"authority_id":`...)
-	buf = appendJSONString(buf, authorityID)
-	buf = append(buf, `,"view":`...)
-	buf = strconv.AppendUint(buf, view, 10)
-	buf = append(buf, `,"height":`...)
-	buf = strconv.AppendUint(buf, height, 10)
-	buf = append(buf, `,"digest_a":`...)
-	buf = appendJSONString(buf, digestA)
-	buf = append(buf, `,"digest_b":`...)
-	buf = appendJSONString(buf, digestB)
-	buf = append(buf, '}')
-	return sha256.Sum256(buf)
+	return sha256.Sum256([]byte(res.Val)), nil
 }
 
 func justifyFieldsFromQC(qc *QuorumCertificate) (uint64, string, error) {
@@ -1073,9 +897,25 @@ func fillProposalSigningMsg(p Proposal, dst *[len(ProposalDomain) + sha256.Size]
 	if err != nil {
 		return fmt.Errorf("%w: justify_qc: %v", ErrInvalidProposal, err)
 	}
-	var stack [1024]byte
-	buf := append(stack[:0], ProposalDomain...)
-	buf = appendProposalTranscriptJSON(buf, p, jView, jHash)
+	res, err := consensuscore.TryFormatProposalTranscript(
+		jsonToken(p.ClusterID),
+		jsonToken(string(p.QuorumMode)),
+		p.View,
+		p.Height,
+		jsonToken(p.PrevCommitHash),
+		jsonToken(p.StateRoot),
+		jsonToken(p.PayloadHash),
+		p.TimestampUTC.UTC().Format(time.RFC3339Nano),
+		jView,
+		jsonToken(jHash),
+		jHash != "",
+		jsonToken(p.ProposerID),
+	)
+	if err != nil || !res.Ok {
+		return fmt.Errorf("%w: failed to format proposal transcript", ErrInvalidProposal)
+	}
+	buf := append(make([]byte, 0, len(ProposalDomain)+len(res.Val)), ProposalDomain...)
+	buf = append(buf, res.Val...)
 	digest := sha256.Sum256(buf)
 	copy(dst[:len(ProposalDomain)], ProposalDomain)
 	copy(dst[len(ProposalDomain):], digest[:])
@@ -1087,29 +927,52 @@ func proposalSigningBytes(p Proposal) ([]byte, error) {
 	if err := fillProposalSigningMsg(p, &msg); err != nil {
 		return nil, err
 	}
-	out := make([]byte, len(msg))
-	copy(out, msg[:])
-	return out, nil
+	return slices.Clone(msg[:]), nil
 }
 
-func fillVoteSigningMsgValidated(v Vote, dst *[len(VoteDomain) + sha256.Size]byte) {
-	var stack [1024]byte
-	buf := append(stack[:0], VoteDomain...)
-	buf = appendVoteTranscriptPrefixJSON(buf, v.ClusterID, v.QuorumMode, v.Phase, v.View, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC, v.JustifyView, v.JustifyQCHash)
-	buf = append(buf, `,"voter_id":`...)
-	buf = appendJSONString(buf, v.VoterID)
-	buf = append(buf, '}')
-	digest := sha256.Sum256(buf)
+func voteTranscriptBytes(clusterID string, mode QuorumMode, phase VotePhase, view, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time, jView uint64, jHash, voterID string) ([sha256.Size]byte, error) {
+	res, err := consensuscore.TryFormatQcHeaderPayload(
+		VoteDomain,
+		jsonToken(clusterID),
+		jsonToken(string(mode)),
+		jsonToken(string(phase)),
+		view,
+		height,
+		jsonToken(prevHash),
+		jsonToken(stateRoot),
+		jsonToken(payloadHash),
+		ts.UTC().Format(time.RFC3339Nano),
+		jView,
+		jsonToken(jHash),
+		jHash != "",
+	)
+	if err != nil || !res.Ok || len(res.Val) == 0 {
+		return [sha256.Size]byte{}, fmt.Errorf("%w: failed to format vote transcript", ErrInvalidVote)
+	}
+	hdr := res.Val
+	b := make([]byte, 0, len(hdr)+16+len(voterID)*2)
+	b = append(b, hdr[:len(hdr)-1]...)
+	b = append(b, `,"voter_id":`...)
+	b = appendJSONString(b, voterID)
+	b = append(b, '}')
+	return sha256.Sum256(b), nil
+}
+
+func fillVoteSigningMsgValidated(v Vote, dst *[len(VoteDomain) + sha256.Size]byte) error {
+	digest, err := voteTranscriptBytes(v.ClusterID, v.QuorumMode, v.Phase, v.View, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC, v.JustifyView, v.JustifyQCHash, v.VoterID)
+	if err != nil {
+		return err
+	}
 	copy(dst[:len(VoteDomain)], VoteDomain)
 	copy(dst[len(VoteDomain):], digest[:])
+	return nil
 }
 
 func fillVoteSigningMsg(v Vote, dst *[len(VoteDomain) + sha256.Size]byte) error {
 	if err := validateVoteHeader(v); err != nil {
 		return err
 	}
-	fillVoteSigningMsgValidated(v, dst)
-	return nil
+	return fillVoteSigningMsgValidated(v, dst)
 }
 
 func voteSigningBytes(v Vote) ([]byte, error) {
@@ -1117,9 +980,7 @@ func voteSigningBytes(v Vote) ([]byte, error) {
 	if err := fillVoteSigningMsg(v, &msg); err != nil {
 		return nil, err
 	}
-	out := make([]byte, len(msg))
-	copy(out, msg[:])
-	return out, nil
+	return slices.Clone(msg[:]), nil
 }
 
 func fillViewChangeSigningMsg(v ViewChangeVote, dst *[len(ViewChangeDomain) + sha256.Size]byte) error {
@@ -1130,9 +991,22 @@ func fillViewChangeSigningMsg(v ViewChangeVote, dst *[len(ViewChangeDomain) + sh
 	if err != nil {
 		return fmt.Errorf("%w: locked_qc: %v", ErrInvalidViewChange, err)
 	}
-	var stack [1024]byte
-	buf := append(stack[:0], ViewChangeDomain...)
-	buf = appendViewChangeTranscriptJSON(buf, v, lView, lHash)
+	res, err := consensuscore.TryFormatViewChangeTranscript(
+		jsonToken(v.ClusterID),
+		jsonToken(string(v.QuorumMode)),
+		v.NewView,
+		v.CommittedHeight,
+		jsonToken(v.HeadCommitHash),
+		lView,
+		jsonToken(lHash),
+		lHash != "",
+		jsonToken(v.VoterID),
+	)
+	if err != nil || !res.Ok {
+		return fmt.Errorf("%w: failed to format view-change transcript", ErrInvalidViewChange)
+	}
+	buf := append(make([]byte, 0, len(ViewChangeDomain)+len(res.Val)), ViewChangeDomain...)
+	buf = append(buf, res.Val...)
 	digest := sha256.Sum256(buf)
 	copy(dst[:len(ViewChangeDomain)], ViewChangeDomain)
 	copy(dst[len(ViewChangeDomain):], digest[:])
@@ -1144,19 +1018,14 @@ func viewChangeSigningBytes(v ViewChangeVote) ([]byte, error) {
 	if err := fillViewChangeSigningMsg(v, &msg); err != nil {
 		return nil, err
 	}
-	out := make([]byte, len(msg))
-	copy(out, msg[:])
-	return out, nil
+	return slices.Clone(msg[:]), nil
 }
 
-// SignProposal validates p, normalizes its UTC timestamp, and signs its domain-separated
-// SHA-256 transcript using priv.
 func SignProposal(priv ed25519.PrivateKey, p Proposal) (Proposal, error) {
 	if err := validateEd25519PrivKey(priv); err != nil {
 		return Proposal{}, err
 	}
 	out := p.Clone()
-	out.TimestampUTC = out.TimestampUTC.UTC().Truncate(0)
 	var msg [len(ProposalDomain) + sha256.Size]byte
 	if err := fillProposalSigningMsg(out, &msg); err != nil {
 		return Proposal{}, err
@@ -1168,26 +1037,24 @@ func SignProposal(priv ed25519.PrivateKey, p Proposal) (Proposal, error) {
 func signVoteOwned(priv ed25519.PrivateKey, out Vote) (Vote, error) {
 	out.TimestampUTC = out.TimestampUTC.UTC().Truncate(0)
 	if out.JustifyQC != nil && out.JustifyView == 0 && out.JustifyQCHash == "" {
-		jHash, err := out.JustifyQC.Hash()
+		jView, jHash, err := justifyFieldsFromQC(out.JustifyQC)
 		if err != nil {
 			return Vote{}, fmt.Errorf("%w: justify_qc: %v", ErrInvalidVote, err)
 		}
-		out.JustifyView = out.JustifyQC.View
+		out.JustifyView = jView
 		out.JustifyQCHash = jHash
 	}
-	if err := validateVoteJustifyPresence(out); err != nil {
+	if err := validateVoteHeaderWithPresence(out, true); err != nil {
 		return Vote{}, err
 	}
 	var msg [len(VoteDomain) + sha256.Size]byte
-	if err := fillVoteSigningMsg(out, &msg); err != nil {
+	if err := fillVoteSigningMsgValidated(out, &msg); err != nil {
 		return Vote{}, err
 	}
 	out.Signature = ed25519.Sign(priv, msg[:])
 	return out, nil
 }
 
-// SignVote validates v, normalizes its UTC timestamp, binds JustifyView/JustifyQCHash
-// from v.JustifyQC when provided, and signs its domain-separated SHA-256 transcript using priv.
 func SignVote(priv ed25519.PrivateKey, v Vote) (Vote, error) {
 	if err := validateEd25519PrivKey(priv); err != nil {
 		return Vote{}, err
@@ -1195,9 +1062,6 @@ func SignVote(priv ed25519.PrivateKey, v Vote) (Vote, error) {
 	return signVoteOwned(priv, v.Clone())
 }
 
-// NewVoteFromProposal builds and signs a PhasePrepare Vote for voterID matching proposal p,
-// preserving p.JustifyQC (when present) so offline verifiers recursively authenticate it.
-// For production authorities enforcing cross-view lock safety, prefer AuthoritySigner.VotePrepare.
 func NewVoteFromProposal(voterID string, priv ed25519.PrivateKey, p Proposal) (Vote, error) {
 	if err := validateEd25519PrivKey(priv); err != nil {
 		return Vote{}, err
@@ -1231,8 +1095,6 @@ func NewVoteFromProposal(voterID string, priv ed25519.PrivateKey, p Proposal) (V
 	})
 }
 
-// NewCommitVoteFromPrepareQC builds and signs a PhaseCommit Vote bound to and carrying prepareQC.
-// For production authorities enforcing cross-view lock safety, prefer AuthoritySigner.VoteCommit.
 func NewCommitVoteFromPrepareQC(voterID string, priv ed25519.PrivateKey, prepareQC QuorumCertificate) (Vote, error) {
 	if err := validateEd25519PrivKey(priv); err != nil {
 		return Vote{}, err
@@ -1262,7 +1124,6 @@ func NewCommitVoteFromPrepareQC(voterID string, priv ed25519.PrivateKey, prepare
 	})
 }
 
-// SignViewChangeVote validates and signs a ViewChangeVote (including any attached LockedQC) with priv.
 func SignViewChangeVote(priv ed25519.PrivateKey, v ViewChangeVote) (ViewChangeVote, error) {
 	if err := validateEd25519PrivKey(priv); err != nil {
 		return ViewChangeVote{}, err
@@ -1276,8 +1137,6 @@ func SignViewChangeVote(priv ed25519.PrivateKey, v ViewChangeVote) (ViewChangeVo
 	return out, nil
 }
 
-// VerifyProposalSignature verifies p's structure, any embedded JustifyQC, membership of
-// ProposerID in set, and Ed25519 signature over ProposalDomain.
 func VerifyProposalSignature(set AuthoritySet, p Proposal) error {
 	if err := set.Validate(); err != nil {
 		return err
@@ -1305,31 +1164,21 @@ func verifyProposalJustifyQC(set AuthoritySet, p Proposal, qc QuorumCertificate)
 	if err := VerifyQuorumCertificate(set, qc); err != nil {
 		return fmt.Errorf("%w: invalid justify_qc: %v", ErrInvalidProposal, err)
 	}
-	if qc.Phase != PhasePrepare {
-		return fmt.Errorf("%w: justify_qc must be %q", ErrInvalidProposal, PhasePrepare)
-	}
-	if qc.ClusterID != p.ClusterID || qc.QuorumMode != p.QuorumMode || qc.Height != p.Height {
-		return fmt.Errorf("%w: justify_qc metadata mismatch", ErrInvalidProposal)
-	}
-	if qc.View >= p.View {
-		return fmt.Errorf("%w: justify_qc view %d must be < proposal view %d", ErrInvalidProposal, qc.View, p.View)
-	}
-	pVal, err := p.valueDigestBytes()
+	pVal, err := p.ValueDigest()
 	if err != nil {
 		return err
 	}
-	qVal, err := qc.valueDigestBytes()
+	qVal, err := qc.ValueDigest()
 	if err != nil {
 		return err
 	}
-	if pVal != qVal {
-		return fmt.Errorf("%w: proposal value does not match justify_qc value", ErrSafetyLockViolation)
-	}
-	return nil
+	res, err := consensuscore.TryVerifyProposalJustifyLink(
+		p.ClusterID, string(p.QuorumMode), p.View, p.Height, pVal,
+		string(qc.Phase), qc.ClusterID, string(qc.QuorumMode), qc.View, qc.Height, qVal,
+	)
+	return unitResult(res, err, ErrInvalidProposal)
 }
 
-// VerifyProposal verifies p's signature, any JustifyQC, and enforces that ProposerID is
-// the canonical deterministic leader for p.View.
 func VerifyProposal(set AuthoritySet, p Proposal) error {
 	if err := VerifyProposalSignature(set, p); err != nil {
 		return err
@@ -1344,9 +1193,6 @@ func VerifyProposal(set AuthoritySet, p Proposal) error {
 	return nil
 }
 
-// VerifyVote verifies v's structure, recursively verifies any JustifyQC (rejecting any
-// unauthenticated self-attested JustifyView/JustifyQCHash), verifies membership of VoterID
-// in set, and verifies the Ed25519 signature over VoteDomain.
 func VerifyVote(set AuthoritySet, v Vote) error {
 	if err := set.Validate(); err != nil {
 		return err
@@ -1359,9 +1205,11 @@ func verifyVoteAfterSetValidated(set AuthoritySet, v Vote, verifiedJustify *Quor
 	if err := fillVoteSigningMsg(v, &msg); err != nil {
 		return err
 	}
-	valDigest := hashValueHeader(v.ClusterID, v.QuorumMode, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC)
+	valDigest, err := hashValueHeader(v.ClusterID, v.QuorumMode, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidVote, err)
+	}
 	if verifiedJustify != nil && v.JustifyQC != nil && qcPtrEqual(v.JustifyQC, verifiedJustify) {
-		// Structure, link, and recursive signatures of verifiedJustify already validated against set.
 		if err := verifyJustifyQCLinkHeaderOnly(v.Phase, v.ClusterID, v.QuorumMode, v.View, v.Height, valDigest, v.JustifyView, v.JustifyQCHash, v.JustifyQC, 0); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidVote, err)
 		}
@@ -1380,9 +1228,7 @@ func verifyVoteAfterSetValidated(set AuthoritySet, v Vote, verifiedJustify *Quor
 	return nil
 }
 
-func qcPtrEqual(a, b *QuorumCertificate) bool {
-	return qcPtrEqualDepth(a, b, 0)
-}
+func qcPtrEqual(a, b *QuorumCertificate) bool { return qcPtrEqualDepth(a, b, 0) }
 
 func qcPtrEqualDepth(a, b *QuorumCertificate, depth int) bool {
 	if a == b {
@@ -1391,18 +1237,10 @@ func qcPtrEqualDepth(a, b *QuorumCertificate, depth int) bool {
 	if a == nil || b == nil || depth > MaxJustifyChainDepth+1 {
 		return false
 	}
-	if a.ClusterID != b.ClusterID ||
-		a.QuorumMode != b.QuorumMode ||
-		a.Phase != b.Phase ||
-		a.View != b.View ||
-		a.Height != b.Height ||
-		a.PrevCommitHash != b.PrevCommitHash ||
-		a.StateRoot != b.StateRoot ||
-		a.PayloadHash != b.PayloadHash ||
-		!a.TimestampUTC.Equal(b.TimestampUTC) ||
-		a.JustifyView != b.JustifyView ||
-		a.JustifyQCHash != b.JustifyQCHash ||
-		len(a.Signatures) != len(b.Signatures) {
+	if a.ClusterID != b.ClusterID || a.QuorumMode != b.QuorumMode || a.Phase != b.Phase ||
+		a.View != b.View || a.Height != b.Height || a.PrevCommitHash != b.PrevCommitHash ||
+		a.StateRoot != b.StateRoot || a.PayloadHash != b.PayloadHash || !a.TimestampUTC.Equal(b.TimestampUTC) ||
+		a.JustifyView != b.JustifyView || a.JustifyQCHash != b.JustifyQCHash || len(a.Signatures) != len(b.Signatures) {
 		return false
 	}
 	for i := range a.Signatures {
@@ -1424,69 +1262,37 @@ func verifyJustifyQCLinkHeaderOnly(
 	justifyQC *QuorumCertificate,
 	depth int,
 ) error {
-	if depth > MaxJustifyChainDepth {
-		return fmt.Errorf("%w: justify_qc chain exceeds max depth %d", ErrInvalidQuorumCert, MaxJustifyChainDepth)
+	in := consensuscore.JustifyLinkInput{
+		Phase:         string(phase),
+		ClusterId:     clusterID,
+		QuorumMode:    string(mode),
+		View:          view,
+		Height:        height,
+		ValDigest:     encodeDigestHex(valDigest),
+		JustifyView:   justifyView,
+		JustifyQcHash: justifyQCHash,
+		Depth:         int64(depth),
+		HasJustifyQc:  justifyQC != nil,
 	}
-	switch phase {
-	case PhasePrepare:
-		if justifyQC == nil {
-			if justifyView != 0 || justifyQCHash != "" {
-				return fmt.Errorf("%w: unauthenticated justify_view/justify_qc_hash without justify_qc", ErrInvalidQuorumCert)
-			}
-			return nil
-		}
-		if justifyQC.Phase != PhasePrepare {
-			return fmt.Errorf("%w: prepare justify_qc phase must be %q", ErrInvalidQuorumCert, PhasePrepare)
-		}
-		if justifyQC.ClusterID != clusterID || justifyQC.QuorumMode != mode || justifyQC.Height != height {
-			return fmt.Errorf("%w: justify_qc metadata mismatch", ErrInvalidQuorumCert)
-		}
-		if justifyQC.View >= view {
-			return fmt.Errorf("%w: prepare justify_qc view %d must be < view %d", ErrInvalidQuorumCert, justifyQC.View, view)
-		}
-		jVal, err := justifyQC.valueDigestBytes()
+	if justifyQC != nil {
+		jVal, err := justifyQC.ValueDigest()
 		if err != nil {
 			return err
 		}
-		if jVal != valDigest {
-			return fmt.Errorf("%w: justify_qc value does not match target value", ErrSafetyLockViolation)
-		}
-		jHash, err := justifyQC.hashBytes()
+		jHash, err := justifyQC.Hash()
 		if err != nil {
 			return err
 		}
-		if justifyView != justifyQC.View || !digestHexEqual(jHash, justifyQCHash) {
-			return fmt.Errorf("%w: justify_view/justify_qc_hash does not match justify_qc", ErrInvalidQuorumCert)
-		}
-		return nil
-	case PhaseCommit:
-		if justifyQC == nil {
-			return fmt.Errorf("%w: commit phase requires verified prepare justify_qc", ErrInvalidQuorumCert)
-		}
-		if justifyQC.Phase != PhasePrepare {
-			return fmt.Errorf("%w: commit justify_qc phase must be %q", ErrInvalidQuorumCert, PhasePrepare)
-		}
-		if justifyQC.ClusterID != clusterID || justifyQC.QuorumMode != mode || justifyQC.Height != height || justifyQC.View != view {
-			return fmt.Errorf("%w: commit justify_qc metadata/view mismatch", ErrInvalidQuorumCert)
-		}
-		jVal, err := justifyQC.valueDigestBytes()
-		if err != nil {
-			return err
-		}
-		if jVal != valDigest {
-			return fmt.Errorf("%w: commit justify_qc value mismatch", ErrSafetyLockViolation)
-		}
-		jHash, err := justifyQC.hashBytes()
-		if err != nil {
-			return err
-		}
-		if justifyView != justifyQC.View || !digestHexEqual(jHash, justifyQCHash) {
-			return fmt.Errorf("%w: commit justify_view/justify_qc_hash does not match justify_qc", ErrInvalidQuorumCert)
-		}
-		return nil
-	default:
-		return ErrInvalidPhase
+		in.JqcPhase = string(justifyQC.Phase)
+		in.JqcClusterId = justifyQC.ClusterID
+		in.JqcMode = string(justifyQC.QuorumMode)
+		in.JqcView = justifyQC.View
+		in.JqcHeight = justifyQC.Height
+		in.JqcValDigest = jVal
+		in.JqcHash = jHash
 	}
+	res, err := consensuscore.TryVerifyJustifyQcLink(in)
+	return unitResult(res, err, ErrInvalidQuorumCert)
 }
 
 func verifyJustifyQCLink(
@@ -1510,8 +1316,6 @@ func verifyJustifyQCLink(
 	return verifyQuorumCertificateDepth(set, *justifyQC, depth+1)
 }
 
-// VerifyViewChangeVote verifies v's structure, any embedded LockedQC, membership of VoterID
-// in set, and Ed25519 signature over ViewChangeDomain.
 func VerifyViewChangeVote(set AuthoritySet, v ViewChangeVote) error {
 	if err := set.Validate(); err != nil {
 		return err
@@ -1524,15 +1328,9 @@ func VerifyViewChangeVote(set AuthoritySet, v ViewChangeVote) error {
 		if err := verifyQuorumCertificateDepth(set, *v.LockedQC, 0); err != nil {
 			return fmt.Errorf("%w: invalid locked_qc: %v", ErrInvalidViewChange, err)
 		}
-		if v.LockedQC.Phase != PhasePrepare {
-			return fmt.Errorf("%w: locked_qc phase must be %q", ErrInvalidViewChange, PhasePrepare)
-		}
-		if v.LockedQC.ClusterID != v.ClusterID || v.LockedQC.QuorumMode != v.QuorumMode ||
-			v.LockedQC.Height != v.CommittedHeight+1 || v.LockedQC.PrevCommitHash != v.HeadCommitHash {
-			return fmt.Errorf("%w: locked_qc does not extend committed head", ErrInvalidViewChange)
-		}
-		if v.LockedQC.View >= v.NewView {
-			return fmt.Errorf("%w: locked_qc view %d must be < new_view %d", ErrInvalidViewChange, v.LockedQC.View, v.NewView)
+		if v.LockedQC.Phase != PhasePrepare || v.LockedQC.ClusterID != v.ClusterID || v.LockedQC.QuorumMode != v.QuorumMode ||
+			v.LockedQC.Height != v.CommittedHeight+1 || v.LockedQC.PrevCommitHash != v.HeadCommitHash || v.LockedQC.View >= v.NewView {
+			return fmt.Errorf("%w: locked_qc metadata/view invalid", ErrInvalidViewChange)
 		}
 	}
 	member, ok := set.memberByID(v.VoterID)
@@ -1545,9 +1343,6 @@ func VerifyViewChangeVote(set AuthoritySet, v ViewChangeVote) error {
 	return nil
 }
 
-// BuildQuorumCertificate verifies votes against set, enforces unique signers and matching
-// phase/view/value/justification targets, checks the quorum threshold, and returns a
-// canonically sorted QuorumCertificate.
 func BuildQuorumCertificate(set AuthoritySet, votes []Vote) (QuorumCertificate, error) {
 	if err := set.Validate(); err != nil {
 		return QuorumCertificate{}, err
@@ -1573,12 +1368,13 @@ func BuildQuorumCertificate(set AuthoritySet, votes []Vote) (QuorumCertificate, 
 				return QuorumCertificate{}, err
 			}
 			verifiedJustify = v.JustifyQC
-		} else {
-			if err := verifyVoteAfterSetValidated(set, v, verifiedJustify); err != nil {
-				return QuorumCertificate{}, err
-			}
+		} else if err := verifyVoteAfterSetValidated(set, v, verifiedJustify); err != nil {
+			return QuorumCertificate{}, err
 		}
-		target := hashQCHeader(v.ClusterID, v.QuorumMode, v.Phase, v.View, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC, v.JustifyView, v.JustifyQCHash)
+		target, err := hashQCHeader(v.ClusterID, v.QuorumMode, v.Phase, v.View, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC, v.JustifyView, v.JustifyQCHash)
+		if err != nil {
+			return QuorumCertificate{}, err
+		}
 		if target != firstTarget {
 			return QuorumCertificate{}, fmt.Errorf("%w: votes disagree on target digest", ErrProposalMismatch)
 		}
@@ -1586,14 +1382,9 @@ func BuildQuorumCertificate(set AuthoritySet, votes []Vote) (QuorumCertificate, 
 			return QuorumCertificate{}, fmt.Errorf("%w: %q", ErrDuplicateSigner, v.VoterID)
 		}
 		seen[v.VoterID] = struct{}{}
-		sigs = append(sigs, AuthoritySignature{
-			AuthorityID: v.VoterID,
-			Signature:   slices.Clone(v.Signature),
-		})
+		sigs = append(sigs, AuthoritySignature{AuthorityID: v.VoterID, Signature: slices.Clone(v.Signature)})
 	}
-	slices.SortFunc(sigs, func(a, b AuthoritySignature) int {
-		return cmp.Compare(a.AuthorityID, b.AuthorityID)
-	})
+	slices.SortFunc(sigs, func(a, b AuthoritySignature) int { return cmp.Compare(a.AuthorityID, b.AuthorityID) })
 	if len(sigs) < quorum {
 		return QuorumCertificate{}, fmt.Errorf("%w: got %d, need %d (%s)", ErrInsufficientQuorum, len(sigs), quorum, first.QuorumMode)
 	}
@@ -1623,10 +1414,6 @@ func BuildQuorumCertificate(set AuthoritySet, votes []Vote) (QuorumCertificate, 
 	return qc, nil
 }
 
-// VerifyQuorumCertificate performs pure offline verification of qc against set, including
-// recursive verification of any JustifyQC chain (rejecting unauthenticated JustifyView/JustifyQCHash).
-// Every signature is checked (no trailing unverified signatures), signers must be
-// unique, strictly sorted by AuthorityID, members of set, and at least set.QuorumSize(qc.QuorumMode).
 func VerifyQuorumCertificate(set AuthoritySet, qc QuorumCertificate) error {
 	if err := set.Validate(); err != nil {
 		return err
@@ -1635,206 +1422,160 @@ func VerifyQuorumCertificate(set AuthoritySet, qc QuorumCertificate) error {
 }
 
 func verifyQuorumCertificateDepth(set AuthoritySet, qc QuorumCertificate, depth int) error {
-	if depth > MaxJustifyChainDepth {
-		return fmt.Errorf("%w: justify_qc chain exceeds max depth %d", ErrInvalidQuorumCert, MaxJustifyChainDepth)
-	}
 	if err := validateQCHeader(qc); err != nil {
 		return err
 	}
-	valDigest := hashValueHeader(qc.ClusterID, qc.QuorumMode, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC)
+	valDigest, err := hashValueHeader(qc.ClusterID, qc.QuorumMode, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidQuorumCert, err)
+	}
 	if err := verifyJustifyQCLink(set, qc.Phase, qc.ClusterID, qc.QuorumMode, qc.View, qc.Height, valDigest, qc.JustifyView, qc.JustifyQCHash, qc.JustifyQC, depth); err != nil {
 		return err
 	}
 	return verifyQCSignaturesValidatedSet(set, qc)
 }
 
-func verifyQCSignaturesOnly(set AuthoritySet, qc QuorumCertificate) error {
-	if err := set.Validate(); err != nil {
-		return err
-	}
-	return verifyQCSignaturesValidatedSet(set, qc)
-}
-
 func verifyQCSignaturesValidatedSet(set AuthoritySet, qc QuorumCertificate) error {
-	quorum, err := QuorumSizeFor(len(set.Members), qc.QuorumMode)
-	if err != nil {
+	if len(qc.Signatures) > 512 {
+		return fmt.Errorf("%w: too many signers", ErrDuplicateSigner)
+	}
+	signerIDs := make([]string, len(qc.Signatures))
+	for i, s := range qc.Signatures {
+		if len(s.AuthorityID) == 0 || len(s.AuthorityID) > MaxAuthorityIDLen {
+			return fmt.Errorf("%w: %q", ErrUnknownAuthority, s.AuthorityID)
+		}
+		signerIDs[i] = s.AuthorityID
+	}
+	res, err := consensuscore.TryValidateQcSignersOrder(set.authorityIDs(), string(qc.QuorumMode), signerIDs)
+	if err := unitResult(res, err, ErrInvalidQuorumCert); err != nil {
 		return err
 	}
-	var seen map[string]struct{}
-	if len(qc.Signatures) > 16 {
-		seen = make(map[string]struct{}, len(qc.Signatures))
-	}
-	unsortedIdx := -1
-	for i := range qc.Signatures {
-		id := qc.Signatures[i].AuthorityID
-		if err := validateAuthorityID(id); err != nil {
-			return fmt.Errorf("%w: %v", ErrUnknownAuthority, err)
-		}
-		if seen != nil {
-			if _, dup := seen[id]; dup {
-				return fmt.Errorf("%w: %q", ErrDuplicateSigner, id)
-			}
-			seen[id] = struct{}{}
-		} else {
-			for j := 0; j < i; j++ {
-				if qc.Signatures[j].AuthorityID == id {
-					return fmt.Errorf("%w: %q", ErrDuplicateSigner, id)
-				}
-			}
-		}
-		if i > 0 && unsortedIdx < 0 && id < qc.Signatures[i-1].AuthorityID {
-			unsortedIdx = i
-		}
-	}
-	if unsortedIdx > 0 {
-		return fmt.Errorf("%w: %q before %q", ErrUnsortedSigners, qc.Signatures[unsortedIdx-1].AuthorityID, qc.Signatures[unsortedIdx].AuthorityID)
-	}
-
-	var stack [1024]byte
-	prefix := append(stack[:0], VoteDomain...)
-	prefix = appendVoteTranscriptPrefixJSON(prefix, qc.ClusterID, qc.QuorumMode, qc.Phase, qc.View, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC, qc.JustifyView, qc.JustifyQCHash)
-	prefixLen := len(prefix)
-
 	var msg [len(VoteDomain) + sha256.Size]byte
 	copy(msg[:len(VoteDomain)], VoteDomain)
-
 	for _, sig := range qc.Signatures {
-		member, ok := set.memberByID(sig.AuthorityID)
-		if !ok {
-			return fmt.Errorf("%w: %q", ErrUnknownAuthority, sig.AuthorityID)
+		member, _ := set.memberByID(sig.AuthorityID)
+		digest, err := voteTranscriptBytes(qc.ClusterID, qc.QuorumMode, qc.Phase, qc.View, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC, qc.JustifyView, qc.JustifyQCHash, sig.AuthorityID)
+		if err != nil {
+			return err
 		}
-		buf := append(prefix[:prefixLen], `,"voter_id":`...)
-		buf = appendJSONString(buf, sig.AuthorityID)
-		buf = append(buf, '}')
-		digest := sha256.Sum256(buf)
 		copy(msg[len(VoteDomain):], digest[:])
 		if len(sig.Signature) != ed25519.SignatureSize || !ed25519.Verify(member.PubKey, msg[:], sig.Signature) {
 			return fmt.Errorf("%w: authority %q", ErrInvalidSignature, sig.AuthorityID)
 		}
 	}
-	if len(qc.Signatures) < quorum {
-		return fmt.Errorf("%w: got %d, need %d (%s)", ErrInsufficientQuorum, len(qc.Signatures), quorum, qc.QuorumMode)
-	}
 	return nil
 }
 
-// VerifyEpochCommit performs pure offline verification of a two-phase EpochCommit against set:
-//  1. CommitHash matches ComputeCommitHash(commit).
-//  2. PrepareQC passes recursive VerifyQuorumCertificate (including any JustifyQC chain)
-//     with PhasePrepare and matches commit's view/value.
-//  3. Commit Signatures pass VerifyQuorumCertificate with PhaseCommit bound to PrepareQC.Hash().
 func VerifyEpochCommit(set AuthoritySet, commit EpochCommit) error {
 	if err := set.Validate(); err != nil {
 		return err
 	}
-	wantHash, err := computeCommitHashBytes(commit)
+	wantHash, err := ComputeCommitHash(commit)
 	if err != nil {
 		return err
 	}
-	if !validHexHash(commit.CommitHash) || !digestHexEqual(wantHash, commit.CommitHash) {
-		return fmt.Errorf("%w: commit hash mismatch", ErrInvalidEpochCommit)
+	prepVal, err := commit.PrepareQC.ValueDigest()
+	if err != nil {
+		return fmt.Errorf("%w: prepare_qc: %w", ErrInvalidEpochCommit, err)
 	}
-	if commit.PrepareQC.Phase != PhasePrepare {
-		return fmt.Errorf("%w: missing or invalid prepare_qc phase %q", ErrInvalidEpochCommit, string(commit.PrepareQC.Phase))
+	commitVal, err := commit.ValueDigest()
+	if err != nil {
+		return err
+	}
+	res, err := consensuscore.TryVerifyEpochCommitMeta(consensuscore.EpochCommitMetaInput{
+		ClusterId:          commit.ClusterID,
+		QuorumMode:         string(commit.QuorumMode),
+		View:               commit.View,
+		Height:             commit.Height,
+		PrevCommitHash:     commit.PrevCommitHash,
+		CommitHash:         commit.CommitHash,
+		ComputedCommitHash: wantHash,
+		ValDigest:          commitVal,
+		PrepPhase:          string(commit.PrepareQC.Phase),
+		PrepView:           commit.PrepareQC.View,
+		PrepValDigest:      prepVal,
+	})
+	if err := unitResult(res, err, ErrInvalidEpochCommit); err != nil {
+		return err
 	}
 	if err := verifyQuorumCertificateDepth(set, commit.PrepareQC, 0); err != nil {
 		return fmt.Errorf("%w: prepare_qc: %w", ErrInvalidEpochCommit, err)
 	}
-	prepVal, err := commit.PrepareQC.valueDigestBytes()
-	if err != nil {
-		return err
-	}
-	commitVal, err := commit.valueDigestBytes()
-	if err != nil {
-		return err
-	}
-	if prepVal != commitVal || commit.PrepareQC.View != commit.View {
-		return fmt.Errorf("%w: prepare_qc does not match commit view/value", ErrInvalidEpochCommit)
-	}
-	prepHash, err := commit.PrepareQC.Hash()
-	if err != nil {
-		return err
-	}
-	commitQCView := QuorumCertificate{
-		ClusterID:      commit.ClusterID,
-		QuorumMode:     commit.QuorumMode,
-		Phase:          PhaseCommit,
-		View:           commit.View,
-		Height:         commit.Height,
-		PrevCommitHash: commit.PrevCommitHash,
-		StateRoot:      commit.StateRoot,
-		PayloadHash:    commit.PayloadHash,
-		TimestampUTC:   normalizeTimeIfUTC(commit.TimestampUTC),
-		JustifyView:    commit.View,
-		JustifyQCHash:  prepHash,
-		Signatures:     commit.Signatures,
-	}
+	commitQCView := commit.QC()
+	commitQCView.JustifyQC = nil
 	if err := validateQCHeader(commitQCView); err != nil {
 		return err
 	}
 	return verifyQCSignaturesValidatedSet(set, commitQCView)
 }
 
-// VerifyEpochChain performs pure offline verification of a full genesis-anchored
-// EpochCommit chain (starting at height 1 with GenesisPrevCommitHash).
 func VerifyEpochChain(set AuthoritySet, commits []EpochCommit) error {
 	return VerifyEpochSubchain(set, GenesisPrevCommitHash, 1, commits)
 }
 
-// VerifyEpochSubchain verifies a contiguous hash-chained EpochCommit slice starting
-// at startHeight with expected PrevCommitHash anchorPrevHash.
 func VerifyEpochSubchain(set AuthoritySet, anchorPrevHash string, startHeight uint64, commits []EpochCommit) error {
 	if err := set.Validate(); err != nil {
 		return err
 	}
-	if startHeight == 0 || !validHexHash(anchorPrevHash) {
-		return fmt.Errorf("%w: invalid anchor height=%d", ErrBrokenEpochChain, startHeight)
-	}
-	if startHeight == 1 && anchorPrevHash != GenesisPrevCommitHash {
-		return fmt.Errorf("%w: height 1 anchor must be genesis prev commit hash", ErrBrokenEpochChain)
-	}
-	if startHeight > 1 && anchorPrevHash == GenesisPrevCommitHash {
-		return fmt.Errorf("%w: height %d anchor cannot be genesis prev commit hash", ErrBrokenEpochChain, startHeight)
-	}
 	if len(commits) == 0 {
-		return ErrEmptyEpochChain
+		res, err := consensuscore.TryVerifyEpochSubchainMeta(anchorPrevHash, startHeight, false, "", "", 0, nil)
+		return unitResult(res, err, ErrBrokenEpochChain)
 	}
-	first := commits[0]
-	if err := VerifyEpochCommit(set, first); err != nil {
-		return err
-	}
-	if first.Height != startHeight || first.PrevCommitHash != anchorPrevHash {
-		return fmt.Errorf("%w: expected start height=%d prev=%s, got height=%d prev=%s",
-			ErrBrokenEpochChain, startHeight, anchorPrevHash, first.Height, first.PrevCommitHash)
-	}
-	for i := 1; i < len(commits); i++ {
-		prev := commits[i-1]
-		curr := commits[i]
-		if err := VerifyEpochCommit(set, curr); err != nil {
+	for _, c := range commits {
+		if err := VerifyEpochCommit(set, c); err != nil {
 			return err
 		}
-		if curr.ClusterID != prev.ClusterID {
-			return fmt.Errorf("%w: cluster ID changed at height %d", ErrBrokenEpochChain, curr.Height)
+	}
+	curAnchor, curStart := anchorPrevHash, startHeight
+	var hasPrevMeta bool
+	var prevClusterID, prevMode string
+	var prevView uint64
+	for off := 0; off < len(commits); off += 1024 {
+		end := min(off+1024, len(commits))
+		chunk := commits[off:end]
+		metas := make([]consensuscore.EpochCommitMetaInput, len(chunk))
+		for i, c := range chunk {
+			wantHash, err := ComputeCommitHash(c)
+			if err != nil {
+				return err
+			}
+			prepVal, err := c.PrepareQC.ValueDigest()
+			if err != nil {
+				return err
+			}
+			commitVal, err := c.ValueDigest()
+			if err != nil {
+				return err
+			}
+			metas[i] = consensuscore.EpochCommitMetaInput{
+				ClusterId:          c.ClusterID,
+				QuorumMode:         string(c.QuorumMode),
+				View:               c.View,
+				Height:             c.Height,
+				PrevCommitHash:     c.PrevCommitHash,
+				CommitHash:         c.CommitHash,
+				ComputedCommitHash: wantHash,
+				ValDigest:          commitVal,
+				PrepPhase:          string(c.PrepareQC.Phase),
+				PrepView:           c.PrepareQC.View,
+				PrepValDigest:      prepVal,
+			}
 		}
-		if curr.QuorumMode != prev.QuorumMode {
-			return fmt.Errorf("%w: quorum mode changed at height %d", ErrBrokenEpochChain, curr.Height)
+		res, err := consensuscore.TryVerifyEpochSubchainMeta(curAnchor, curStart, hasPrevMeta, prevClusterID, prevMode, prevView, metas)
+		if err := unitResult(res, err, ErrBrokenEpochChain); err != nil {
+			return err
 		}
-		if curr.Height != prev.Height+1 {
-			return fmt.Errorf("%w: non-contiguous height %d after %d", ErrBrokenEpochChain, curr.Height, prev.Height)
-		}
-		if curr.View < prev.View {
-			return fmt.Errorf("%w: view regressed from %d to %d at height %d", ErrBrokenEpochChain, prev.View, curr.View, curr.Height)
-		}
-		if curr.PrevCommitHash != prev.CommitHash {
-			return fmt.Errorf("%w: prev_commit_hash mismatch at height %d", ErrBrokenEpochChain, curr.Height)
-		}
+		last := chunk[len(chunk)-1]
+		curAnchor = last.CommitHash
+		curStart = last.Height + 1
+		hasPrevMeta = true
+		prevClusterID = last.ClusterID
+		prevMode = string(last.QuorumMode)
+		prevView = last.View
 	}
 	return nil
 }
 
-// DetectConflictingCommits verifies two EpochCommits at the same (ClusterID, Height) with
-// distinct values and extracts all offline-verifiable EquivocationEvidence slashing proofs
-// (same-view double-votes or cross-view lock violations) from their quorum signatures.
 func DetectConflictingCommits(set AuthoritySet, a, b EpochCommit) ([]EquivocationEvidence, error) {
 	if err := VerifyEpochCommit(set, a); err != nil {
 		return nil, err
@@ -1860,23 +1601,14 @@ func DetectConflictingCommits(set AuthoritySet, a, b EpochCommit) ([]Equivocatio
 	if err != nil {
 		return nil, err
 	}
-	if _, obsErr := det.ObserveQC(a.PrepareQC); obsErr != nil {
-		return nil, obsErr
-	}
-	if _, obsErr := det.ObserveQC(a.QC()); obsErr != nil {
-		return nil, obsErr
-	}
-	if _, obsErr := det.ObserveQC(b.PrepareQC); obsErr != nil {
-		return nil, obsErr
-	}
-	if _, obsErr := det.ObserveQC(b.QC()); obsErr != nil {
-		return nil, obsErr
+	for _, qc := range []QuorumCertificate{a.PrepareQC, a.QC(), b.PrepareQC, b.QC()} {
+		if _, err := det.ObserveQC(qc); err != nil {
+			return nil, err
+		}
 	}
 	return det.Evidence(), nil
 }
 
-// NewVoteEquivocationEvidence builds a canonical offline-verifiable EquivocationEvidence
-// from two conflicting votes signed by the same authority at the same (ClusterID, Phase, View, Height).
 func NewVoteEquivocationEvidence(set AuthoritySet, a, b Vote) (EquivocationEvidence, error) {
 	if err := VerifyVote(set, a); err != nil {
 		return EquivocationEvidence{}, fmt.Errorf("%w: vote_a: %v", ErrInvalidEquivocation, err)
@@ -1887,14 +1619,8 @@ func NewVoteEquivocationEvidence(set AuthoritySet, a, b Vote) (EquivocationEvide
 	if a.ClusterID != b.ClusterID || a.VoterID != b.VoterID || a.Phase != b.Phase || a.View != b.View || a.Height != b.Height {
 		return EquivocationEvidence{}, fmt.Errorf("%w: votes do not share (cluster_id, voter_id, phase, view, height)", ErrInvalidEquivocation)
 	}
-	digA, err := a.TargetDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
-	digB, err := b.TargetDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
+	digA, _ := a.TargetDigest()
+	digB, _ := b.TargetDigest()
 	if digA == digB {
 		return EquivocationEvidence{}, fmt.Errorf("%w: votes have identical target digest", ErrInvalidEquivocation)
 	}
@@ -1903,23 +1629,17 @@ func NewVoteEquivocationEvidence(set AuthoritySet, a, b Vote) (EquivocationEvide
 		va, vb = vb, va
 		digA, digB = digB, digA
 	}
-	proofHash := encodeDigestHex(hashEquivocationPayload(EquivocationVote, va.ClusterID, va.VoterID, va.View, va.Height, digA, digB))
+	proofSum, err := hashEquivocationPayload(EquivocationVote, va.ClusterID, va.VoterID, va.View, va.Height, digA, digB)
+	if err != nil {
+		return EquivocationEvidence{}, fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
+	}
+	proofHash := encodeDigestHex(proofSum)
 	return EquivocationEvidence{
-		Kind:        EquivocationVote,
-		ClusterID:   va.ClusterID,
-		AuthorityID: va.VoterID,
-		View:        va.View,
-		Height:      va.Height,
-		VoteA:       &va,
-		VoteB:       &vb,
-		ProofHash:   proofHash,
+		Kind: EquivocationVote, ClusterID: va.ClusterID, AuthorityID: va.VoterID,
+		View: va.View, Height: va.Height, VoteA: &va, VoteB: &vb, ProofHash: proofHash,
 	}, nil
 }
 
-// NewLockViolationEvidence builds a canonical offline-verifiable EquivocationEvidence proving
-// that one authority signed commitVote (PhaseCommit at v1, h, value A — proving lock at v1)
-// and then signed conflictingVote (PhasePrepare or PhaseCommit at v2 > v1, h, value B != A)
-// without a strictly higher justifying PrepareQC (conflictingVote.JustifyView <= v1).
 func NewLockViolationEvidence(set AuthoritySet, commitVote, conflictingVote Vote) (EquivocationEvidence, error) {
 	if err := VerifyVote(set, commitVote); err != nil {
 		return EquivocationEvidence{}, fmt.Errorf("%w: commit_vote: %v", ErrInvalidEquivocation, err)
@@ -1936,44 +1656,28 @@ func NewLockViolationEvidence(set AuthoritySet, commitVote, conflictingVote Vote
 	if conflictingVote.View <= commitVote.View {
 		return EquivocationEvidence{}, fmt.Errorf("%w: conflicting vote view %d must exceed locked commit view %d", ErrInvalidEquivocation, conflictingVote.View, commitVote.View)
 	}
-	valA, err := commitVote.ValueDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
-	valB, err := conflictingVote.ValueDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
+	valA, _ := commitVote.ValueDigest()
+	valB, _ := conflictingVote.ValueDigest()
 	if valA == valB {
 		return EquivocationEvidence{}, fmt.Errorf("%w: votes agree on the same value", ErrInvalidEquivocation)
 	}
 	if conflictingVote.JustifyView > commitVote.View {
 		return EquivocationEvidence{}, fmt.Errorf("%w: conflicting vote justified by higher view %d > %d (valid liveness unlock)", ErrInvalidEquivocation, conflictingVote.JustifyView, commitVote.View)
 	}
-	digA, err := commitVote.TargetDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
-	digB, err := conflictingVote.TargetDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
+	digA, _ := commitVote.TargetDigest()
+	digB, _ := conflictingVote.TargetDigest()
 	va, vb := commitVote.Clone(), conflictingVote.Clone()
-	proofHash := encodeDigestHex(hashEquivocationPayload(EquivocationLockViolation, vb.ClusterID, vb.VoterID, vb.View, vb.Height, digA, digB))
+	proofSum, err := hashEquivocationPayload(EquivocationLockViolation, vb.ClusterID, vb.VoterID, vb.View, vb.Height, digA, digB)
+	if err != nil {
+		return EquivocationEvidence{}, fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
+	}
+	proofHash := encodeDigestHex(proofSum)
 	return EquivocationEvidence{
-		Kind:        EquivocationLockViolation,
-		ClusterID:   vb.ClusterID,
-		AuthorityID: vb.VoterID,
-		View:        vb.View,
-		Height:      vb.Height,
-		VoteA:       &va,
-		VoteB:       &vb,
-		ProofHash:   proofHash,
+		Kind: EquivocationLockViolation, ClusterID: vb.ClusterID, AuthorityID: vb.VoterID,
+		View: vb.View, Height: vb.Height, VoteA: &va, VoteB: &vb, ProofHash: proofHash,
 	}, nil
 }
 
-// NewProposalEquivocationEvidence builds a canonical offline-verifiable EquivocationEvidence
-// from two conflicting proposals signed by the same authority at the same (ClusterID, View, Height).
 func NewProposalEquivocationEvidence(set AuthoritySet, a, b Proposal) (EquivocationEvidence, error) {
 	if err := VerifyProposalSignature(set, a); err != nil {
 		return EquivocationEvidence{}, fmt.Errorf("%w: proposal_a: %v", ErrInvalidEquivocation, err)
@@ -1984,14 +1688,8 @@ func NewProposalEquivocationEvidence(set AuthoritySet, a, b Proposal) (Equivocat
 	if a.ClusterID != b.ClusterID || a.ProposerID != b.ProposerID || a.View != b.View || a.Height != b.Height {
 		return EquivocationEvidence{}, fmt.Errorf("%w: proposals do not share (cluster_id, proposer_id, view, height)", ErrInvalidEquivocation)
 	}
-	digA, err := a.TargetDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
-	digB, err := b.TargetDigest()
-	if err != nil {
-		return EquivocationEvidence{}, err
-	}
+	digA, _ := a.TargetDigest()
+	digB, _ := b.TargetDigest()
 	if digA == digB {
 		return EquivocationEvidence{}, fmt.Errorf("%w: proposals have identical target digest", ErrInvalidEquivocation)
 	}
@@ -2000,45 +1698,33 @@ func NewProposalEquivocationEvidence(set AuthoritySet, a, b Proposal) (Equivocat
 		pa, pb = pb, pa
 		digA, digB = digB, digA
 	}
-	proofHash := encodeDigestHex(hashEquivocationPayload(EquivocationProposal, pa.ClusterID, pa.ProposerID, pa.View, pa.Height, digA, digB))
+	proofSum, err := hashEquivocationPayload(EquivocationProposal, pa.ClusterID, pa.ProposerID, pa.View, pa.Height, digA, digB)
+	if err != nil {
+		return EquivocationEvidence{}, fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
+	}
+	proofHash := encodeDigestHex(proofSum)
 	return EquivocationEvidence{
-		Kind:        EquivocationProposal,
-		ClusterID:   pa.ClusterID,
-		AuthorityID: pa.ProposerID,
-		View:        pa.View,
-		Height:      pa.Height,
-		ProposalA:   &pa,
-		ProposalB:   &pb,
-		ProofHash:   proofHash,
+		Kind: EquivocationProposal, ClusterID: pa.ClusterID, AuthorityID: pa.ProposerID,
+		View: pa.View, Height: pa.Height, ProposalA: &pa, ProposalB: &pb, ProofHash: proofHash,
 	}, nil
 }
 
-// VerifyEquivocation performs pure offline verification of a slashing EquivocationEvidence
-// against set, covering same-view vote equivocation, same-view proposal equivocation,
-// and cross-view lock-violation equivocation.
 func VerifyEquivocation(set AuthoritySet, ev EquivocationEvidence) error {
 	if err := set.Validate(); err != nil {
 		return err
 	}
-	if err := validateClusterID(ev.ClusterID); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-	}
-	if _, ok := set.memberByID(ev.AuthorityID); !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownAuthority, ev.AuthorityID)
-	}
-	if ev.Height == 0 {
-		return fmt.Errorf("%w: height must be >= 1", ErrInvalidEquivocation)
-	}
-	if !validHexHash(ev.ProofHash) {
-		return fmt.Errorf("%w: invalid proof hash", ErrInvalidEquivocation)
+	in := consensuscore.EquivocationVerifyInput{
+		Kind: string(ev.Kind), ClusterId: ev.ClusterID, AuthorityId: ev.AuthorityID,
+		View: ev.View, Height: ev.Height, ProofHash: ev.ProofHash,
+		HasVoteA: ev.VoteA != nil, HasVoteB: ev.VoteB != nil,
+		HasPropA: ev.ProposalA != nil, HasPropB: ev.ProposalB != nil,
 	}
 	var digA, digB string
-	var err error
-	orderedPair := false
+	orderedPair := ev.Kind == EquivocationLockViolation
 	switch ev.Kind {
-	case EquivocationVote:
-		if ev.VoteA == nil || ev.VoteB == nil || ev.ProposalA != nil || ev.ProposalB != nil {
-			return fmt.Errorf("%w: vote equivocation requires VoteA and VoteB only", ErrInvalidEquivocation)
+	case EquivocationVote, EquivocationLockViolation:
+		if ev.VoteA == nil || ev.VoteB == nil {
+			return fmt.Errorf("%w: missing votes", ErrInvalidEquivocation)
 		}
 		if err := VerifyVote(set, *ev.VoteA); err != nil {
 			return fmt.Errorf("%w: vote_a: %v", ErrInvalidEquivocation, err)
@@ -2046,69 +1732,16 @@ func VerifyEquivocation(set AuthoritySet, ev EquivocationEvidence) error {
 		if err := VerifyVote(set, *ev.VoteB); err != nil {
 			return fmt.Errorf("%w: vote_b: %v", ErrInvalidEquivocation, err)
 		}
-		if ev.VoteA.ClusterID != ev.ClusterID || ev.VoteB.ClusterID != ev.ClusterID ||
-			ev.VoteA.VoterID != ev.AuthorityID || ev.VoteB.VoterID != ev.AuthorityID ||
-			ev.VoteA.Phase != ev.VoteB.Phase ||
-			ev.VoteA.View != ev.View || ev.VoteB.View != ev.View ||
-			ev.VoteA.Height != ev.Height || ev.VoteB.Height != ev.Height {
-			return fmt.Errorf("%w: vote metadata mismatch", ErrInvalidEquivocation)
-		}
-		digA, err = ev.VoteA.TargetDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
-		digB, err = ev.VoteB.TargetDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
-		if digA == digB {
-			return fmt.Errorf("%w: conflicting votes have identical digest", ErrInvalidEquivocation)
-		}
-	case EquivocationLockViolation:
-		orderedPair = true
-		if ev.VoteA == nil || ev.VoteB == nil || ev.ProposalA != nil || ev.ProposalB != nil {
-			return fmt.Errorf("%w: lock violation requires VoteA (commit) and VoteB (conflicting) only", ErrInvalidEquivocation)
-		}
-		if err := VerifyVote(set, *ev.VoteA); err != nil {
-			return fmt.Errorf("%w: vote_a: %v", ErrInvalidEquivocation, err)
-		}
-		if err := VerifyVote(set, *ev.VoteB); err != nil {
-			return fmt.Errorf("%w: vote_b: %v", ErrInvalidEquivocation, err)
-		}
-		if ev.VoteA.Phase != PhaseCommit {
-			return fmt.Errorf("%w: vote_a must be %q", ErrInvalidEquivocation, PhaseCommit)
-		}
-		if ev.VoteA.ClusterID != ev.ClusterID || ev.VoteB.ClusterID != ev.ClusterID ||
-			ev.VoteA.VoterID != ev.AuthorityID || ev.VoteB.VoterID != ev.AuthorityID ||
-			ev.VoteA.Height != ev.Height || ev.VoteB.Height != ev.Height ||
-			ev.VoteB.View != ev.View || ev.VoteB.View <= ev.VoteA.View {
-			return fmt.Errorf("%w: lock violation metadata or view ordering invalid", ErrInvalidEquivocation)
-		}
-		valA, err := ev.VoteA.ValueDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
-		valB, err := ev.VoteB.ValueDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
-		if valA == valB {
-			return fmt.Errorf("%w: lock violation votes agree on value", ErrInvalidEquivocation)
-		}
-		if ev.VoteB.JustifyView > ev.VoteA.View {
-			return fmt.Errorf("%w: vote_b justified by higher view %d > %d", ErrInvalidEquivocation, ev.VoteB.JustifyView, ev.VoteA.View)
-		}
-		digA, err = ev.VoteA.TargetDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
-		digB, err = ev.VoteB.TargetDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
+		digA, _ = ev.VoteA.TargetDigest()
+		digB, _ = ev.VoteB.TargetDigest()
+		valA, _ := ev.VoteA.ValueDigest()
+		valB, _ := ev.VoteB.ValueDigest()
+		in.AClusterId, in.AActorId, in.APhase, in.AView, in.AHeight = ev.VoteA.ClusterID, ev.VoteA.VoterID, string(ev.VoteA.Phase), ev.VoteA.View, ev.VoteA.Height
+		in.BClusterId, in.BActorId, in.BPhase, in.BView, in.BHeight = ev.VoteB.ClusterID, ev.VoteB.VoterID, string(ev.VoteB.Phase), ev.VoteB.View, ev.VoteB.Height
+		in.ATargetDigest, in.BTargetDigest, in.AValDigest, in.BValDigest, in.BJustifyView = digA, digB, valA, valB, ev.VoteB.JustifyView
 	case EquivocationProposal:
-		if ev.ProposalA == nil || ev.ProposalB == nil || ev.VoteA != nil || ev.VoteB != nil {
-			return fmt.Errorf("%w: proposal equivocation requires ProposalA and ProposalB only", ErrInvalidEquivocation)
+		if ev.ProposalA == nil || ev.ProposalB == nil {
+			return fmt.Errorf("%w: missing proposals", ErrInvalidEquivocation)
 		}
 		if err := VerifyProposalSignature(set, *ev.ProposalA); err != nil {
 			return fmt.Errorf("%w: proposal_a: %v", ErrInvalidEquivocation, err)
@@ -2116,36 +1749,22 @@ func VerifyEquivocation(set AuthoritySet, ev EquivocationEvidence) error {
 		if err := VerifyProposalSignature(set, *ev.ProposalB); err != nil {
 			return fmt.Errorf("%w: proposal_b: %v", ErrInvalidEquivocation, err)
 		}
-		if ev.ProposalA.ClusterID != ev.ClusterID || ev.ProposalB.ClusterID != ev.ClusterID ||
-			ev.ProposalA.ProposerID != ev.AuthorityID || ev.ProposalB.ProposerID != ev.AuthorityID ||
-			ev.ProposalA.View != ev.View || ev.ProposalB.View != ev.View ||
-			ev.ProposalA.Height != ev.Height || ev.ProposalB.Height != ev.Height {
-			return fmt.Errorf("%w: proposal metadata mismatch", ErrInvalidEquivocation)
-		}
-		digA, err = ev.ProposalA.TargetDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
-		digB, err = ev.ProposalB.TargetDigest()
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
-		}
-		if digA == digB {
-			return fmt.Errorf("%w: conflicting proposals have identical digest", ErrInvalidEquivocation)
-		}
-	default:
-		return fmt.Errorf("%w: unknown kind %q", ErrInvalidEquivocation, string(ev.Kind))
+		digA, _ = ev.ProposalA.TargetDigest()
+		digB, _ = ev.ProposalB.TargetDigest()
+		in.AClusterId, in.AActorId, in.AView, in.AHeight, in.ATargetDigest = ev.ProposalA.ClusterID, ev.ProposalA.ProposerID, ev.ProposalA.View, ev.ProposalA.Height, digA
+		in.BClusterId, in.BActorId, in.BView, in.BHeight, in.BTargetDigest = ev.ProposalB.ClusterID, ev.ProposalB.ProposerID, ev.ProposalB.View, ev.ProposalB.Height, digB
 	}
-
 	d1, d2 := digA, digB
 	if !orderedPair && d1 > d2 {
 		d1, d2 = d2, d1
 	}
-	wantHash := hashEquivocationPayload(ev.Kind, ev.ClusterID, ev.AuthorityID, ev.View, ev.Height, d1, d2)
-	if !digestHexEqual(wantHash, ev.ProofHash) {
-		return fmt.Errorf("%w: proof hash mismatch", ErrInvalidEquivocation)
+	expProof, err := hashEquivocationPayload(ev.Kind, ev.ClusterID, ev.AuthorityID, ev.View, ev.Height, d1, d2)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidEquivocation, err)
 	}
-	return nil
+	in.ExpectedProofHash = encodeDigestHex(expProof)
+	res, err := consensuscore.TryVerifyEquivocationMeta(in)
+	return unitResult(res, err, ErrInvalidEquivocation)
 }
 
 type voteSlotKey struct {
@@ -2186,14 +1805,6 @@ type heightBucket struct {
 	props []proposalSlotKey
 }
 
-// EquivocationDetector tracks cryptographically verified votes and proposals across both
-// same-view slots and cross-view heights per authority within a quorum-anchored sliding
-// height window, emitting offline-verifiable EquivocationEvidence on same-view double-signing
-// AND cross-view safety lock violations regardless of message arrival order.
-//
-// Eviction watermarks (committedHeight per clusterID) advance ONLY on quorum-verified
-// observations (ObserveQC and observeVerifiedEpochCommit), capped at +heightWindow per step,
-// so a single Byzantine authority cannot poison the window with a far-future Vote/Proposal.
 type EquivocationDetector struct {
 	mu              sync.RWMutex
 	authorities     AuthoritySet
@@ -2208,7 +1819,6 @@ type EquivocationDetector struct {
 	order           []string
 }
 
-// NewEquivocationDetector creates a thread-safe EquivocationDetector bound to set.
 func NewEquivocationDetector(set AuthoritySet) (*EquivocationDetector, error) {
 	if err := set.Validate(); err != nil {
 		return nil, err
@@ -2225,20 +1835,11 @@ func NewEquivocationDetector(set AuthoritySet) (*EquivocationDetector, error) {
 	}, nil
 }
 
-// advanceCommittedHeightLocked advances the quorum-verified height watermark for clusterID
-// (capped at +heightWindow per step) and evicts heights at or below committedHeight-heightWindow.
-// Callers MUST have verified a quorum certificate/commit before calling this method.
 func (d *EquivocationDetector) advanceCommittedHeightLocked(clusterID string, height uint64) {
-	if d.heightWindow == 0 {
-		return
-	}
 	prev := d.committedHeight[clusterID]
-	if height <= prev {
+	next, err := consensuscore.TryAdvanceCommittedWindow(d.heightWindow, prev, height)
+	if err != nil || next == prev {
 		return
-	}
-	next := height
-	if next-prev > d.heightWindow {
-		next = prev + d.heightWindow
 	}
 	d.committedHeight[clusterID] = next
 	if next <= d.heightWindow {
@@ -2261,42 +1862,20 @@ func (d *EquivocationDetector) advanceCommittedHeightLocked(clusterID string, he
 		}
 	}
 	if d.evictCount >= int(d.heightWindow) {
-		d.recompactMapsLocked()
+		d.seenVotes = maps.Clone(d.seenVotes)
+		d.votesByHeight = maps.Clone(d.votesByHeight)
+		d.seenProposals = maps.Clone(d.seenProposals)
+		d.byHeightIdx = maps.Clone(d.byHeightIdx)
+		d.evictCount = 0
 	}
 }
 
-// inWindowLocked reports whether height is still within the active retention window anchored
-// at the quorum-verified committedHeight for clusterID. Never advances committedHeight or evicts.
 func (d *EquivocationDetector) inWindowLocked(clusterID string, height uint64) bool {
-	if d.heightWindow == 0 {
+	ok, err := consensuscore.TryHeightInWindow(d.heightWindow, d.committedHeight[clusterID], height)
+	if err != nil {
 		return true
 	}
-	ch := d.committedHeight[clusterID]
-	return ch <= d.heightWindow || height > ch-d.heightWindow
-}
-
-func (d *EquivocationDetector) recompactMapsLocked() {
-	nextVotes := make(map[voteSlotKey]observedVoteEntry, len(d.seenVotes))
-	for k, v := range d.seenVotes {
-		nextVotes[k] = v
-	}
-	nextByHeight := make(map[heightAuthorityKey][]observedVoteEntry, len(d.votesByHeight))
-	for k, v := range d.votesByHeight {
-		nextByHeight[k] = v
-	}
-	nextProposals := make(map[proposalSlotKey]Proposal, len(d.seenProposals))
-	for k, v := range d.seenProposals {
-		nextProposals[k] = v
-	}
-	nextIdx := make(map[clusterHeightKey]*heightBucket, len(d.byHeightIdx))
-	for k, v := range d.byHeightIdx {
-		nextIdx[k] = v
-	}
-	d.seenVotes = nextVotes
-	d.votesByHeight = nextByHeight
-	d.seenProposals = nextProposals
-	d.byHeightIdx = nextIdx
-	d.evictCount = 0
+	return ok
 }
 
 func (d *EquivocationDetector) bucketForHeightLocked(clusterID string, h uint64) *heightBucket {
@@ -2309,43 +1888,30 @@ func (d *EquivocationDetector) bucketForHeightLocked(clusterID string, h uint64)
 	return b
 }
 
-// ObserveVote verifies v (including any recursive JustifyQC chain) against the detector's
-// AuthoritySet, observes all votes embedded in v.JustifyQC and its ancestors, and checks
-// both same-view equivocation and cross-view lock violations (in either arrival order).
-// Returns (nil, err) if v or its JustifyQC chain is invalid or from an unknown authority.
-// Returns (nil, nil) if v is clean or an exact duplicate of an already-observed vote.
-// Returns (&evidence, nil) when v (or its JustifyQC chain) proves equivocation or a lock violation.
 func (d *EquivocationDetector) ObserveVote(v Vote) (*EquivocationEvidence, error) {
 	if err := VerifyVote(d.authorities, v); err != nil {
 		return nil, err
 	}
-
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
 	var firstEv *EquivocationEvidence
 	if v.JustifyQC != nil {
 		ev, err := d.observeVerifiedQCChainLocked(*v.JustifyQC, 0)
 		if err != nil {
 			return nil, err
 		}
-		if ev != nil {
-			firstEv = ev
-		}
+		firstEv = ev
 	}
 	ev, err := d.observeVerifiedVoteLocked(v)
 	if err != nil {
 		return nil, err
 	}
-	if ev != nil && firstEv == nil {
+	if firstEv == nil {
 		firstEv = ev
 	}
 	return firstEv, nil
 }
 
-// ObserveQC verifies qc (recursively authenticating any JustifyQC chain) and observes
-// every vote across qc and all its ancestor JustifyQCs for same-view equivocation and
-// cross-view lock violations.
 func (d *EquivocationDetector) ObserveQC(qc QuorumCertificate) (*EquivocationEvidence, error) {
 	if err := VerifyQuorumCertificate(d.authorities, qc); err != nil {
 		return nil, err
@@ -2356,9 +1922,6 @@ func (d *EquivocationDetector) ObserveQC(qc QuorumCertificate) (*EquivocationEvi
 	return d.observeVerifiedQCChainLocked(qc, 0)
 }
 
-// observeVerifiedEpochCommit observes both PrepareQC and commit Signatures of an already-verified
-// EpochCommit without re-verifying Ed25519 signatures, cloning PrepareQC per CommitQC wrapper,
-// or walking PrepareQC twice.
 func (d *EquivocationDetector) observeVerifiedEpochCommit(commit EpochCommit) (*EquivocationEvidence, error) {
 	prepHash, err := commit.PrepareQC.Hash()
 	if err != nil {
@@ -2366,33 +1929,22 @@ func (d *EquivocationDetector) observeVerifiedEpochCommit(commit EpochCommit) (*
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
 	d.advanceCommittedHeightLocked(commit.ClusterID, commit.Height)
 	firstEv, err := d.observeVerifiedQCChainLocked(commit.PrepareQC, 0)
 	if err != nil {
 		return nil, err
 	}
-	prepRef := &commit.PrepareQC
 	commitQCView := QuorumCertificate{
-		ClusterID:      commit.ClusterID,
-		QuorumMode:     commit.QuorumMode,
-		Phase:          PhaseCommit,
-		View:           commit.View,
-		Height:         commit.Height,
-		PrevCommitHash: commit.PrevCommitHash,
-		StateRoot:      commit.StateRoot,
-		PayloadHash:    commit.PayloadHash,
-		TimestampUTC:   normalizeTimeIfUTC(commit.TimestampUTC),
-		JustifyView:    commit.View,
-		JustifyQCHash:  prepHash,
-		JustifyQC:      prepRef,
-		Signatures:     commit.Signatures,
+		ClusterID: commit.ClusterID, QuorumMode: commit.QuorumMode, Phase: PhaseCommit,
+		View: commit.View, Height: commit.Height, PrevCommitHash: commit.PrevCommitHash,
+		StateRoot: commit.StateRoot, PayloadHash: commit.PayloadHash, TimestampUTC: normalizeTimeIfUTC(commit.TimestampUTC),
+		JustifyView: commit.View, JustifyQCHash: prepHash, JustifyQC: &commit.PrepareQC, Signatures: commit.Signatures,
 	}
 	ev2, err := d.observeQCSignaturesOnlyLocked(commitQCView)
 	if err != nil {
 		return nil, err
 	}
-	if firstEv == nil && ev2 != nil {
+	if firstEv == nil {
 		firstEv = ev2
 	}
 	return firstEv, nil
@@ -2408,15 +1960,13 @@ func (d *EquivocationDetector) observeVerifiedQCChainLocked(qc QuorumCertificate
 		if err != nil {
 			return nil, err
 		}
-		if ev != nil {
-			firstEv = ev
-		}
+		firstEv = ev
 	}
 	ev, err := d.observeQCSignaturesOnlyLocked(qc)
 	if err != nil {
 		return nil, err
 	}
-	if ev != nil && firstEv == nil {
+	if firstEv == nil {
 		firstEv = ev
 	}
 	return firstEv, nil
@@ -2438,23 +1988,12 @@ func (d *EquivocationDetector) observeQCSignaturesOnlyLocked(qc QuorumCertificat
 	var sharedJustify *QuorumCertificate
 	var clonedJustify bool
 	var firstEv *EquivocationEvidence
-
 	for _, sig := range qc.Signatures {
 		v := Vote{
-			ClusterID:      qc.ClusterID,
-			QuorumMode:     qc.QuorumMode,
-			Phase:          qc.Phase,
-			View:           qc.View,
-			Height:         qc.Height,
-			PrevCommitHash: qc.PrevCommitHash,
-			StateRoot:      qc.StateRoot,
-			PayloadHash:    qc.PayloadHash,
-			TimestampUTC:   ts,
-			JustifyView:    qc.JustifyView,
-			JustifyQCHash:  qc.JustifyQCHash,
-			JustifyQC:      qc.JustifyQC,
-			VoterID:        sig.AuthorityID,
-			Signature:      sig.Signature,
+			ClusterID: qc.ClusterID, QuorumMode: qc.QuorumMode, Phase: qc.Phase, View: qc.View, Height: qc.Height,
+			PrevCommitHash: qc.PrevCommitHash, StateRoot: qc.StateRoot, PayloadHash: qc.PayloadHash, TimestampUTC: ts,
+			JustifyView: qc.JustifyView, JustifyQCHash: qc.JustifyQCHash, JustifyQC: qc.JustifyQC,
+			VoterID: sig.AuthorityID, Signature: sig.Signature,
 		}
 		ev, obsErr := d.observeVerifiedVotePreHashedLocked(v, targetBytes, valBytes, func() Vote {
 			if qc.JustifyQC != nil && !clonedJustify {
@@ -2470,7 +2009,7 @@ func (d *EquivocationDetector) observeQCSignaturesOnlyLocked(qc QuorumCertificat
 		if obsErr != nil {
 			return nil, obsErr
 		}
-		if ev != nil && firstEv == nil {
+		if firstEv == nil {
 			firstEv = ev
 		}
 	}
@@ -2482,7 +2021,10 @@ func (d *EquivocationDetector) observeVerifiedVoteLocked(v Vote) (*EquivocationE
 	if err != nil {
 		return nil, err
 	}
-	valBytes := hashValueHeader(v.ClusterID, v.QuorumMode, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC)
+	valBytes, err := hashValueHeader(v.ClusterID, v.QuorumMode, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC)
+	if err != nil {
+		return nil, err
+	}
 	if !d.inWindowLocked(v.ClusterID, v.Height) {
 		return nil, nil
 	}
@@ -2494,20 +2036,8 @@ func (d *EquivocationDetector) observeVerifiedVotePreHashedLocked(
 	targetBytes, valBytes [sha256.Size]byte,
 	cloneFn func() Vote,
 ) (*EquivocationEvidence, error) {
-	slot := voteSlotKey{
-		clusterID:   v.ClusterID,
-		authorityID: v.VoterID,
-		phase:       v.Phase,
-		view:        v.View,
-		height:      v.Height,
-	}
-	hKey := heightAuthorityKey{
-		clusterID:   v.ClusterID,
-		authorityID: v.VoterID,
-		height:      v.Height,
-	}
-
-	// 1. Check same-(ClusterID, AuthorityID, Phase, View, Height) equivocation.
+	slot := voteSlotKey{clusterID: v.ClusterID, authorityID: v.VoterID, phase: v.Phase, view: v.View, height: v.Height}
+	hKey := heightAuthorityKey{clusterID: v.ClusterID, authorityID: v.VoterID, height: v.Height}
 	if prev, exists := d.seenVotes[slot]; exists {
 		if prev.target == targetBytes {
 			return nil, nil
@@ -2521,27 +2051,32 @@ func (d *EquivocationDetector) observeVerifiedVotePreHashedLocked(
 		return &cloned, nil
 	}
 
-	// 2. Check cross-view HotStuff/Raft lock violation against all prior votes at this height
-	//    (handles both chronological and reverse arrival order).
+	priors := d.votesByHeight[hKey]
+	valHex := encodeDigestHex(valBytes)
 	var lockEv *EquivocationEvidence
-	for _, prior := range d.votesByHeight[hKey] {
-		if prior.val == valBytes {
-			continue
-		}
-		// Case A: prior is a PhaseCommit at lower view v1, v is conflicting at v2 > v1 with JustifyView <= v1.
-		if prior.vote.Phase == PhaseCommit && v.View > prior.vote.View && v.JustifyView <= prior.vote.View {
-			ev, err := NewLockViolationEvidence(d.authorities, prior.vote, v)
-			if err == nil {
-				d.recordEvidenceLocked(ev)
-				if lockEv == nil {
-					cloned := ev.Clone()
-					lockEv = &cloned
-				}
+	for off := 0; off < len(priors); off += 1024 {
+		end := min(off+1024, len(priors))
+		chunk := priors[off:end]
+		summaries := make([]consensuscore.ObservedVoteSummary, len(chunk))
+		for i, p := range chunk {
+			summaries[i] = consensuscore.ObservedVoteSummary{
+				Index: int64(off + i), Phase: string(p.vote.Phase),
+				View: p.vote.View, ValDigest: encodeDigestHex(p.val), JustifyView: p.vote.JustifyView,
 			}
 		}
-		// Case B (reverse arrival): v is a PhaseCommit at lower view v1, prior is conflicting at v2 > v1 with JustifyView <= v1.
-		if v.Phase == PhaseCommit && prior.vote.View > v.View && prior.vote.JustifyView <= v.View {
-			ev, err := NewLockViolationEvidence(d.authorities, v, prior.vote)
+		matches, err := consensuscore.TryDetectVoteLockConflicts(string(v.Phase), v.View, valHex, v.JustifyView, summaries)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range matches {
+			priorVote := priors[m.Index].vote
+			var ev EquivocationEvidence
+			var err error
+			if m.PriorIsCommit {
+				ev, err = NewLockViolationEvidence(d.authorities, priorVote, v)
+			} else {
+				ev, err = NewLockViolationEvidence(d.authorities, v, priorVote)
+			}
 			if err == nil {
 				d.recordEvidenceLocked(ev)
 				if lockEv == nil {
@@ -2552,11 +2087,7 @@ func (d *EquivocationDetector) observeVerifiedVotePreHashedLocked(
 		}
 	}
 
-	entry := observedVoteEntry{
-		vote:   cloneFn(),
-		target: targetBytes,
-		val:    valBytes,
-	}
+	entry := observedVoteEntry{vote: cloneFn(), target: targetBytes, val: valBytes}
 	b := d.bucketForHeightLocked(v.ClusterID, v.Height)
 	d.seenVotes[slot] = entry
 	b.votes = append(b.votes, slot)
@@ -2567,9 +2098,6 @@ func (d *EquivocationDetector) observeVerifiedVotePreHashedLocked(
 	return lockEv, nil
 }
 
-// ObserveProposal verifies p's signature against the detector's AuthoritySet and records it.
-// Returns (&evidence, nil) if the same authority signed two distinct proposals for
-// the same (ClusterID, View, Height).
 func (d *EquivocationDetector) ObserveProposal(p Proposal) (*EquivocationEvidence, error) {
 	if err := VerifyProposalSignature(d.authorities, p); err != nil {
 		return nil, err
@@ -2578,16 +2106,9 @@ func (d *EquivocationDetector) ObserveProposal(p Proposal) (*EquivocationEvidenc
 	if err != nil {
 		return nil, err
 	}
-	key := proposalSlotKey{
-		clusterID:   p.ClusterID,
-		authorityID: p.ProposerID,
-		view:        p.View,
-		height:      p.Height,
-	}
-
+	key := proposalSlotKey{clusterID: p.ClusterID, authorityID: p.ProposerID, view: p.View, height: p.Height}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
 	if !d.inWindowLocked(p.ClusterID, p.Height) {
 		return nil, nil
 	}
@@ -2614,7 +2135,6 @@ func (d *EquivocationDetector) ObserveProposal(p Proposal) (*EquivocationEvidenc
 	return &cloned, nil
 }
 
-// Evidence returns a deep-cloned slice of all EquivocationEvidence proofs observed so far.
 func (d *EquivocationDetector) Evidence() []EquivocationEvidence {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -2645,91 +2165,45 @@ func votesFromQC(qc QuorumCertificate) []Vote {
 	}
 	for i, sig := range qc.Signatures {
 		out[i] = Vote{
-			ClusterID:      qc.ClusterID,
-			QuorumMode:     qc.QuorumMode,
-			Phase:          qc.Phase,
-			View:           qc.View,
-			Height:         qc.Height,
-			PrevCommitHash: qc.PrevCommitHash,
-			StateRoot:      qc.StateRoot,
-			PayloadHash:    qc.PayloadHash,
-			TimestampUTC:   ts,
-			JustifyView:    qc.JustifyView,
-			JustifyQCHash:  qc.JustifyQCHash,
-			JustifyQC:      sharedJustify,
-			VoterID:        sig.AuthorityID,
-			Signature:      slices.Clone(sig.Signature),
+			ClusterID: qc.ClusterID, QuorumMode: qc.QuorumMode, Phase: qc.Phase, View: qc.View, Height: qc.Height,
+			PrevCommitHash: qc.PrevCommitHash, StateRoot: qc.StateRoot, PayloadHash: qc.PayloadHash, TimestampUTC: ts,
+			JustifyView: qc.JustifyView, JustifyQCHash: qc.JustifyQCHash, JustifyQC: sharedJustify,
+			VoterID: sig.AuthorityID, Signature: slices.Clone(sig.Signature),
 		}
 	}
 	return out
 }
 
-func domainTranscriptBytes(domain string, payload any) ([]byte, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	h := sha256.New()
-	h.Write([]byte(domain))
-	h.Write(raw)
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	msg := make([]byte, len(domain)+sha256.Size)
-	copy(msg, domain)
-	copy(msg[len(domain):], sum[:])
-	return msg, nil
-}
-
-func domainHashHex(domain string, payload any) (string, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	h.Write([]byte(domain))
-	h.Write(raw)
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return encodeDigestHex(sum), nil
-}
-
 func validateClusterID(id string) error {
-	if !validIdentifier(id, MaxClusterIDLen) {
+	if len(id) > 1024 {
 		return fmt.Errorf("%w: %q", ErrInvalidClusterID, id)
 	}
-	return nil
+	res, err := consensuscore.TryValidateClusterId(id)
+	return unitResult(res, err, ErrInvalidClusterID)
 }
 
 func validateAuthorityID(id string) error {
-	if !validIdentifier(id, MaxAuthorityIDLen) {
+	if len(id) > 1024 {
 		return fmt.Errorf("%w: invalid authority ID %q", ErrInvalidAuthority, id)
 	}
-	return nil
-}
-
-func validIdentifier(s string, maxLen int) bool {
-	if len(s) == 0 || len(s) > maxLen || !utf8.ValidString(s) || strings.TrimSpace(s) != s {
-		return false
-	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	return true
+	res, err := consensuscore.TryValidateAuthorityId(id)
+	return unitResult(res, err, ErrInvalidAuthority)
 }
 
 func validHexHash(s string) bool {
-	if len(s) != sha256.Size*2 {
+	if len(s) > 256 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
+	ok, err := consensuscore.TryValidHexHash(s)
+	return err == nil && ok
+}
+
+func tsFlags(ts time.Time) (rfc3339 string, isZero, offsetNZ bool, year int64) {
+	if ts.IsZero() {
+		return "", true, false, 0
 	}
-	return true
+	_, off := ts.Zone()
+	return ts.UTC().Format(time.RFC3339Nano), false, off != 0, int64(ts.UTC().Year())
 }
 
 func validateTimestampUTC(ts time.Time) error {
@@ -2739,8 +2213,7 @@ func validateTimestampUTC(ts time.Time) error {
 	if _, offset := ts.Zone(); offset != 0 {
 		return fmt.Errorf("%w: non-UTC offset %d", ErrInvalidTimestamp, offset)
 	}
-	y := ts.UTC().Year()
-	if y < 1 || y > 9999 {
+	if y := ts.UTC().Year(); y < 1 || y > 9999 {
 		return fmt.Errorf("%w: year %d out of RFC3339 range", ErrInvalidTimestamp, y)
 	}
 	return nil
@@ -2779,181 +2252,112 @@ func validateEd25519PrivKey(priv ed25519.PrivateKey) error {
 	if len(priv) != ed25519.PrivateKeySize {
 		return fmt.Errorf("%w: expected %d-byte Ed25519 private key, got %d", ErrInvalidSignature, ed25519.PrivateKeySize, len(priv))
 	}
-	want := ed25519.NewKeyFromSeed(priv.Seed())
-	if !bytes.Equal(want, priv) {
+	if !bytes.Equal(ed25519.NewKeyFromSeed(priv.Seed()), priv) {
 		return fmt.Errorf("%w: corrupted Ed25519 private key", ErrInvalidSignature)
 	}
 	return nil
 }
 
 func validateCommitHeaderFields(clusterID string, mode QuorumMode, height uint64, prevHash, stateRoot, payloadHash string, ts time.Time) error {
-	if err := validateClusterID(clusterID); err != nil {
-		return err
+	if len(clusterID) > 1024 || len(prevHash) > 256 || len(stateRoot) > 256 || len(payloadHash) > 256 {
+		return ErrInvalidHash
 	}
-	if err := mode.Validate(); err != nil {
-		return err
+	tsStr, z, off, yr := tsFlags(ts)
+	if len(tsStr) > 64 {
+		return ErrInvalidTimestamp
 	}
-	if height == 0 {
-		return errors.New("height must be >= 1")
-	}
-	if !validHexHash(prevHash) {
-		return fmt.Errorf("prev_commit_hash: %w", ErrInvalidHash)
-	}
-	if height == 1 && prevHash != GenesisPrevCommitHash {
-		return errors.New("height 1 must reference genesis prev commit hash")
-	}
-	if height > 1 && prevHash == GenesisPrevCommitHash {
-		return fmt.Errorf("height %d cannot reference genesis prev commit hash", height)
-	}
-	if !validHexHash(stateRoot) {
-		return fmt.Errorf("state_root: %w", ErrInvalidHash)
-	}
-	if !validHexHash(payloadHash) {
-		return fmt.Errorf("payload_hash: %w", ErrInvalidHash)
-	}
-	if err := validateTimestampUTC(ts); err != nil {
-		return err
-	}
-	return nil
+	res, err := consensuscore.TryValidateCommitHeaderFields(clusterID, string(mode), height, prevHash, stateRoot, payloadHash, z, off, yr)
+	return unitResult(res, err, ErrInvalidHash)
 }
 
-func validatePhaseJustification(phase VotePhase, view, justifyView uint64, justifyQCHash string) error {
-	if err := phase.Validate(); err != nil {
-		return err
+func qcHeaderInput(qc QuorumCertificate) (consensuscore.QCHeaderInput, error) {
+	if len(qc.ClusterID) > 1024 || len(qc.PrevCommitHash) > 256 || len(qc.StateRoot) > 256 || len(qc.PayloadHash) > 256 || len(qc.JustifyQCHash) > 256 {
+		return consensuscore.QCHeaderInput{}, ErrInvalidQuorumCert
 	}
-	switch phase {
-	case PhasePrepare:
-		if justifyQCHash == "" {
-			if justifyView != 0 {
-				return errors.New("justify_view must be 0 when justify_qc_hash is empty")
-			}
-			return nil
-		}
-		if !validHexHash(justifyQCHash) {
-			return fmt.Errorf("justify_qc_hash: %w", ErrInvalidHash)
-		}
-		if justifyView >= view {
-			return fmt.Errorf("prepare justify_view %d must be < view %d", justifyView, view)
-		}
-		return nil
-	case PhaseCommit:
-		if !validHexHash(justifyQCHash) {
-			return fmt.Errorf("commit vote requires valid prepare justify_qc_hash: %w", ErrInvalidHash)
-		}
-		if justifyView != view {
-			return fmt.Errorf("commit justify_view %d must equal view %d", justifyView, view)
-		}
-		return nil
-	default:
-		return ErrInvalidPhase
-	}
+	tsStr, z, off, yr := tsFlags(qc.TimestampUTC)
+	return consensuscore.QCHeaderInput{
+		ClusterId: qc.ClusterID, QuorumMode: string(qc.QuorumMode), Phase: string(qc.Phase),
+		View: qc.View, Height: qc.Height, PrevCommitHash: qc.PrevCommitHash, StateRoot: qc.StateRoot,
+		PayloadHash: qc.PayloadHash, TimestampRfc3339: tsStr, TsIsZero: z, TsOffsetNz: off, TsYear: yr,
+		JustifyView: qc.JustifyView, JustifyQcHash: qc.JustifyQCHash,
+	}, nil
 }
 
 func validateQCHeader(qc QuorumCertificate) error {
-	if err := validateCommitHeaderFields(qc.ClusterID, qc.QuorumMode, qc.Height, qc.PrevCommitHash, qc.StateRoot, qc.PayloadHash, qc.TimestampUTC); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidQuorumCert, err)
+	in, err := qcHeaderInput(qc)
+	if err != nil {
+		return err
 	}
-	if err := validatePhaseJustification(qc.Phase, qc.View, qc.JustifyView, qc.JustifyQCHash); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidQuorumCert, err)
-	}
-	return nil
+	res, fErr := consensuscore.TryValidateQcHeader(in)
+	return unitResult(res, fErr, ErrInvalidQuorumCert)
 }
 
 func validateProposalHeader(p Proposal) error {
-	if err := validateCommitHeaderFields(p.ClusterID, p.QuorumMode, p.Height, p.PrevCommitHash, p.StateRoot, p.PayloadHash, p.TimestampUTC); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidProposal, err)
+	if len(p.ClusterID) > 1024 || len(p.ProposerID) > 1024 || len(p.PrevCommitHash) > 256 || len(p.StateRoot) > 256 || len(p.PayloadHash) > 256 {
+		return ErrInvalidProposal
 	}
-	if err := validateAuthorityID(p.ProposerID); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidProposal, err)
+	_, z, off, yr := tsFlags(p.TimestampUTC)
+	in := consensuscore.ProposalHeaderInput{
+		ClusterId: p.ClusterID, QuorumMode: string(p.QuorumMode), View: p.View, Height: p.Height,
+		PrevCommitHash: p.PrevCommitHash, StateRoot: p.StateRoot, PayloadHash: p.PayloadHash,
+		TsIsZero: z, TsOffsetNz: off, TsYear: yr, ProposerId: p.ProposerID, HasJustifyQc: p.JustifyQC != nil,
 	}
 	if p.JustifyQC != nil {
-		if err := validateQCHeader(*p.JustifyQC); err != nil {
+		jin, err := qcHeaderInput(*p.JustifyQC)
+		if err != nil {
 			return fmt.Errorf("%w: justify_qc: %v", ErrInvalidProposal, err)
 		}
-		if p.JustifyQC.Phase != PhasePrepare || p.JustifyQC.View >= p.View {
-			return fmt.Errorf("%w: invalid justify_qc phase or view", ErrInvalidProposal)
-		}
+		in.JustifyQc = jin
 	}
-	return nil
-}
-
-func validateVoteJustifyPresence(v Vote) error {
-	switch v.Phase {
-	case PhasePrepare:
-		if v.JustifyQC == nil && (v.JustifyView != 0 || v.JustifyQCHash != "") {
-			return fmt.Errorf("%w: unauthenticated justify_view/justify_qc_hash without justify_qc", ErrInvalidVote)
-		}
-		if v.JustifyQC != nil {
-			jHash, err := v.JustifyQC.Hash()
-			if err != nil {
-				return fmt.Errorf("%w: justify_qc: %v", ErrInvalidVote, err)
-			}
-			if v.JustifyView != v.JustifyQC.View || v.JustifyQCHash != jHash {
-				return fmt.Errorf("%w: justify_view/justify_qc_hash does not match justify_qc", ErrInvalidVote)
-			}
-		}
-		return nil
-	case PhaseCommit:
-		if v.JustifyQC == nil {
-			return fmt.Errorf("%w: commit vote requires prepare justify_qc", ErrInvalidVote)
-		}
-		jHash, err := v.JustifyQC.Hash()
-		if err != nil {
-			return fmt.Errorf("%w: justify_qc: %v", ErrInvalidVote, err)
-		}
-		if v.JustifyView != v.JustifyQC.View || v.JustifyQCHash != jHash {
-			return fmt.Errorf("%w: commit justify_view/justify_qc_hash does not match justify_qc", ErrInvalidVote)
-		}
-		return nil
-	default:
-		return ErrInvalidPhase
-	}
+	res, fErr := consensuscore.TryValidateProposalHeader(in)
+	return unitResult(res, fErr, ErrInvalidProposal)
 }
 
 func validateVoteHeader(v Vote) error {
-	if err := validateCommitHeaderFields(v.ClusterID, v.QuorumMode, v.Height, v.PrevCommitHash, v.StateRoot, v.PayloadHash, v.TimestampUTC); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidVote, err)
+	return validateVoteHeaderWithPresence(v, false)
+}
+
+func validateVoteHeaderWithPresence(v Vote, checkJustifyPresence bool) error {
+	if len(v.ClusterID) > 1024 || len(v.VoterID) > 1024 || len(v.PrevCommitHash) > 256 || len(v.StateRoot) > 256 || len(v.PayloadHash) > 256 || len(v.JustifyQCHash) > 256 {
+		return ErrInvalidVote
 	}
-	if err := validatePhaseJustification(v.Phase, v.View, v.JustifyView, v.JustifyQCHash); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidVote, err)
+	_, z, off, yr := tsFlags(v.TimestampUTC)
+	in := consensuscore.VoteHeaderInput{
+		ClusterId: v.ClusterID, QuorumMode: string(v.QuorumMode), Phase: string(v.Phase), View: v.View, Height: v.Height,
+		PrevCommitHash: v.PrevCommitHash, StateRoot: v.StateRoot, PayloadHash: v.PayloadHash,
+		TsIsZero: z, TsOffsetNz: off, TsYear: yr, JustifyView: v.JustifyView, JustifyQcHash: v.JustifyQCHash,
+		HasJustifyQc: v.JustifyQC != nil, CheckJustifyPresence: checkJustifyPresence, VoterId: v.VoterID,
 	}
-	if err := validateAuthorityID(v.VoterID); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidVote, err)
+	if v.JustifyQC != nil {
+		jh, err := v.JustifyQC.Hash()
+		if err != nil {
+			return fmt.Errorf("%w: justify_qc: %v", ErrInvalidVote, err)
+		}
+		in.JustifyQcActualView = v.JustifyQC.View
+		in.JustifyQcActualHash = jh
 	}
-	return nil
+	res, fErr := consensuscore.TryValidateVoteHeader(in)
+	return unitResult(res, fErr, ErrInvalidVote)
 }
 
 func validateViewChangeHeader(v ViewChangeVote) error {
-	if err := validateClusterID(v.ClusterID); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidViewChange, err)
+	if len(v.ClusterID) > 1024 || len(v.VoterID) > 1024 || len(v.HeadCommitHash) > 256 {
+		return ErrInvalidViewChange
 	}
-	if err := v.QuorumMode.Validate(); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidViewChange, err)
-	}
-	if v.NewView == 0 {
-		return fmt.Errorf("%w: new_view must be >= 1", ErrInvalidViewChange)
-	}
-	if !validHexHash(v.HeadCommitHash) {
-		return fmt.Errorf("%w: head_commit_hash: %w", ErrInvalidViewChange, ErrInvalidHash)
-	}
-	if v.CommittedHeight == 0 && v.HeadCommitHash != GenesisPrevCommitHash {
-		return fmt.Errorf("%w: committed_height 0 must reference genesis hash", ErrInvalidViewChange)
-	}
-	if v.CommittedHeight > 0 && v.HeadCommitHash == GenesisPrevCommitHash {
-		return fmt.Errorf("%w: committed_height %d cannot reference genesis hash", ErrInvalidViewChange, v.CommittedHeight)
+	in := consensuscore.ViewChangeHeaderInput{
+		ClusterId: v.ClusterID, QuorumMode: string(v.QuorumMode), NewView: v.NewView,
+		CommittedHeight: v.CommittedHeight, HeadCommitHash: v.HeadCommitHash,
+		HasLockedQc: v.LockedQC != nil, VoterId: v.VoterID,
 	}
 	if v.LockedQC != nil {
-		if err := validateQCHeader(*v.LockedQC); err != nil {
+		lin, err := qcHeaderInput(*v.LockedQC)
+		if err != nil {
 			return fmt.Errorf("%w: locked_qc: %v", ErrInvalidViewChange, err)
 		}
-		if v.LockedQC.Phase != PhasePrepare || v.LockedQC.View >= v.NewView {
-			return fmt.Errorf("%w: locked_qc must be PhasePrepare with view < new_view", ErrInvalidViewChange)
-		}
+		in.LockedQc = lin
 	}
-	if err := validateAuthorityID(v.VoterID); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidViewChange, err)
-	}
-	return nil
+	res, fErr := consensuscore.TryValidateViewChangeHeader(in)
+	return unitResult(res, fErr, ErrInvalidViewChange)
 }
 
 func cloneAuthoritySignatures(in []AuthoritySignature) []AuthoritySignature {
@@ -2965,4 +2369,19 @@ func cloneAuthoritySignatures(in []AuthoritySignature) []AuthoritySignature {
 		out[i] = s.Clone()
 	}
 	return out
+}
+
+// Keep domainTranscriptBytes used by consensus_test.go intact.
+func domainTranscriptBytes(domain string, payload any) ([]byte, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	msg := make([]byte, len(domain)+sha256.Size)
+	copy(msg[:len(domain)], domain)
+	b := append(make([]byte, 0, len(domain)+len(raw)), domain...)
+	b = append(b, raw...)
+	sum := sha256.Sum256(b)
+	copy(msg[len(domain):], sum[:])
+	return msg, nil
 }

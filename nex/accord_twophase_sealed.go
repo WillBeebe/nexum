@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/WillBeebe/nexum/v3/internal/he"
+	"github.com/WillBeebe/nexum/v3/nex/internal/accordcore"
 )
 
 // TwoPhaseAccordPhase tracks the atomic lifecycle phase of a TwoPhaseSealedAccord.
@@ -105,175 +106,60 @@ func (s TwoPhaseSealedAccordSpec) Validate() error {
 }
 
 func (s TwoPhaseSealedAccordSpec) validateWithPublic() (*he.Paillier, error) {
-	if !validAccordID(s.AccordID) || !validAccordText(s.Purpose) || !validAccordID(s.Scope) {
-		return nil, ErrTwoPhaseSpec
-	}
-	if s.Nonce != "" && !validAccordID(s.Nonce) {
-		return nil, ErrTwoPhaseSpec
-	}
-	if s.PolicyHash != "" && !protocolHash(s.PolicyHash) {
-		return nil, ErrTwoPhaseSpec
-	}
+	pub, pubErr := he.FromPublic(s.PaillierPublicKey)
+	var promoValid, promoPolicyMatches bool
 	if s.Promotion != nil {
-		if err := s.Promotion.Validate(); err != nil {
-			return nil, ErrTwoPhaseSpec
-		}
-		wantPolicyHash, err := ComputeV3PromotionPolicyHash(*s.Promotion)
-		if err != nil || s.PolicyHash != wantPolicyHash {
-			return nil, ErrTwoPhaseSpec
+		if err := s.Promotion.Validate(); err == nil {
+			promoValid = true
+			if want, err := ComputeV3PromotionPolicyHash(*s.Promotion); err == nil && s.PolicyHash == want {
+				promoPolicyMatches = true
+			}
 		}
 	}
-	if len(s.Participants) < 2 || len(s.Participants) > maxAccordParticipants {
-		return nil, ErrTwoPhaseSpec
+	var thrPKValid, thrNMatches, thrRosterValid bool
+	if s.ThresholdPublicKey != nil {
+		thrPKValid = s.ThresholdPublicKey.Validate() == nil
+		thrNMatches = bytes.Equal(s.ThresholdPublicKey.NBytes(), s.PaillierPublicKey)
+		_, rErr := validateThresholdAuthorityRoster(s.ThresholdPublicKey, s.ThresholdAuthorities)
+		thrRosterValid = rErr == nil
 	}
-	pub, err := he.FromPublic(s.PaillierPublicKey)
+	eids, oids := extractEvidenceAndOptionIDs(s.Evidence, s.GenesisOptions)
+	res, err := accordcore.TryValidateTwoPhaseSealedSpec(accordcore.TwoPhaseSpecReq{
+		AccordIdOk: validAccordID(s.AccordID), PurposeOk: validAccordText(s.Purpose), ScopeOk: validAccordID(s.Scope),
+		NonceEmpty: s.Nonce == "", NonceOk: validAccordID(s.Nonce), PolicyHash: s.PolicyHash,
+		HasPromotion: s.Promotion != nil, PromotionValid: promoValid, PromotionPolicyMatches: promoPolicyMatches,
+		PaillierPubValid: pubErr == nil,
+		HasThresholdPk: s.ThresholdPublicKey != nil, HasThresholdAuthorities: len(s.ThresholdAuthorities) > 0,
+		ThresholdPkValid: thrPKValid, ThresholdNMatches: thrNMatches, ThresholdRosterValid: thrRosterValid,
+		Participants: toAccordParticipants(s.Participants), AuthorizedProposers: s.AuthorizedProposers,
+		FreezeAuthority: s.FreezeAuthority, TallyAuthority: s.TallyAuthority, AuthorizedAttesters: s.AuthorizedAttesters,
+		Voters: toAccordVoters(s.Voters), MaxOptions: int64(s.MaxOptions), MinProposals: int64(s.MinProposals),
+		ProposalCloseAt: s.ProposalCloseAt, BallotMode: string(s.BallotMode), TieBreak: string(s.TieBreak),
+		MinParticipationCount: s.MinParticipationCount, MinParticipationWeight: s.MinParticipationWeight,
+		MinApprovalCount: s.MinApprovalCount, MinApprovalWeight: s.MinApprovalWeight, MinApprovalMarginWeight: s.MinApprovalMarginWeight,
+		EvidenceIds: eids, GenesisOptionIds: oids,
+	})
 	if err != nil {
 		return nil, ErrTwoPhaseSpec
 	}
-	if err := s.validatePostPublic(); err != nil {
-		return nil, err
+	if !res.Ok {
+		return nil, mapAccordCoreErr(res.Code, true, false, nil)
+	}
+	idx := buildAccordIndexes(s.Participants, s.AuthorizedProposers, s.AuthorizedAttesters, nil, nil, false, s.Voters, s.Evidence)
+	if err := validateRoleRequirements(s.MandatoryRoles, idx.roleVoterCount, idx.roleVoterWeight); err != nil {
+		return nil, ErrTwoPhaseSpec
+	}
+	for _, slot := range s.Evidence {
+		if err := validateEvidenceSlotV3Only(slot, idx.attesters); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
+		}
+	}
+	for _, opt := range s.GenesisOptions {
+		if err := validateAccordOptionV3Only(opt, idx.evidenceByID, idx.roleVoterCount, idx.roleVoterWeight); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
+		}
 	}
 	return pub, nil
-}
-
-func (s TwoPhaseSealedAccordSpec) validatePostPublic() error {
-	if (s.ThresholdPublicKey == nil) != (len(s.ThresholdAuthorities) == 0) {
-		return ErrTwoPhaseSpec
-	}
-	if s.ThresholdPublicKey != nil {
-		if err := s.ThresholdPublicKey.Validate(); err != nil {
-			return ErrTwoPhaseSpec
-		}
-		if !bytes.Equal(s.ThresholdPublicKey.NBytes(), s.PaillierPublicKey) {
-			return ErrTwoPhaseSpec
-		}
-		if _, err := validateThresholdAuthorityRoster(s.ThresholdPublicKey, s.ThresholdAuthorities); err != nil {
-			return ErrTwoPhaseSpec
-		}
-	}
-
-	parties := make(map[string]Public, len(s.Participants))
-	signingKeys := make(map[string]bool, len(s.Participants))
-	for _, p := range s.Participants {
-		if err := p.Validate(); err != nil {
-			return ErrTwoPhaseSpec
-		}
-		pid := p.ID()
-		if _, dup := parties[pid]; dup || signingKeys[string(p.Signing)] {
-			return ErrTwoPhaseSpec
-		}
-		parties[pid] = p
-		signingKeys[string(p.Signing)] = true
-	}
-
-	if len(s.AuthorizedProposers) == 0 || !uniqueStrings(s.AuthorizedProposers, maxAccordParticipants, func(id string) bool {
-		_, ok := parties[id]
-		return ok
-	}) {
-		return ErrTwoPhaseSpec
-	}
-	if _, ok := parties[s.FreezeAuthority]; !ok {
-		return ErrTwoPhaseSpec
-	}
-	if _, ok := parties[s.TallyAuthority]; !ok {
-		return ErrTwoPhaseSpec
-	}
-
-	attesterSet := make(map[string]bool)
-	if len(s.AuthorizedAttesters) > 0 {
-		if !uniqueStrings(s.AuthorizedAttesters, maxAccordParticipants, func(id string) bool {
-			_, ok := parties[id]
-			return ok
-		}) {
-			return ErrTwoPhaseSpec
-		}
-		for _, id := range s.AuthorizedAttesters {
-			attesterSet[id] = true
-		}
-	} else {
-		for id := range parties {
-			attesterSet[id] = true
-		}
-	}
-
-	if len(s.Voters) == 0 || len(s.Voters) > maxAccordParticipants {
-		return ErrTwoPhaseSpec
-	}
-	seenVoters := make(map[string]bool, len(s.Voters))
-	roleVoterCount := make(map[string]uint64)
-	roleVoterWeight := make(map[string]uint64)
-	var totalWeight uint64
-	for _, v := range s.Voters {
-		if _, ok := parties[v.Actor]; !ok || seenVoters[v.Actor] || v.Weight == 0 {
-			return ErrTwoPhaseSpec
-		}
-		if v.Weight > maxAccordTotalWeight || totalWeight > maxAccordTotalWeight-v.Weight {
-			return ErrTwoPhaseSpec
-		}
-		if !uniqueStrings(v.DomainRoles, maxAccordDomainRoles, validAccordID) {
-			return ErrTwoPhaseSpec
-		}
-		seenVoters[v.Actor] = true
-		totalWeight += v.Weight
-		for _, dr := range v.DomainRoles {
-			roleVoterCount[dr]++
-			roleVoterWeight[dr] += v.Weight
-		}
-	}
-
-	if s.MaxOptions < 1 || s.MaxOptions > maxAccordOptions {
-		return ErrTwoPhaseSpec
-	}
-	if s.MinProposals < 0 || s.MinProposals+len(s.GenesisOptions) < 1 || s.MinProposals+len(s.GenesisOptions) > s.MaxOptions {
-		return ErrTwoPhaseSpec
-	}
-	if s.ProposalCloseAt < 0 {
-		return ErrTwoPhaseSpec
-	}
-	if s.BallotMode != BallotSingleChoice && s.BallotMode != BallotApproval {
-		return ErrTwoPhaseSpec
-	}
-	switch s.TieBreak {
-	case "", TieBreakDeadlock, TieBreakLowestPriority, TieBreakFewestDissents, TieBreakLexicographicID:
-	default:
-		return ErrTwoPhaseSpec
-	}
-	if s.MinParticipationCount > uint64(len(s.Voters)) || s.MinParticipationWeight > totalWeight {
-		return ErrTwoPhaseSpec
-	}
-	if s.MinApprovalCount > uint64(len(s.Voters)) || s.MinApprovalWeight > totalWeight || s.MinApprovalMarginWeight > totalWeight {
-		return ErrTwoPhaseSpec
-	}
-	if err := validateRoleRequirements(s.MandatoryRoles, roleVoterCount, roleVoterWeight); err != nil {
-		return ErrTwoPhaseSpec
-	}
-
-	if len(s.Evidence) > maxAccordEvidence {
-		return ErrTwoPhaseSpec
-	}
-	evidenceByID := make(map[string]EvidenceSlot, len(s.Evidence))
-	for _, slot := range s.Evidence {
-		if _, dup := evidenceByID[slot.ID]; dup {
-			return ErrTwoPhaseSpec
-		}
-		if err := validateEvidenceSlotV3Only(slot, attesterSet); err != nil {
-			return fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
-		}
-		evidenceByID[slot.ID] = slot
-	}
-
-	seenGenesis := make(map[string]bool, len(s.GenesisOptions))
-	for _, opt := range s.GenesisOptions {
-		if seenGenesis[opt.ID] {
-			return ErrTwoPhaseOptionDuplicate
-		}
-		if err := validateAccordOptionV3Only(opt, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
-			return fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
-		}
-		seenGenesis[opt.ID] = true
-	}
-
-	return nil
 }
 
 func (s TwoPhaseSealedAccordSpec) effectiveTieBreak() TieBreakPolicy {
@@ -785,66 +671,19 @@ func NewTwoPhaseSealedAccord(spec TwoPhaseSealedAccordSpec) (*TwoPhaseSealedAcco
 		return nil, ErrTwoPhaseSpec
 	}
 
-	participants := make(map[string]Public, len(spec.Participants))
-	for _, p := range spec.Participants {
-		participants[p.ID()] = clonePublic(p)
-	}
-	proposers := make(map[string]bool, len(spec.AuthorizedProposers))
-	for _, id := range spec.AuthorizedProposers {
-		proposers[id] = true
-	}
-	attesters := make(map[string]bool)
-	if len(spec.AuthorizedAttesters) > 0 {
-		for _, id := range spec.AuthorizedAttesters {
-			attesters[id] = true
-		}
-	} else {
-		for id := range participants {
-			attesters[id] = true
-		}
-	}
-	voters := make(map[string]TwoPhaseVoter, len(spec.Voters))
-	roleVoterCount := make(map[string]uint64)
-	roleVoterWeight := make(map[string]uint64)
-	for _, v := range spec.Voters {
-		cv := TwoPhaseVoter{Actor: v.Actor, Weight: v.Weight, DomainRoles: slices.Clone(v.DomainRoles)}
-		slices.Sort(cv.DomainRoles)
-		voters[v.Actor] = cv
-		for _, dr := range cv.DomainRoles {
-			roleVoterCount[dr]++
-			roleVoterWeight[dr] += cv.Weight
-		}
-	}
-	evidenceByID := make(map[string]EvidenceSlot, len(spec.Evidence))
-	for _, slot := range spec.Evidence {
-		evidenceByID[slot.ID] = slot
-	}
-
+	idx := buildAccordIndexes(spec.Participants, spec.AuthorizedProposers, spec.AuthorizedAttesters, nil, nil, false, spec.Voters, spec.Evidence)
 	opts := make([]AccordOption, 0, len(spec.GenesisOptions))
 	optIDs := make(map[string]bool, len(spec.GenesisOptions))
 	for _, o := range spec.GenesisOptions {
 		opts = append(opts, cloneAccordOption(o))
 		optIDs[o.ID] = true
 	}
-
 	return &TwoPhaseSealedAccord{
-		spec:            spec,
-		specDigest:      specDigest,
-		specDigestHex:   specDigestHex,
-		phase:           TwoPhaseOpenProposals,
-		participants:    participants,
-		proposers:       proposers,
-		attesters:       attesters,
-		voters:          voters,
-		evidenceByID:    evidenceByID,
-		roleVoterCount:  roleVoterCount,
-		roleVoterWeight: roleVoterWeight,
-		pubKey:          pub,
-		options:         opts,
-		optionIDs:       optIDs,
-		evidenceFacts:   make(map[string]VerifiedEvidenceFact),
-		govFacts:        make(map[string]GovernanceEvidenceFact),
-		ballotByVoter:   make(map[string]bool),
+		spec: spec, specDigest: specDigest, specDigestHex: specDigestHex, phase: TwoPhaseOpenProposals,
+		participants: idx.participants, proposers: idx.proposers, attesters: idx.attesters, voters: idx.voters,
+		evidenceByID: idx.evidenceByID, roleVoterCount: idx.roleVoterCount, roleVoterWeight: idx.roleVoterWeight,
+		pubKey: pub, options: opts, optionIDs: optIDs,
+		evidenceFacts: make(map[string]VerifiedEvidenceFact), govFacts: make(map[string]GovernanceEvidenceFact), ballotByVoter: make(map[string]bool),
 	}, nil
 }
 
@@ -934,31 +773,36 @@ func (a *TwoPhaseSealedAccord) ProposeOption(proposer Identity, opt AccordOption
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.phase != TwoPhaseOpenProposals {
-		return SignedOptionProposal{}, ErrTwoPhasePhase
+	pub, pubErr := proposer.Public()
+	if a.phase == TwoPhaseOpenProposals && proposedAt > 0 && !a.proposalWindowClosedLocked(proposedAt) && pubErr != nil {
+		return SignedOptionProposal{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, pubErr)
 	}
-	if proposedAt <= 0 || a.proposalWindowClosedLocked(proposedAt) {
-		return SignedOptionProposal{}, ErrTwoPhaseProposalWindow
+	var reg Public
+	var isPart bool
+	var pid string
+	if pubErr == nil {
+		pid = pub.ID()
+		reg, isPart = a.participants[pid]
 	}
-	pub, err := proposer.Public()
-	if err != nil {
-		return SignedOptionProposal{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, err)
-	}
-	reg, ok := a.participants[pub.ID()]
-	if !ok || !bytes.Equal(reg.Signing, pub.Signing) || !a.proposers[pub.ID()] {
-		return SignedOptionProposal{}, ErrTwoPhaseAuthority
-	}
-	if len(a.options) >= a.spec.MaxOptions {
-		return SignedOptionProposal{}, ErrTwoPhaseProposalWindow
-	}
-	if err := validateAccordOptionV3Only(opt, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight); err != nil {
-		return SignedOptionProposal{}, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
-	}
-	if a.optionIDs[opt.ID] {
-		return SignedOptionProposal{}, ErrTwoPhaseOptionDuplicate
-	}
-
+	optErr := validateAccordOptionV3Only(opt, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight)
 	seq := uint64(len(a.proposals) + 1)
+	res, err := accordcore.TryCheckAccordPropose(accordcore.AccordProposeReq{
+		PhaseOpen: a.phase == TwoPhaseOpenProposals, ProposalsOpen: a.phase == TwoPhaseOpenProposals,
+		ExpectedAccordId: a.spec.AccordID, GotAccordId: a.spec.AccordID, ExpectedSpecDigest: a.specDigestHex, GotSpecDigest: a.specDigestHex,
+		ExpectedSeq: seq, GotSeq: seq, ProposedAt: proposedAt, ProposalCloseAt: a.spec.ProposalCloseAt,
+		IsParticipant: isPart, SigningMatches: isPart && bytes.Equal(reg.Signing, pub.Signing), IsProposer: a.proposers[pid],
+		ExistingOptionCount: int64(len(a.options)), MaxOptions: int64(a.spec.MaxOptions),
+		OptionValid: optErr == nil, OptionDup: a.optionIDs[opt.ID], CheckMaxBeforeOpt: true,
+	})
+	if err != nil {
+		return SignedOptionProposal{}, ErrTwoPhaseSpec
+	}
+	if !res.Ok {
+		if res.Code == 4 && optErr != nil {
+			return SignedOptionProposal{}, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, optErr)
+		}
+		return SignedOptionProposal{}, mapAccordCoreErr(res.Code, true, false, nil)
+	}
 	prop, err := SignOptionProposal(proposer, a.spec, seq, opt, proposedAt)
 	if err != nil {
 		return SignedOptionProposal{}, err
@@ -974,37 +818,28 @@ func (a *TwoPhaseSealedAccord) RecordSignedProposal(prop SignedOptionProposal) e
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.phase != TwoPhaseOpenProposals {
-		return ErrTwoPhasePhase
+	pPub, isPart := a.participants[prop.ProposerID]
+	optErr := validateAccordOptionV3Only(prop.Option, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight)
+	res, err := accordcore.TryCheckAccordPropose(accordcore.AccordProposeReq{
+		PhaseOpen: a.phase == TwoPhaseOpenProposals, ProposalsOpen: a.phase == TwoPhaseOpenProposals,
+		ExpectedAccordId: a.spec.AccordID, GotAccordId: prop.AccordID, ExpectedSpecDigest: a.specDigestHex, GotSpecDigest: prop.SpecDigest,
+		ExpectedSeq: uint64(len(a.proposals) + 1), GotSeq: prop.ProposalSeq, ProposedAt: prop.ProposedAt, ProposalCloseAt: a.spec.ProposalCloseAt,
+		IsParticipant: isPart, SigningMatches: true, IsProposer: a.proposers[prop.ProposerID],
+		ExistingOptionCount: int64(len(a.options)), MaxOptions: int64(a.spec.MaxOptions),
+		OptionValid: optErr == nil, OptionDup: a.optionIDs[prop.Option.ID], CheckMaxBeforeOpt: true,
+	})
+	if err != nil {
+		return ErrTwoPhaseSpec
 	}
-	if prop.AccordID != a.spec.AccordID || prop.SpecDigest != a.specDigestHex ||
-		prop.ProposalSeq != uint64(len(a.proposals)+1) ||
-		prop.ProposedAt <= 0 || a.proposalWindowClosedLocked(prop.ProposedAt) {
-		return ErrTwoPhaseProposalWindow
-	}
-	if !a.proposers[prop.ProposerID] {
-		return ErrTwoPhaseAuthority
-	}
-	pPub, ok := a.participants[prop.ProposerID]
-	if !ok {
-		return ErrTwoPhaseAuthority
-	}
-	if len(a.options) >= a.spec.MaxOptions {
-		return ErrTwoPhaseProposalWindow
-	}
-	if err := validateAccordOptionV3Only(prop.Option, a.evidenceByID, a.roleVoterCount, a.roleVoterWeight); err != nil {
-		return fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
-	}
-	if a.optionIDs[prop.Option.ID] {
-		return ErrTwoPhaseOptionDuplicate
+	if !res.Ok {
+		if res.Code == 4 && optErr != nil {
+			return fmt.Errorf("%w: %w", ErrTwoPhaseSpec, optErr)
+		}
+		return mapAccordCoreErr(res.Code, true, false, nil)
 	}
 	if err := twoPhaseVerify(pPub, TwoPhaseProposalSignDomain, twoPhaseProposalSignPayload{
-		AccordID:    prop.AccordID,
-		SpecDigest:  prop.SpecDigest,
-		ProposalSeq: prop.ProposalSeq,
-		ProposerID:  prop.ProposerID,
-		Option:      prop.Option,
-		ProposedAt:  prop.ProposedAt,
+		AccordID: prop.AccordID, SpecDigest: prop.SpecDigest, ProposalSeq: prop.ProposalSeq,
+		ProposerID: prop.ProposerID, Option: prop.Option, ProposedAt: prop.ProposedAt,
 	}, prop.Signature); err != nil {
 		return err
 	}
@@ -1020,53 +855,44 @@ func (a *TwoPhaseSealedAccord) AttestEvidence(attester Identity, payload AttestP
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.phase == TwoPhaseTallied {
-		return VerifiedEvidenceFact{}, ErrTwoPhasePhase
+	pub, pubErr := attester.Public()
+	if a.phase != TwoPhaseTallied && height > 0 && pubErr != nil {
+		return VerifiedEvidenceFact{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, pubErr)
 	}
-	if height == 0 {
-		return VerifiedEvidenceFact{}, ErrTwoPhaseSpec
-	}
-	pub, err := attester.Public()
-	if err != nil {
-		return VerifiedEvidenceFact{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, err)
-	}
-	reg, ok := a.participants[pub.ID()]
-	if !ok || !bytes.Equal(reg.Signing, pub.Signing) || !a.attesters[pub.ID()] {
-		return VerifiedEvidenceFact{}, ErrTwoPhaseAuthority
+	var reg Public
+	var isPart bool
+	var pid string
+	if pubErr == nil {
+		pid = pub.ID()
+		reg, isPart = a.participants[pid]
 	}
 	slot, exists := a.evidenceByID[payload.EvidenceID]
-	if !exists {
-		return VerifiedEvidenceFact{}, ErrAccordEvidence
+	_, dup := a.evidenceFacts[slot.ID]
+	res, err := accordcore.TryCheckAccordAttest(accordcore.AccordAttestReq{
+		PhaseAllows: a.phase != TwoPhaseTallied, Height: height,
+		ExpectedAccordId: a.spec.AccordID, GotAccordId: a.spec.AccordID, ExpectedSpecDigest: a.specDigestHex, GotSpecDigest: a.specDigestHex,
+		IsParticipant: isPart, SigningMatches: isPart && bytes.Equal(reg.Signing, pub.Signing), IsAttester: a.attesters[pid],
+		SlotExists: exists, SlotDup: dup, RequiredAttester: slot.RequiredAttester, AttesterId: pid,
+	})
+	if err != nil {
+		return VerifiedEvidenceFact{}, ErrTwoPhaseSpec
 	}
-	if _, dup := a.evidenceFacts[slot.ID]; dup {
-		return VerifiedEvidenceFact{}, ErrTwoPhasePhase
+	if !res.Ok {
+		return VerifiedEvidenceFact{}, mapAccordCoreErr(res.Code, true, false, nil)
 	}
-	if slot.RequiredAttester != "" && pub.ID() != slot.RequiredAttester {
-		return VerifiedEvidenceFact{}, ErrTwoPhaseAuthority
-	}
-	scope := a.spec.evidenceScope()
-	govFact, fact, err := VerifyEvidenceAttestationV3(slot, payload, pub.ID(), height, scope, a.sodCtx)
+	govFact, fact, err := VerifyEvidenceAttestationV3(slot, payload, pid, height, a.spec.evidenceScope(), a.sodCtx)
 	if err != nil {
 		return VerifiedEvidenceFact{}, err
 	}
 	clonedPayload := cloneTwoPhaseAttestPayload(payload)
 	sig, err := twoPhaseSign(attester, TwoPhaseAttestSignDomain, twoPhaseAttestSignPayload{
-		AccordID:   a.spec.AccordID,
-		SpecDigest: a.specDigestHex,
-		AttesterID: pub.ID(),
-		Height:     height,
-		Payload:    clonedPayload,
+		AccordID: a.spec.AccordID, SpecDigest: a.specDigestHex, AttesterID: pid, Height: height, Payload: clonedPayload,
 	})
 	if err != nil {
 		return VerifiedEvidenceFact{}, err
 	}
 	a.attests = append(a.attests, TwoPhaseSignedAttest{
-		AccordID:   a.spec.AccordID,
-		SpecDigest: a.specDigestHex,
-		AttesterID: pub.ID(),
-		Height:     height,
-		Payload:    clonedPayload,
-		Signature:  sig,
+		AccordID: a.spec.AccordID, SpecDigest: a.specDigestHex, AttesterID: pid, Height: height, Payload: clonedPayload, Signature: sig,
 	})
 	a.evidenceFacts[slot.ID] = fact
 	a.govFacts[slot.ID] = govFact
@@ -1097,66 +923,59 @@ func (a *TwoPhaseSealedAccord) FreezeProposals(authority Identity, freezeTimesta
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.phase != TwoPhaseOpenProposals {
-		return FreezeOptionsCommitment{}, ErrTwoPhasePhase
+	pub, pubErr := authority.Public()
+	if a.phase == TwoPhaseOpenProposals && freezeTimestamp > 0 && pubErr != nil {
+		return FreezeOptionsCommitment{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, pubErr)
 	}
-	if freezeTimestamp <= 0 {
+	var reg Public
+	var isPart bool
+	var pid string
+	if pubErr == nil {
+		pid = pub.ID()
+		reg, isPart = a.participants[pid]
+	}
+	var maxPropAt int64
+	for _, prop := range a.proposals {
+		if prop.ProposedAt > maxPropAt {
+			maxPropAt = prop.ProposedAt
+		}
+	}
+	res, err := accordcore.TryCheckAccordFreeze(accordcore.AccordFreezeReq{
+		PhaseOpen: a.phase == TwoPhaseOpenProposals, ProposalsOpen: a.phase == TwoPhaseOpenProposals, FreezeTs: freezeTimestamp,
+		ExpectedAccordId: a.spec.AccordID, GotAccordId: a.spec.AccordID, ExpectedSpecDigest: a.specDigestHex, GotSpecDigest: a.specDigestHex,
+		ExpectedFreezeAuth: a.spec.FreezeAuthority, GotFreezeAuth: pid,
+		IsParticipant: isPart, SigningMatches: isPart && bytes.Equal(reg.Signing, pub.Signing),
+		ActualProposalCount: int64(len(a.proposals)), GotProposalCount: int64(len(a.proposals)),
+		MinProposals: int64(a.spec.MinProposals), OptionCount: int64(len(a.options)), MaxOptions: int64(a.spec.MaxOptions), MaxProposedAt: maxPropAt,
+	})
+	if err != nil {
 		return FreezeOptionsCommitment{}, ErrTwoPhaseSpec
 	}
-	pub, err := authority.Public()
-	if err != nil {
-		return FreezeOptionsCommitment{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, err)
-	}
-	reg, ok := a.participants[pub.ID()]
-	if !ok || !bytes.Equal(reg.Signing, pub.Signing) || pub.ID() != a.spec.FreezeAuthority {
-		return FreezeOptionsCommitment{}, ErrTwoPhaseAuthority
-	}
-	if len(a.proposals) < a.spec.MinProposals || len(a.options) == 0 || len(a.options) > a.spec.MaxOptions {
-		return FreezeOptionsCommitment{}, ErrTwoPhaseProposalWindow
-	}
-	for _, prop := range a.proposals {
-		if prop.ProposedAt > freezeTimestamp {
-			return FreezeOptionsCommitment{}, ErrTwoPhaseProposalWindow
-		}
+	if !res.Ok {
+		return FreezeOptionsCommitment{}, mapAccordCoreErr(res.Code, true, false, nil)
 	}
 
 	sortedOpts := make([]AccordOption, len(a.options))
 	for i, o := range a.options {
 		sortedOpts[i] = cloneAccordOption(o)
 	}
-	slices.SortFunc(sortedOpts, func(x, y AccordOption) int {
-		return strings.Compare(x.ID, y.ID)
-	})
-
+	slices.SortFunc(sortedOpts, func(x, y AccordOption) int { return strings.Compare(x.ID, y.ID) })
 	digest, err := ComputeFreezeOptionsCommitment(a.spec.AccordID, a.specDigest, sortedOpts, len(a.proposals), freezeTimestamp)
 	if err != nil {
 		return FreezeOptionsCommitment{}, err
 	}
 	sig, err := twoPhaseSign(authority, TwoPhaseFreezeSignDomain, twoPhaseFreezeSignPayload{
-		AccordID:         a.spec.AccordID,
-		SpecDigest:       a.specDigestHex,
-		FreezeAuthority:  pub.ID(),
-		ProposalCount:    len(a.proposals),
-		FreezeTimestamp:  freezeTimestamp,
-		CommitmentDigest: digest,
+		AccordID: a.spec.AccordID, SpecDigest: a.specDigestHex, FreezeAuthority: pid,
+		ProposalCount: len(a.proposals), FreezeTimestamp: freezeTimestamp, CommitmentDigest: digest,
 	})
 	if err != nil {
 		return FreezeOptionsCommitment{}, err
 	}
-
 	commitment := FreezeOptionsCommitment{
-		AccordID:         a.spec.AccordID,
-		SpecDigest:       a.specDigestHex,
-		FreezeAuthority:  pub.ID(),
-		Options:          sortedOpts,
-		ProposalCount:    len(a.proposals),
-		FreezeTimestamp:  freezeTimestamp,
-		CommitmentDigest: digest,
-		Signature:        sig,
+		AccordID: a.spec.AccordID, SpecDigest: a.specDigestHex, FreezeAuthority: pid, Options: sortedOpts,
+		ProposalCount: len(a.proposals), FreezeTimestamp: freezeTimestamp, CommitmentDigest: digest, Signature: sig,
 	}
-	a.freeze = &commitment
-	a.options = sortedOpts
-	a.phase = TwoPhaseSealedVoting
+	a.freeze, a.options, a.phase = &commitment, sortedOpts, TwoPhaseSealedVoting
 	return cloneFreezeCommitment(commitment), nil
 }
 
@@ -1188,21 +1007,24 @@ func EncryptTwoPhaseSealedBallot(
 		return TwoPhaseSealedBallot{}, fmt.Errorf("%w: %v", ErrTwoPhaseSignature, err)
 	}
 
-	declared := make(map[string]bool, len(freeze.Options))
-	for _, opt := range freeze.Options {
-		declared[opt.ID] = true
+	declaredOpts := make([]string, len(freeze.Options))
+	for i, opt := range freeze.Options {
+		declaredOpts[i] = opt.ID
 	}
+	cEntries := make([]accordcore.BallotChoiceEntry, 0, len(choices))
 	approveTotal := 0
 	for optID, pos := range choices {
-		if !declared[optID] || !allowedBallotPosition(pos) {
-			return TwoPhaseSealedBallot{}, ErrTwoPhaseBallot
-		}
 		if pos == BallotApprove {
 			approveTotal++
 		}
+		cEntries = append(cEntries, accordcore.BallotChoiceEntry{OptionId: optID, OptionIdValid: true, Position: string(pos)})
 	}
-	if spec.BallotMode == BallotSingleChoice && approveTotal > 1 {
-		return TwoPhaseSealedBallot{}, ErrTwoPhaseEquivocation
+	res, err := accordcore.TryCheckSealedBallotChoices(string(spec.BallotMode), declaredOpts, cEntries, rationaleHash)
+	if err != nil {
+		return TwoPhaseSealedBallot{}, ErrTwoPhaseBallot
+	}
+	if !res.Ok {
+		return TwoPhaseSealedBallot{}, mapAccordCoreErr(res.Code, true, false, nil)
 	}
 
 	voterID := vPub.ID()
@@ -1382,45 +1204,57 @@ func verifyTwoPhaseBallotWithPub(
 	ballot TwoPhaseSealedBallot,
 ) error {
 	specDigestHex := hex.EncodeToString(specDigest[:])
-	if ballot.AccordID != spec.AccordID || ballot.CastAt <= 0 || ballot.CastAt < freeze.FreezeTimestamp || !protocolHash(ballot.Ballot.RationaleHash) {
+	expectedCtx := TwoPhaseBallotContextDigest(spec.AccordID, specDigest, freeze.CommitmentDigest)
+	_, isVoter := voters[ballot.VoterID]
+	voterPub, isPart := participants[ballot.VoterID]
+	expOpts := make([]string, len(freeze.Options))
+	for i, opt := range freeze.Options {
+		expOpts[i] = opt.ID
+	}
+	gotOpts := make([]string, len(ballot.Ballot.Options))
+	anyDisRand := false
+	for i, ob := range ballot.Ballot.Options {
+		gotOpts[i] = ob.OptionID
+		if len(ob.DissentRandomness) != 0 {
+			anyDisRand = true
+		}
+	}
+	preRes, err := accordcore.TryCheckSealedBallotVerifyMeta(accordcore.SealedBallotVerifyReq{
+		IsTwoPhase: true, ExpectedAccordId: spec.AccordID, GotAccordId: ballot.AccordID,
+		CastAt: ballot.CastAt, FreezeTs: freeze.FreezeTimestamp, RationaleHash: ballot.Ballot.RationaleHash,
+		ExpectedSpecDigest: specDigestHex, GotSpecDigest: ballot.SpecDigest,
+		ExpectedFreezeDigest: freeze.CommitmentDigest, GotFreezeDigest: ballot.FreezeCommitmentDigest,
+		ExpectedCtxDigest: expectedCtx, GotCtxDigest: ballot.ContextDigest,
+		IsVoter: isVoter, IsParticipant: isPart, BallotMode: string(spec.BallotMode),
+		HasSingleChoiceProof: false, ExpectedOptions: expOpts, GotOptions: expOpts, AnyDissentRandomness: false,
+	})
+	if err != nil {
 		return ErrTwoPhaseBallot
 	}
-	expectedCtx := TwoPhaseBallotContextDigest(spec.AccordID, specDigest, freeze.CommitmentDigest)
-	if ballot.SpecDigest != specDigestHex || ballot.FreezeCommitmentDigest != freeze.CommitmentDigest || ballot.ContextDigest != expectedCtx {
-		return ErrTwoPhaseFreezeMismatch
-	}
-	if _, ok := voters[ballot.VoterID]; !ok {
-		return ErrTwoPhaseAuthority
-	}
-	voterPub, ok := participants[ballot.VoterID]
-	if !ok {
-		return ErrTwoPhaseAuthority
+	if !preRes.Ok {
+		return mapAccordCoreErr(preRes.Code, true, false, nil)
 	}
 	if err := twoPhaseVerify(voterPub, TwoPhaseBallotSignDomain, twoPhaseBallotSignPayload{
-		AccordID:               ballot.AccordID,
-		SpecDigest:             ballot.SpecDigest,
-		FreezeCommitmentDigest: ballot.FreezeCommitmentDigest,
-		ContextDigest:          ballot.ContextDigest,
-		VoterID:                ballot.VoterID,
-		Ballot:                 ballot.Ballot,
-		CastAt:                 ballot.CastAt,
+		AccordID: ballot.AccordID, SpecDigest: ballot.SpecDigest, FreezeCommitmentDigest: ballot.FreezeCommitmentDigest,
+		ContextDigest: ballot.ContextDigest, VoterID: ballot.VoterID, Ballot: ballot.Ballot, CastAt: ballot.CastAt,
 	}, ballot.Signature); err != nil {
 		return err
 	}
-
-	if len(ballot.Ballot.Options) != len(freeze.Options) {
+	postRes, err := accordcore.TryCheckSealedBallotVerifyMeta(accordcore.SealedBallotVerifyReq{
+		IsTwoPhase: true, ExpectedAccordId: spec.AccordID, GotAccordId: ballot.AccordID,
+		CastAt: ballot.CastAt, FreezeTs: freeze.FreezeTimestamp, RationaleHash: ballot.Ballot.RationaleHash,
+		ExpectedSpecDigest: specDigestHex, GotSpecDigest: ballot.SpecDigest,
+		ExpectedFreezeDigest: freeze.CommitmentDigest, GotFreezeDigest: ballot.FreezeCommitmentDigest,
+		ExpectedCtxDigest: expectedCtx, GotCtxDigest: ballot.ContextDigest,
+		IsVoter: true, IsParticipant: true, BallotMode: string(spec.BallotMode),
+		HasSingleChoiceProof: len(ballot.Ballot.SingleChoiceProof) != 0,
+		ExpectedOptions: expOpts, GotOptions: gotOpts, AnyDissentRandomness: anyDisRand,
+	})
+	if err != nil {
 		return ErrTwoPhaseFreezeMismatch
 	}
-	for i, opt := range freeze.Options {
-		if ballot.Ballot.Options[i].OptionID != opt.ID {
-			return ErrTwoPhaseFreezeMismatch
-		}
-		if len(ballot.Ballot.Options[i].DissentRandomness) != 0 {
-			return ErrTwoPhaseBallot
-		}
-	}
-	if spec.BallotMode != BallotSingleChoice && len(ballot.Ballot.SingleChoiceProof) != 0 {
-		return ErrTwoPhaseBallot
+	if !postRes.Ok {
+		return mapAccordCoreErr(postRes.Code, true, false, nil)
 	}
 
 	type proofCheck struct {
@@ -1893,136 +1727,103 @@ func VerifyTwoPhaseSealedAccordWithContext(bundle TwoPhaseSealedAccordBundle, so
 	return err
 }
 
-func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodCtx TrustedSoDContextV3) ([]VerifiedEvidenceFact, *GovernanceEvidenceSet, error) {
+type twoPhaseReplayResult struct {
+	specDigestHex   string
+	idx             accordIndexes
+	freeze          FreezeOptionsCommitment
+	facts           []VerifiedEvidenceFact
+	factSet         *GovernanceEvidenceSet
+	maxBallotCastAt int64
+}
+
+func replayTwoPhasePreTally(
+	bundle TwoPhaseSealedAccordBundle,
+	specDigest [32]byte,
+	pub *he.Paillier,
+	requireV3Only bool,
+	checkTalliedAt bool,
+	talliedAt int64,
+	sodCtx TrustedSoDContextV3,
+) (twoPhaseReplayResult, error) {
 	spec := bundle.Spec
-	specDigest, err := spec.SpecDigest()
-	if err != nil {
-		return nil, nil, err
-	}
 	specDigestHex := hex.EncodeToString(specDigest[:])
-	pub, err := he.FromPublic(spec.PaillierPublicKey)
-	if err != nil {
-		return nil, nil, ErrTwoPhaseSpec
-	}
+	idx := buildAccordIndexes(spec.Participants, spec.AuthorizedProposers, spec.AuthorizedAttesters, nil, nil, false, spec.Voters, spec.Evidence)
 
-	participants := make(map[string]Public, len(spec.Participants))
-	for _, p := range spec.Participants {
-		participants[p.ID()] = p
-	}
-	proposers := make(map[string]bool, len(spec.AuthorizedProposers))
-	for _, id := range spec.AuthorizedProposers {
-		proposers[id] = true
-	}
-	attesters := make(map[string]bool)
-	if len(spec.AuthorizedAttesters) > 0 {
-		for _, id := range spec.AuthorizedAttesters {
-			attesters[id] = true
-		}
-	} else {
-		for id := range participants {
-			attesters[id] = true
-		}
-	}
-	voters := make(map[string]TwoPhaseVoter, len(spec.Voters))
-	roleVoterCount := make(map[string]uint64)
-	roleVoterWeight := make(map[string]uint64)
-	for _, v := range spec.Voters {
-		cv := TwoPhaseVoter{Actor: v.Actor, Weight: v.Weight, DomainRoles: slices.Clone(v.DomainRoles)}
-		slices.Sort(cv.DomainRoles)
-		voters[v.Actor] = cv
-		for _, dr := range cv.DomainRoles {
-			roleVoterCount[dr]++
-			roleVoterWeight[dr] += cv.Weight
-		}
-	}
-	evidenceByID := make(map[string]EvidenceSlot, len(spec.Evidence))
-	for _, slot := range spec.Evidence {
-		evidenceByID[slot.ID] = slot
-	}
-
-	// 1. Replay Phase-1 proposals (GenesisOptions + signed proposals).
+	// 1. Replay Phase-1 proposals.
 	accumulated := make([]AccordOption, 0, len(spec.GenesisOptions)+len(bundle.Proposals))
 	seenOptIDs := make(map[string]bool, len(spec.GenesisOptions)+len(bundle.Proposals))
 	for _, opt := range spec.GenesisOptions {
 		accumulated = append(accumulated, cloneAccordOption(opt))
 		seenOptIDs[opt.ID] = true
 	}
-
+	var maxPropAt int64
 	for i, prop := range bundle.Proposals {
-		if prop.AccordID != spec.AccordID || prop.SpecDigest != specDigestHex || prop.ProposalSeq != uint64(i+1) || prop.ProposedAt <= 0 {
-			return nil, nil, ErrTwoPhaseProposalWindow
+		pPub, isPart := idx.participants[prop.ProposerID]
+		var optErr error
+		if requireV3Only {
+			optErr = validateAccordOptionV3Only(prop.Option, idx.evidenceByID, idx.roleVoterCount, idx.roleVoterWeight)
+		} else {
+			optErr = validateAccordOption(prop.Option, idx.evidenceByID, idx.roleVoterCount, idx.roleVoterWeight)
 		}
-		if spec.ProposalCloseAt > 0 && prop.ProposedAt >= spec.ProposalCloseAt {
-			return nil, nil, ErrTwoPhaseProposalWindow
+		res, err := accordcore.TryCheckAccordPropose(accordcore.AccordProposeReq{
+			PhaseOpen: true, ProposalsOpen: true,
+			ExpectedAccordId: spec.AccordID, GotAccordId: prop.AccordID, ExpectedSpecDigest: specDigestHex, GotSpecDigest: prop.SpecDigest,
+			ExpectedSeq: uint64(i + 1), GotSeq: prop.ProposalSeq, ProposedAt: prop.ProposedAt, ProposalCloseAt: spec.ProposalCloseAt,
+			IsParticipant: isPart, SigningMatches: true, IsProposer: idx.proposers[prop.ProposerID],
+			ExistingOptionCount: int64(len(accumulated)), MaxOptions: int64(spec.MaxOptions),
+			OptionValid: optErr == nil, OptionDup: seenOptIDs[prop.Option.ID],
+		})
+		if err != nil {
+			return twoPhaseReplayResult{}, ErrTwoPhaseProposalWindow
 		}
-		if !proposers[prop.ProposerID] {
-			return nil, nil, ErrTwoPhaseAuthority
-		}
-		pPub, ok := participants[prop.ProposerID]
-		if !ok {
-			return nil, nil, ErrTwoPhaseAuthority
-		}
-		if err := validateAccordOptionV3Only(prop.Option, evidenceByID, roleVoterCount, roleVoterWeight); err != nil {
-			return nil, nil, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, err)
-		}
-		if seenOptIDs[prop.Option.ID] {
-			return nil, nil, ErrTwoPhaseOptionDuplicate
-		}
-		if len(accumulated) >= spec.MaxOptions {
-			return nil, nil, ErrTwoPhaseProposalWindow
+		if !res.Ok {
+			if res.Code == 4 && optErr != nil && requireV3Only {
+				return twoPhaseReplayResult{}, fmt.Errorf("%w: %w", ErrTwoPhaseSpec, optErr)
+			}
+			return twoPhaseReplayResult{}, mapAccordCoreErr(res.Code, true, false, nil)
 		}
 		if err := twoPhaseVerify(pPub, TwoPhaseProposalSignDomain, twoPhaseProposalSignPayload{
-			AccordID:    prop.AccordID,
-			SpecDigest:  prop.SpecDigest,
-			ProposalSeq: prop.ProposalSeq,
-			ProposerID:  prop.ProposerID,
-			Option:      prop.Option,
-			ProposedAt:  prop.ProposedAt,
+			AccordID: prop.AccordID, SpecDigest: prop.SpecDigest, ProposalSeq: prop.ProposalSeq,
+			ProposerID: prop.ProposerID, Option: prop.Option, ProposedAt: prop.ProposedAt,
 		}, prop.Signature); err != nil {
-			return nil, nil, err
+			return twoPhaseReplayResult{}, err
+		}
+		if prop.ProposedAt > maxPropAt {
+			maxPropAt = prop.ProposedAt
 		}
 		accumulated = append(accumulated, cloneAccordOption(prop.Option))
 		seenOptIDs[prop.Option.ID] = true
 	}
 
-	// 2. Replay optional signed evidence attestations.
+	// 2. Replay signed evidence attestations.
 	scope := spec.evidenceScope()
 	facts := make(map[string]VerifiedEvidenceFact, len(bundle.Attests))
 	govFactsSlice := make([]GovernanceEvidenceFact, 0, len(bundle.Attests))
 	verFactsSlice := make([]VerifiedEvidenceFact, 0, len(bundle.Attests))
 	for _, at := range bundle.Attests {
-		if at.AccordID != spec.AccordID || at.SpecDigest != specDigestHex || at.Height == 0 {
-			return nil, nil, ErrAccordEvidence
+		aPub, isPart := idx.participants[at.AttesterID]
+		slot, exists := idx.evidenceByID[at.Payload.EvidenceID]
+		_, dup := facts[slot.ID]
+		res, err := accordcore.TryCheckAccordAttest(accordcore.AccordAttestReq{
+			IsReplay: true, Height: at.Height,
+			ExpectedAccordId: spec.AccordID, GotAccordId: at.AccordID, ExpectedSpecDigest: specDigestHex, GotSpecDigest: at.SpecDigest,
+			IsParticipant: isPart, SigningMatches: true, IsAttester: idx.attesters[at.AttesterID],
+			SlotExists: exists, SlotDup: dup, RequiredAttester: slot.RequiredAttester, AttesterId: at.AttesterID,
+		})
+		if err != nil {
+			return twoPhaseReplayResult{}, ErrAccordEvidence
 		}
-		if !attesters[at.AttesterID] {
-			return nil, nil, ErrTwoPhaseAuthority
-		}
-		aPub, ok := participants[at.AttesterID]
-		if !ok {
-			return nil, nil, ErrTwoPhaseAuthority
+		if !res.Ok {
+			return twoPhaseReplayResult{}, mapAccordCoreErr(res.Code, true, false, nil)
 		}
 		if err := twoPhaseVerify(aPub, TwoPhaseAttestSignDomain, twoPhaseAttestSignPayload{
-			AccordID:   at.AccordID,
-			SpecDigest: at.SpecDigest,
-			AttesterID: at.AttesterID,
-			Height:     at.Height,
-			Payload:    at.Payload,
+			AccordID: at.AccordID, SpecDigest: at.SpecDigest, AttesterID: at.AttesterID, Height: at.Height, Payload: at.Payload,
 		}, at.Signature); err != nil {
-			return nil, nil, err
-		}
-		slot, exists := evidenceByID[at.Payload.EvidenceID]
-		if !exists {
-			return nil, nil, ErrAccordEvidence
-		}
-		if _, dup := facts[slot.ID]; dup {
-			return nil, nil, ErrAccordEvidence
-		}
-		if slot.RequiredAttester != "" && at.AttesterID != slot.RequiredAttester {
-			return nil, nil, ErrTwoPhaseAuthority
+			return twoPhaseReplayResult{}, err
 		}
 		govFact, fact, err := VerifyEvidenceAttestationV3(slot, at.Payload, at.AttesterID, at.Height, scope, sodCtx)
 		if err != nil {
-			return nil, nil, err
+			return twoPhaseReplayResult{}, err
 		}
 		facts[slot.ID] = fact
 		govFactsSlice = append(govFactsSlice, govFact)
@@ -2030,75 +1831,93 @@ func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodC
 	}
 	factSet, err := NewGovernanceEvidenceSet(scope, govFactsSlice...)
 	if err != nil {
-		return nil, nil, err
+		return twoPhaseReplayResult{}, err
 	}
 
-	// 3. Verify atomic FreezeOptionsCommitment and detect any post-freeze tampering.
+	// 3. Verify atomic FreezeOptionsCommitment.
 	if bundle.Freeze == nil {
-		return nil, nil, ErrTwoPhasePhase
+		return twoPhaseReplayResult{}, ErrTwoPhasePhase
 	}
 	freeze := *bundle.Freeze
-	if freeze.AccordID != spec.AccordID || freeze.SpecDigest != specDigestHex || freeze.FreezeAuthority != spec.FreezeAuthority ||
-		freeze.FreezeTimestamp <= 0 || freeze.ProposalCount != len(bundle.Proposals) ||
-		len(bundle.Proposals) < spec.MinProposals {
-		return nil, nil, ErrTwoPhaseFreezeMismatch
+	fPub, isPart := idx.participants[freeze.FreezeAuthority]
+	fRes, err := accordcore.TryCheckAccordFreeze(accordcore.AccordFreezeReq{
+		IsReplay: true, FreezeTs: freeze.FreezeTimestamp,
+		ExpectedAccordId: spec.AccordID, GotAccordId: freeze.AccordID,
+		ExpectedSpecDigest: specDigestHex, GotSpecDigest: freeze.SpecDigest,
+		ExpectedFreezeAuth: spec.FreezeAuthority, GotFreezeAuth: freeze.FreezeAuthority, IsParticipant: isPart,
+		ActualProposalCount: int64(len(bundle.Proposals)), GotProposalCount: int64(freeze.ProposalCount),
+		MinProposals: int64(spec.MinProposals), MaxProposedAt: maxPropAt,
+	})
+	if err != nil {
+		return twoPhaseReplayResult{}, ErrTwoPhaseFreezeMismatch
 	}
-	for _, prop := range bundle.Proposals {
-		if prop.ProposedAt > freeze.FreezeTimestamp {
-			return nil, nil, ErrTwoPhaseFreezeMismatch
-		}
+	if !fRes.Ok {
+		return twoPhaseReplayResult{}, mapAccordCoreErr(fRes.Code, true, false, nil)
 	}
-	fPub, ok := participants[freeze.FreezeAuthority]
-	if !ok {
-		return nil, nil, ErrTwoPhaseAuthority
-	}
-
-	// Sort replayed Phase-1 options canonically and require exact equality with Freeze.Options.
 	expectedSorted := make([]AccordOption, len(accumulated))
 	copy(expectedSorted, accumulated)
-	slices.SortFunc(expectedSorted, func(x, y AccordOption) int {
-		return strings.Compare(x.ID, y.ID)
-	})
-
+	slices.SortFunc(expectedSorted, func(x, y AccordOption) int { return strings.Compare(x.ID, y.ID) })
 	if len(freeze.Options) != len(expectedSorted) {
-		return nil, nil, ErrTwoPhaseFreezeMismatch
+		return twoPhaseReplayResult{}, ErrTwoPhaseFreezeMismatch
 	}
 	for i := range expectedSorted {
-		rawExpected, err1 := json.Marshal(expectedSorted[i])
-		rawFrozen, err2 := json.Marshal(freeze.Options[i])
-		if err1 != nil || err2 != nil || !bytes.Equal(rawExpected, rawFrozen) {
-			return nil, nil, ErrTwoPhaseFreezeMismatch
+		r1, e1 := json.Marshal(expectedSorted[i])
+		r2, e2 := json.Marshal(freeze.Options[i])
+		if e1 != nil || e2 != nil || !bytes.Equal(r1, r2) {
+			return twoPhaseReplayResult{}, ErrTwoPhaseFreezeMismatch
 		}
 	}
-
 	expectedDigest, err := ComputeFreezeOptionsCommitment(spec.AccordID, specDigest, expectedSorted, len(bundle.Proposals), freeze.FreezeTimestamp)
 	if err != nil || expectedDigest != freeze.CommitmentDigest {
-		return nil, nil, ErrTwoPhaseFreezeMismatch
+		return twoPhaseReplayResult{}, ErrTwoPhaseFreezeMismatch
 	}
 	if err := twoPhaseVerify(fPub, TwoPhaseFreezeSignDomain, twoPhaseFreezeSignPayload{
-		AccordID:         freeze.AccordID,
-		SpecDigest:       freeze.SpecDigest,
-		FreezeAuthority:  freeze.FreezeAuthority,
-		ProposalCount:    freeze.ProposalCount,
-		FreezeTimestamp:  freeze.FreezeTimestamp,
-		CommitmentDigest: freeze.CommitmentDigest,
+		AccordID: freeze.AccordID, SpecDigest: freeze.SpecDigest, FreezeAuthority: freeze.FreezeAuthority,
+		ProposalCount: freeze.ProposalCount, FreezeTimestamp: freeze.FreezeTimestamp, CommitmentDigest: freeze.CommitmentDigest,
 	}, freeze.Signature); err != nil {
-		return nil, nil, err
+		return twoPhaseReplayResult{}, err
 	}
 
-	// 4. Verify every Phase-2 binary NXOR01 CDS94 sealed ballot pinned to FreezeOptionsCommitment.
+	// 4. Verify Phase-2 sealed ballots.
 	seenVoterBallot := make(map[string]bool, len(bundle.Ballots))
+	var maxBallotCastAt int64
 	for _, b := range bundle.Ballots {
 		if seenVoterBallot[b.VoterID] {
-			return nil, nil, ErrTwoPhaseEquivocation
+			return twoPhaseReplayResult{}, ErrTwoPhaseEquivocation
 		}
 		seenVoterBallot[b.VoterID] = true
+		if checkTalliedAt && b.CastAt > talliedAt {
+			return twoPhaseReplayResult{}, ErrTwoPhaseTally
+		}
+		if b.CastAt > maxBallotCastAt {
+			maxBallotCastAt = b.CastAt
+		}
 	}
 	if err := runParallelOrdered(len(bundle.Ballots), 0, func(i int) error {
-		return verifyTwoPhaseBallotWithPub(spec, specDigest, freeze, participants, voters, pub, bundle.Ballots[i])
+		return verifyTwoPhaseBallotWithPub(spec, specDigest, freeze, idx.participants, idx.voters, pub, bundle.Ballots[i])
 	}); err != nil {
+		return twoPhaseReplayResult{}, err
+	}
+	return twoPhaseReplayResult{
+		specDigestHex: specDigestHex, idx: idx, freeze: freeze, facts: verFactsSlice, factSet: factSet, maxBallotCastAt: maxBallotCastAt,
+	}, nil
+}
+
+func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodCtx TrustedSoDContextV3) ([]VerifiedEvidenceFact, *GovernanceEvidenceSet, error) {
+	spec := bundle.Spec
+	specDigest, err := spec.SpecDigest()
+	if err != nil {
 		return nil, nil, err
 	}
+	pub, err := he.FromPublic(spec.PaillierPublicKey)
+	if err != nil {
+		return nil, nil, ErrTwoPhaseSpec
+	}
+	rep, err := replayTwoPhasePreTally(bundle, specDigest, pub, true, false, 0, sodCtx)
+	if err != nil {
+		return nil, nil, err
+	}
+	freeze, specDigestHex, factSet := rep.freeze, rep.specDigestHex, rep.factSet
 
 	// 5. Verify homomorphic tally, GMR equality proofs, signature, and deterministic outcome.
 	if bundle.Tally == nil {
@@ -2106,42 +1925,26 @@ func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodC
 	}
 	tr := *bundle.Tally
 	if tr.AccordID != spec.AccordID || tr.SpecDigest != specDigestHex || tr.FreezeCommitmentDigest != freeze.CommitmentDigest ||
-		tr.TallyAuthority != spec.TallyAuthority || tr.TalliedAt <= 0 || tr.TalliedAt < freeze.FreezeTimestamp {
+		tr.TallyAuthority != spec.TallyAuthority || tr.TalliedAt <= 0 || tr.TalliedAt < freeze.FreezeTimestamp || rep.maxBallotCastAt > tr.TalliedAt {
 		return nil, nil, ErrTwoPhaseTally
 	}
-	for _, b := range bundle.Ballots {
-		if b.CastAt > tr.TalliedAt {
-			return nil, nil, ErrTwoPhaseTally
-		}
-	}
-	tPub, ok := participants[tr.TallyAuthority]
+	tPub, ok := rep.idx.participants[tr.TallyAuthority]
 	if !ok {
 		return nil, nil, ErrTwoPhaseAuthority
 	}
 	if err := twoPhaseVerify(tPub, TwoPhaseTallySignDomain, twoPhaseTallySignPayload{
-		AccordID:               tr.AccordID,
-		SpecDigest:             tr.SpecDigest,
-		FreezeCommitmentDigest: tr.FreezeCommitmentDigest,
-		TallyAuthority:         tr.TallyAuthority,
-		ParticipatingCount:     tr.ParticipatingCount,
-		ParticipatingWeight:    tr.ParticipatingWeight,
-		Proof:                  tr.Proof,
-		OptionTallies:          tr.OptionTallies,
-		WinningOptionID:        tr.WinningOptionID,
-		DeadlockReason:         tr.DeadlockReason,
-		TalliedAt:              tr.TalliedAt,
+		AccordID: tr.AccordID, SpecDigest: tr.SpecDigest, FreezeCommitmentDigest: tr.FreezeCommitmentDigest,
+		TallyAuthority: tr.TallyAuthority, ParticipatingCount: tr.ParticipatingCount, ParticipatingWeight: tr.ParticipatingWeight,
+		Proof: tr.Proof, OptionTallies: tr.OptionTallies, WinningOptionID: tr.WinningOptionID, DeadlockReason: tr.DeadlockReason, TalliedAt: tr.TalliedAt,
 	}, tr.Signature); err != nil {
 		return nil, nil, err
 	}
 
-	aggs, partCount, partWeight, err := computeTwoPhaseAggregates(spec, freeze.Options, voters, bundle.Ballots, pub)
+	aggs, partCount, partWeight, err := computeTwoPhaseAggregates(spec, freeze.Options, rep.idx.voters, bundle.Ballots, pub)
 	if err != nil {
 		return nil, nil, err
 	}
-	if tr.ParticipatingCount != partCount || tr.ParticipatingWeight != partWeight {
-		return nil, nil, ErrTwoPhaseTally
-	}
-	if len(tr.Proof.Options) != len(freeze.Options) {
+	if tr.ParticipatingCount != partCount || tr.ParticipatingWeight != partWeight || len(tr.Proof.Options) != len(freeze.Options) {
 		return nil, nil, ErrTwoPhaseTally
 	}
 
@@ -2157,18 +1960,20 @@ func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodC
 	eqJobs := make([]eqVerifyJob, 0, totalChecks)
 
 	for i, opt := range freeze.Options {
-		op := tr.Proof.Options[i]
-		agg := aggs[i]
-		if op.OptionID != opt.ID {
-			return nil, nil, ErrTwoPhaseTally
-		}
-		if op.ApproveCount > partCount || op.DissentCount > partCount ||
-			op.ApproveCount > partCount-op.DissentCount ||
-			op.ApproveWeight > partWeight || op.DissentWeight > partWeight ||
-			op.ApproveWeight > partWeight-op.DissentWeight {
-			return nil, nil, ErrTwoPhaseTally
-		}
+		op, agg := tr.Proof.Options[i], aggs[i]
 		if len(op.RoleTallies) != len(agg.requiredRoles) {
+			return nil, nil, ErrTwoPhaseTally
+		}
+		roleBounds := make([]accordcore.RoleTallyBoundEntry, len(agg.requiredRoles))
+		for j, req := range agg.requiredRoles {
+			rt := op.RoleTallies[j]
+			roleBounds[j] = accordcore.RoleTallyBoundEntry{ExpectedRole: req.Role, GotRole: rt.Role, ApproveCount: rt.ApproveCount, ApproveWeight: rt.ApproveWeight}
+		}
+		if bRes, bErr := accordcore.TryCheckSealedTallyOptionBounds(accordcore.TallyBoundsReq{
+			ExpectedOptionId: opt.ID, GotOptionId: op.OptionID, PartCount: partCount, PartWeight: partWeight,
+			ApproveCount: op.ApproveCount, ApproveWeight: op.ApproveWeight, DissentCount: op.DissentCount, DissentWeight: op.DissentWeight,
+			RoleTallies: roleBounds,
+		}); bErr != nil || !bRes.Ok {
 			return nil, nil, ErrTwoPhaseTally
 		}
 		eqJobs = append(eqJobs,
@@ -2179,9 +1984,6 @@ func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodC
 		)
 		for j, req := range agg.requiredRoles {
 			rt := op.RoleTallies[j]
-			if rt.Role != req.Role || rt.ApproveCount > op.ApproveCount || rt.ApproveWeight > op.ApproveWeight {
-				return nil, nil, ErrTwoPhaseTally
-			}
 			eqJobs = append(eqJobs,
 				eqVerifyJob{ct: agg.roleCountCT[req.Role], val: rt.ApproveCount, proof: rt.ApproveCountProof},
 				eqVerifyJob{ct: agg.roleWeightCT[req.Role], val: rt.ApproveWeight, proof: rt.ApproveWeightProof},
@@ -2217,7 +2019,7 @@ func verifyTwoPhaseSealedAccordWithFacts(bundle TwoPhaseSealedAccordBundle, sodC
 		return nil, nil, ErrTwoPhaseTally
 	}
 
-	return verFactsSlice, factSet, nil
+	return rep.facts, factSet, nil
 }
 
 // --- Explicit typed cloners for TwoPhaseSealedAccord ---

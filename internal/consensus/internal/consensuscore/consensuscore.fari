@@ -1,0 +1,2145 @@
+fari 5
+export application consensuscore
+
+profile
+  name "nex_consensuscore"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 64
+  allow_float64 false
+end
+
+export record ConsensusErr
+  sentinel: Utf8<0, 64>
+  reason: Utf8<0, 1024>
+end
+
+export record QCSummary
+  valid: Bool
+  cluster_id: Utf8<0, 128>
+  quorum_mode: Utf8<0, 64>
+  phase: Utf8<0, 32>
+  view: UInt64
+  height: UInt64
+  prev_commit_hash: Utf8<0, 64>
+  state_root: Utf8<0, 64>
+  payload_hash: Utf8<0, 64>
+  timestamp_rfc3339: Utf8<0, 64>
+  val_digest: Utf8<0, 64>
+  qc_hash: Utf8<0, 64>
+end
+
+export record QCHeaderInput
+  cluster_id: Utf8<0, 1024>
+  quorum_mode: Utf8<0, 64>
+  phase: Utf8<0, 64>
+  view: UInt64
+  height: UInt64
+  prev_commit_hash: Utf8<0, 256>
+  state_root: Utf8<0, 256>
+  payload_hash: Utf8<0, 256>
+  timestamp_rfc3339: Utf8<0, 64>
+  ts_is_zero: Bool
+  ts_offset_nz: Bool
+  ts_year: Int64
+  justify_view: UInt64
+  justify_qc_hash: Utf8<0, 256>
+end
+
+export record ProposalHeaderInput
+  cluster_id: Utf8<0, 1024>
+  quorum_mode: Utf8<0, 64>
+  view: UInt64
+  height: UInt64
+  prev_commit_hash: Utf8<0, 256>
+  state_root: Utf8<0, 256>
+  payload_hash: Utf8<0, 256>
+  timestamp_rfc3339: Utf8<0, 64>
+  ts_is_zero: Bool
+  ts_offset_nz: Bool
+  ts_year: Int64
+  justify_view: UInt64
+  justify_qc_hash: Utf8<0, 256>
+  has_justify_qc: Bool
+  justify_qc: QCHeaderInput
+  proposer_id: Utf8<0, 1024>
+end
+
+export record VoteHeaderInput
+  cluster_id: Utf8<0, 1024>
+  quorum_mode: Utf8<0, 64>
+  phase: Utf8<0, 64>
+  view: UInt64
+  height: UInt64
+  prev_commit_hash: Utf8<0, 256>
+  state_root: Utf8<0, 256>
+  payload_hash: Utf8<0, 256>
+  timestamp_rfc3339: Utf8<0, 64>
+  ts_is_zero: Bool
+  ts_offset_nz: Bool
+  ts_year: Int64
+  justify_view: UInt64
+  justify_qc_hash: Utf8<0, 256>
+  has_justify_qc: Bool
+  justify_qc_actual_view: UInt64
+  justify_qc_actual_hash: Utf8<0, 256>
+  check_justify_presence: Bool
+  voter_id: Utf8<0, 1024>
+end
+
+export record ViewChangeHeaderInput
+  cluster_id: Utf8<0, 1024>
+  quorum_mode: Utf8<0, 64>
+  new_view: UInt64
+  committed_height: UInt64
+  head_commit_hash: Utf8<0, 256>
+  has_locked_qc: Bool
+  locked_qc: QCHeaderInput
+  locked_qc_actual_hash: Utf8<0, 256>
+  voter_id: Utf8<0, 1024>
+end
+
+export record JustifyLinkInput
+  phase: Utf8<0, 64>
+  cluster_id: Utf8<0, 128>
+  quorum_mode: Utf8<0, 64>
+  view: UInt64
+  height: UInt64
+  val_digest: Utf8<0, 64>
+  justify_view: UInt64
+  justify_qc_hash: Utf8<0, 256>
+  depth: Int64
+  has_justify_qc: Bool
+  jqc_phase: Utf8<0, 64>
+  jqc_cluster_id: Utf8<0, 128>
+  jqc_mode: Utf8<0, 64>
+  jqc_view: UInt64
+  jqc_height: UInt64
+  jqc_val_digest: Utf8<0, 64>
+  jqc_hash: Utf8<0, 64>
+end
+
+export record EpochCommitMetaInput
+  cluster_id: Utf8<0, 128>
+  quorum_mode: Utf8<0, 64>
+  view: UInt64
+  height: UInt64
+  prev_commit_hash: Utf8<0, 64>
+  commit_hash: Utf8<0, 256>
+  computed_commit_hash: Utf8<0, 64>
+  val_digest: Utf8<0, 64>
+  prep_phase: Utf8<0, 64>
+  prep_view: UInt64
+  prep_val_digest: Utf8<0, 64>
+end
+
+export record EquivocationVerifyInput
+  kind: Utf8<0, 64>
+  cluster_id: Utf8<0, 128>
+  authority_id: Utf8<0, 128>
+  view: UInt64
+  height: UInt64
+  proof_hash: Utf8<0, 256>
+  expected_proof_hash: Utf8<0, 64>
+  has_vote_a: Bool
+  has_vote_b: Bool
+  has_prop_a: Bool
+  has_prop_b: Bool
+  a_cluster_id: Utf8<0, 128>
+  a_actor_id: Utf8<0, 128>
+  a_phase: Utf8<0, 32>
+  a_view: UInt64
+  a_height: UInt64
+  a_target_digest: Utf8<0, 64>
+  a_val_digest: Utf8<0, 64>
+  b_cluster_id: Utf8<0, 128>
+  b_actor_id: Utf8<0, 128>
+  b_phase: Utf8<0, 32>
+  b_view: UInt64
+  b_height: UInt64
+  b_target_digest: Utf8<0, 64>
+  b_val_digest: Utf8<0, 64>
+  b_justify_view: UInt64
+end
+
+export record ObservedVoteSummary
+  index: Int64
+  phase: Utf8<0, 32>
+  view: UInt64
+  val_digest: Utf8<0, 64>
+  justify_view: UInt64
+end
+
+export record LockConflictMatch
+  index: Int64
+  prior_is_commit: Bool
+end
+
+export record SignerState
+  cluster_id: Utf8<0, 128>
+  quorum_mode: Utf8<0, 64>
+  authority_id: Utf8<0, 128>
+  authority_ids: Seq<Utf8<0, 128>, 0, 256>
+  highest_view: UInt64
+  committed_h: UInt64
+  head_commit_hash: Utf8<0, 64>
+  locked_qc: QCSummary
+end
+
+export record SignerVoteStep
+  state: SignerState
+  replay_slot: Bool
+end
+
+export record ClusterState
+  cluster_id: Utf8<0, 128>
+  quorum_mode: Utf8<0, 64>
+  authority_ids: Seq<Utf8<0, 128>, 0, 256>
+  quorum_size: Int64
+  max_faults: Int64
+  view: UInt64
+  height: UInt64
+  head_hash: Utf8<0, 64>
+  has_committed: Bool
+  last_committed_view: UInt64
+  locked_qc: QCSummary
+  has_pending: Bool
+  pending_view: UInt64
+  pending_prepare_target: Utf8<0, 64>
+  pending_value_digest: Utf8<0, 64>
+  pending_has_prepare_qc: Bool
+  pending_prepare_qc_view: UInt64
+  pending_prepare_qc_hash: Utf8<0, 64>
+  pending_prepare_voters: Set<Utf8<0, 128>, 256>
+  pending_commit_voters: Set<Utf8<0, 128>, 256>
+end
+
+export record ClusterProposalTemplate
+  view: UInt64
+  height: UInt64
+  prev_commit_hash: Utf8<0, 256>
+  state_root: Utf8<0, 256>
+  payload_hash: Utf8<0, 256>
+  timestamp_rfc3339: Utf8<0, 64>
+  attach_locked_qc: Bool
+  proposer_id: Utf8<0, 128>
+end
+
+export record ClusterVoteOutcome
+  state: ClusterState
+  form_prepare_qc: Bool
+  form_commit_qc: Bool
+  late_idempotent_prepare: Bool
+end
+
+export record ViewChangeQuorumItem
+  cluster_id: Utf8<0, 128>
+  quorum_mode: Utf8<0, 64>
+  new_view: UInt64
+  committed_height: UInt64
+  head_commit_hash: Utf8<0, 64>
+  voter_id: Utf8<0, 128>
+  has_locked_qc: Bool
+  locked_qc: QCSummary
+end
+
+pure fn genesis_hash() -> Utf8<0, 64>
+  "0000000000000000000000000000000000000000000000000000000000000000"
+end
+
+pure fn make_err(sentinel: Utf8<0, 64>, reason: Utf8<0, 1024>) -> ConsensusErr
+  ConsensusErr { sentinel: sentinel, reason: reason }
+end
+
+pure fn empty_qc_summary() -> QCSummary
+  QCSummary {
+    valid: false,
+    cluster_id: "",
+    quorum_mode: "",
+    phase: "",
+    view: 0u64,
+    height: 0u64,
+    prev_commit_hash: "",
+    state_root: "",
+    payload_hash: "",
+    timestamp_rfc3339: "",
+    val_digest: "",
+    qc_hash: ""
+  }
+end
+
+pure fn cat16(a: Utf8<0, 16>, b: Utf8<0, 16>) -> Utf8<0, 16>
+  let r: Result<Utf8<0, 16>, Unit> = a.concat(b)
+  match r Ok(s) -> s Err(_) -> a end
+end
+
+pure fn cat32(a: Utf8<0, 32>, b: Utf8<0, 32>) -> Utf8<0, 32>
+  let r: Result<Utf8<0, 32>, Unit> = a.concat(b)
+  match r Ok(s) -> s Err(_) -> a end
+end
+
+pure fn cat64(a: Utf8<0, 64>, b: Utf8<0, 64>) -> Utf8<0, 64>
+  let r: Result<Utf8<0, 64>, Unit> = a.concat(b)
+  match r Ok(s) -> s Err(_) -> a end
+end
+
+pure fn cat512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Utf8<0, 512>
+  let r: Result<Utf8<0, 512>, Unit> = a.concat(b)
+  match r Ok(s) -> s Err(_) -> a end
+end
+
+pure fn cat1024(a: Utf8<0, 1024>, b: Utf8<0, 1024>) -> Utf8<0, 1024>
+  let r: Result<Utf8<0, 1024>, Unit> = a.concat(b)
+  match r Ok(s) -> s Err(_) -> a end
+end
+
+pure fn cat4096_res(a: Utf8<0, 4096>, b: Utf8<0, 4096>) -> Result<Utf8<0, 4096>, Unit>
+  let r: Result<Utf8<0, 4096>, Unit> = a.concat(b)
+  r
+end
+
+pure fn set_add_128_256_res(s: Set<Utf8<0, 128>, 256>, x: Utf8<0, 128>) -> Result<Set<Utf8<0, 128>, 256>, Unit>
+  let r: Result<Set<Utf8<0, 128>, 256>, Unit> = s.add(x)
+  r
+end
+
+pure fn set_add_128_256(s: Set<Utf8<0, 128>, 256>, x: Utf8<0, 128>) -> Set<Utf8<0, 128>, 256>
+  let r: Result<Set<Utf8<0, 128>, 256>, Unit> = s.add(x)
+  match r Ok(ns) -> ns Err(_) -> s end
+end
+
+pure fn seq_append_conflict_1024(xs: Seq<LockConflictMatch, 0, 1024>, v: LockConflictMatch) -> Seq<LockConflictMatch, 0, 1024>
+  let r: Result<Seq<LockConflictMatch, 0, 1024>, Unit> = xs.append(v)
+  match r Ok(nxs) -> nxs Err(_) -> xs end
+end
+
+pure fn digit_utf8(d: UInt64) -> Utf8<0, 8>
+  if d == 0u64 then
+    return "0"
+  end
+  if d == 1u64 then
+    return "1"
+  end
+  if d == 2u64 then
+    return "2"
+  end
+  if d == 3u64 then
+    return "3"
+  end
+  if d == 4u64 then
+    return "4"
+  end
+  if d == 5u64 then
+    return "5"
+  end
+  if d == 6u64 then
+    return "6"
+  end
+  if d == 7u64 then
+    return "7"
+  end
+  if d == 8u64 then
+    return "8"
+  end
+  "9"
+end
+
+pure fn u64_to_dec(v: UInt64) -> Utf8<0, 32>
+  if v == 0u64 then
+    return "0"
+  end
+  repeat max_iters 24 with rem: UInt64 = v, acc: Utf8<0, 32> = ""
+    if rem == 0u64 then
+      break acc
+    end
+    let ch: Utf8<0, 8> = digit_utf8(rem % 10u64)
+    let next_rem: UInt64 = rem / 10u64
+    let next_acc: Utf8<0, 32> = cat32(ch, acc)
+    continue(next_rem, next_acc)
+  end
+end
+
+pure fn hex_nibble(n: UInt8) -> Utf8<0, 8>
+  if n < 10u8 then
+    return digit_utf8(n as UInt64)
+  end
+  if n == 10u8 then
+    return "a"
+  end
+  if n == 11u8 then
+    return "b"
+  end
+  if n == 12u8 then
+    return "c"
+  end
+  if n == 13u8 then
+    return "d"
+  end
+  if n == 14u8 then
+    return "e"
+  end
+  "f"
+end
+
+pure fn byte_to_u00xx(b: UInt8) -> Utf8<0, 16>
+  let hi: Utf8<0, 8> = hex_nibble((b >> 4u8) & 15u8)
+  let lo: Utf8<0, 8> = hex_nibble(b & 15u8)
+  let tail: Utf8<0, 16> = cat16(hi, lo)
+  cat16("\\u00", tail)
+end
+
+pure fn valid_identifier(s: Utf8<0, 1024>, max_len: Int64) -> Bool
+  let bl: Int64 = s.byte_len() as Int64
+  if bl <= 0i64 || bl > max_len then
+    return false
+  end
+  if !s.trim().eq(s) then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 1025 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let r_opt: Option<UInt32> = s.scalar_at(i)
+    if !r_opt.is_some() then
+      break false
+    end
+    let r: UInt32 = r_opt.unwrap_or(0u32)
+    if r < 0x20u32 || r == 0x7Fu32 then
+      break false
+    end
+    let next_i: UInt64 = i + 1u64
+    continue(next_i)
+  end
+end
+
+export pure fn valid_hex_hash(s: Utf8<0, 256>) -> Bool
+  if s.byte_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 65 with i: UInt64 = 0u64
+    if i >= 64u64 then
+      break true
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    let is_dig: Bool = b >= 48u8 && b <= 57u8
+    let is_hex: Bool = b >= 97u8 && b <= 102u8
+    if !is_dig && !is_hex then
+      break false
+    end
+    let next_i: UInt64 = i + 1u64
+    continue(next_i)
+  end
+end
+
+export pure fn validate_quorum_mode(mode: Utf8<0, 64>) -> Result<Unit, ConsensusErr>
+  if mode.eq("raft_majority") || mode.eq("hotstuff_bft") then
+    Ok(())
+  else
+    Err(make_err("ErrInvalidQuorumMode", mode))
+  end
+end
+
+export pure fn validate_vote_phase(phase: Utf8<0, 64>) -> Result<Unit, ConsensusErr>
+  if phase.eq("prepare") || phase.eq("commit") then
+    Ok(())
+  else
+    Err(make_err("ErrInvalidPhase", phase))
+  end
+end
+
+export pure fn quorum_size_for(n: Int64, mode: Utf8<0, 64>) -> Result<Int64, ConsensusErr>
+  if n <= 0i64 then
+    return Err(make_err("ErrEmptyAuthoritySet", "empty authority set"))
+  end
+  if mode.eq("raft_majority") then
+    return Ok((n / 2i64) + 1i64)
+  end
+  if mode.eq("hotstuff_bft") then
+    return Ok(n - ((n - 1i64) / 3i64))
+  end
+  Err(make_err("ErrInvalidQuorumMode", mode))
+end
+
+export pure fn max_faults_for(n: Int64, mode: Utf8<0, 64>) -> Result<Int64, ConsensusErr>
+  if n <= 0i64 then
+    return Err(make_err("ErrEmptyAuthoritySet", "empty authority set"))
+  end
+  if mode.eq("raft_majority") then
+    return Ok((n - 1i64) / 2i64)
+  end
+  if mode.eq("hotstuff_bft") then
+    return Ok((n - 1i64) / 3i64)
+  end
+  Err(make_err("ErrInvalidQuorumMode", mode))
+end
+
+export pure fn validate_cluster_id(id: Utf8<0, 1024>) -> Result<Unit, ConsensusErr>
+  if !valid_identifier(id, 128i64) then
+    return Err(make_err("ErrInvalidClusterID", id))
+  end
+  Ok(())
+end
+
+export pure fn validate_authority_id(id: Utf8<0, 1024>) -> Result<Unit, ConsensusErr>
+  if !valid_identifier(id, 128i64) then
+    return Err(make_err("ErrInvalidAuthority", cat1024("invalid authority ID ", id)))
+  end
+  Ok(())
+end
+
+export pure fn validate_authority_ids(ids: Seq<Utf8<0, 1024>, 0, 512>) -> Result<Unit, ConsensusErr>
+  let n: Int64 = ids.len() as Int64
+  if n == 0i64 then
+    return Err(make_err("ErrEmptyAuthoritySet", "authority set must be non-empty"))
+  end
+  if n > 256i64 then
+    return Err(make_err("ErrInvalidAuthority", "authority count exceeds max 256"))
+  end
+  let res: (Option<ConsensusErr>, Utf8<0, 1024>) = fold ids init (None<ConsensusErr>, "") max_steps 512 |acc, id, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if !valid_identifier(id, 128i64) then
+      fold_break((Some(make_err("ErrInvalidAuthority", cat1024("invalid authority ID ", id))), id))
+    end
+    if idx > 0u64 && id.eq(acc.1) then
+      fold_break((Some(make_err("ErrInvalidAuthority", cat1024("duplicate authority ID ", id))), id))
+    end
+    if idx > 0u64 && id < acc.1 then
+      fold_break((Some(make_err("ErrInvalidAuthority", "authority set is not canonically sorted")), id))
+    end
+    fold_continue((None<ConsensusErr>, id))
+  end
+  match res.0
+    Some(e) -> Err(e)
+    None -> Ok(())
+  end
+end
+
+export pure fn leader_id_for_view(ids: Seq<Utf8<0, 128>, 0, 256>, view: UInt64) -> Result<Utf8<0, 128>, ConsensusErr>
+  let n: UInt64 = ids.len()
+  if n == 0u64 then
+    return Err(make_err("ErrEmptyAuthoritySet", "authority set must be non-empty"))
+  end
+  let idx: UInt64 = view % n
+  Ok(ids.get(idx).unwrap_or(""))
+end
+
+pure fn validate_timestamp_flags(ts_is_zero: Bool, ts_offset_nz: Bool, ts_year: Int64) -> Result<Unit, ConsensusErr>
+  if ts_is_zero then
+    return Err(make_err("ErrInvalidTimestamp", "zero timestamp"))
+  end
+  if ts_offset_nz then
+    return Err(make_err("ErrInvalidTimestamp", "non-UTC offset"))
+  end
+  if ts_year < 1i64 || ts_year > 9999i64 then
+    return Err(make_err("ErrInvalidTimestamp", "year out of RFC3339 range"))
+  end
+  Ok(())
+end
+
+export pure fn validate_commit_header_fields(
+  cluster_id: Utf8<0, 1024>,
+  mode: Utf8<0, 64>,
+  height: UInt64,
+  prev_hash: Utf8<0, 256>,
+  state_root: Utf8<0, 256>,
+  payload_hash: Utf8<0, 256>,
+  ts_is_zero: Bool,
+  ts_offset_nz: Bool,
+  ts_year: Int64
+) -> Result<Unit, ConsensusErr>
+  validate_cluster_id(cluster_id)?
+  validate_quorum_mode(mode)?
+  if height == 0u64 then
+    return Err(make_err("ErrHeader", "height must be >= 1"))
+  end
+  if !valid_hex_hash(prev_hash) then
+    return Err(make_err("ErrInvalidHash", "prev_commit_hash"))
+  end
+  if height == 1u64 && !prev_hash.eq(genesis_hash()) then
+    return Err(make_err("ErrHeader", "height 1 must reference genesis prev commit hash"))
+  end
+  if height > 1u64 && prev_hash.eq(genesis_hash()) then
+    return Err(make_err("ErrHeader", "height > 1 cannot reference genesis prev commit hash"))
+  end
+  if !valid_hex_hash(state_root) then
+    return Err(make_err("ErrInvalidHash", "state_root"))
+  end
+  if !valid_hex_hash(payload_hash) then
+    return Err(make_err("ErrInvalidHash", "payload_hash"))
+  end
+  validate_timestamp_flags(ts_is_zero, ts_offset_nz, ts_year)
+end
+
+pure fn validate_phase_justification(
+  phase: Utf8<0, 64>,
+  view: UInt64,
+  justify_view: UInt64,
+  justify_qc_hash: Utf8<0, 256>
+) -> Result<Unit, ConsensusErr>
+  validate_vote_phase(phase)?
+  if phase.eq("prepare") then
+    if justify_qc_hash.eq("") then
+      if justify_view != 0u64 then
+        return Err(make_err("ErrHeader", "justify_view must be 0 when justify_qc_hash is empty"))
+      end
+      return Ok(())
+    end
+    if !valid_hex_hash(justify_qc_hash) then
+      return Err(make_err("ErrInvalidHash", "justify_qc_hash"))
+    end
+    if justify_view >= view then
+      return Err(make_err("ErrHeader", "prepare justify_view must be < view"))
+    end
+    return Ok(())
+  end
+  if !valid_hex_hash(justify_qc_hash) then
+    return Err(make_err("ErrInvalidHash", "commit vote requires valid prepare justify_qc_hash"))
+  end
+  if justify_view != view then
+    return Err(make_err("ErrHeader", "commit justify_view must equal view"))
+  end
+  Ok(())
+end
+
+export pure fn validate_qc_header(qc: QCHeaderInput) -> Result<Unit, ConsensusErr>
+  match validate_commit_header_fields(qc.cluster_id, qc.quorum_mode, qc.height, qc.prev_commit_hash, qc.state_root, qc.payload_hash, qc.ts_is_zero, qc.ts_offset_nz, qc.ts_year)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidQuorumCert", cat1024(e.sentinel, cat1024(": ", e.reason)))) end
+  end
+  match validate_phase_justification(qc.phase, qc.view, qc.justify_view, qc.justify_qc_hash)
+    Ok(_) -> Ok(())
+    Err(e) -> Err(make_err("ErrInvalidQuorumCert", cat1024(e.sentinel, cat1024(": ", e.reason))))
+  end
+end
+
+export pure fn validate_proposal_header(p: ProposalHeaderInput) -> Result<Unit, ConsensusErr>
+  match validate_commit_header_fields(p.cluster_id, p.quorum_mode, p.height, p.prev_commit_hash, p.state_root, p.payload_hash, p.ts_is_zero, p.ts_offset_nz, p.ts_year)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidProposal", cat1024(e.sentinel, cat1024(": ", e.reason)))) end
+  end
+  match validate_authority_id(p.proposer_id)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidProposal", e.reason)) end
+  end
+  if p.has_justify_qc then
+    match validate_qc_header(p.justify_qc)
+      Ok(_) -> ()
+      Err(e) -> do return Err(make_err("ErrInvalidProposal", cat1024("justify_qc: ", e.reason))) end
+    end
+    if !p.justify_qc.phase.eq("prepare") || p.justify_qc.view >= p.view then
+      return Err(make_err("ErrInvalidProposal", "invalid justify_qc phase or view"))
+    end
+  end
+  Ok(())
+end
+
+export pure fn validate_vote_header(v: VoteHeaderInput) -> Result<Unit, ConsensusErr>
+  match validate_commit_header_fields(v.cluster_id, v.quorum_mode, v.height, v.prev_commit_hash, v.state_root, v.payload_hash, v.ts_is_zero, v.ts_offset_nz, v.ts_year)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidVote", cat1024(e.sentinel, cat1024(": ", e.reason)))) end
+  end
+  match validate_phase_justification(v.phase, v.view, v.justify_view, v.justify_qc_hash)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidVote", cat1024(e.sentinel, cat1024(": ", e.reason)))) end
+  end
+  match validate_authority_id(v.voter_id)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidVote", e.reason)) end
+  end
+  if !v.check_justify_presence then
+    return Ok(())
+  end
+  if v.phase.eq("prepare") then
+    if !v.has_justify_qc && (v.justify_view != 0u64 || !v.justify_qc_hash.eq("")) then
+      return Err(make_err("ErrInvalidVote", "unauthenticated justify_view/justify_qc_hash without justify_qc"))
+    end
+    if v.has_justify_qc then
+      if v.justify_view != v.justify_qc_actual_view || !v.justify_qc_hash.eq(v.justify_qc_actual_hash) then
+        return Err(make_err("ErrInvalidVote", "justify_view/justify_qc_hash does not match justify_qc"))
+      end
+    end
+    return Ok(())
+  end
+  if !v.has_justify_qc then
+    return Err(make_err("ErrInvalidVote", "commit vote requires prepare justify_qc"))
+  end
+  if v.justify_view != v.justify_qc_actual_view || !v.justify_qc_hash.eq(v.justify_qc_actual_hash) then
+    return Err(make_err("ErrInvalidVote", "commit justify_view/justify_qc_hash does not match justify_qc"))
+  end
+  Ok(())
+end
+
+export pure fn validate_view_change_header(vc: ViewChangeHeaderInput) -> Result<Unit, ConsensusErr>
+  match validate_cluster_id(vc.cluster_id)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidViewChange", e.reason)) end
+  end
+  match validate_quorum_mode(vc.quorum_mode)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidViewChange", e.reason)) end
+  end
+  if vc.new_view == 0u64 then
+    return Err(make_err("ErrInvalidViewChange", "new_view must be >= 1"))
+  end
+  if !valid_hex_hash(vc.head_commit_hash) then
+    return Err(make_err("ErrInvalidViewChange", "head_commit_hash: invalid hash"))
+  end
+  if vc.committed_height == 0u64 && !vc.head_commit_hash.eq(genesis_hash()) then
+    return Err(make_err("ErrInvalidViewChange", "committed_height 0 must reference genesis hash"))
+  end
+  if vc.committed_height > 0u64 && vc.head_commit_hash.eq(genesis_hash()) then
+    return Err(make_err("ErrInvalidViewChange", "committed_height > 0 cannot reference genesis hash"))
+  end
+  if vc.has_locked_qc then
+    match validate_qc_header(vc.locked_qc)
+      Ok(_) -> ()
+      Err(e) -> do return Err(make_err("ErrInvalidViewChange", cat1024("locked_qc: ", e.reason))) end
+    end
+    if !vc.locked_qc.phase.eq("prepare") || vc.locked_qc.view >= vc.new_view then
+      return Err(make_err("ErrInvalidViewChange", "locked_qc must be PhasePrepare with view < new_view"))
+    end
+  end
+  match validate_authority_id(vc.voter_id)
+    Ok(_) -> Ok(())
+    Err(e) -> Err(make_err("ErrInvalidViewChange", e.reason))
+  end
+end
+
+export pure fn validate_qc_signers_order(
+  authority_ids: Seq<Utf8<0, 128>, 0, 256>,
+  mode: Utf8<0, 64>,
+  signer_ids: Seq<Utf8<0, 128>, 0, 512>
+) -> Result<Unit, ConsensusErr>
+  let req_quorum: Int64 = quorum_size_for(authority_ids.len() as Int64, mode)?
+  let auth_set: Set<Utf8<0, 128>, 256> = fold authority_ids init (set_new<Utf8<0, 128>, 256>()) max_steps 256 |acc, aid, idx|
+    fold_continue(set_add_128_256(acc, aid))
+  end
+  let seen0: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+  let res: (Option<ConsensusErr>, Set<Utf8<0, 128>, 256>, Utf8<0, 128>, Bool) = fold signer_ids init (None<ConsensusErr>, seen0, "", false) max_steps 512 |acc, id128, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if !valid_identifier(id128, 128i64) then
+      fold_break((Some(make_err("ErrUnknownAuthority", id128)), acc.1, acc.2, acc.3))
+    end
+    if acc.1.has(id128) then
+      fold_break((Some(make_err("ErrDuplicateSigner", id128)), acc.1, acc.2, acc.3))
+    end
+    let unsorted: Bool = acc.3 || (idx > 0u64 && id128 < acc.2)
+    let added_opt: Option<Set<Utf8<0, 128>, 256>> = match set_add_128_256_res(acc.1, id128)
+      Ok(ns) -> Some(ns)
+      Err(_) -> None<Set<Utf8<0, 128>, 256>>
+    end
+    if !added_opt.is_some() then
+      fold_break((Some(make_err("ErrInvalidQuorumCert", "signer count exceeds max 256")), acc.1, acc.2, acc.3))
+    end
+    let next_seen: Set<Utf8<0, 128>, 256> = added_opt.unwrap_or(acc.1)
+    fold_continue((None<ConsensusErr>, next_seen, id128, unsorted))
+  end
+  match res.0
+    Some(e) -> do return Err(e) end
+    None -> ()
+  end
+  if res.3 then
+    return Err(make_err("ErrUnsortedSigners", "signatures must be strictly sorted by authority ID"))
+  end
+  let unk: Option<ConsensusErr> = fold signer_ids init None<ConsensusErr> max_steps 512 |acc, id128, idx|
+    if acc.is_some() then fold_break(acc) end
+    if !auth_set.has(id128) then
+      fold_break(Some(make_err("ErrUnknownAuthority", id128)))
+    else
+      fold_continue(None<ConsensusErr>)
+    end
+  end
+  match unk
+    Some(e) -> do return Err(e) end
+    None -> ()
+  end
+  if (signer_ids.len() as Int64) < req_quorum then
+    return Err(make_err("ErrInsufficientQuorum", "insufficient quorum signatures"))
+  end
+  Ok(())
+end
+
+export pure fn verify_justify_qc_link(j: JustifyLinkInput) -> Result<Unit, ConsensusErr>
+  if j.depth > 64i64 then
+    return Err(make_err("ErrInvalidQuorumCert", "justify_qc chain exceeds max depth 64"))
+  end
+  if j.phase.eq("prepare") then
+    if !j.has_justify_qc then
+      if j.justify_view != 0u64 || !j.justify_qc_hash.eq("") then
+        return Err(make_err("ErrInvalidQuorumCert", "unauthenticated justify_view/justify_qc_hash without justify_qc"))
+      end
+      return Ok(())
+    end
+    if !j.jqc_phase.eq("prepare") then
+      return Err(make_err("ErrInvalidQuorumCert", "prepare justify_qc must have prepare phase"))
+    end
+    if !j.jqc_cluster_id.eq(j.cluster_id) || !j.jqc_mode.eq(j.quorum_mode) || j.jqc_height != j.height || j.jqc_view >= j.view then
+      return Err(make_err("ErrInvalidQuorumCert", "prepare justify_qc metadata or view mismatch"))
+    end
+    if !j.jqc_val_digest.eq(j.val_digest) then
+      return Err(make_err("ErrSafetyLockViolation", "justify_qc value does not match target value"))
+    end
+    if j.justify_view != j.jqc_view || !j.justify_qc_hash.eq(j.jqc_hash) then
+      return Err(make_err("ErrInvalidQuorumCert", "justify_view/justify_qc_hash does not match justify_qc"))
+    end
+    return Ok(())
+  end
+  if j.phase.eq("commit") then
+    if !j.has_justify_qc then
+      return Err(make_err("ErrInvalidQuorumCert", "commit phase requires verified prepare justify_qc"))
+    end
+    if !j.jqc_phase.eq("prepare") then
+      return Err(make_err("ErrInvalidQuorumCert", "commit justify_qc phase must be prepare"))
+    end
+    if !j.jqc_cluster_id.eq(j.cluster_id) || !j.jqc_mode.eq(j.quorum_mode) || j.jqc_height != j.height || j.jqc_view != j.view then
+      return Err(make_err("ErrInvalidQuorumCert", "commit justify_qc metadata/view mismatch"))
+    end
+    if !j.jqc_val_digest.eq(j.val_digest) then
+      return Err(make_err("ErrSafetyLockViolation", "commit justify_qc value mismatch"))
+    end
+    if j.justify_view != j.jqc_view || !j.justify_qc_hash.eq(j.jqc_hash) then
+      return Err(make_err("ErrInvalidQuorumCert", "commit justify_view/justify_qc_hash does not match justify_qc"))
+    end
+    return Ok(())
+  end
+  Err(make_err("ErrInvalidPhase", j.phase))
+end
+
+export pure fn verify_proposal_justify_link(
+  cluster_id: Utf8<0, 128>,
+  mode: Utf8<0, 64>,
+  view: UInt64,
+  height: UInt64,
+  val_digest: Utf8<0, 64>,
+  jqc_phase: Utf8<0, 64>,
+  jqc_cluster_id: Utf8<0, 128>,
+  jqc_mode: Utf8<0, 64>,
+  jqc_view: UInt64,
+  jqc_height: UInt64,
+  jqc_val_digest: Utf8<0, 64>
+) -> Result<Unit, ConsensusErr>
+  if !jqc_phase.eq("prepare") then
+    return Err(make_err("ErrInvalidProposal", "justify_qc must be prepare QC"))
+  end
+  if !jqc_cluster_id.eq(cluster_id) || !jqc_mode.eq(mode) || jqc_height != height || jqc_view >= view then
+    return Err(make_err("ErrInvalidProposal", "justify_qc metadata or view mismatch"))
+  end
+  if !jqc_val_digest.eq(val_digest) then
+    return Err(make_err("ErrSafetyLockViolation", "proposal value differs from justify_qc"))
+  end
+  Ok(())
+end
+
+export pure fn verify_epoch_commit_meta(c: EpochCommitMetaInput) -> Result<Unit, ConsensusErr>
+  if !valid_hex_hash(c.commit_hash) || !c.computed_commit_hash.eq(c.commit_hash) then
+    return Err(make_err("ErrInvalidEpochCommit", "commit hash mismatch"))
+  end
+  if !c.prep_phase.eq("prepare") then
+    return Err(make_err("ErrInvalidEpochCommit", "missing or invalid prepare_qc phase"))
+  end
+  if !c.prep_val_digest.eq(c.val_digest) || c.prep_view != c.view then
+    return Err(make_err("ErrInvalidEpochCommit", "prepare_qc does not match commit view/value"))
+  end
+  Ok(())
+end
+
+export pure fn verify_epoch_subchain_meta(
+  anchor_prev_hash: Utf8<0, 256>,
+  start_height: UInt64,
+  has_prev_meta: Bool,
+  prev_cluster_id: Utf8<0, 128>,
+  prev_mode: Utf8<0, 64>,
+  prev_view: UInt64,
+  commits: Seq<EpochCommitMetaInput, 0, 1024>
+) -> Result<Unit, ConsensusErr>
+  if start_height == 0u64 || !valid_hex_hash(anchor_prev_hash) then
+    return Err(make_err("ErrBrokenEpochChain", "invalid anchor height or hash"))
+  end
+  if start_height == 1u64 && !anchor_prev_hash.eq(genesis_hash()) then
+    return Err(make_err("ErrBrokenEpochChain", "height 1 anchor must be genesis prev commit hash"))
+  end
+  if start_height > 1u64 && anchor_prev_hash.eq(genesis_hash()) then
+    return Err(make_err("ErrBrokenEpochChain", "height > 1 anchor cannot be genesis prev commit hash"))
+  end
+  if commits.len() == 0u64 then
+    return Err(make_err("ErrEmptyEpochChain", "epoch commit chain is empty"))
+  end
+  let first: EpochCommitMetaInput = commits.get(0u64).unwrap_or(EpochCommitMetaInput { cluster_id: "", quorum_mode: "", view: 0u64, height: 0u64, prev_commit_hash: "", commit_hash: "", computed_commit_hash: "", val_digest: "", prep_phase: "", prep_view: 0u64, prep_val_digest: "" })
+  verify_epoch_commit_meta(first)?
+  if first.height != start_height || !first.prev_commit_hash.eq(anchor_prev_hash) then
+    return Err(make_err("ErrBrokenEpochChain", "start height or prev_commit_hash mismatch"))
+  end
+  if has_prev_meta then
+    if !first.cluster_id.eq(prev_cluster_id) then
+      return Err(make_err("ErrBrokenEpochChain", "cluster ID changed"))
+    end
+    if !first.quorum_mode.eq(prev_mode) then
+      return Err(make_err("ErrBrokenEpochChain", "quorum mode changed"))
+    end
+    if first.view < prev_view then
+      return Err(make_err("ErrBrokenEpochChain", "view regressed"))
+    end
+  end
+  let res: (Option<ConsensusErr>, EpochCommitMetaInput) = fold commits init (None<ConsensusErr>, first) max_steps 1024 |acc, curr, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if idx == 0u64 then
+      fold_continue((None<ConsensusErr>, curr))
+    end
+    let ver: Option<ConsensusErr> = match verify_epoch_commit_meta(curr)
+      Ok(_) -> None<ConsensusErr>
+      Err(e) -> Some(e)
+    end
+    if ver.is_some() then
+      fold_break((ver, curr))
+    end
+    if !curr.cluster_id.eq(acc.1.cluster_id) then
+      fold_break((Some(make_err("ErrBrokenEpochChain", "cluster ID changed")), curr))
+    end
+    if !curr.quorum_mode.eq(acc.1.quorum_mode) then
+      fold_break((Some(make_err("ErrBrokenEpochChain", "quorum mode changed")), curr))
+    end
+    if curr.height != acc.1.height + 1u64 then
+      fold_break((Some(make_err("ErrBrokenEpochChain", "non-contiguous height")), curr))
+    end
+    if curr.view < acc.1.view then
+      fold_break((Some(make_err("ErrBrokenEpochChain", "view regressed")), curr))
+    end
+    if !curr.prev_commit_hash.eq(acc.1.commit_hash) then
+      fold_break((Some(make_err("ErrBrokenEpochChain", "prev_commit_hash mismatch")), curr))
+    end
+    fold_continue((None<ConsensusErr>, curr))
+  end
+  match res.0
+    Some(e) -> Err(e)
+    None -> Ok(())
+  end
+end
+
+export pure fn verify_equivocation_meta(ev: EquivocationVerifyInput) -> Result<Unit, ConsensusErr>
+  validate_cluster_id(ev.cluster_id)?
+  validate_authority_id(ev.authority_id)?
+  if ev.height == 0u64 then
+    return Err(make_err("ErrInvalidEquivocation", "height must be >= 1"))
+  end
+  if !valid_hex_hash(ev.proof_hash) then
+    return Err(make_err("ErrInvalidEquivocation", "invalid proof_hash"))
+  end
+  if ev.kind.eq("vote") then
+    if !ev.has_vote_a || !ev.has_vote_b || ev.has_prop_a || ev.has_prop_b then
+      return Err(make_err("ErrInvalidEquivocation", "vote equivocation requires VoteA and VoteB only"))
+    end
+    let m1: Bool = ev.a_cluster_id.eq(ev.cluster_id) && ev.b_cluster_id.eq(ev.cluster_id) && ev.a_actor_id.eq(ev.authority_id) && ev.b_actor_id.eq(ev.authority_id)
+    let m2: Bool = ev.a_phase.eq(ev.b_phase) && ev.a_view == ev.view && ev.b_view == ev.view && ev.a_height == ev.height && ev.b_height == ev.height
+    if !m1 || !m2 then
+      return Err(make_err("ErrInvalidEquivocation", "vote metadata mismatch"))
+    end
+    if ev.a_target_digest.eq(ev.b_target_digest) then
+      return Err(make_err("ErrInvalidEquivocation", "conflicting votes have identical digest"))
+    end
+    if !ev.expected_proof_hash.eq(ev.proof_hash) then
+      return Err(make_err("ErrInvalidEquivocation", "proof hash mismatch"))
+    end
+    return Ok(())
+  end
+  if ev.kind.eq("lock_violation") then
+    if !ev.has_vote_a || !ev.has_vote_b || ev.has_prop_a || ev.has_prop_b then
+      return Err(make_err("ErrInvalidEquivocation", "lock violation requires VoteA and VoteB only"))
+    end
+    if !ev.a_phase.eq("commit") then
+      return Err(make_err("ErrInvalidEquivocation", "vote_a must be commit"))
+    end
+    let m1: Bool = ev.a_cluster_id.eq(ev.cluster_id) && ev.b_cluster_id.eq(ev.cluster_id) && ev.a_actor_id.eq(ev.authority_id) && ev.b_actor_id.eq(ev.authority_id)
+    let m2: Bool = ev.a_height == ev.height && ev.b_height == ev.height && ev.b_view == ev.view && ev.b_view > ev.a_view
+    if !m1 || !m2 then
+      return Err(make_err("ErrInvalidEquivocation", "lock violation metadata or view ordering invalid"))
+    end
+    if ev.a_val_digest.eq(ev.b_val_digest) then
+      return Err(make_err("ErrInvalidEquivocation", "lock violation votes agree on value"))
+    end
+    if ev.b_justify_view > ev.a_view then
+      return Err(make_err("ErrInvalidEquivocation", "vote_b justified by higher view"))
+    end
+    if !ev.expected_proof_hash.eq(ev.proof_hash) then
+      return Err(make_err("ErrInvalidEquivocation", "proof hash mismatch"))
+    end
+    return Ok(())
+  end
+  if ev.kind.eq("proposal") then
+    if !ev.has_prop_a || !ev.has_prop_b || ev.has_vote_a || ev.has_vote_b then
+      return Err(make_err("ErrInvalidEquivocation", "proposal equivocation requires ProposalA and ProposalB only"))
+    end
+    let m1: Bool = ev.a_cluster_id.eq(ev.cluster_id) && ev.b_cluster_id.eq(ev.cluster_id) && ev.a_actor_id.eq(ev.authority_id) && ev.b_actor_id.eq(ev.authority_id)
+    let m2: Bool = ev.a_view == ev.view && ev.b_view == ev.view && ev.a_height == ev.height && ev.b_height == ev.height
+    if !m1 || !m2 then
+      return Err(make_err("ErrInvalidEquivocation", "proposal metadata mismatch"))
+    end
+    if ev.a_target_digest.eq(ev.b_target_digest) then
+      return Err(make_err("ErrInvalidEquivocation", "conflicting proposals have identical digest"))
+    end
+    if !ev.expected_proof_hash.eq(ev.proof_hash) then
+      return Err(make_err("ErrInvalidEquivocation", "proof hash mismatch"))
+    end
+    return Ok(())
+  end
+  Err(make_err("ErrInvalidEquivocation", "unknown kind"))
+end
+
+pure fn json_escape_char(b: UInt8) -> Utf8<0, 16>
+  if b == 34u8 then
+    return "\\\""
+  end
+  if b == 92u8 then
+    return "\\\\"
+  end
+  if b == 60u8 then
+    return "\\u003c"
+  end
+  if b == 62u8 then
+    return "\\u003e"
+  end
+  if b == 38u8 then
+    return "\\u0026"
+  end
+  if b == 8u8 then
+    return "\\b"
+  end
+  if b == 9u8 then
+    return "\\t"
+  end
+  if b == 10u8 then
+    return "\\n"
+  end
+  if b == 12u8 then
+    return "\\f"
+  end
+  if b == 13u8 then
+    return "\\r"
+  end
+  byte_to_u00xx(b)
+end
+
+pure fn needs_json_escape(s: Utf8<0, 1024>) -> Bool
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 1025 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let r: UInt32 = s.scalar_at(i).unwrap_or(0u32)
+    if r < 0x20u32 || r == 34u32 || r == 92u32 || r == 60u32 || r == 62u32 || r == 38u32 || r == 0x2028u32 || r == 0x2029u32 then
+      break true
+    end
+    let next_i: UInt64 = i + 1u64
+    continue(next_i)
+  end
+end
+
+export pure fn format_json_string_ascii(s: Utf8<0, 1024>) -> Result<Utf8<0, 4096>, Unit>
+  if !needs_json_escape(s) then
+    let q: Utf8<0, 4096> = cat4096_res("\"", s)?
+    return cat4096_res(q, "\"")
+  end
+  let n: UInt64 = s.scalar_len()
+  let u28: Utf8<0, 1024> = "\\u2028"
+  let u29: Utf8<0, 1024> = "\\u2029"
+  let res: (Bool, Utf8<0, 4096>) = repeat max_iters 1025 with i: UInt64 = 0u64, acc: Utf8<0, 4096> = ""
+    if i >= n then
+      break (true, acc)
+    end
+    let r: UInt32 = s.scalar_at(i).unwrap_or(0u32)
+    let mut piece: Utf8<0, 1024> = ""
+    if r == 0x2028u32 then
+      piece = u28
+    else
+      if r == 0x2029u32 then
+        piece = u29
+      else
+        if r < 0x20u32 || r == 34u32 || r == 92u32 || r == 60u32 || r == 62u32 || r == 38u32 then
+          piece = json_escape_char(r as UInt8)
+        else
+          let sr: Result<Utf8<0, 1024>, Unit> = s.scalar_slice(i, i + 1u64)
+          piece = match sr Ok(ch) -> ch Err(_) -> "" end
+        end
+      end
+    end
+    let step: Option<Utf8<0, 4096>> = match cat4096_res(acc, piece)
+      Ok(v) -> Some(v)
+      Err(_) -> None<Utf8<0, 4096>>
+    end
+    if !step.is_some() then
+      break (false, acc)
+    end
+    let next_acc: Utf8<0, 4096> = step.unwrap_or(acc)
+    let next_i: UInt64 = i + 1u64
+    continue(next_i, next_acc)
+  end
+  if !res.0 then
+    return Err(())
+  end
+  let q: Utf8<0, 4096> = cat4096_res("\"", res.1)?
+  cat4096_res(q, "\"")
+end
+
+pure fn kv_str(k: Utf8<0, 64>, v_json: Utf8<0, 4096>) -> Result<Utf8<0, 4096>, Unit>
+  let p1: Utf8<0, 4096> = cat4096_res("\"", k)?
+  let p2: Utf8<0, 4096> = cat4096_res(p1, "\":")?
+  cat4096_res(p2, v_json)
+end
+
+export pure fn format_value_header_payload(
+  domain: Utf8<0, 64>,
+  cluster_id_json: Utf8<0, 512>,
+  mode_json: Utf8<0, 128>,
+  height: UInt64,
+  prev_hash_json: Utf8<0, 256>,
+  state_root_json: Utf8<0, 256>,
+  payload_hash_json: Utf8<0, 256>,
+  ts_rfc3339: Utf8<0, 64>
+) -> Result<Utf8<0, 4096>, Unit>
+  let k1: Utf8<0, 4096> = kv_str("cluster_id", cluster_id_json)?
+  let k2: Utf8<0, 4096> = kv_str("quorum_mode", mode_json)?
+  let k3: Utf8<0, 4096> = kv_str("prev_commit_hash", prev_hash_json)?
+  let k4: Utf8<0, 4096> = kv_str("state_root", state_root_json)?
+  let k5: Utf8<0, 4096> = kv_str("payload_hash", payload_hash_json)?
+  let mut out: Utf8<0, 4096> = cat4096_res(domain, "{")?
+  out = cat4096_res(out, k1)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k2)?
+  out = cat4096_res(out, ",\"height\":")?
+  out = cat4096_res(out, u64_to_dec(height))?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k3)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k4)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k5)?
+  out = cat4096_res(out, ",\"timestamp_utc\":\"")?
+  out = cat4096_res(out, ts_rfc3339)?
+  cat4096_res(out, "\"}")
+end
+
+export pure fn format_qc_header_payload(
+  domain: Utf8<0, 64>,
+  cluster_id_json: Utf8<0, 512>,
+  mode_json: Utf8<0, 128>,
+  phase_json: Utf8<0, 128>,
+  view: UInt64,
+  height: UInt64,
+  prev_hash_json: Utf8<0, 256>,
+  state_root_json: Utf8<0, 256>,
+  payload_hash_json: Utf8<0, 256>,
+  ts_rfc3339: Utf8<0, 64>,
+  justify_view: UInt64,
+  justify_qc_hash_json: Utf8<0, 256>,
+  has_justify_qc_hash: Bool
+) -> Result<Utf8<0, 4096>, Unit>
+  let k1: Utf8<0, 4096> = kv_str("cluster_id", cluster_id_json)?
+  let k2: Utf8<0, 4096> = kv_str("quorum_mode", mode_json)?
+  let k3: Utf8<0, 4096> = kv_str("phase", phase_json)?
+  let k4: Utf8<0, 4096> = kv_str("prev_commit_hash", prev_hash_json)?
+  let k5: Utf8<0, 4096> = kv_str("state_root", state_root_json)?
+  let k6: Utf8<0, 4096> = kv_str("payload_hash", payload_hash_json)?
+  let mut out: Utf8<0, 4096> = cat4096_res(domain, "{")?
+  out = cat4096_res(out, k1)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k2)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k3)?
+  out = cat4096_res(out, ",\"view\":")?
+  out = cat4096_res(out, u64_to_dec(view))?
+  out = cat4096_res(out, ",\"height\":")?
+  out = cat4096_res(out, u64_to_dec(height))?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k4)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k5)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k6)?
+  out = cat4096_res(out, ",\"timestamp_utc\":\"")?
+  out = cat4096_res(out, ts_rfc3339)?
+  out = cat4096_res(out, "\"")?
+  if justify_view != 0u64 then
+    out = cat4096_res(out, ",\"justify_view\":")?
+    out = cat4096_res(out, u64_to_dec(justify_view))?
+  end
+  if has_justify_qc_hash then
+    let kj: Utf8<0, 4096> = kv_str("justify_qc_hash", justify_qc_hash_json)?
+    out = cat4096_res(out, ",")?
+    out = cat4096_res(out, kj)?
+  end
+  cat4096_res(out, "}")
+end
+
+export pure fn format_proposal_transcript(
+  cluster_id_json: Utf8<0, 512>,
+  mode_json: Utf8<0, 128>,
+  view: UInt64,
+  height: UInt64,
+  prev_hash_json: Utf8<0, 256>,
+  state_root_json: Utf8<0, 256>,
+  payload_hash_json: Utf8<0, 256>,
+  ts_rfc3339: Utf8<0, 64>,
+  justify_view: UInt64,
+  justify_qc_hash_json: Utf8<0, 256>,
+  has_justify_qc_hash: Bool,
+  proposer_id_json: Utf8<0, 512>
+) -> Result<Utf8<0, 4096>, Unit>
+  let k1: Utf8<0, 4096> = kv_str("cluster_id", cluster_id_json)?
+  let k2: Utf8<0, 4096> = kv_str("quorum_mode", mode_json)?
+  let k3: Utf8<0, 4096> = kv_str("prev_commit_hash", prev_hash_json)?
+  let k4: Utf8<0, 4096> = kv_str("state_root", state_root_json)?
+  let k5: Utf8<0, 4096> = kv_str("payload_hash", payload_hash_json)?
+  let kp: Utf8<0, 4096> = kv_str("proposer_id", proposer_id_json)?
+  let mut out: Utf8<0, 4096> = cat4096_res("{", k1)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k2)?
+  out = cat4096_res(out, ",\"view\":")?
+  out = cat4096_res(out, u64_to_dec(view))?
+  out = cat4096_res(out, ",\"height\":")?
+  out = cat4096_res(out, u64_to_dec(height))?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k3)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k4)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k5)?
+  out = cat4096_res(out, ",\"timestamp_utc\":\"")?
+  out = cat4096_res(out, ts_rfc3339)?
+  out = cat4096_res(out, "\"")?
+  if justify_view != 0u64 then
+    out = cat4096_res(out, ",\"justify_view\":")?
+    out = cat4096_res(out, u64_to_dec(justify_view))?
+  end
+  if has_justify_qc_hash then
+    let kj: Utf8<0, 4096> = kv_str("justify_qc_hash", justify_qc_hash_json)?
+    out = cat4096_res(out, ",")?
+    out = cat4096_res(out, kj)?
+  end
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, kp)?
+  cat4096_res(out, "}")
+end
+
+export pure fn format_view_change_transcript(
+  cluster_id_json: Utf8<0, 512>,
+  mode_json: Utf8<0, 128>,
+  new_view: UInt64,
+  committed_height: UInt64,
+  head_commit_hash_json: Utf8<0, 256>,
+  locked_qc_view: UInt64,
+  locked_qc_hash_json: Utf8<0, 256>,
+  has_locked_qc_hash: Bool,
+  voter_id_json: Utf8<0, 512>
+) -> Result<Utf8<0, 4096>, Unit>
+  let k1: Utf8<0, 4096> = kv_str("cluster_id", cluster_id_json)?
+  let k2: Utf8<0, 4096> = kv_str("quorum_mode", mode_json)?
+  let k3: Utf8<0, 4096> = kv_str("head_commit_hash", head_commit_hash_json)?
+  let kv: Utf8<0, 4096> = kv_str("voter_id", voter_id_json)?
+  let mut out: Utf8<0, 4096> = cat4096_res("{", k1)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k2)?
+  out = cat4096_res(out, ",\"new_view\":")?
+  out = cat4096_res(out, u64_to_dec(new_view))?
+  out = cat4096_res(out, ",\"committed_height\":")?
+  out = cat4096_res(out, u64_to_dec(committed_height))?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k3)?
+  if locked_qc_view != 0u64 then
+    out = cat4096_res(out, ",\"locked_qc_view\":")?
+    out = cat4096_res(out, u64_to_dec(locked_qc_view))?
+  end
+  if has_locked_qc_hash then
+    let kl: Utf8<0, 4096> = kv_str("locked_qc_hash", locked_qc_hash_json)?
+    out = cat4096_res(out, ",")?
+    out = cat4096_res(out, kl)?
+  end
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, kv)?
+  cat4096_res(out, "}")
+end
+
+export pure fn format_equivocation_payload(
+  domain: Utf8<0, 64>,
+  kind_json: Utf8<0, 128>,
+  cluster_id_json: Utf8<0, 512>,
+  authority_id_json: Utf8<0, 512>,
+  view: UInt64,
+  height: UInt64,
+  digest_a_json: Utf8<0, 256>,
+  digest_b_json: Utf8<0, 256>
+) -> Result<Utf8<0, 4096>, Unit>
+  let k1: Utf8<0, 4096> = kv_str("kind", kind_json)?
+  let k2: Utf8<0, 4096> = kv_str("cluster_id", cluster_id_json)?
+  let k3: Utf8<0, 4096> = kv_str("authority_id", authority_id_json)?
+  let k4: Utf8<0, 4096> = kv_str("digest_a", digest_a_json)?
+  let k5: Utf8<0, 4096> = kv_str("digest_b", digest_b_json)?
+  let mut out: Utf8<0, 4096> = cat4096_res(domain, "{")?
+  out = cat4096_res(out, k1)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k2)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k3)?
+  out = cat4096_res(out, ",\"view\":")?
+  out = cat4096_res(out, u64_to_dec(view))?
+  out = cat4096_res(out, ",\"height\":")?
+  out = cat4096_res(out, u64_to_dec(height))?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k4)?
+  out = cat4096_res(out, ",")?
+  out = cat4096_res(out, k5)?
+  cat4096_res(out, "}")
+end
+
+export pure fn advance_committed_window(window: UInt64, prev: UInt64, height: UInt64) -> UInt64
+  if window == 0u64 || height <= prev then
+    return prev
+  end
+  if height - prev > window then
+    prev + window
+  else
+    height
+  end
+end
+
+export pure fn height_in_window(window: UInt64, committed: UInt64, height: UInt64) -> Bool
+  if window == 0u64 || committed <= window then
+    return true
+  end
+  height > (committed - window)
+end
+
+export pure fn detect_vote_lock_conflicts(
+  v_phase: Utf8<0, 32>,
+  v_view: UInt64,
+  v_val_digest: Utf8<0, 64>,
+  v_justify_view: UInt64,
+  priors: Seq<ObservedVoteSummary, 0, 1024>
+) -> Seq<LockConflictMatch, 0, 1024>
+  fold priors init [] max_steps 1024 |acc, p, idx|
+    if p.val_digest.eq(v_val_digest) then
+      fold_continue(acc)
+    else
+      let mut out: Seq<LockConflictMatch, 0, 1024> = acc
+      if p.phase.eq("commit") && v_view > p.view && v_justify_view <= p.view then
+        out = seq_append_conflict_1024(out, LockConflictMatch { index: p.index, prior_is_commit: true })
+      end
+      if v_phase.eq("commit") && p.view > v_view && p.justify_view <= v_view then
+        out = seq_append_conflict_1024(out, LockConflictMatch { index: p.index, prior_is_commit: false })
+      end
+      fold_continue(out)
+    end
+  end
+end
+
+export pure fn signer_init(
+  cluster_id: Utf8<0, 128>,
+  mode: Utf8<0, 64>,
+  authority_id: Utf8<0, 128>,
+  authority_ids: Seq<Utf8<0, 128>, 0, 256>,
+  initial_view: UInt64
+) -> SignerState
+  SignerState {
+    cluster_id: cluster_id,
+    quorum_mode: mode,
+    authority_id: authority_id,
+    authority_ids: authority_ids,
+    highest_view: initial_view,
+    committed_h: 0u64,
+    head_commit_hash: genesis_hash(),
+    locked_qc: empty_qc_summary()
+  }
+end
+
+pure fn check_safe_node(
+  locked: QCSummary,
+  p_height: UInt64,
+  p_val_digest: Utf8<0, 64>,
+  has_justify_qc: Bool,
+  justify_view: UInt64
+) -> Result<Unit, ConsensusErr>
+  if !locked.valid || locked.height != p_height then
+    return Ok(())
+  end
+  if p_val_digest.eq(locked.val_digest) then
+    return Ok(())
+  end
+  if has_justify_qc && justify_view > locked.view then
+    return Ok(())
+  end
+  Err(make_err("ErrSafetyLockViolation", "proposal conflicts with locked PrepareQC"))
+end
+
+export pure fn signer_step_sign_proposal(
+  st: SignerState,
+  p_cluster_id: Utf8<0, 128>,
+  p_mode: Utf8<0, 64>,
+  p_proposer_id: Utf8<0, 128>,
+  p_view: UInt64,
+  p_height: UInt64,
+  p_prev_hash: Utf8<0, 64>,
+  p_val_digest: Utf8<0, 64>,
+  has_justify_qc: Bool,
+  justify_view: UInt64
+) -> Result<SignerState, ConsensusErr>
+  if !p_cluster_id.eq(st.cluster_id) then
+    return Err(make_err("ErrInvalidProposal", cat512("foreign cluster ", p_cluster_id)))
+  end
+  if !p_mode.eq(st.quorum_mode) then
+    return Err(make_err("ErrInvalidQuorumMode", "quorum mode mismatch"))
+  end
+  if !p_proposer_id.eq(st.authority_id) then
+    return Err(make_err("ErrNotLeader", "proposer does not match signer"))
+  end
+  let ldr: Utf8<0, 128> = leader_id_for_view(st.authority_ids, p_view)?
+  if !ldr.eq(st.authority_id) then
+    return Err(make_err("ErrNotLeader", "signer is not leader for view"))
+  end
+  if p_view < st.highest_view then
+    return Err(make_err("ErrStaleView", "proposal view < signer highest view"))
+  end
+  if p_height != st.committed_h + 1u64 then
+    return Err(make_err("ErrStaleHeight", "proposal height != expected"))
+  end
+  if !p_prev_hash.eq(st.head_commit_hash) then
+    return Err(make_err("ErrPrevCommitMismatch", "proposal prev hash mismatch"))
+  end
+  check_safe_node(st.locked_qc, p_height, p_val_digest, has_justify_qc, justify_view)?
+  let next_view: UInt64 = if p_view > st.highest_view then p_view else st.highest_view end
+  Ok(SignerState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_id: st.authority_id,
+    authority_ids: st.authority_ids,
+    highest_view: next_view,
+    committed_h: st.committed_h,
+    head_commit_hash: st.head_commit_hash,
+    locked_qc: st.locked_qc
+  })
+end
+
+export pure fn signer_step_vote_prepare(
+  st: SignerState,
+  p_cluster_id: Utf8<0, 128>,
+  p_mode: Utf8<0, 64>,
+  p_view: UInt64,
+  p_height: UInt64,
+  p_prev_hash: Utf8<0, 64>,
+  p_target_digest: Utf8<0, 64>,
+  p_val_digest: Utf8<0, 64>,
+  has_justify_qc: Bool,
+  justify_qc: QCSummary,
+  has_prior: Bool,
+  prior_target_digest: Utf8<0, 64>
+) -> Result<SignerVoteStep, ConsensusErr>
+  if !p_cluster_id.eq(st.cluster_id) then
+    return Err(make_err("ErrInvalidProposal", cat512("foreign cluster ", p_cluster_id)))
+  end
+  if !p_mode.eq(st.quorum_mode) then
+    return Err(make_err("ErrInvalidQuorumMode", "quorum mode mismatch"))
+  end
+  if p_height != st.committed_h + 1u64 then
+    return Err(make_err("ErrStaleHeight", "proposal height != expected"))
+  end
+  if !p_prev_hash.eq(st.head_commit_hash) then
+    return Err(make_err("ErrPrevCommitMismatch", "proposal prev hash mismatch"))
+  end
+  if p_view < st.highest_view then
+    return Err(make_err("ErrStaleView", "proposal view < signer highest view"))
+  end
+  if has_prior then
+    if prior_target_digest.eq(p_target_digest) then
+      return Ok(SignerVoteStep { state: st, replay_slot: true })
+    end
+    return Err(make_err("ErrEquivocation", "refusing to double-vote PhasePrepare"))
+  end
+  check_safe_node(st.locked_qc, p_height, p_val_digest, has_justify_qc, justify_qc.view)?
+  let next_locked: QCSummary = if has_justify_qc && (!st.locked_qc.valid || justify_qc.view > st.locked_qc.view) then justify_qc else st.locked_qc end
+  let next_view: UInt64 = if p_view > st.highest_view then p_view else st.highest_view end
+  let nst: SignerState = SignerState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_id: st.authority_id,
+    authority_ids: st.authority_ids,
+    highest_view: next_view,
+    committed_h: st.committed_h,
+    head_commit_hash: st.head_commit_hash,
+    locked_qc: next_locked
+  }
+  Ok(SignerVoteStep { state: nst, replay_slot: false })
+end
+
+export pure fn signer_step_vote_commit(
+  st: SignerState,
+  qc: QCSummary,
+  has_prior: Bool,
+  prior_qc_hash: Utf8<0, 64>
+) -> Result<SignerVoteStep, ConsensusErr>
+  if !qc.phase.eq("prepare") then
+    return Err(make_err("ErrInvalidQuorumCert", "VoteCommit requires prepare QC"))
+  end
+  if !qc.cluster_id.eq(st.cluster_id) then
+    return Err(make_err("ErrInvalidQuorumCert", cat512("foreign cluster ", qc.cluster_id)))
+  end
+  if !qc.quorum_mode.eq(st.quorum_mode) then
+    return Err(make_err("ErrInvalidQuorumMode", "quorum mode mismatch"))
+  end
+  if qc.height != st.committed_h + 1u64 then
+    return Err(make_err("ErrStaleHeight", "prepareQC height != expected"))
+  end
+  if !qc.prev_commit_hash.eq(st.head_commit_hash) then
+    return Err(make_err("ErrPrevCommitMismatch", "prepareQC prev hash mismatch"))
+  end
+  if qc.view < st.highest_view then
+    return Err(make_err("ErrStaleView", "prepareQC view < signer highest view"))
+  end
+  if st.locked_qc.valid && st.locked_qc.height == qc.height then
+    if !qc.val_digest.eq(st.locked_qc.val_digest) && qc.view <= st.locked_qc.view then
+      return Err(make_err("ErrSafetyLockViolation", "prepareQC conflicts with lock"))
+    end
+  end
+  if has_prior then
+    if prior_qc_hash.eq(qc.qc_hash) then
+      return Ok(SignerVoteStep { state: st, replay_slot: true })
+    end
+    return Err(make_err("ErrEquivocation", "refusing to double-vote PhaseCommit"))
+  end
+  let next_locked: QCSummary = if !st.locked_qc.valid || qc.view >= st.locked_qc.view then qc else st.locked_qc end
+  let next_view: UInt64 = if qc.view > st.highest_view then qc.view else st.highest_view end
+  let nst: SignerState = SignerState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_id: st.authority_id,
+    authority_ids: st.authority_ids,
+    highest_view: next_view,
+    committed_h: st.committed_h,
+    head_commit_hash: st.head_commit_hash,
+    locked_qc: next_locked
+  }
+  Ok(SignerVoteStep { state: nst, replay_slot: false })
+end
+
+export pure fn signer_step_view_change(st: SignerState, new_view: UInt64) -> Result<(SignerState, Bool), ConsensusErr>
+  if new_view == 0u64 || new_view <= st.highest_view then
+    return Err(make_err("ErrStaleView", "newView must exceed signer highestView"))
+  end
+  let include_lock: Bool = st.locked_qc.valid && st.locked_qc.height == st.committed_h + 1u64
+  let nst: SignerState = SignerState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_id: st.authority_id,
+    authority_ids: st.authority_ids,
+    highest_view: new_view,
+    committed_h: st.committed_h,
+    head_commit_hash: st.head_commit_hash,
+    locked_qc: st.locked_qc
+  }
+  Ok((nst, include_lock))
+end
+
+export pure fn signer_step_observe_commit(
+  st: SignerState,
+  c_cluster_id: Utf8<0, 128>,
+  c_mode: Utf8<0, 64>,
+  c_height: UInt64,
+  c_view: UInt64,
+  c_prev_hash: Utf8<0, 64>,
+  c_hash: Utf8<0, 64>,
+  c_val_digest: Utf8<0, 64>,
+  c_prep_view: UInt64
+) -> Result<SignerState, ConsensusErr>
+  if !c_cluster_id.eq(st.cluster_id) then
+    return Err(make_err("ErrInvalidEpochCommit", cat512("foreign cluster ", c_cluster_id)))
+  end
+  if !c_mode.eq(st.quorum_mode) then
+    return Err(make_err("ErrInvalidQuorumMode", "quorum mode mismatch"))
+  end
+  if c_height != st.committed_h + 1u64 then
+    return Err(make_err("ErrStaleHeight", "commit height != expected"))
+  end
+  if !c_prev_hash.eq(st.head_commit_hash) then
+    return Err(make_err("ErrPrevCommitMismatch", "prev commit hash mismatch"))
+  end
+  if st.locked_qc.valid && st.locked_qc.height == c_height then
+    if !c_val_digest.eq(st.locked_qc.val_digest) && c_prep_view <= st.locked_qc.view then
+      return Err(make_err("ErrSafetyLockViolation", "commit conflicts with signer locked PrepareQC"))
+    end
+  end
+  let next_view: UInt64 = if c_view > st.highest_view then c_view else st.highest_view end
+  Ok(SignerState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_id: st.authority_id,
+    authority_ids: st.authority_ids,
+    highest_view: next_view,
+    committed_h: c_height,
+    head_commit_hash: c_hash,
+    locked_qc: empty_qc_summary()
+  })
+end
+
+export pure fn cluster_init(
+  cluster_id: Utf8<0, 128>,
+  mode: Utf8<0, 64>,
+  authority_ids: Seq<Utf8<0, 128>, 0, 256>,
+  quorum_size: Int64,
+  max_faults: Int64,
+  initial_view: UInt64
+) -> ClusterState
+  ClusterState {
+    cluster_id: cluster_id,
+    quorum_mode: mode,
+    authority_ids: authority_ids,
+    quorum_size: quorum_size,
+    max_faults: max_faults,
+    view: initial_view,
+    height: 0u64,
+    head_hash: genesis_hash(),
+    has_committed: false,
+    last_committed_view: 0u64,
+    locked_qc: empty_qc_summary(),
+    has_pending: false,
+    pending_view: 0u64,
+    pending_prepare_target: "",
+    pending_value_digest: "",
+    pending_has_prepare_qc: false,
+    pending_prepare_qc_view: 0u64,
+    pending_prepare_qc_hash: "",
+    pending_prepare_voters: set_new<Utf8<0, 128>, 256>(),
+    pending_commit_voters: set_new<Utf8<0, 128>, 256>()
+  }
+end
+
+export pure fn cluster_plan_next_proposal(
+  st: ClusterState,
+  state_root: Utf8<0, 256>,
+  payload_hash: Utf8<0, 256>,
+  ts_rfc3339: Utf8<0, 64>,
+  ts_is_zero: Bool,
+  ts_offset_nz: Bool,
+  ts_year: Int64,
+  locked_only: Bool
+) -> Result<ClusterProposalTemplate, ConsensusErr>
+  if locked_only then
+    if !st.locked_qc.valid || st.locked_qc.height != st.height + 1u64 then
+      return Err(make_err("ErrMissingPrepareQC", "no active locked PrepareQC"))
+    end
+    if st.locked_qc.view >= st.view then
+      return Err(make_err("ErrStaleView", "advance view past lockedQC view before re-proposing"))
+    end
+    let ldr: Utf8<0, 128> = leader_id_for_view(st.authority_ids, st.view)?
+    return Ok(ClusterProposalTemplate {
+      view: st.view,
+      height: st.height + 1u64,
+      prev_commit_hash: st.head_hash,
+      state_root: st.locked_qc.state_root,
+      payload_hash: st.locked_qc.payload_hash,
+      timestamp_rfc3339: st.locked_qc.timestamp_rfc3339,
+      attach_locked_qc: true,
+      proposer_id: ldr
+    })
+  end
+  if !valid_hex_hash(state_root) then
+    return Err(make_err("ErrInvalidProposal", "state_root: invalid hash"))
+  end
+  if !valid_hex_hash(payload_hash) then
+    return Err(make_err("ErrInvalidProposal", "payload_hash: invalid hash"))
+  end
+  match validate_timestamp_flags(ts_is_zero, ts_offset_nz, ts_year)
+    Ok(_) -> ()
+    Err(e) -> do return Err(make_err("ErrInvalidProposal", e.reason)) end
+  end
+  let ldr: Utf8<0, 128> = leader_id_for_view(st.authority_ids, st.view)?
+  let mut attach: Bool = false
+  if st.locked_qc.valid && st.locked_qc.height == st.height + 1u64 then
+    if !st.locked_qc.state_root.eq(state_root) || !st.locked_qc.payload_hash.eq(payload_hash) || !st.locked_qc.timestamp_rfc3339.eq(ts_rfc3339) then
+      return Err(make_err("ErrSafetyLockViolation", "locked on PrepareQC from earlier view"))
+    end
+    if st.locked_qc.view >= st.view then
+      return Err(make_err("ErrStaleView", "advance view past lockedQC view before re-proposing"))
+    end
+    attach = true
+  end
+  Ok(ClusterProposalTemplate {
+    view: st.view,
+    height: st.height + 1u64,
+    prev_commit_hash: st.head_hash,
+    state_root: state_root,
+    payload_hash: payload_hash,
+    timestamp_rfc3339: ts_rfc3339,
+    attach_locked_qc: attach,
+    proposer_id: ldr
+  })
+end
+
+export pure fn cluster_step_submit_proposal(
+  st: ClusterState,
+  p_view: UInt64,
+  p_proposer_id: Utf8<0, 128>,
+  p_height: UInt64,
+  p_prev_hash: Utf8<0, 64>,
+  p_target_digest: Utf8<0, 64>,
+  p_val_digest: Utf8<0, 64>,
+  has_justify_qc: Bool,
+  justify_qc: QCSummary
+) -> Result<(ClusterState, Bool), ConsensusErr>
+  if p_view != st.view then
+    return Err(make_err("ErrStaleView", "proposal view != cluster view"))
+  end
+  let ldr: Utf8<0, 128> = leader_id_for_view(st.authority_ids, st.view)?
+  if !p_proposer_id.eq(ldr) then
+    return Err(make_err("ErrNotLeader", "proposer is not view leader"))
+  end
+  if p_height != st.height + 1u64 then
+    return Err(make_err("ErrStaleHeight", "proposal height != expected"))
+  end
+  if !p_prev_hash.eq(st.head_hash) then
+    return Err(make_err("ErrPrevCommitMismatch", "proposal prev_commit_hash mismatch"))
+  end
+  let mut next_locked: QCSummary = st.locked_qc
+  if st.locked_qc.valid && st.locked_qc.height == p_height then
+    let same_val: Bool = p_val_digest.eq(st.locked_qc.val_digest)
+    let higher_just: Bool = has_justify_qc && justify_qc.view > st.locked_qc.view
+    if !same_val && !higher_just then
+      return Err(make_err("ErrSafetyLockViolation", "proposal conflicts with locked PrepareQC"))
+    end
+    if higher_just then
+      next_locked = justify_qc
+    end
+  else
+    if has_justify_qc then
+      next_locked = justify_qc
+    end
+  end
+  if st.has_pending then
+    if st.pending_prepare_target.eq(p_target_digest) then
+      let nst: ClusterState = ClusterState {
+        cluster_id: st.cluster_id,
+        quorum_mode: st.quorum_mode,
+        authority_ids: st.authority_ids,
+        quorum_size: st.quorum_size,
+        max_faults: st.max_faults,
+        view: st.view,
+        height: st.height,
+        head_hash: st.head_hash,
+        has_committed: st.has_committed,
+        last_committed_view: st.last_committed_view,
+        locked_qc: next_locked,
+        has_pending: st.has_pending,
+        pending_view: st.pending_view,
+        pending_prepare_target: st.pending_prepare_target,
+        pending_value_digest: st.pending_value_digest,
+        pending_has_prepare_qc: st.pending_has_prepare_qc,
+        pending_prepare_qc_view: st.pending_prepare_qc_view,
+        pending_prepare_qc_hash: st.pending_prepare_qc_hash,
+        pending_prepare_voters: st.pending_prepare_voters,
+        pending_commit_voters: st.pending_commit_voters
+      }
+      return Ok((nst, true))
+    end
+    return Err(make_err("ErrProposalConflict", "active proposal already exists for current round"))
+  end
+  let nst: ClusterState = ClusterState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_ids: st.authority_ids,
+    quorum_size: st.quorum_size,
+    max_faults: st.max_faults,
+    view: st.view,
+    height: st.height,
+    head_hash: st.head_hash,
+    has_committed: st.has_committed,
+    last_committed_view: st.last_committed_view,
+    locked_qc: next_locked,
+    has_pending: true,
+    pending_view: p_view,
+    pending_prepare_target: p_target_digest,
+    pending_value_digest: p_val_digest,
+    pending_has_prepare_qc: false,
+    pending_prepare_qc_view: 0u64,
+    pending_prepare_qc_hash: "",
+    pending_prepare_voters: set_new<Utf8<0, 128>, 256>(),
+    pending_commit_voters: set_new<Utf8<0, 128>, 256>()
+  }
+  Ok((nst, false))
+end
+
+export pure fn cluster_step_submit_prepare_qc(st: ClusterState, qc: QCSummary) -> Result<(ClusterState, Bool), ConsensusErr>
+  if qc.height != st.height + 1u64 then
+    return Err(make_err("ErrStaleHeight", "prepareQC height != expected"))
+  end
+  if !qc.prev_commit_hash.eq(st.head_hash) then
+    return Err(make_err("ErrPrevCommitMismatch", "prepareQC prev hash mismatch"))
+  end
+  if st.locked_qc.valid && st.locked_qc.height == qc.height then
+    if !qc.val_digest.eq(st.locked_qc.val_digest) && qc.view <= st.locked_qc.view then
+      return Err(make_err("ErrSafetyLockViolation", "prepareQC conflicts with locked PrepareQC"))
+    end
+  end
+  let next_locked: QCSummary = if !st.locked_qc.valid || qc.view >= st.locked_qc.view then qc else st.locked_qc end
+  let attach_pending: Bool = st.has_pending && st.pending_view == qc.view && st.pending_value_digest.eq(qc.val_digest) && !st.pending_has_prepare_qc
+  let nst: ClusterState = ClusterState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_ids: st.authority_ids,
+    quorum_size: st.quorum_size,
+    max_faults: st.max_faults,
+    view: st.view,
+    height: st.height,
+    head_hash: st.head_hash,
+    has_committed: st.has_committed,
+    last_committed_view: st.last_committed_view,
+    locked_qc: next_locked,
+    has_pending: st.has_pending,
+    pending_view: st.pending_view,
+    pending_prepare_target: st.pending_prepare_target,
+    pending_value_digest: st.pending_value_digest,
+    pending_has_prepare_qc: if attach_pending then true else st.pending_has_prepare_qc end,
+    pending_prepare_qc_view: if attach_pending then qc.view else st.pending_prepare_qc_view end,
+    pending_prepare_qc_hash: if attach_pending then qc.qc_hash else st.pending_prepare_qc_hash end,
+    pending_prepare_voters: st.pending_prepare_voters,
+    pending_commit_voters: st.pending_commit_voters
+  }
+  Ok((nst, attach_pending))
+end
+
+export pure fn cluster_step_submit_vote(
+  st: ClusterState,
+  v_phase: Utf8<0, 32>,
+  v_view: UInt64,
+  v_height: UInt64,
+  v_voter_id: Utf8<0, 128>,
+  v_target_digest: Utf8<0, 64>,
+  v_val_digest: Utf8<0, 64>,
+  v_justify_view: UInt64,
+  v_justify_qc_hash: Utf8<0, 64>
+) -> Result<ClusterVoteOutcome, ConsensusErr>
+  if v_view != st.view then
+    return Err(make_err("ErrStaleView", "vote view != cluster view"))
+  end
+  if v_height != st.height + 1u64 then
+    return Err(make_err("ErrStaleHeight", "vote height != expected"))
+  end
+  if !st.has_pending then
+    return Err(make_err("ErrNoActiveProposal", "no active proposal for current round"))
+  end
+  if v_phase.eq("prepare") then
+    if !v_target_digest.eq(st.pending_prepare_target) then
+      return Err(make_err("ErrProposalMismatch", "prepare vote does not match active proposal"))
+    end
+    if st.pending_prepare_voters.has(v_voter_id) then
+      return Err(make_err("ErrDuplicateSigner", cat512(v_voter_id, " already voted prepare")))
+    end
+    let next_pv: Set<Utf8<0, 128>, 256> = match set_add_128_256_res(st.pending_prepare_voters, v_voter_id)
+      Ok(ns) -> ns
+      Err(_) -> do return Err(make_err("ErrInvalidVote", "prepare voter set capacity exceeded")) end
+    end
+    let late_idem: Bool = st.pending_has_prepare_qc
+    let formed: Bool = !late_idem && ((next_pv.len() as Int64) >= st.quorum_size)
+    let nst: ClusterState = ClusterState {
+      cluster_id: st.cluster_id,
+      quorum_mode: st.quorum_mode,
+      authority_ids: st.authority_ids,
+      quorum_size: st.quorum_size,
+      max_faults: st.max_faults,
+      view: st.view,
+      height: st.height,
+      head_hash: st.head_hash,
+      has_committed: st.has_committed,
+      last_committed_view: st.last_committed_view,
+      locked_qc: st.locked_qc,
+      has_pending: st.has_pending,
+      pending_view: st.pending_view,
+      pending_prepare_target: st.pending_prepare_target,
+      pending_value_digest: st.pending_value_digest,
+      pending_has_prepare_qc: st.pending_has_prepare_qc,
+      pending_prepare_qc_view: st.pending_prepare_qc_view,
+      pending_prepare_qc_hash: st.pending_prepare_qc_hash,
+      pending_prepare_voters: next_pv,
+      pending_commit_voters: st.pending_commit_voters
+    }
+    return Ok(ClusterVoteOutcome { state: nst, form_prepare_qc: formed, form_commit_qc: false, late_idempotent_prepare: late_idem })
+  end
+  if v_phase.eq("commit") then
+    if !st.pending_has_prepare_qc then
+      return Err(make_err("ErrMissingPrepareQC", "commit vote requires verified PrepareQC"))
+    end
+    if !v_val_digest.eq(st.pending_value_digest) || v_justify_view != st.pending_prepare_qc_view || !v_justify_qc_hash.eq(st.pending_prepare_qc_hash) then
+      return Err(make_err("ErrProposalMismatch", "commit vote does not match locked PrepareQC"))
+    end
+    if st.pending_commit_voters.has(v_voter_id) then
+      return Err(make_err("ErrDuplicateSigner", cat512(v_voter_id, " already voted commit")))
+    end
+    let next_cv: Set<Utf8<0, 128>, 256> = match set_add_128_256_res(st.pending_commit_voters, v_voter_id)
+      Ok(ns) -> ns
+      Err(_) -> do return Err(make_err("ErrInvalidVote", "commit voter set capacity exceeded")) end
+    end
+    let formed: Bool = (next_cv.len() as Int64) >= st.quorum_size
+    let nst: ClusterState = ClusterState {
+      cluster_id: st.cluster_id,
+      quorum_mode: st.quorum_mode,
+      authority_ids: st.authority_ids,
+      quorum_size: st.quorum_size,
+      max_faults: st.max_faults,
+      view: st.view,
+      height: st.height,
+      head_hash: st.head_hash,
+      has_committed: st.has_committed,
+      last_committed_view: st.last_committed_view,
+      locked_qc: st.locked_qc,
+      has_pending: st.has_pending,
+      pending_view: st.pending_view,
+      pending_prepare_target: st.pending_prepare_target,
+      pending_value_digest: st.pending_value_digest,
+      pending_has_prepare_qc: st.pending_has_prepare_qc,
+      pending_prepare_qc_view: st.pending_prepare_qc_view,
+      pending_prepare_qc_hash: st.pending_prepare_qc_hash,
+      pending_prepare_voters: st.pending_prepare_voters,
+      pending_commit_voters: next_cv
+    }
+    return Ok(ClusterVoteOutcome { state: nst, form_prepare_qc: false, form_commit_qc: formed, late_idempotent_prepare: false })
+  end
+  Err(make_err("ErrInvalidPhase", v_phase))
+end
+
+export pure fn cluster_step_scrub_pending_voter(st: ClusterState, voter_id: Utf8<0, 128>) -> ClusterState
+  ClusterState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_ids: st.authority_ids,
+    quorum_size: st.quorum_size,
+    max_faults: st.max_faults,
+    view: st.view,
+    height: st.height,
+    head_hash: st.head_hash,
+    has_committed: st.has_committed,
+    last_committed_view: st.last_committed_view,
+    locked_qc: st.locked_qc,
+    has_pending: st.has_pending,
+    pending_view: st.pending_view,
+    pending_prepare_target: st.pending_prepare_target,
+    pending_value_digest: st.pending_value_digest,
+    pending_has_prepare_qc: st.pending_has_prepare_qc,
+    pending_prepare_qc_view: st.pending_prepare_qc_view,
+    pending_prepare_qc_hash: st.pending_prepare_qc_hash,
+    pending_prepare_voters: st.pending_prepare_voters.remove(voter_id),
+    pending_commit_voters: st.pending_commit_voters.remove(voter_id)
+  }
+end
+
+export pure fn cluster_step_install_formed_prepare_qc(st: ClusterState, qc: QCSummary) -> ClusterState
+  ClusterState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_ids: st.authority_ids,
+    quorum_size: st.quorum_size,
+    max_faults: st.max_faults,
+    view: st.view,
+    height: st.height,
+    head_hash: st.head_hash,
+    has_committed: st.has_committed,
+    last_committed_view: st.last_committed_view,
+    locked_qc: qc,
+    has_pending: st.has_pending,
+    pending_view: st.pending_view,
+    pending_prepare_target: st.pending_prepare_target,
+    pending_value_digest: st.pending_value_digest,
+    pending_has_prepare_qc: true,
+    pending_prepare_qc_view: qc.view,
+    pending_prepare_qc_hash: qc.qc_hash,
+    pending_prepare_voters: st.pending_prepare_voters,
+    pending_commit_voters: st.pending_commit_voters
+  }
+end
+
+export pure fn cluster_step_advance_view(st: ClusterState, new_view: UInt64) -> Result<(ClusterState, Utf8<0, 128>), ConsensusErr>
+  if new_view <= st.view then
+    return Err(make_err("ErrStaleView", "new view must exceed current view"))
+  end
+  let ldr: Utf8<0, 128> = leader_id_for_view(st.authority_ids, new_view)?
+  let nst: ClusterState = ClusterState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_ids: st.authority_ids,
+    quorum_size: st.quorum_size,
+    max_faults: st.max_faults,
+    view: new_view,
+    height: st.height,
+    head_hash: st.head_hash,
+    has_committed: st.has_committed,
+    last_committed_view: st.last_committed_view,
+    locked_qc: st.locked_qc,
+    has_pending: false,
+    pending_view: 0u64,
+    pending_prepare_target: "",
+    pending_value_digest: "",
+    pending_has_prepare_qc: false,
+    pending_prepare_qc_view: 0u64,
+    pending_prepare_qc_hash: "",
+    pending_prepare_voters: set_new<Utf8<0, 128>, 256>(),
+    pending_commit_voters: set_new<Utf8<0, 128>, 256>()
+  }
+  Ok((nst, ldr))
+end
+
+export pure fn cluster_step_advance_view_with_quorum(
+  st: ClusterState,
+  new_view: UInt64,
+  votes: Seq<ViewChangeQuorumItem, 0, 512>
+) -> Result<(ClusterState, Utf8<0, 128>, QCSummary), ConsensusErr>
+  if new_view <= st.view then
+    return Err(make_err("ErrStaleView", "new view must exceed current view"))
+  end
+  let init_hqc: QCSummary = if st.locked_qc.valid && st.locked_qc.height == st.height + 1u64 then st.locked_qc else empty_qc_summary() end
+  let res: (Option<ConsensusErr>, Set<Utf8<0, 128>, 256>, QCSummary) = fold votes init (None<ConsensusErr>, set_new<Utf8<0, 128>, 256>(), init_hqc) max_steps 512 |acc, v, idx|
+    if acc.0.is_some() then
+      fold_break(acc)
+    end
+    if !v.cluster_id.eq(st.cluster_id) then
+      fold_break((Some(make_err("ErrInvalidViewChange", cat512("foreign cluster ", v.cluster_id))), acc.1, acc.2))
+    end
+    if !v.quorum_mode.eq(st.quorum_mode) then
+      fold_break((Some(make_err("ErrInvalidQuorumMode", "quorum mode mismatch")), acc.1, acc.2))
+    end
+    if v.new_view != new_view then
+      fold_break((Some(make_err("ErrInvalidViewChange", "vote new_view mismatch")), acc.1, acc.2))
+    end
+    if v.committed_height != st.height || !v.head_commit_hash.eq(st.head_hash) then
+      fold_break((Some(make_err("ErrPrevCommitMismatch", "view-change vote head mismatch")), acc.1, acc.2))
+    end
+    if acc.1.has(v.voter_id) then
+      fold_break((Some(make_err("ErrDuplicateSigner", v.voter_id)), acc.1, acc.2))
+    end
+    let added_opt: Option<Set<Utf8<0, 128>, 256>> = match set_add_128_256_res(acc.1, v.voter_id)
+      Ok(ns) -> Some(ns)
+      Err(_) -> None<Set<Utf8<0, 128>, 256>>
+    end
+    if !added_opt.is_some() then
+      fold_break((Some(make_err("ErrInvalidViewChange", "view-change voter count exceeds max 256")), acc.1, acc.2))
+    end
+    let next_seen: Set<Utf8<0, 128>, 256> = added_opt.unwrap_or(acc.1)
+    if v.has_locked_qc then
+      if !acc.2.valid || v.locked_qc.view > acc.2.view then
+        fold_continue((None<ConsensusErr>, next_seen, v.locked_qc))
+      else
+        if v.locked_qc.view == acc.2.view && !v.locked_qc.val_digest.eq(acc.2.val_digest) then
+          fold_break((Some(make_err("ErrEquivocation", "conflicting locked QCs at same view")), acc.1, acc.2))
+        else
+          fold_continue((None<ConsensusErr>, next_seen, acc.2))
+        end
+      end
+    else
+      fold_continue((None<ConsensusErr>, next_seen, acc.2))
+    end
+  end
+  match res.0
+    Some(e) -> do return Err(e) end
+    None -> ()
+  end
+  if (res.1.len() as Int64) < st.quorum_size then
+    return Err(make_err("ErrInsufficientQuorum", "view-change quorum insufficient"))
+  end
+  let ldr: Utf8<0, 128> = leader_id_for_view(st.authority_ids, new_view)?
+  let nst: ClusterState = ClusterState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_ids: st.authority_ids,
+    quorum_size: st.quorum_size,
+    max_faults: st.max_faults,
+    view: new_view,
+    height: st.height,
+    head_hash: st.head_hash,
+    has_committed: st.has_committed,
+    last_committed_view: st.last_committed_view,
+    locked_qc: res.2,
+    has_pending: false,
+    pending_view: 0u64,
+    pending_prepare_target: "",
+    pending_value_digest: "",
+    pending_has_prepare_qc: false,
+    pending_prepare_qc_view: 0u64,
+    pending_prepare_qc_hash: "",
+    pending_prepare_voters: set_new<Utf8<0, 128>, 256>(),
+    pending_commit_voters: set_new<Utf8<0, 128>, 256>()
+  }
+  Ok((nst, ldr, res.2))
+end
+
+export pure fn cluster_step_apply_commit(
+  st: ClusterState,
+  c_height: UInt64,
+  c_view: UInt64,
+  c_prev_hash: Utf8<0, 64>,
+  c_hash: Utf8<0, 64>,
+  c_val_digest: Utf8<0, 64>,
+  c_prep_view: UInt64
+) -> Result<ClusterState, ConsensusErr>
+  if c_height != st.height + 1u64 then
+    return Err(make_err("ErrStaleHeight", "commit height != expected"))
+  end
+  if st.has_committed && c_view < st.last_committed_view then
+    return Err(make_err("ErrStaleView", "commit view < last committed view"))
+  end
+  if !c_prev_hash.eq(st.head_hash) then
+    return Err(make_err("ErrPrevCommitMismatch", "prev_commit_hash mismatch"))
+  end
+  if st.locked_qc.valid && st.locked_qc.height == c_height then
+    if !c_val_digest.eq(st.locked_qc.val_digest) && c_prep_view <= st.locked_qc.view then
+      return Err(make_err("ErrSafetyLockViolation", "commit conflicts with locked PrepareQC"))
+    end
+  end
+  let next_view: UInt64 = if c_view > st.view then c_view else st.view end
+  Ok(ClusterState {
+    cluster_id: st.cluster_id,
+    quorum_mode: st.quorum_mode,
+    authority_ids: st.authority_ids,
+    quorum_size: st.quorum_size,
+    max_faults: st.max_faults,
+    view: next_view,
+    height: c_height,
+    head_hash: c_hash,
+    has_committed: true,
+    last_committed_view: c_view,
+    locked_qc: empty_qc_summary(),
+    has_pending: false,
+    pending_view: 0u64,
+    pending_prepare_target: "",
+    pending_value_digest: "",
+    pending_has_prepare_qc: false,
+    pending_prepare_qc_view: 0u64,
+    pending_prepare_qc_hash: "",
+    pending_prepare_voters: set_new<Utf8<0, 128>, 256>(),
+    pending_commit_voters: set_new<Utf8<0, 128>, 256>()
+  })
+end
+
+export pure fn check_quorum_formulas_prop(n: Int64) -> Bool
+  let nn: Int64 = if n < 1i64 then 1i64 else n end
+  match quorum_size_for(nn, "hotstuff_bft")
+    Ok(q) -> match max_faults_for(nn, "hotstuff_bft")
+      Ok(f) -> (2i64 * q - nn) > f && (nn - f) <= q
+      Err(_) -> false
+    end
+    Err(_) -> false
+  end
+end
+
+export pure fn sample_bft_view_change(_tick: Int64) -> Bool
+  let st0: ClusterState = cluster_init("cl-1", "hotstuff_bft", ["a1", "a2", "a3", "a4"], 3i64, 1i64, 1u64)
+  let ldr1: Utf8<0, 128> = match cluster_step_advance_view(st0, 2u64)
+    Ok(res) -> res.1
+    Err(_) -> ""
+  end
+  let js_utf8: Utf8<0, 4096> = match format_json_string_ascii("catēna\x08\x0c<>&")
+    Ok(v) -> v
+    Err(_) -> ""
+  end
+  let want_js: Utf8<0, 4096> = "\"catēna\\b\\f\\u003c\\u003e\\u0026\""
+  ldr1.eq("a3") && st0.quorum_size == 3i64 && u64_to_dec(12345u64).eq("12345") && js_utf8.eq(want_js)
+end

@@ -15,7 +15,7 @@ func run() error {
 		return runAppeal(os.Args[2:], os.Stdin, os.Stdout)
 	}
 	if len(os.Args) != 2 || os.Args[1] != "demo" {
-		return fmt.Errorf("usage: nex demo | nex appeal <spec|verify|authorize>")
+		return fmt.Errorf("usage: nex demo | nex appeal <spec|verify|authorize> | nex pactum <demo|negotiate|keygen|approve|bind|verify|verify-chain>")
 	}
 	buyer, err := nex.NewIdentity()
 	if err != nil {
@@ -56,6 +56,9 @@ func run() error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{"status": contract.Status(), "receipt_head": contract.Head(), "duplicate_settlement": "refused", "mode": "local demonstration"})
 }
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "pactum" {
+		os.Exit(runPactum(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

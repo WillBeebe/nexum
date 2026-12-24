@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
+	"github.com/WillBeebe/nexum/v3/nex/internal/speccore"
 )
 
 // Domain separation prefixes for native V3 task claims, terminal bindings,
@@ -107,27 +108,15 @@ func validateTaskClaimV3Shape(c TaskClaimV3) error {
 	if err := ValidateWireHeaderV3(c.WireGeneration, c.WireSchema, c.WireKind, WireKindTaskClaimV3); err != nil {
 		return fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
-	if !protocolHash(c.GoalID) || !protocolHash(c.TaskID) || !protocolHash(c.AuthorityID) ||
-		!protocolHash(c.WorkerID) || !protocolHash(c.SpecDigest) || !validAccordID(c.ProtocolID) ||
-		validateOperationID(c.RequestID) != nil {
-		return fmt.Errorf("%w: invalid claim identifiers", ErrTaskHandoffV3)
-	}
-	if c.Generation == 0 || c.Generation != c.ExpectedGeneration+1 || c.LeaseUntilHeight < 2 {
-		return fmt.Errorf("%w: invalid generation or lease_until_height", ErrTaskHandoffV3)
-	}
-	if c.Generation > MaxSafeJSONUint || c.ExpectedGeneration > MaxSafeJSONUint || c.LeaseUntilHeight > MaxSafeJSONUint {
-		return fmt.Errorf("%w: %w", ErrTaskHandoffV3, ErrWireUnsafeNumber)
-	}
-	if c.SoDPolicyDigest != "" && !protocolHash(c.SoDPolicyDigest) {
-		return fmt.Errorf("%w: invalid sod_policy_digest", ErrTaskHandoffV3)
-	}
-	if len(c.ResolvedDependencies) > 64 {
-		return fmt.Errorf("%w: resolved_dependencies exceeds 64", ErrTaskHandoffV3)
-	}
-	if !validSubLeaseStrings(c.ParentLease, c.Envelope) {
-		return fmt.Errorf("%w: invalid sublease strings", ErrTaskHandoffV3)
-	}
-	return nil
+	idsOK := protocolHash(c.GoalID) && protocolHash(c.TaskID) && protocolHash(c.AuthorityID) &&
+		protocolHash(c.WorkerID) && protocolHash(c.SpecDigest) && validAccordID(c.ProtocolID) && validateOperationID(c.RequestID) == nil
+	res, ferr := speccore.TryValidateTaskClaimV3(speccore.TaskClaimV3Req{
+		IdsValid: idsOK, Generation: c.Generation, ExpectedGeneration: c.ExpectedGeneration,
+		LeaseUntilHeight: c.LeaseUntilHeight, HasSodDigest: c.SoDPolicyDigest != "",
+		SodDigestValid: protocolHash(c.SoDPolicyDigest), DepsLen: int64(len(c.ResolvedDependencies)),
+		SubleaseStringsValid: validSubLeaseStrings(c.ParentLease, c.Envelope),
+	})
+	return mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3)
 }
 
 // SignTaskClaimV3 populates V3 wire identity fields and signs claim with
@@ -797,62 +786,45 @@ func verifyTerminalAgainstTranscript(
 	task *TaskSpec,
 	claim *TaskClaimV3,
 ) error {
-	if terminal.SpecDigest != derived.specDigest {
-		return fmt.Errorf("%w: spec_digest mismatch", ErrTerminalBindingMismatch)
+	sf, hasSF := derived.stageStates[terminal.SelectedStageID]
+	treq := speccore.TerminalTranscriptCheckReq{
+		SpecDigestMatch:         terminal.SpecDigest == derived.specDigest,
+		TranscriptDigestMatch:   terminal.TranscriptDigest == derived.transcriptDigest,
+		HasSelectedStage:        terminal.SelectedStageID != "",
+		SelectedExecuted:        hasSF && sf.executed,
+		HasSelectedReportDigest: terminal.SelectedReportDigest != "",
+		SelectedDigestMatches:   sf.targetDigest == terminal.SelectedReportDigest,
+		WorkerMismatch:          terminal.WorkerID != "" && sf.workerID != "" && sf.workerID != terminal.WorkerID,
+		OutcomeAccepted:         terminal.Outcome == TaskAccepted,
+		HasReportOrWinner:       sf.hasReport || sf.hasWinner,
+		WorkOutcomeOk:           acceptedReportWorkOutcomeOK(sf.reportWorkOutcome),
+		HasQuorumOrReviews:      sf.hasQuorumOrReviews,
+		QuorumAccepted:          sf.quorumStatus == QuorumAccepted,
+		HasTaskClaim:            task != nil && claim != nil,
+		FinalizedAtHeight:       terminal.FinalizedAtHeight,
 	}
-	if terminal.TranscriptDigest != derived.transcriptDigest {
-		return fmt.Errorf("%w: transcript_digest mismatch", ErrTerminalBindingMismatch)
-	}
-
-	if terminal.SelectedStageID != "" {
-		sf, ok := derived.stageStates[terminal.SelectedStageID]
-		if !ok || !sf.executed {
-			return fmt.Errorf("%w: selected_stage_id %q was not executed in transcript", ErrTerminalBindingMismatch, terminal.SelectedStageID)
-		}
-		if terminal.SelectedReportDigest != "" {
-			if (!sf.hasReport && !sf.hasWinner) || sf.targetDigest != terminal.SelectedReportDigest {
-				return fmt.Errorf("%w: selected_report_digest does not match verified stage report/winner", ErrTerminalBindingMismatch)
-			}
-		}
-		if terminal.WorkerID != "" && sf.workerID != "" && sf.workerID != terminal.WorkerID {
-			return fmt.Errorf("%w: worker_id %q does not match stage worker %q", ErrTerminalBindingMismatch, terminal.WorkerID, sf.workerID)
-		}
-		if terminal.Outcome == TaskAccepted {
-			if !sf.hasReport && !sf.hasWinner {
-				return fmt.Errorf("%w: accepted outcome requires verified report or speculative winner on selected stage", ErrTerminalBindingMismatch)
-			}
-			if !acceptedReportWorkOutcomeOK(sf.reportWorkOutcome) {
-				return fmt.Errorf("%w: accepted outcome conflicts with stage report work_outcome %q", ErrTerminalBindingMismatch, sf.reportWorkOutcome)
-			}
-			if sf.hasQuorumOrReviews && sf.quorumStatus != QuorumAccepted {
-				return fmt.Errorf("%w: accepted outcome conflicts with stage quorum status %q", ErrTerminalBindingMismatch, sf.quorumStatus)
-			}
-		}
-	}
-
 	if task != nil && claim != nil {
-		if terminal.GoalID != task.GoalID || terminal.TaskID != claim.TaskID ||
-			terminal.AuthorityID != task.Authority.ID() || terminal.WorkerID != claim.WorkerID ||
-			terminal.ProtocolID != claim.ProtocolID || terminal.Generation != claim.Generation {
-			return fmt.Errorf("%w: terminal binding metadata does not match task/claim", ErrTerminalBindingMismatch)
-		}
-		if terminal.FinalizedAtHeight >= claim.LeaseUntilHeight {
-			return fmt.Errorf("%w: finalized_at_height (%d) >= lease_until_height (%d)", ErrTerminalBindingMismatch, terminal.FinalizedAtHeight, claim.LeaseUntilHeight)
-		}
+		treq.TaskClaimMetaMatch = terminal.GoalID == task.GoalID && terminal.TaskID == claim.TaskID &&
+			terminal.AuthorityID == task.Authority.ID() && terminal.WorkerID == claim.WorkerID &&
+			terminal.ProtocolID == claim.ProtocolID && terminal.Generation == claim.Generation
+		treq.LeaseUntilHeight = claim.LeaseUntilHeight
+	}
+	if res, ferr := speccore.TryVerifyTerminalAgainstTranscript(treq); mapSpecCoreErr(res, ferr, "", ErrTerminalBindingMismatch) != nil {
+		return mapSpecCoreErr(res, ferr, "", ErrTerminalBindingMismatch)
+	}
+	if task != nil && claim != nil {
 		switch terminal.Outcome {
 		case TaskAccepted:
 			for _, reqSlot := range task.Outputs {
-				if !slices.ContainsFunc(terminal.Manifest.Outputs, func(na NamedArtifact) bool { return na.Name == reqSlot }) {
-					return fmt.Errorf("%w: manifest.outputs missing required task output slot %q", ErrTerminalBindingMismatch, reqSlot)
-				}
-				if !slices.ContainsFunc(terminal.Artifacts, func(a TaskArtifact) bool { return a.Slot == reqSlot }) {
-					return fmt.Errorf("%w: artifacts missing required task output slot %q", ErrTerminalBindingMismatch, reqSlot)
+				if !slices.ContainsFunc(terminal.Manifest.Outputs, func(na NamedArtifact) bool { return na.Name == reqSlot }) ||
+					!slices.ContainsFunc(terminal.Artifacts, func(a TaskArtifact) bool { return a.Slot == reqSlot }) {
+					return fmt.Errorf("%w: missing required task output slot %q", ErrTerminalBindingMismatch, reqSlot)
 				}
 			}
 		case TaskRejected:
 			for _, reqSlot := range task.FailureOutputs {
 				if !slices.ContainsFunc(terminal.Artifacts, func(a TaskArtifact) bool { return a.Slot == reqSlot }) {
-					return fmt.Errorf("%w: rejected artifacts missing required failure output slot %q", ErrTerminalBindingMismatch, reqSlot)
+					return fmt.Errorf("%w: missing required failure output slot %q", ErrTerminalBindingMismatch, reqSlot)
 				}
 			}
 		}
@@ -933,120 +905,74 @@ func VerifyTaskHandoffV3(h TaskHandoffV3, pins TaskHandoffV3Pins) (TaskResult, V
 	if err := ValidateWireHeaderV3(h.WireGeneration, h.WireSchema, h.WireKind, WireKindTaskHandoffV3); err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
-	if !protocolHash(pins.ExpectedTaskID) || !protocolHash(pins.ExpectedResultHash) {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: invalid required task/result pins", ErrTaskHandoffV3)
-	}
-	if !validTaskSpecStrings(h.Task) || !protocolHash(h.Task.GoalID) || h.Task.validate(h.Task.GoalID) != nil {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: invalid task spec", ErrTaskHandoffV3)
-	}
-	if h.Task.ID() != pins.ExpectedTaskID {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: task ID mismatch", ErrTaskHandoffV3)
-	}
-	if pins.ExpectedGoalID != "" && h.Task.GoalID != pins.ExpectedGoalID {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: goal ID mismatch", ErrTaskHandoffV3)
-	}
-	if pins.ExpectedAuthority != "" && h.Task.Authority.ID() != pins.ExpectedAuthority {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: authority mismatch", ErrTaskHandoffV3)
+	taskOK := validTaskSpecStrings(h.Task) && protocolHash(h.Task.GoalID) && h.Task.validate(h.Task.GoalID) == nil
+	if res, ferr := speccore.TryVerifyHandoffPins(speccore.HandoffPinsReq{
+		Mode: 0, RequiredPinsValid: protocolHash(pins.ExpectedTaskID) && protocolHash(pins.ExpectedResultHash),
+		TaskValid: taskOK, TaskIdMatch: taskOK && h.Task.ID() == pins.ExpectedTaskID,
+		GoalPinOk:      pins.ExpectedGoalID == "" || h.Task.GoalID == pins.ExpectedGoalID,
+		AuthorityPinOk: pins.ExpectedAuthority == "" || h.Task.Authority.ID() == pins.ExpectedAuthority,
+	}); mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3) != nil {
+		return TaskResult{}, VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3)
 	}
 	if err := VerifyTaskClaimV3(h.Task.Authority, h.Claim); err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
-	if h.Claim.GoalID != h.Task.GoalID || h.Claim.TaskID != pins.ExpectedTaskID {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: claim task/goal mismatch", ErrTaskHandoffV3)
-	}
-	if pins.MinGeneration > 0 && h.Claim.Generation < pins.MinGeneration {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: generation %d < min %d", ErrTaskHandoffV3, h.Claim.Generation, pins.MinGeneration)
-	}
 	if err := matchPlannedDependencies(h.Task.PlannedDependencies, h.Claim.ResolvedDependencies); err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: planned dependencies: %w", ErrTaskHandoffV3, err)
 	}
-	if h.Spec.ProtocolID != h.Claim.ProtocolID {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: spec protocol_id mismatch", ErrTaskHandoffV3)
-	}
 	if err := checkSubLeaseAttempt(ClaimRequest{
-		GoalID:             h.Claim.GoalID,
-		TaskID:             h.Claim.TaskID,
-		WorkerID:           h.Claim.WorkerID,
-		RequestID:          h.Claim.RequestID,
-		ProtocolID:         h.Claim.ProtocolID,
-		ExpectedGeneration: h.Claim.ExpectedGeneration,
-		LeaseUntilHeight:   h.Claim.LeaseUntilHeight,
-		ParentLease:        h.Claim.ParentLease,
-		Envelope:           h.Claim.Envelope,
+		GoalID: h.Claim.GoalID, TaskID: h.Claim.TaskID, WorkerID: h.Claim.WorkerID,
+		RequestID: h.Claim.RequestID, ProtocolID: h.Claim.ProtocolID, ExpectedGeneration: h.Claim.ExpectedGeneration,
+		LeaseUntilHeight: h.Claim.LeaseUntilHeight, ParentLease: h.Claim.ParentLease, Envelope: h.Claim.Envelope,
 	}, h.Spec); err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
 	if err := VerifyTaskTerminalBindingV3(h.Task.Authority, h.Terminal); err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
-
-	requireSoD := h.Claim.RequireCausalSoD || h.Terminal.RequireCausalSoD || pins.SoDContext.RequireCausalSoD
 	policyDigestPin := h.Terminal.SoDPolicyDigest
+	sodConflict := h.Claim.SoDPolicyDigest != "" && policyDigestPin != "" && policyDigestPin != h.Claim.SoDPolicyDigest
+	if res, ferr := speccore.TryVerifyHandoffPins(speccore.HandoffPinsReq{
+		Mode: 1, ClaimTaskGoalMatch: h.Claim.GoalID == h.Task.GoalID && h.Claim.TaskID == pins.ExpectedTaskID,
+		MinGenOk: pins.MinGeneration == 0 || h.Claim.Generation >= pins.MinGeneration,
+		SpecProtoMatch: h.Spec.ProtocolID == h.Claim.ProtocolID, SodDigestsConflict: sodConflict,
+	}); mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3) != nil {
+		return TaskResult{}, VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3)
+	}
 	if h.Claim.SoDPolicyDigest != "" {
-		if policyDigestPin != "" && policyDigestPin != h.Claim.SoDPolicyDigest {
-			return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, ErrSoDPolicyMismatchV3)
-		}
 		policyDigestPin = h.Claim.SoDPolicyDigest
 	}
-
+	requireSoD := h.Claim.RequireCausalSoD || h.Terminal.RequireCausalSoD || pins.SoDContext.RequireCausalSoD
 	derived, err := verifyAndDeriveTranscriptV3(h.Spec, h.Transcript, h.SoDProof, requireSoD, policyDigestPin, pins.SoDContext)
 	if err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
-	if derived.specDigest != h.Claim.SpecDigest {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: claim spec_digest mismatch", ErrTaskHandoffV3)
-	}
-	if pins.ExpectedSpecDigest != "" && derived.specDigest != pins.ExpectedSpecDigest {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: pinned spec_digest mismatch", ErrTaskHandoffV3)
-	}
 	if err := verifyTerminalAgainstTranscript(h.Terminal, derived, &h.Task, &h.Claim); err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
-
 	head, err := h.Terminal.Digest()
 	if err != nil {
 		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrTaskHandoffV3, err)
 	}
 	expectedLease := TaskLease{
-		GoalID:           h.Claim.GoalID,
-		TaskID:           h.Claim.TaskID,
-		ProtocolID:       h.Claim.ProtocolID,
-		WorkerID:         h.Claim.WorkerID,
-		RequestID:        h.Claim.RequestID,
-		Generation:       h.Claim.Generation,
-		LeaseUntilHeight: h.Claim.LeaseUntilHeight,
-		ParentLease:      cloneParentLeaseRef(h.Claim.ParentLease),
-		Envelope:         cloneAttenuatedEnvelope(h.Claim.Envelope),
+		GoalID: h.Claim.GoalID, TaskID: h.Claim.TaskID, ProtocolID: h.Claim.ProtocolID, WorkerID: h.Claim.WorkerID,
+		RequestID: h.Claim.RequestID, Generation: h.Claim.Generation, LeaseUntilHeight: h.Claim.LeaseUntilHeight,
+		ParentLease: cloneParentLeaseRef(h.Claim.ParentLease), Envelope: cloneAttenuatedEnvelope(h.Claim.Envelope),
 	}
-	derivedResult := TaskResult{
-		Lease:     expectedLease,
-		Head:      head,
-		Outcome:   h.Terminal.Outcome,
-		Artifacts: slices.Clone(h.Terminal.Artifacts),
+	derivedResult := TaskResult{Lease: expectedLease, Head: head, Outcome: h.Terminal.Outcome, Artifacts: slices.Clone(h.Terminal.Artifacts)}
+	if res, ferr := speccore.TryVerifyHandoffPins(speccore.HandoffPinsReq{
+		Mode: 2, SpecDigestMatch: derived.specDigest == h.Claim.SpecDigest,
+		ExpectedSpecDigestOk: pins.ExpectedSpecDigest == "" || derived.specDigest == pins.ExpectedSpecDigest,
+		ResultMatch:          TaskLeasesEqual(expectedLease, h.Result.Lease) && h.Result.Head == head && h.Result.Outcome == derivedResult.Outcome,
+		ResultHashMatch:      Hash(h.Result) == pins.ExpectedResultHash && Hash(derivedResult) == pins.ExpectedResultHash,
+	}); mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3) != nil {
+		return TaskResult{}, VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrTaskHandoffV3)
 	}
-	if !TaskLeasesEqual(expectedLease, h.Result.Lease) || h.Result.Head != head || h.Result.Outcome != derivedResult.Outcome {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: result does not match terminal binding", ErrTaskHandoffV3)
-	}
-	if Hash(h.Result) != pins.ExpectedResultHash || Hash(derivedResult) != pins.ExpectedResultHash {
-		return TaskResult{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: result hash pin mismatch", ErrTaskHandoffV3)
-	}
-
 	proofHash := Hash(struct {
 		Domain  string        `json:"domain"`
 		Handoff TaskHandoffV3 `json:"handoff"`
 	}{TaskHandoffV3HashDomain, h})
-
-	fact := projectVerifiedFactFromV3(
-		"",
-		EvidenceTaskHandoffV3,
-		proofHash,
-		h.Terminal,
-		head,
-		Hash(derivedResult),
-		derived,
-		"",
-		0,
-	)
+	fact := projectVerifiedFactFromV3("", EvidenceTaskHandoffV3, proofHash, h.Terminal, head, Hash(derivedResult), derived, "", 0)
 	return derivedResult, fact, nil
 }
 
@@ -1081,14 +1007,14 @@ func VerifyProtocolV3EvidenceBundle(b ProtocolV3EvidenceBundle, pins ProtocolV3E
 	if err := ValidateWireHeaderV3(b.WireGeneration, b.WireSchema, b.WireKind, WireKindProtocolV3Bundle); err != nil {
 		return VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrProtocolV3Evidence, err)
 	}
-	if !validAccordID(pins.ExpectedProtocolID) || !protocolHash(pins.ExpectedAuthority) {
-		return VerifiedEvidenceFact{}, fmt.Errorf("%w: invalid required protocol/authority pins", ErrProtocolV3Evidence)
+	preReq := speccore.HandoffPinsReq{
+		Mode: 3, RequiredPinsValid: validAccordID(pins.ExpectedProtocolID) && protocolHash(pins.ExpectedAuthority),
+		AuthorityPinOk: b.Authority.Validate() == nil && b.Authority.ID() == pins.ExpectedAuthority,
+		SpecProtoMatch: b.Spec.ProtocolID == pins.ExpectedProtocolID && b.Terminal.ProtocolID == pins.ExpectedProtocolID,
+		HeadPinOk: true, ExpectedSpecDigestOk: true,
 	}
-	if err := b.Authority.Validate(); err != nil || b.Authority.ID() != pins.ExpectedAuthority {
-		return VerifiedEvidenceFact{}, fmt.Errorf("%w: authority public key mismatch", ErrProtocolV3Evidence)
-	}
-	if b.Spec.ProtocolID != pins.ExpectedProtocolID || b.Terminal.ProtocolID != pins.ExpectedProtocolID {
-		return VerifiedEvidenceFact{}, fmt.Errorf("%w: protocol_id mismatch", ErrProtocolV3Evidence)
+	if res, ferr := speccore.TryVerifyHandoffPins(preReq); mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence) != nil {
+		return VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence)
 	}
 	if err := VerifyTaskTerminalBindingV3(b.Authority, b.Terminal); err != nil {
 		return VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrProtocolV3Evidence, err)
@@ -1097,16 +1023,18 @@ func VerifyProtocolV3EvidenceBundle(b ProtocolV3EvidenceBundle, pins ProtocolV3E
 	if err != nil {
 		return VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrProtocolV3Evidence, err)
 	}
-	if pins.ExpectedHead != "" && head != pins.ExpectedHead {
-		return VerifiedEvidenceFact{}, fmt.Errorf("%w: terminal head pin mismatch", ErrProtocolV3Evidence)
+	preReq.HeadPinOk = pins.ExpectedHead == "" || head == pins.ExpectedHead
+	if res, ferr := speccore.TryVerifyHandoffPins(preReq); mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence) != nil {
+		return VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence)
 	}
 	requireSoD := b.Terminal.RequireCausalSoD || pins.SoDContext.RequireCausalSoD
 	derived, err := verifyAndDeriveTranscriptV3(b.Spec, b.Transcript, b.SoDProof, requireSoD, b.Terminal.SoDPolicyDigest, pins.SoDContext)
 	if err != nil {
 		return VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrProtocolV3Evidence, err)
 	}
-	if pins.ExpectedSpecDigest != "" && derived.specDigest != pins.ExpectedSpecDigest {
-		return VerifiedEvidenceFact{}, fmt.Errorf("%w: pinned spec_digest mismatch", ErrProtocolV3Evidence)
+	preReq.ExpectedSpecDigestOk = pins.ExpectedSpecDigest == "" || derived.specDigest == pins.ExpectedSpecDigest
+	if res, ferr := speccore.TryVerifyHandoffPins(preReq); mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence) != nil {
+		return VerifiedEvidenceFact{}, mapSpecCoreErr(res, ferr, "", ErrProtocolV3Evidence)
 	}
 	if err := verifyTerminalAgainstTranscript(b.Terminal, derived, nil, nil); err != nil {
 		return VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrProtocolV3Evidence, err)
@@ -1115,15 +1043,5 @@ func VerifyProtocolV3EvidenceBundle(b ProtocolV3EvidenceBundle, pins ProtocolV3E
 		Domain string                   `json:"domain"`
 		Bundle ProtocolV3EvidenceBundle `json:"bundle"`
 	}{ProtocolV3EvidenceProofHashDomain, b})
-	return projectVerifiedFactFromV3(
-		"",
-		EvidenceProtocolV3,
-		proofHash,
-		b.Terminal,
-		head,
-		"",
-		derived,
-		"",
-		0,
-	), nil
+	return projectVerifiedFactFromV3("", EvidenceProtocolV3, proofHash, b.Terminal, head, "", derived, "", 0), nil
 }

@@ -1,0 +1,455 @@
+fari 5
+
+export application pactum_agreement
+
+profile
+    name "pactum_agreement"
+    max_loop_steps 2097152
+    max_alloc_bytes 33554432
+    max_call_depth 32
+end
+
+export record AgreementOutcome
+    ok: Bool
+    err_kind: Utf8<0, 32>
+    message: Utf8<0, 512>
+end
+
+export record ApprovalSummaryInput
+    schema: Utf8<0, 64>
+    party_id: Utf8<0, 256>
+    revision: Int64
+    predecessor_digest: Utf8<0, 128>
+    terms_digest: Utf8<0, 128>
+    proposal_digest: Utf8<0, 128>
+    approved_at: Utf8<0, 128>
+    approved_at_ok: Bool
+    public_key: Utf8<0, 256>
+    signature: Utf8<0, 512>
+end
+
+export record ProposalValidationInput
+    schema: Utf8<0, 64>
+    revision: Int64
+    predecessor_digest: Utf8<0, 128>
+    parties: Seq<Utf8<0, 256>, 0, 16>
+    terms_parties: Seq<Utf8<0, 256>, 0, 16>
+    terms_ok: Bool
+    terms_err: Utf8<0, 512>
+    terms_digest: Utf8<0, 128>
+    computed_terms_digest: Utf8<0, 128>
+    proposal_digest: Utf8<0, 128>
+    computed_proposal_digest: Utf8<0, 128>
+end
+
+export record PredecessorInput
+    present: Bool
+    schema: Utf8<0, 64>
+    revision: Int64
+    predecessor_digest: Utf8<0, 128>
+    parties: Seq<Utf8<0, 256>, 0, 16>
+    terms_digest: Utf8<0, 128>
+    proposal_digest: Utf8<0, 128>
+    agreement_digest: Utf8<0, 128>
+    computed_agreement_digest: Utf8<0, 128>
+    approvals_len: Int64
+end
+
+export record AgreementValidationInput
+    schema: Utf8<0, 64>
+    revision: Int64
+    predecessor_digest: Utf8<0, 128>
+    parties: Seq<Utf8<0, 256>, 0, 16>
+    terms_parties: Seq<Utf8<0, 256>, 0, 16>
+    terms_ok: Bool
+    terms_err: Utf8<0, 512>
+    terms_digest: Utf8<0, 128>
+    computed_terms_digest: Utf8<0, 128>
+    proposal_digest: Utf8<0, 128>
+    computed_proposal_digest: Utf8<0, 128>
+    agreement_digest: Utf8<0, 128>
+    computed_agreement_digest: Utf8<0, 128>
+    approvals: Seq<ApprovalSummaryInput, 0, 8>
+end
+
+export record ChainEntryInput
+    schema: Utf8<0, 64>
+    revision: Int64
+    predecessor_digest: Utf8<0, 128>
+    parties: Seq<Utf8<0, 256>, 0, 16>
+    terms_digest: Utf8<0, 128>
+    proposal_digest: Utf8<0, 128>
+    agreement_digest: Utf8<0, 128>
+end
+
+pure fn cat512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Utf8<0, 512>
+    let r: Result<Utf8<0, 512>, Unit> = a.concat(b)
+    match r Ok(v) -> v Err(_) -> a end
+end
+
+pure fn ag_ok() -> AgreementOutcome
+    AgreementOutcome { ok: true, err_kind: "", message: "" }
+end
+
+pure fn ag_err(kind: Utf8<0, 32>, msg: Utf8<0, 512>) -> AgreementOutcome
+    AgreementOutcome { ok: false, err_kind: kind, message: msg }
+end
+
+pure fn is_lower_hex(b: UInt8) -> Bool
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn is_valid_digest(s: Utf8<0, 128>) -> Bool
+    if s.byte_len() != 71u64 || !s.starts_with("sha256:") then
+        false
+    else
+        repeat max_iters 66 with i: UInt64 = 7u64
+            if i >= 71u64 then break true end
+            if !is_lower_hex(s.byte_at(i).unwrap_or(0u8)) then break false end
+            continue(i + 1u64)
+        end
+    end
+end
+
+pure fn cmp_utf8(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Int8
+    if str_eq(a, b) then
+        0i8
+    else
+        let la: UInt64 = a.byte_len()
+        let lb: UInt64 = b.byte_len()
+        let lim: UInt64 = if la < lb then la else lb end
+        repeat max_iters 513 with i: UInt64 = 0u64
+            if i >= lim then
+                if la < lb then break -1i8 end
+                if la > lb then break 1i8 end
+                break 0i8
+            end
+            let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+            let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+            if ba < bb then break -1i8 end
+            if ba > bb then break 1i8 end
+            continue(i + 1u64)
+        end
+    end
+end
+
+pure fn valid_two_sorted_parties(ps: Seq<Utf8<0, 256>, 0, 16>) -> Bool
+    if ps.len() != 2u64 then
+        false
+    else
+        let p0: Utf8<0, 256> = ps.get(0u64).unwrap_or("")
+        let p1: Utf8<0, 256> = ps.get(1u64).unwrap_or("")
+        p0.byte_len() > 0u64 && p1.byte_len() > 0u64 && cmp_utf8(p0, p1) < 0i8
+    end
+end
+
+pure fn same_party_pair(a: Seq<Utf8<0, 256>, 0, 16>, b: Seq<Utf8<0, 256>, 0, 16>) -> Bool
+    if !valid_two_sorted_parties(a) || !valid_two_sorted_parties(b) then
+        false
+    else
+        str_eq(a.get(0u64).unwrap_or(""), b.get(0u64).unwrap_or("")) && str_eq(a.get(1u64).unwrap_or(""), b.get(1u64).unwrap_or(""))
+    end
+end
+
+pure fn party_in_pair(ps: Seq<Utf8<0, 256>, 0, 16>, party: Utf8<0, 256>) -> Bool
+    ps.len() == 2u64 && (str_eq(ps.get(0u64).unwrap_or(""), party) || str_eq(ps.get(1u64).unwrap_or(""), party))
+end
+
+export pure fn validate_proposal_rules(p: ProposalValidationInput) -> AgreementOutcome
+    if !str_eq(p.schema, "pactum-proposal/v1") then
+        ag_err("invalid_proposal", cat512("unsupported proposal schema: ", p.schema))
+    else
+        if p.revision < 1i64 then
+            ag_err("invalid_proposal", "proposal revision must be >= 1")
+        else
+            if p.revision == 1i64 && p.predecessor_digest.byte_len() > 0u64 then
+                ag_err("invalid_proposal", "revision 1 proposal must have empty predecessor_digest")
+            else
+                if p.revision > 1i64 && !is_valid_digest(p.predecessor_digest) then
+                    ag_err("invalid_proposal", "amendment proposal requires a valid sha256 predecessor_digest")
+                else
+                    if !valid_two_sorted_parties(p.parties) || !same_party_pair(p.parties, p.terms_parties) then
+                        ag_err("invalid_proposal", "proposal parties must match sorted 2-party terms.parties")
+                    else
+                        if !p.terms_ok then
+                            ag_err("invalid_proposal", cat512("invalid proposal terms: ", p.terms_err))
+                        else
+                            if !is_valid_digest(p.terms_digest) || !str_eq(p.terms_digest, p.computed_terms_digest) then
+                                ag_err("invalid_proposal", "proposal terms_digest mismatch")
+                            else
+                                if !is_valid_digest(p.proposal_digest) || !str_eq(p.proposal_digest, p.computed_proposal_digest) then
+                                    ag_err("invalid_proposal", "proposal proposal_digest mismatch")
+                                else
+                                    ag_ok()
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn validate_predecessor_structure(pred: PredecessorInput) -> AgreementOutcome
+    if !pred.present then
+        ag_ok()
+    else
+        if !str_eq(pred.schema, "pactum-agreement/v1") then
+            ag_err("invalid_agreement", cat512("unsupported predecessor schema: ", pred.schema))
+        else
+            if pred.revision < 1i64 then
+                ag_err("invalid_agreement", "predecessor revision must be >= 1")
+            else
+                if pred.revision == 1i64 && pred.predecessor_digest.byte_len() > 0u64 then
+                    ag_err("invalid_agreement", "revision 1 predecessor must have empty predecessor_digest")
+                else
+                    if pred.revision > 1i64 && !is_valid_digest(pred.predecessor_digest) then
+                        ag_err("invalid_agreement", "amended predecessor must have valid sha256 predecessor_digest")
+                    else
+                        if !valid_two_sorted_parties(pred.parties) then
+                            ag_err("invalid_agreement", "predecessor parties must contain 2 sorted parties")
+                        else
+                            if !is_valid_digest(pred.terms_digest) || !is_valid_digest(pred.proposal_digest) then
+                                ag_err("invalid_agreement", "predecessor contains invalid terms/proposal digest")
+                            else
+                                if !is_valid_digest(pred.agreement_digest) || !str_eq(pred.agreement_digest, pred.computed_agreement_digest) then
+                                    ag_err("invalid_agreement", "predecessor agreement_digest mismatch")
+                                else
+                                    if pred.approvals_len != 2i64 then
+                                        ag_err("invalid_agreement", "predecessor must contain exactly 2 approvals")
+                                    else
+                                        ag_ok()
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn check_predecessor_link(cand_rev: Int64, cand_pred_digest: Utf8<0, 128>, cand_parties: Seq<Utf8<0, 256>, 0, 16>, pred: PredecessorInput) -> AgreementOutcome
+    let ps: AgreementOutcome = validate_predecessor_structure(pred)
+    if !ps.ok then
+        ps
+    else
+        if !pred.present then
+            if cand_rev != 1i64 || cand_pred_digest.byte_len() > 0u64 then
+                ag_err("invalid_agreement", "revision 1 agreement without predecessor must have revision=1 and empty predecessor_digest")
+            else
+                ag_ok()
+            end
+        else
+            if !same_party_pair(cand_parties, pred.parties) then
+                ag_err("party_mismatch", "amendment parties do not match predecessor agreement parties")
+            else
+                if cand_rev <= pred.revision then
+                    ag_err("stale_amendment", "amendment revision must be strictly greater than predecessor revision")
+                else
+                    if !str_eq(cand_pred_digest, pred.agreement_digest) then
+                        ag_err("stale_amendment", "amendment predecessor_digest does not match current predecessor agreement_digest")
+                    else
+                        ag_ok()
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn validate_approval_binding(
+    app: ApprovalSummaryInput,
+    target_rev: Int64,
+    target_pred_digest: Utf8<0, 128>,
+    target_parties: Seq<Utf8<0, 256>, 0, 16>,
+    target_terms_digest: Utf8<0, 128>,
+    target_proposal_digest: Utf8<0, 128>,
+    has_trusted_key: Bool,
+    trusted_pub_key: Utf8<0, 256>
+) -> AgreementOutcome
+    if !str_eq(app.schema, "pactum-approval/v1") then
+        ag_err("invalid_approval", cat512("unsupported approval schema: ", app.schema))
+    else
+        if app.party_id.byte_len() == 0u64 || !party_in_pair(target_parties, app.party_id) then
+            ag_err("invalid_approval", cat512("approval party not in agreement parties: ", app.party_id))
+        else
+            if app.revision != target_rev || !str_eq(app.predecessor_digest, target_pred_digest) then
+                ag_err("stale_amendment", cat512("approval bound to stale revision or predecessor for party ", app.party_id))
+            else
+                if !str_eq(app.terms_digest, target_terms_digest) then
+                    ag_err("invalid_approval", cat512("approval terms_digest mismatch for party ", app.party_id))
+                else
+                    if !str_eq(app.proposal_digest, target_proposal_digest) then
+                        ag_err("invalid_approval", cat512("approval proposal_digest mismatch for party ", app.party_id))
+                    else
+                        if app.approved_at.byte_len() > 0u64 && !app.approved_at_ok then
+                            ag_err("invalid_approval", cat512("approval contains invalid approved_at timestamp for party ", app.party_id))
+                        else
+                            if app.public_key.byte_len() == 0u64 then
+                                ag_err("invalid_approval", cat512("approval missing public_key for party ", app.party_id))
+                            else
+                                if !has_trusted_key || !str_eq(app.public_key, trusted_pub_key) then
+                                    ag_err("untrusted_key", cat512("approval public key is not pinned in trusted keys for party ", app.party_id))
+                                else
+                                    if app.signature.byte_len() == 0u64 then
+                                        ag_err("invalid_approval", cat512("approval missing signature for party ", app.party_id))
+                                    else
+                                        ag_ok()
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn validate_approvals_pair_covering(apps: Seq<ApprovalSummaryInput, 0, 8>, parties: Seq<Utf8<0, 256>, 0, 16>) -> AgreementOutcome
+    if !valid_two_sorted_parties(parties) then
+        ag_err("invalid_agreement", "expected 2 sorted parties")
+    else
+        if apps.len() != 2u64 then
+            ag_err("invalid_approval", "expected exactly 2 party approvals")
+        else
+            let a0: ApprovalSummaryInput = apps.get(0u64).unwrap_or(ApprovalSummaryInput {
+                schema: "", party_id: "", revision: 0i64, predecessor_digest: "", terms_digest: "", proposal_digest: "", approved_at: "", approved_at_ok: false, public_key: "", signature: ""
+            })
+            let a1: ApprovalSummaryInput = apps.get(1u64).unwrap_or(a0)
+            if str_eq(a0.party_id, a1.party_id) then
+                ag_err("invalid_approval", cat512("duplicate approval supplied for party ", a0.party_id))
+            else
+                if !party_in_pair(parties, a0.party_id) || !party_in_pair(parties, a1.party_id) then
+                    ag_err("invalid_approval", "approvals do not cover both agreement parties")
+                else
+                    ag_ok()
+                end
+            end
+        end
+    end
+end
+
+export pure fn validate_agreement_structural(inp: AgreementValidationInput) -> AgreementOutcome
+    if !str_eq(inp.schema, "pactum-agreement/v1") then
+        ag_err("invalid_agreement", cat512("unsupported agreement schema: ", inp.schema))
+    else
+        if inp.revision < 1i64 then
+            ag_err("invalid_agreement", "agreement revision must be >= 1")
+        else
+            if inp.revision == 1i64 && inp.predecessor_digest.byte_len() > 0u64 then
+                ag_err("invalid_agreement", "revision 1 agreement must have empty predecessor_digest")
+            else
+                if inp.revision > 1i64 && !is_valid_digest(inp.predecessor_digest) then
+                    ag_err("invalid_agreement", "amendment agreement requires valid sha256 predecessor_digest")
+                else
+                    if !valid_two_sorted_parties(inp.parties) || !same_party_pair(inp.parties, inp.terms_parties) then
+                        ag_err("invalid_agreement", "agreement parties must match sorted 2-party terms.parties")
+                    else
+                        if !inp.terms_ok then
+                            ag_err("invalid_agreement", cat512("invalid agreement terms: ", inp.terms_err))
+                        else
+                            if !is_valid_digest(inp.terms_digest) || !str_eq(inp.terms_digest, inp.computed_terms_digest) then
+                                ag_err("invalid_agreement", "agreement terms_digest mismatch")
+                            else
+                                if !is_valid_digest(inp.proposal_digest) || !str_eq(inp.proposal_digest, inp.computed_proposal_digest) then
+                                    ag_err("invalid_agreement", "agreement proposal_digest mismatch")
+                                else
+                                    if !is_valid_digest(inp.agreement_digest) || !str_eq(inp.agreement_digest, inp.computed_agreement_digest) then
+                                        ag_err("invalid_agreement", "agreement agreement_digest mismatch")
+                                    else
+                                        validate_approvals_pair_covering(inp.approvals, inp.parties)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn verify_amendment_against_current_rules(
+    cand_rev: Int64,
+    cand_pred_digest: Utf8<0, 128>,
+    cand_parties: Seq<Utf8<0, 256>, 0, 16>,
+    curr_rev: Int64,
+    curr_digest: Utf8<0, 128>,
+    curr_parties: Seq<Utf8<0, 256>, 0, 16>
+) -> AgreementOutcome
+    if !same_party_pair(cand_parties, curr_parties) then
+        ag_err("party_mismatch", "candidate amendment parties do not match current active agreement")
+    else
+        if cand_rev <= curr_rev then
+            ag_err("stale_amendment", "candidate revision is not newer than current active agreement")
+        else
+            if !str_eq(cand_pred_digest, curr_digest) then
+                ag_err("stale_amendment", "candidate predecessor_digest does not match current active agreement_digest")
+            else
+                ag_ok()
+            end
+        end
+    end
+end
+
+export pure fn verify_chain_structure(entries: Seq<ChainEntryInput, 0, 64>) -> AgreementOutcome
+    if entries.len() == 0u64 then
+        ag_err("invalid_agreement", "agreement chain cannot be empty")
+    else
+        let empty_entry: ChainEntryInput = ChainEntryInput {
+            schema: "", revision: 0i64, predecessor_digest: "", parties: [], terms_digest: "", proposal_digest: "", agreement_digest: ""
+        }
+        let first: ChainEntryInput = entries.get(0u64).unwrap_or(empty_entry)
+        if !str_eq(first.schema, "pactum-agreement/v1") || first.revision != 1i64 || first.predecessor_digest.byte_len() > 0u64 || !valid_two_sorted_parties(first.parties) || !is_valid_digest(first.agreement_digest) then
+            ag_err("invalid_agreement", "chain root must be revision 1 with empty predecessor_digest and valid agreement_digest")
+        else
+            fold entries init ag_ok() max_steps 66 |acc, cur, idx|
+                if idx == 0u64 then
+                    fold_continue(acc)
+                else
+                    let prev: ChainEntryInput = entries.get(idx - 1u64).unwrap_or(empty_entry)
+                    if !same_party_pair(cur.parties, prev.parties) then
+                        fold_break(ag_err("party_mismatch", "chain parties changed between revisions"))
+                    else
+                        if cur.revision <= prev.revision then
+                            fold_break(ag_err("stale_amendment", "chain revision failed to increase strictly"))
+                        else
+                            if cur.revision != prev.revision + 1i64 || !str_eq(cur.predecessor_digest, prev.agreement_digest) then
+                                fold_break(ag_err("stale_amendment", "chain predecessor_digest or revision gap detected"))
+                            else
+                                fold_continue(acc)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn chain_link_gap_rejected(missing_digest: Utf8<0, 128>) -> Bool
+    let d1: Utf8<0, 128> = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    let e1: ChainEntryInput = ChainEntryInput { schema: "pactum-agreement/v1", revision: 1i64, predecessor_digest: "", parties: ["alice", "bob"], terms_digest: d1, proposal_digest: d1, agreement_digest: d1 }
+    let e3: ChainEntryInput = ChainEntryInput { schema: "pactum-agreement/v1", revision: 3i64, predecessor_digest: missing_digest, parties: ["alice", "bob"], terms_digest: d1, proposal_digest: d1, agreement_digest: d1 }
+    let o: AgreementOutcome = verify_chain_structure([e1, e3])
+    !o.ok && str_eq(o.err_kind, "stale_amendment")
+end
+
+export pure fn valid_two_step_chain_ok() -> Bool
+    let d1: Utf8<0, 128> = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    let d2: Utf8<0, 128> = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    let e1: ChainEntryInput = ChainEntryInput { schema: "pactum-agreement/v1", revision: 1i64, predecessor_digest: "", parties: ["alice", "bob"], terms_digest: d1, proposal_digest: d1, agreement_digest: d1 }
+    let e2: ChainEntryInput = ChainEntryInput { schema: "pactum-agreement/v1", revision: 2i64, predecessor_digest: d1, parties: ["alice", "bob"], terms_digest: d2, proposal_digest: d2, agreement_digest: d2 }
+    verify_chain_structure([e1, e2]).ok
+end
+
+export pure fn duplicate_approval_rejected() -> Bool
+    let d1: Utf8<0, 128> = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    let a: ApprovalSummaryInput = ApprovalSummaryInput { schema: "pactum-approval/v1", party_id: "alice", revision: 1i64, predecessor_digest: "", terms_digest: d1, proposal_digest: d1, approved_at: "2026-12-13T18:00:00Z", approved_at_ok: true, public_key: "pk", signature: "sig" }
+    let o: AgreementOutcome = validate_approvals_pair_covering([a, a], ["alice", "bob"])
+    !o.ok && str_eq(o.err_kind, "invalid_approval")
+end

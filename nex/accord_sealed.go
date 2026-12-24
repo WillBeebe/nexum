@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/WillBeebe/nexum/v3/internal/he"
+	"github.com/WillBeebe/nexum/v3/nex/internal/accordcore"
 )
 
 const (
@@ -19,36 +20,15 @@ const (
 )
 
 func sealedParallelWorkers(n int) int {
-	if n <= 1 {
-		return 1
-	}
-	w := runtime.GOMAXPROCS(0)
-	if w <= 1 {
-		return 1
-	}
-	if w > maxSealedVerifyWorkers {
-		w = maxSealedVerifyWorkers
-	}
-	if w > n {
-		w = n
-	}
-	return w
+	return resolveSealedWorkers(n, 0)
 }
 
 func resolveSealedWorkers(n, workers int) int {
-	if n <= 1 || workers == 1 {
+	w, err := accordcore.TryResolveSealedWorkers(int64(n), int64(workers), int64(runtime.GOMAXPROCS(0)))
+	if err != nil || w < 1 {
 		return 1
 	}
-	if workers <= 0 {
-		return sealedParallelWorkers(n)
-	}
-	if workers > maxSealedVerifyWorkers {
-		workers = maxSealedVerifyWorkers
-	}
-	if workers > n {
-		workers = n
-	}
-	return workers
+	return int(w)
 }
 
 // runParallelOrdered executes fn(i) for i in [0, n) using a bounded worker pool

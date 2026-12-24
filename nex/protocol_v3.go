@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
+	"github.com/WillBeebe/nexum/v3/nex/internal/speccore"
 )
 
 // ProtocolVersionV3 identifies the declarative multi-stage DAG protocol engine
@@ -1089,57 +1090,139 @@ type SpeculativeAttemptSet struct {
 // commit, or prune. For ProtocolSpecV3 transcript verification (which requires
 // SpecDigest, AllowedDeciders, and SoDValidator enforcement), construct the set
 // via NewSpeculativeAttemptSetForSpec.
+var specCoreSentinels = [...]error{
+	1: ErrProtocolV3Spec, 2: ErrProtocolV3SoD, 3: ErrProtocolV3Review,
+	4: ErrProtocolV3Signature, 5: ErrProtocolV3Transition, 6: ErrProtocolV3Stage,
+	7: ErrSpeculativeAttempt, 8: ErrWinnerAlreadyCommitted, 9: ErrAttemptAlreadyPruned,
+	10: ErrProtocolV3Transcript, 12: ErrTaskHandoffV3, 15: ErrTerminalBindingMismatch,
+	16: ErrProtocolV3Evidence, 17: ErrAccordSpec, 18: ErrHEKeyWiped,
+	19: ErrHEDealerUnbound, 20: ErrHEDealerAlreadyBound, 21: ErrTwoPhaseAuthority,
+	22: ErrTwoPhaseTally, 23: ErrTwoPhaseSignature,
+}
+
+var specCoreFields = [...]string{
+	1: "protocol_id", 2: "stage_id", 3: "max_attempts", 4: "max_speculative_attempts",
+	5: "winner", 6: "attempt_id", 7: "model_family", 8: "attempts", 9: "worker",
+	10: "worker_id", 11: "status", 12: "report_digest", 13: "report_summary",
+	14: "committed_at", 15: "reason", 16: "decider", 17: "decider_id", 18: "pruned_at",
+	19: "spec_digest", 20: "winning_attempt", 21: "digest", 22: "summary",
+	23: "work_outcome", 24: "submitted_at", 25: "from_stage", 26: "to_stage",
+	27: "condition", 28: "timestamp", 29: "target_digest", 30: "challenge_digest",
+	31: "reviewer_id", 32: "report", 33: "reviews", 34: "stages",
+}
+
+func mapSpecCoreErr(res speccore.SpecResult, ferr error, prefix string, fallback error) error {
+	if ferr != nil {
+		return newValidationError(fallback, strings.TrimSuffix(prefix, "."), ferr.Error(), "fix speccore input invariants")
+	}
+	if res.Ok {
+		return nil
+	}
+	switch res.Sentinel {
+	case 12:
+		return fmt.Errorf("%w: validation failed (code %d)", ErrTaskHandoffV3, res.ReasonCode)
+	case 13:
+		return fmt.Errorf("%w: %w", ErrTaskHandoffV3, ErrWireUnsafeNumber)
+	case 14:
+		return fmt.Errorf("%w: %w", ErrTaskHandoffV3, ErrSoDPolicyMismatchV3)
+	case 15:
+		return fmt.Errorf("%w: validation failed (code %d)", ErrTerminalBindingMismatch, res.ReasonCode)
+	case 16:
+		return fmt.Errorf("%w: validation failed (code %d)", ErrProtocolV3Evidence, res.ReasonCode)
+	case 17, 18, 19, 20, 21, 22, 23:
+		return specCoreSentinels[res.Sentinel]
+	}
+	sent := fallback
+	if res.Sentinel == 11 {
+		sent = ErrWinnerAlreadyCommitted
+	} else if res.Sentinel >= 1 && int(res.Sentinel) < len(specCoreSentinels) && specCoreSentinels[res.Sentinel] != nil {
+		sent = specCoreSentinels[res.Sentinel]
+	}
+	baseField := ""
+	if res.FieldCode >= 1 && int(res.FieldCode) < len(specCoreFields) {
+		baseField = specCoreFields[res.FieldCode]
+	}
+	field := strings.TrimSuffix(prefix, ".")
+	if baseField != "" {
+		if prefix == "" || baseField == field {
+			field = baseField
+		} else {
+			field = prefix + baseField
+		}
+	} else if field == "" {
+		if res.ReasonCode == 29 {
+			field = "participant"
+		} else {
+			field = "spec"
+		}
+	}
+	reason := fmt.Sprintf("validation failed (code %d)", res.ReasonCode)
+	hint := "check protocol v3 invariants"
+	var ve error
+	if res.HasBound {
+		ve = newBoundValidationError(sent, field, res.Actual, res.Limit, reason, hint)
+	} else {
+		ve = newValidationError(sent, field, reason, hint)
+	}
+	if res.Sentinel == 11 {
+		return fmt.Errorf("%w: %w", ve, ErrAttemptAlreadyPruned)
+	}
+	return ve
+}
+
+func attemptStatusCode(st SpeculativeAttemptStatus) int64 {
+	switch st {
+	case AttemptRegistered:
+		return 1
+	case AttemptReported:
+		return 2
+	case AttemptCommitted:
+		return 3
+	case AttemptPruned:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func transitionCondCode(c TransitionCondition) int64 {
+	switch c {
+	case TransitionAlways:
+		return 1
+	case TransitionOnAccepted:
+		return 2
+	case TransitionOnRejected:
+		return 3
+	case TransitionOnWinnerCommit:
+		return 4
+	default:
+		return 0
+	}
+}
+
 func NewSpeculativeAttemptSet(protocolID, stageID string, maxAttempts int, participants []Public) (*SpeculativeAttemptSet, error) {
-	if err := validateAccordIDField(ErrSpeculativeAttempt, "protocol_id", protocolID, "provide a valid protocol_id (1..128 bytes, no spaces or control characters)"); err != nil {
+	pidSt, pidLen := streamIDStatus(protocolID)
+	sidSt, sidLen := streamIDStatus(stageID)
+	res, ferr := speccore.TryCheckSpeculativeInit(speccore.SpeculativeInitReq{
+		ProtocolIdStatus: pidSt, ProtocolIdLen: pidLen, StageIdStatus: sidSt, StageIdLen: sidLen, MaxAttempts: int64(maxAttempts),
+	})
+	if err := mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt); err != nil {
 		return nil, err
-	}
-	if err := validateAccordIDField(ErrSpeculativeAttempt, "stage_id", stageID, "provide a valid stage_id (1..128 bytes, no spaces or control characters)"); err != nil {
-		return nil, err
-	}
-	if maxAttempts < 1 {
-		return nil, newBoundValidationError(
-			ErrSpeculativeAttempt,
-			"max_attempts",
-			int64(maxAttempts),
-			1,
-			fmt.Sprintf("must be >= 1, got %d", maxAttempts),
-			"set max_attempts in [1, 64]",
-		)
-	}
-	if maxAttempts > maxProtocolV3Attempts {
-		return nil, newBoundValidationError(
-			ErrSpeculativeAttempt,
-			"max_attempts",
-			int64(maxAttempts),
-			maxProtocolV3Attempts,
-			"exceeds max speculative attempts",
-			"keep max_attempts <= 64",
-		)
 	}
 	pubs := make(map[string]Public, len(participants))
 	for i, p := range participants {
 		if err := p.Validate(); err != nil {
-			return nil, newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("participants[%d]", i), err.Error(), "provide a valid Public identity")
+			return nil, newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("participants[%d]", i), err.Error(), "provide valid Public")
 		}
 		if _, dup := pubs[p.ID()]; dup {
-			return nil, newValidationError(
-				ErrSpeculativeAttempt,
-				fmt.Sprintf("participants[%d]", i),
-				fmt.Sprintf("duplicate participant id %s", p.ID()),
-				"deduplicate participants",
-			)
+			return nil, newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("participants[%d]", i), "duplicate participant", "deduplicate participants")
 		}
 		pubs[p.ID()] = clonePublic(p)
 	}
 	return &SpeculativeAttemptSet{
-		protocolID:   protocolID,
-		stageID:      stageID,
-		maxAttempts:  maxAttempts,
-		participants: pubs,
-		workers:      make(map[string]bool),
-		deciders:     make(map[string]bool),
-		attempts:     make(map[string]*SpeculativeAttempt, maxAttempts),
-		pruned:       make(map[string]SpeculativePruneReceipt),
+		protocolID: protocolID, stageID: stageID, maxAttempts: maxAttempts, participants: pubs,
+		workers: make(map[string]bool), deciders: make(map[string]bool),
+		attempts: make(map[string]*SpeculativeAttempt, maxAttempts), pruned: make(map[string]SpeculativePruneReceipt),
 	}, nil
 }
 
@@ -1158,29 +1241,14 @@ func NewSpeculativeAttemptSetForSpec(spec ProtocolSpecV3, stageID string) (*Spec
 			break
 		}
 	}
-	if stSpec == nil {
-		return nil, newValidationError(ErrProtocolV3Stage, "stage_id", fmt.Sprintf("stage %q not found in spec", stageID), "pass a stage_id declared in spec.stages")
+	maxAttempts := 0
+	if stSpec != nil {
+		maxAttempts = stSpec.MaxSpeculativeAttempts
 	}
-	maxAttempts := stSpec.MaxSpeculativeAttempts
-	if maxAttempts < 1 {
-		return nil, newBoundValidationError(
-			ErrSpeculativeAttempt,
-			"max_speculative_attempts",
-			int64(maxAttempts),
-			1,
-			fmt.Sprintf("must be >= 1, got %d", maxAttempts),
-			"set stage.max_speculative_attempts in [1, 64]",
-		)
-	}
-	if maxAttempts > maxProtocolV3Attempts {
-		return nil, newBoundValidationError(
-			ErrSpeculativeAttempt,
-			"max_speculative_attempts",
-			int64(maxAttempts),
-			maxProtocolV3Attempts,
-			"exceeds max speculative attempts",
-			"keep stage.max_speculative_attempts <= 64",
-		)
+	if res, ferr := speccore.TryCheckSpeculativeInit(speccore.SpeculativeInitReq{
+		ForSpec: true, StageFound: stSpec != nil, MaxAttempts: int64(maxAttempts),
+	}); mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt) != nil {
+		return nil, mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt)
 	}
 	specDigest, err := spec.Digest()
 	if err != nil {
@@ -1208,120 +1276,66 @@ func NewSpeculativeAttemptSetForSpec(spec ProtocolSpecV3, stageID string) (*Spec
 	return set, nil
 }
 
-func (s *SpeculativeAttemptSet) checkParticipant(pub Public) error {
+func (s *SpeculativeAttemptSet) isRegisteredParticipant(pub Public) bool {
 	if len(s.participants) == 0 {
-		return nil
+		return true
 	}
 	registered, ok := s.participants[pub.ID()]
-	if !ok || !slices.Equal(registered.Signing, pub.Signing) {
-		return newValidationError(
-			ErrProtocolV3Signature,
-			"participant",
-			fmt.Sprintf("identity %s is not a registered participant with matching key", pub.ID()),
-			"use an identity registered in participants",
-		)
+	return ok && slices.Equal(registered.Signing, pub.Signing)
+}
+
+func (s *SpeculativeAttemptSet) checkSpecSoD(field, actorID, role, modelFamily string) error {
+	if s.spec == nil || s.spec.SoDValidator == nil {
+		return nil
+	}
+	if err := s.spec.SoDValidator.ValidateSoD(*s.spec, SoDAction{
+		ProtocolID: s.protocolID, StageID: s.stageID, ActorID: actorID, Role: role, ModelFamily: modelFamily,
+	}); err != nil {
+		return fmt.Errorf("%w: %w", newValidationError(ErrProtocolV3SoD, field, "actor rejected by SoDValidator", "resolve SoD conflict"), err)
 	}
 	return nil
 }
 
 // RegisterAttempt registers a new Ed25519-signed speculative hedging attempt.
-// Fails closed if a winner is already committed, the cap is reached, or
-// attemptID already exists.
 func (s *SpeculativeAttemptSet) RegisterAttempt(worker Identity, attemptID, modelFamily string) (SpeculativeAttempt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.winner != nil {
-		return SpeculativeAttempt{}, newValidationError(
-			ErrWinnerAlreadyCommitted,
-			"winner",
-			fmt.Sprintf("winner %q already committed", s.winner.AttemptID),
-			"cannot register new speculative attempts after winner commitment",
-		)
-	}
-	if err := validateAccordIDField(ErrSpeculativeAttempt, "attempt_id", attemptID, "provide a valid attempt_id (1..128 bytes, no spaces or control characters)"); err != nil {
+	aidSt, aidLen := streamIDStatus(attemptID)
+	pub, pubErr := worker.Public()
+	pubOK := pubErr == nil
+	_, dup := s.attempts[attemptID]
+	res, ferr := speccore.TryCheckSpeculativeRegister(speccore.SpeculativeRegisterReq{
+		HasWinner:         s.winner != nil,
+		AttemptIdStatus:   aidSt,
+		AttemptIdLen:      aidLen,
+		ModelFamilyUtf8Ok: validUTF8NoControl(modelFamily),
+		ModelFamilyLen:    int64(len(modelFamily)),
+		AttemptCount:      int64(len(s.attempts)),
+		MaxAttempts:       int64(s.maxAttempts),
+		DupAttempt:        dup,
+		WorkerPubOk:       pubOK,
+		ParticipantOk:     pubOK && s.isRegisteredParticipant(pub),
+		WorkerAllowed:     !pubOK || len(s.allowedWorkers) == 0 || s.allowedWorkers[pub.ID()],
+		IsDecider:         pubOK && s.deciders[pub.ID()],
+	})
+	if err := mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt); err != nil {
 		return SpeculativeAttempt{}, err
 	}
-	if err := validateModelFamilyField(ErrSpeculativeAttempt, "model_family", modelFamily); err != nil {
+	if err := s.checkSpecSoD("worker_id", pub.ID(), "worker", modelFamily); err != nil {
 		return SpeculativeAttempt{}, err
-	}
-	if len(s.attempts) >= s.maxAttempts {
-		return SpeculativeAttempt{}, newBoundValidationError(
-			ErrSpeculativeAttempt,
-			"attempts",
-			int64(len(s.attempts)),
-			int64(s.maxAttempts),
-			"speculative attempt cap reached",
-			"increase max_attempts or stop registering attempts",
-		)
-	}
-	if _, dup := s.attempts[attemptID]; dup {
-		return SpeculativeAttempt{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"attempt_id",
-			fmt.Sprintf("duplicate attempt_id %q", attemptID),
-			"use a unique attempt_id",
-		)
-	}
-	pub, err := worker.Public()
-	if err != nil {
-		return SpeculativeAttempt{}, newValidationError(ErrProtocolV3Signature, "worker", err.Error(), "provide a valid worker Identity")
-	}
-	if err := s.checkParticipant(pub); err != nil {
-		return SpeculativeAttempt{}, err
-	}
-	if len(s.allowedWorkers) > 0 && !s.allowedWorkers[pub.ID()] {
-		return SpeculativeAttempt{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"worker_id",
-			fmt.Sprintf("worker %s is not in stage allowed_workers", pub.ID()),
-			"register attempt with an allowed worker identity",
-		)
-	}
-	if s.deciders[pub.ID()] {
-		return SpeculativeAttempt{}, newValidationError(
-			ErrProtocolV3SoD,
-			"worker_id",
-			fmt.Sprintf("decider %s cannot register worker attempt", pub.ID()),
-			"separate worker and decider roles",
-		)
-	}
-	if s.spec != nil && s.spec.SoDValidator != nil {
-		if err := s.spec.SoDValidator.ValidateSoD(*s.spec, SoDAction{
-			ProtocolID:  s.protocolID,
-			StageID:     s.stageID,
-			ActorID:     pub.ID(),
-			Role:        "worker",
-			ModelFamily: modelFamily,
-		}); err != nil {
-			return SpeculativeAttempt{}, fmt.Errorf("%w: %w", newValidationError(
-				ErrProtocolV3SoD,
-				"worker_id",
-				fmt.Sprintf("actor %s rejected for speculative worker role", pub.ID()),
-				"resolve separation-of-duties conflict for actor",
-			), err)
-		}
 	}
 	sig, err := protocolV3Sign(worker, ProtocolV3SpeculativeRegisterDomain, speculativeRegisterSignPayload{
-		ProtocolID:  s.protocolID,
-		SpecDigest:  s.specDigest,
-		StageID:     s.stageID,
-		AttemptID:   attemptID,
-		WorkerID:    pub.ID(),
-		ModelFamily: modelFamily,
+		ProtocolID: s.protocolID, SpecDigest: s.specDigest, StageID: s.stageID,
+		AttemptID: attemptID, WorkerID: pub.ID(), ModelFamily: modelFamily,
 	})
 	if err != nil {
 		return SpeculativeAttempt{}, err
 	}
 	att := &SpeculativeAttempt{
-		ProtocolID:        s.protocolID,
-		SpecDigest:        s.specDigest,
-		StageID:           s.stageID,
-		AttemptID:         attemptID,
-		WorkerID:          pub.ID(),
-		ModelFamily:       modelFamily,
-		Status:            AttemptRegistered,
-		RegisterSignature: sig,
+		ProtocolID: s.protocolID, SpecDigest: s.specDigest, StageID: s.stageID,
+		AttemptID: attemptID, WorkerID: pub.ID(), ModelFamily: modelFamily,
+		Status: AttemptRegistered, RegisterSignature: sig,
 	}
 	s.attempts[attemptID] = att
 	s.workers[pub.ID()] = true
@@ -1329,58 +1343,33 @@ func (s *SpeculativeAttemptSet) RegisterAttempt(worker Identity, attemptID, mode
 }
 
 // SubmitAttemptReport records a worker's signed report digest for attemptID.
-// Fails closed if attemptID is pruned, already committed, already reported, or
-// signed by a non-owner worker.
 func (s *SpeculativeAttemptSet) SubmitAttemptReport(worker Identity, attemptID, reportDigest, summary string) (SpeculativeAttempt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	att, ok := s.attempts[attemptID]
-	if !ok {
-		return SpeculativeAttempt{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"attempt_id",
-			fmt.Sprintf("unknown attempt_id %q", attemptID),
-			"register attempt before submitting a report",
-		)
+	att, exists := s.attempts[attemptID]
+	pub, pubErr := worker.Public()
+	pubOK := pubErr == nil
+	var stCode int64
+	if exists {
+		stCode = attemptStatusCode(att.Status)
 	}
-	switch att.Status {
-	case AttemptPruned:
-		return SpeculativeAttempt{}, newValidationError(ErrAttemptAlreadyPruned, "status", fmt.Sprintf("attempt %q was already pruned", attemptID), "cannot submit report to a pruned attempt")
-	case AttemptCommitted:
-		return SpeculativeAttempt{}, newValidationError(ErrWinnerAlreadyCommitted, "status", fmt.Sprintf("attempt %q was already committed", attemptID), "cannot overwrite report of committed winner")
-	case AttemptReported:
-		return SpeculativeAttempt{}, newValidationError(ErrSpeculativeAttempt, "status", fmt.Sprintf("attempt %q already reported", attemptID), "each attempt may submit at most one report")
-	}
-	if err := validateProtocolHashField(ErrSpeculativeAttempt, "report_digest", reportDigest, "compute report_digest via Hash(...)"); err != nil {
+	res, ferr := speccore.TryCheckSpeculativeReport(speccore.SpeculativeReportReq{
+		AttemptExists: exists,
+		StatusCode:    stCode,
+		DigestValid:   protocolHash(reportDigest),
+		SummaryUtf8Ok: validUTF8NoNUL(summary),
+		SummaryLen:    int64(len(summary)),
+		WorkerPubOk:   pubOK,
+		ParticipantOk: pubOK && s.isRegisteredParticipant(pub),
+		OwnerMatches:  exists && pubOK && pub.ID() == att.WorkerID,
+	})
+	if err := mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt); err != nil {
 		return SpeculativeAttempt{}, err
-	}
-	if err := validateUTF8TextField(ErrSpeculativeAttempt, "report_summary", summary, true, maxProtocolV3TextBytes, "", "keep report_summary <= 4096 bytes"); err != nil {
-		return SpeculativeAttempt{}, err
-	}
-	pub, err := worker.Public()
-	if err != nil {
-		return SpeculativeAttempt{}, newValidationError(ErrProtocolV3Signature, "worker", err.Error(), "provide a valid worker Identity")
-	}
-	if err := s.checkParticipant(pub); err != nil {
-		return SpeculativeAttempt{}, err
-	}
-	if pub.ID() != att.WorkerID {
-		return SpeculativeAttempt{}, newValidationError(
-			ErrProtocolV3Signature,
-			"worker_id",
-			"report signer does not match attempt owner worker_id",
-			"sign report with the worker identity that registered the attempt",
-		)
 	}
 	sig, err := protocolV3Sign(worker, ProtocolV3SpeculativeReportSignDomain, speculativeReportSignPayload{
-		ProtocolID:    s.protocolID,
-		SpecDigest:    s.specDigest,
-		StageID:       s.stageID,
-		AttemptID:     attemptID,
-		WorkerID:      att.WorkerID,
-		ReportDigest:  reportDigest,
-		ReportSummary: summary,
+		ProtocolID: s.protocolID, SpecDigest: s.specDigest, StageID: s.stageID,
+		AttemptID: attemptID, WorkerID: att.WorkerID, ReportDigest: reportDigest, ReportSummary: summary,
 	})
 	if err != nil {
 		return SpeculativeAttempt{}, err
@@ -1392,115 +1381,54 @@ func (s *SpeculativeAttemptSet) SubmitAttemptReport(worker Identity, attemptID, 
 	return cloneSpeculativeAttempt(*att), nil
 }
 
-// CommitSpeculativeWinner emits the deterministic Ed25519-signed winner
-// commitment. Enforces at-most-one winner: double-commit and committing a
-// pruned attempt both fail closed with ErrWinnerAlreadyCommitted.
+func (s *SpeculativeAttemptSet) checkDeciderLocked(isPrune bool, decider Identity, attemptID, reason string, ts int64) (*SpeculativeAttempt, Public, error) {
+	att, exists := s.attempts[attemptID]
+	pub, pubErr := decider.Public()
+	pubOK := pubErr == nil
+	var stCode int64
+	var repOK, isWorker bool
+	if exists {
+		stCode = attemptStatusCode(att.Status)
+		repOK = protocolHash(att.ReportDigest)
+		isWorker = pubOK && (pub.ID() == att.WorkerID || s.workers[pub.ID()] || (len(s.allowedWorkers) > 0 && s.allowedWorkers[pub.ID()]))
+	}
+	res, ferr := speccore.TryCheckSpeculativeDecide(speccore.SpeculativeDecideReq{
+		IsPrune: isPrune, HasWinner: s.winner != nil, AttemptExists: exists, StatusCode: stCode,
+		ReportDigestValid: repOK, Timestamp: ts, ReasonUtf8Ok: validUTF8NoNUL(reason), ReasonLen: int64(len(reason)),
+		DeciderPubOk: pubOK, ParticipantOk: pubOK && s.isRegisteredParticipant(pub),
+		DeciderAllowed: !pubOK || len(s.allowedDeciders) == 0 || s.allowedDeciders[pub.ID()],
+		IsStageWorker:  isWorker,
+	})
+	if err := mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt); err != nil {
+		return nil, Public{}, err
+	}
+	if err := s.checkSpecSoD("decider_id", pub.ID(), "decider", ""); err != nil {
+		return nil, Public{}, err
+	}
+	return att, pub, nil
+}
+
+// CommitSpeculativeWinner emits the deterministic Ed25519-signed winner commitment.
 func (s *SpeculativeAttemptSet) CommitSpeculativeWinner(decider Identity, attemptID, reason string, committedAt int64) (SpeculativeWinnerCommitment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.winner != nil {
-		return SpeculativeWinnerCommitment{}, newValidationError(
-			ErrWinnerAlreadyCommitted,
-			"winner",
-			fmt.Sprintf("winner %q already committed", s.winner.AttemptID),
-			"at most one speculative winner may be committed",
-		)
-	}
-	att, ok := s.attempts[attemptID]
-	if !ok {
-		return SpeculativeWinnerCommitment{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"attempt_id",
-			fmt.Sprintf("unknown attempt_id %q", attemptID),
-			"register and report attempt before committing winner",
-		)
-	}
-	if att.Status == AttemptPruned {
-		return SpeculativeWinnerCommitment{}, fmt.Errorf("%w: %w", newValidationError(
-			ErrWinnerAlreadyCommitted,
-			"status",
-			fmt.Sprintf("attempt %q was pruned and cannot be committed", attemptID),
-			"select a non-pruned reported attempt",
-		), ErrAttemptAlreadyPruned)
-	}
-	if att.Status != AttemptReported || !protocolHash(att.ReportDigest) {
-		return SpeculativeWinnerCommitment{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"status",
-			fmt.Sprintf("attempt %q must be reported with valid report_digest before commit", attemptID),
-			"call SubmitAttemptReport before CommitSpeculativeWinner",
-		)
-	}
-	if err := validatePositiveTimestamp(ErrSpeculativeAttempt, "committed_at", committedAt); err != nil {
-		return SpeculativeWinnerCommitment{}, err
-	}
-	if err := validateUTF8TextField(ErrSpeculativeAttempt, "reason", reason, true, maxProtocolV3TextBytes, "", "keep reason <= 4096 bytes"); err != nil {
-		return SpeculativeWinnerCommitment{}, err
-	}
-	pub, err := decider.Public()
+	att, pub, err := s.checkDeciderLocked(false, decider, attemptID, reason, committedAt)
 	if err != nil {
-		return SpeculativeWinnerCommitment{}, newValidationError(ErrProtocolV3Signature, "decider", err.Error(), "provide a valid decider Identity")
-	}
-	if err := s.checkParticipant(pub); err != nil {
 		return SpeculativeWinnerCommitment{}, err
-	}
-	if len(s.allowedDeciders) > 0 && !s.allowedDeciders[pub.ID()] {
-		return SpeculativeWinnerCommitment{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"decider_id",
-			fmt.Sprintf("decider %s is not in stage allowed_deciders", pub.ID()),
-			"commit winner using an allowed decider identity",
-		)
-	}
-	if pub.ID() == att.WorkerID || s.workers[pub.ID()] || (len(s.allowedWorkers) > 0 && s.allowedWorkers[pub.ID()]) {
-		return SpeculativeWinnerCommitment{}, newValidationError(
-			ErrProtocolV3SoD,
-			"decider_id",
-			fmt.Sprintf("stage worker %s cannot commit speculative winner", pub.ID()),
-			"assign winner commitment to an independent decider",
-		)
-	}
-	if s.spec != nil && s.spec.SoDValidator != nil {
-		if err := s.spec.SoDValidator.ValidateSoD(*s.spec, SoDAction{
-			ProtocolID: s.protocolID,
-			StageID:    s.stageID,
-			ActorID:    pub.ID(),
-			Role:       "decider",
-		}); err != nil {
-			return SpeculativeWinnerCommitment{}, fmt.Errorf("%w: %w", newValidationError(
-				ErrProtocolV3SoD,
-				"decider_id",
-				fmt.Sprintf("actor %s rejected for decider role", pub.ID()),
-				"resolve separation-of-duties conflict for decider",
-			), err)
-		}
 	}
 	sig, err := protocolV3Sign(decider, ProtocolV3SpeculativeCommitSignDomain, speculativeCommitSignPayload{
-		ProtocolID:   s.protocolID,
-		SpecDigest:   s.specDigest,
-		StageID:      s.stageID,
-		AttemptID:    att.AttemptID,
-		WorkerID:     att.WorkerID,
-		ReportDigest: att.ReportDigest,
-		DeciderID:    pub.ID(),
-		Reason:       reason,
-		CommittedAt:  committedAt,
+		ProtocolID: s.protocolID, SpecDigest: s.specDigest, StageID: s.stageID,
+		AttemptID: att.AttemptID, WorkerID: att.WorkerID, ReportDigest: att.ReportDigest,
+		DeciderID: pub.ID(), Reason: reason, CommittedAt: committedAt,
 	})
 	if err != nil {
 		return SpeculativeWinnerCommitment{}, err
 	}
 	commitment := SpeculativeWinnerCommitment{
-		ProtocolID:   s.protocolID,
-		SpecDigest:   s.specDigest,
-		StageID:      s.stageID,
-		AttemptID:    att.AttemptID,
-		WorkerID:     att.WorkerID,
-		ReportDigest: att.ReportDigest,
-		DeciderID:    pub.ID(),
-		Reason:       reason,
-		CommittedAt:  committedAt,
-		Signature:    sig,
+		ProtocolID: s.protocolID, SpecDigest: s.specDigest, StageID: s.stageID,
+		AttemptID: att.AttemptID, WorkerID: att.WorkerID, ReportDigest: att.ReportDigest,
+		DeciderID: pub.ID(), Reason: reason, CommittedAt: committedAt, Signature: sig,
 	}
 	att.Status = AttemptCommitted
 	s.winner = &commitment
@@ -1508,91 +1436,14 @@ func (s *SpeculativeAttemptSet) CommitSpeculativeWinner(decider Identity, attemp
 	return cloneSpeculativeWinner(commitment), nil
 }
 
-// PruneSpeculativeLoser emits an Ed25519-signed prune receipt preventing
-// attemptID from ever being committed. Fails closed if attemptID is already
-// committed or already pruned, if decider is outside AllowedDeciders, if
-// decider is a stage worker (including rival hedgers), or if SoDValidator
-// rejects decider.
+// PruneSpeculativeLoser emits an Ed25519-signed prune receipt preventing attemptID from being committed.
 func (s *SpeculativeAttemptSet) PruneSpeculativeLoser(decider Identity, attemptID, reason string, prunedAt int64) (SpeculativePruneReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	att, ok := s.attempts[attemptID]
-	if !ok {
-		return SpeculativePruneReceipt{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"attempt_id",
-			fmt.Sprintf("unknown attempt_id %q", attemptID),
-			"register attempt before pruning",
-		)
-	}
-	if att.Status == AttemptCommitted {
-		return SpeculativePruneReceipt{}, newValidationError(
-			ErrWinnerAlreadyCommitted,
-			"status",
-			fmt.Sprintf("cannot prune committed winning attempt %q", attemptID),
-			"only non-winning attempts may be pruned",
-		)
-	}
-	if att.Status == AttemptPruned {
-		return SpeculativePruneReceipt{}, newValidationError(
-			ErrAttemptAlreadyPruned,
-			"status",
-			fmt.Sprintf("attempt %q was already pruned", attemptID),
-			"prune each losing attempt at most once",
-		)
-	}
-	if err := validatePositiveTimestamp(ErrSpeculativeAttempt, "pruned_at", prunedAt); err != nil {
-		return SpeculativePruneReceipt{}, err
-	}
-	if err := validateUTF8TextField(
-		ErrSpeculativeAttempt,
-		"reason",
-		reason,
-		false,
-		maxProtocolV3TextBytes,
-		"provide a non-empty prune reason <= 4096 bytes",
-		"keep reason <= 4096 bytes",
-	); err != nil {
-		return SpeculativePruneReceipt{}, err
-	}
-	pub, err := decider.Public()
+	att, pub, err := s.checkDeciderLocked(true, decider, attemptID, reason, prunedAt)
 	if err != nil {
-		return SpeculativePruneReceipt{}, newValidationError(ErrProtocolV3Signature, "decider", err.Error(), "provide a valid decider Identity")
-	}
-	if err := s.checkParticipant(pub); err != nil {
 		return SpeculativePruneReceipt{}, err
-	}
-	if len(s.allowedDeciders) > 0 && !s.allowedDeciders[pub.ID()] {
-		return SpeculativePruneReceipt{}, newValidationError(
-			ErrSpeculativeAttempt,
-			"decider_id",
-			fmt.Sprintf("decider %s is not in stage allowed_deciders", pub.ID()),
-			"prune loser using an allowed decider identity",
-		)
-	}
-	if pub.ID() == att.WorkerID || s.workers[pub.ID()] || (len(s.allowedWorkers) > 0 && s.allowedWorkers[pub.ID()]) {
-		return SpeculativePruneReceipt{}, newValidationError(
-			ErrProtocolV3SoD,
-			"decider_id",
-			fmt.Sprintf("stage worker %s cannot prune speculative attempt", pub.ID()),
-			"assign pruning to an independent decider",
-		)
-	}
-	if s.spec != nil && s.spec.SoDValidator != nil {
-		if err := s.spec.SoDValidator.ValidateSoD(*s.spec, SoDAction{
-			ProtocolID: s.protocolID,
-			StageID:    s.stageID,
-			ActorID:    pub.ID(),
-			Role:       "decider",
-		}); err != nil {
-			return SpeculativePruneReceipt{}, fmt.Errorf("%w: %w", newValidationError(
-				ErrProtocolV3SoD,
-				"decider_id",
-				fmt.Sprintf("actor %s rejected for decider role", pub.ID()),
-				"resolve separation-of-duties conflict for decider",
-			), err)
-		}
 	}
 	winningAttempt := ""
 	if s.winner != nil {
@@ -1671,25 +1522,18 @@ func (s *SpeculativeAttemptSet) Snapshot() SpeculativeAttemptSnapshot {
 // checks SpecDigest consistency, and forbids any stage worker from acting as
 // a winner/prune decider.
 func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participants map[string]Public) error {
-	if err := validateAccordIDField(ErrSpeculativeAttempt, "protocol_id", snap.ProtocolID, "provide a valid protocol_id"); err != nil {
-		return err
+	pidSt, pidLen := streamIDStatus(snap.ProtocolID)
+	sidSt, sidLen := streamIDStatus(snap.StageID)
+	if res, ferr := speccore.TryCheckSpeculativeInit(speccore.SpeculativeInitReq{
+		ProtocolIdStatus: pidSt, ProtocolIdLen: pidLen, StageIdStatus: sidSt, StageIdLen: sidLen, MaxAttempts: int64(snap.MaxAttempts),
+	}); mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt) != nil {
+		return mapSpecCoreErr(res, ferr, "", ErrSpeculativeAttempt)
 	}
-	if err := validateAccordIDField(ErrSpeculativeAttempt, "stage_id", snap.StageID, "provide a valid stage_id"); err != nil {
-		return err
-	}
-	if snap.SpecDigest != "" {
-		if err := validateProtocolHashField(ErrSpeculativeAttempt, "spec_digest", snap.SpecDigest, "set spec_digest to a 64-char lowercase hex SHA-256 digest or leave empty"); err != nil {
-			return err
-		}
-	}
-	if snap.MaxAttempts < 1 {
-		return newBoundValidationError(ErrSpeculativeAttempt, "max_attempts", int64(snap.MaxAttempts), 1, fmt.Sprintf("must be >= 1, got %d", snap.MaxAttempts), "set max_attempts in [1, 64]")
-	}
-	if snap.MaxAttempts > maxProtocolV3Attempts {
-		return newBoundValidationError(ErrSpeculativeAttempt, "max_attempts", int64(snap.MaxAttempts), maxProtocolV3Attempts, "exceeds max speculative attempts", "keep max_attempts <= 64")
+	if snap.SpecDigest != "" && !protocolHash(snap.SpecDigest) {
+		return validateProtocolHashField(ErrSpeculativeAttempt, "spec_digest", snap.SpecDigest, "64-char hex")
 	}
 	if len(snap.Attempts) > snap.MaxAttempts {
-		return newBoundValidationError(ErrSpeculativeAttempt, "attempts", int64(len(snap.Attempts)), int64(snap.MaxAttempts), "attempt count exceeds max_attempts", "ensure attempts <= max_attempts")
+		return newBoundValidationError(ErrSpeculativeAttempt, "attempts", int64(len(snap.Attempts)), int64(snap.MaxAttempts), "attempt count exceeds max_attempts", "keep attempts <= max_attempts")
 	}
 
 	attemptByID := make(map[string]SpeculativeAttempt, len(snap.Attempts))
@@ -1697,62 +1541,35 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 	committedCount := 0
 	var committedID string
 	for i, att := range snap.Attempts {
-		if att.ProtocolID != snap.ProtocolID {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].protocol_id", i), "attempt protocol_id does not match snapshot protocol_id", "bind all attempts to snapshot protocol_id")
+		pfx := fmt.Sprintf("attempts[%d].", i)
+		aidSt, aidLen := streamIDStatus(att.AttemptID)
+		workerPub, okPub := participants[att.WorkerID]
+		_, dup := attemptByID[att.AttemptID]
+		areq := speccore.SpeculativeSnapAttemptReq{
+			ProtoMatch: att.ProtocolID == snap.ProtocolID, SpecDigestMatch: att.SpecDigest == snap.SpecDigest, StageMatch: att.StageID == snap.StageID,
+			AttemptIdStatus: aidSt, AttemptIdLen: aidLen, WorkerIdValid: protocolHash(att.WorkerID),
+			ModelFamilyUtf8Ok: validUTF8NoControl(att.ModelFamily), ModelFamilyLen: int64(len(att.ModelFamily)),
+			DupAttempt: dup, WorkerPubFound: okPub, StatusCode: attemptStatusCode(att.Status),
+			HasReportDigest: att.ReportDigest != "", ReportDigestValid: protocolHash(att.ReportDigest),
+			HasReportSig: len(att.ReportSignature) != 0, SummaryNonempty: att.ReportSummary != "",
+			SummaryUtf8Ok: validUTF8NoNUL(att.ReportSummary), SummaryLen: int64(len(att.ReportSummary)),
 		}
-		if att.SpecDigest != snap.SpecDigest {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].spec_digest", i), "attempt spec_digest does not match snapshot spec_digest", "bind all attempts to snapshot spec_digest")
-		}
-		if att.StageID != snap.StageID {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].stage_id", i), "attempt stage_id does not match snapshot stage_id", "bind all attempts to snapshot stage_id")
-		}
-		if !validAccordID(att.AttemptID) {
-			return validateAccordIDField(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].attempt_id", i), att.AttemptID, "provide a valid attempt_id")
-		}
-		if !protocolHash(att.WorkerID) {
-			return validateProtocolHashField(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].worker_id", i), att.WorkerID, "use a valid Public.ID() for worker_id")
-		}
-		if len(att.ModelFamily) > MaxProtocolV3ModelFamilyBytes || !validUTF8NoControl(att.ModelFamily) {
-			return validateModelFamilyField(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].model_family", i), att.ModelFamily)
-		}
-		if _, dup := attemptByID[att.AttemptID]; dup {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].attempt_id", i), fmt.Sprintf("duplicate attempt_id %q", att.AttemptID), "ensure attempt IDs are unique")
-		}
-		workerPub, ok := participants[att.WorkerID]
-		if !ok {
-			return newValidationError(ErrProtocolV3Signature, fmt.Sprintf("attempts[%d].worker_id", i), fmt.Sprintf("unknown worker %s", att.WorkerID), "register worker in participants")
+		if res, ferr := speccore.TryCheckSpeculativeSnapAttempt(areq, 0); mapSpecCoreErr(res, ferr, pfx, ErrSpeculativeAttempt) != nil {
+			return mapSpecCoreErr(res, ferr, pfx, ErrSpeculativeAttempt)
 		}
 		if err := protocolV3Verify(workerPub, ProtocolV3SpeculativeRegisterDomain, speculativeRegisterSignPayload{
-			ProtocolID:  att.ProtocolID,
-			SpecDigest:  att.SpecDigest,
-			StageID:     att.StageID,
-			AttemptID:   att.AttemptID,
-			WorkerID:    att.WorkerID,
-			ModelFamily: att.ModelFamily,
+			ProtocolID: att.ProtocolID, SpecDigest: att.SpecDigest, StageID: att.StageID,
+			AttemptID: att.AttemptID, WorkerID: att.WorkerID, ModelFamily: att.ModelFamily,
 		}, att.RegisterSignature); err != nil {
 			return err
 		}
-
-		switch att.Status {
-		case AttemptRegistered:
-			if att.ReportDigest != "" || len(att.ReportSignature) != 0 {
-				return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d]", i), "registered attempt must not carry report_digest or report_signature", "clear report fields for registered attempts")
-			}
-		case AttemptReported, AttemptCommitted:
-			if !protocolHash(att.ReportDigest) {
-				return validateProtocolHashField(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].report_digest", i), att.ReportDigest, "compute report_digest via Hash(...)")
-			}
-			if len(att.ReportSummary) > maxProtocolV3TextBytes || !validUTF8NoNUL(att.ReportSummary) {
-				return validateUTF8TextField(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].report_summary", i), att.ReportSummary, true, maxProtocolV3TextBytes, "", "keep report_summary <= 4096 bytes")
-			}
+		if res, ferr := speccore.TryCheckSpeculativeSnapAttempt(areq, 1); mapSpecCoreErr(res, ferr, pfx, ErrSpeculativeAttempt) != nil {
+			return mapSpecCoreErr(res, ferr, pfx, ErrSpeculativeAttempt)
+		}
+		if att.Status == AttemptReported || att.Status == AttemptCommitted || (att.Status == AttemptPruned && att.ReportDigest != "") {
 			if err := protocolV3Verify(workerPub, ProtocolV3SpeculativeReportSignDomain, speculativeReportSignPayload{
-				ProtocolID:    att.ProtocolID,
-				SpecDigest:    att.SpecDigest,
-				StageID:       att.StageID,
-				AttemptID:     att.AttemptID,
-				WorkerID:      att.WorkerID,
-				ReportDigest:  att.ReportDigest,
-				ReportSummary: att.ReportSummary,
+				ProtocolID: att.ProtocolID, SpecDigest: att.SpecDigest, StageID: att.StageID,
+				AttemptID: att.AttemptID, WorkerID: att.WorkerID, ReportDigest: att.ReportDigest, ReportSummary: att.ReportSummary,
 			}, att.ReportSignature); err != nil {
 				return err
 			}
@@ -1760,138 +1577,73 @@ func VerifySpeculativeAttemptSnapshot(snap SpeculativeAttemptSnapshot, participa
 				committedCount++
 				committedID = att.AttemptID
 			}
-		case AttemptPruned:
-			if att.ReportDigest != "" {
-				if !protocolHash(att.ReportDigest) {
-					return validateProtocolHashField(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].report_digest", i), att.ReportDigest, "compute report_digest via Hash(...)")
-				}
-				if len(att.ReportSummary) > maxProtocolV3TextBytes || !validUTF8NoNUL(att.ReportSummary) {
-					return validateUTF8TextField(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].report_summary", i), att.ReportSummary, true, maxProtocolV3TextBytes, "", "keep report_summary <= 4096 bytes")
-				}
-				if err := protocolV3Verify(workerPub, ProtocolV3SpeculativeReportSignDomain, speculativeReportSignPayload{
-					ProtocolID:    att.ProtocolID,
-					SpecDigest:    att.SpecDigest,
-					StageID:       att.StageID,
-					AttemptID:     att.AttemptID,
-					WorkerID:      att.WorkerID,
-					ReportDigest:  att.ReportDigest,
-					ReportSummary: att.ReportSummary,
-				}, att.ReportSignature); err != nil {
-					return err
-				}
-			} else if len(att.ReportSignature) != 0 || att.ReportSummary != "" {
-				return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d]", i), "pruned attempt without report_digest must not carry report_summary or report_signature", "clear unanchored report fields")
-			}
-		default:
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d].status", i), fmt.Sprintf("invalid attempt status %q", att.Status), "use registered, reported, committed, or pruned")
 		}
 		attemptByID[att.AttemptID] = att
 		stageWorkers[att.WorkerID] = true
 	}
-
 	if committedCount > 1 {
 		return newBoundValidationError(ErrWinnerAlreadyCommitted, "attempts", int64(committedCount), 1, "multiple attempts marked committed", "commit at most one winning attempt")
 	}
 
 	prunedIDs := make(map[string]bool, len(snap.Pruned))
 	for i, r := range snap.Pruned {
-		if r.ProtocolID != snap.ProtocolID || r.SpecDigest != snap.SpecDigest || r.StageID != snap.StageID {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("pruned[%d]", i), "prune receipt protocol_id/spec_digest/stage_id mismatch", "bind prune receipt to snapshot")
-		}
-		if !validAccordID(r.AttemptID) {
-			return validateAccordIDField(ErrSpeculativeAttempt, fmt.Sprintf("pruned[%d].attempt_id", i), r.AttemptID, "provide a valid attempt_id")
-		}
-		if !protocolHash(r.DeciderID) {
-			return validateProtocolHashField(ErrSpeculativeAttempt, fmt.Sprintf("pruned[%d].decider_id", i), r.DeciderID, "use a valid Public.ID() for decider_id")
-		}
-		if r.PrunedAt <= 0 {
-			return validatePositiveTimestamp(ErrSpeculativeAttempt, fmt.Sprintf("pruned[%d].pruned_at", i), r.PrunedAt)
-		}
-		if len(r.Reason) == 0 || len(r.Reason) > maxProtocolV3TextBytes || !validUTF8NoNUL(r.Reason) {
-			return validateUTF8TextField(ErrSpeculativeAttempt, fmt.Sprintf("pruned[%d].reason", i), r.Reason, false, maxProtocolV3TextBytes, "provide a non-empty prune reason <= 4096 bytes", "keep reason <= 4096 bytes")
-		}
-		if prunedIDs[r.AttemptID] {
-			return newValidationError(ErrAttemptAlreadyPruned, fmt.Sprintf("pruned[%d].attempt_id", i), fmt.Sprintf("duplicate prune receipt for attempt %q", r.AttemptID), "record at most one prune receipt per attempt")
-		}
-		if stageWorkers[r.DeciderID] {
-			return newValidationError(ErrProtocolV3SoD, fmt.Sprintf("pruned[%d].decider_id", i), fmt.Sprintf("stage worker %s cannot sign prune receipt", r.DeciderID), "assign pruning to an independent decider")
-		}
-		att, ok := attemptByID[r.AttemptID]
-		if !ok || att.Status != AttemptPruned {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("pruned[%d].attempt_id", i), fmt.Sprintf("prune receipt references non-pruned or unknown attempt %q", r.AttemptID), "ensure pruned receipt matches AttemptPruned attempt")
-		}
-		if r.WinningAttempt != "" && (snap.Winner == nil || r.WinningAttempt != snap.Winner.AttemptID) {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("pruned[%d].winning_attempt", i), fmt.Sprintf("winning_attempt %q does not match committed winner", r.WinningAttempt), "ensure winning_attempt matches snapshot.winner.attempt_id")
-		}
-		deciderPub, ok := participants[r.DeciderID]
-		if !ok {
-			return newValidationError(ErrProtocolV3Signature, fmt.Sprintf("pruned[%d].decider_id", i), fmt.Sprintf("unknown decider %s", r.DeciderID), "register decider in participants")
+		pfx := fmt.Sprintf("pruned[%d].", i)
+		aidSt, aidLen := streamIDStatus(r.AttemptID)
+		att, okAtt := attemptByID[r.AttemptID]
+		deciderPub, okPub := participants[r.DeciderID]
+		res, ferr := speccore.TryCheckSpeculativeSnapPrune(speccore.SpeculativeSnapPruneReq{
+			MetaMatch:           r.ProtocolID == snap.ProtocolID && r.SpecDigest == snap.SpecDigest && r.StageID == snap.StageID,
+			AttemptIdStatus:     aidSt, AttemptIdLen: aidLen, DeciderIdValid: protocolHash(r.DeciderID),
+			PrunedAt:            r.PrunedAt, ReasonUtf8Ok: validUTF8NoNUL(r.Reason), ReasonLen: int64(len(r.Reason)),
+			DupPruned:           prunedIDs[r.AttemptID], IsStageWorker: stageWorkers[r.DeciderID],
+			AttemptIsPruned:     okAtt && att.Status == AttemptPruned,
+			WinningAttemptValid: r.WinningAttempt == "" || (snap.Winner != nil && r.WinningAttempt == snap.Winner.AttemptID),
+			DeciderPubFound:     okPub,
+		})
+		if err := mapSpecCoreErr(res, ferr, pfx, ErrSpeculativeAttempt); err != nil {
+			return err
 		}
 		if err := protocolV3Verify(deciderPub, ProtocolV3SpeculativePruneSignDomain, speculativePruneSignPayload{
-			ProtocolID:     r.ProtocolID,
-			SpecDigest:     r.SpecDigest,
-			StageID:        r.StageID,
-			AttemptID:      r.AttemptID,
-			WinningAttempt: r.WinningAttempt,
-			DeciderID:      r.DeciderID,
-			Reason:         r.Reason,
-			PrunedAt:       r.PrunedAt,
+			ProtocolID: r.ProtocolID, SpecDigest: r.SpecDigest, StageID: r.StageID, AttemptID: r.AttemptID,
+			WinningAttempt: r.WinningAttempt, DeciderID: r.DeciderID, Reason: r.Reason, PrunedAt: r.PrunedAt,
 		}, r.Signature); err != nil {
 			return err
 		}
 		prunedIDs[r.AttemptID] = true
 	}
-
-	// Ensure every attempt marked AttemptPruned carries a verified prune receipt.
 	for i, att := range snap.Attempts {
 		if att.Status == AttemptPruned && !prunedIDs[att.AttemptID] {
-			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d]", i), fmt.Sprintf("pruned attempt %q missing signed prune receipt", att.AttemptID), "include signed SpeculativePruneReceipt in snapshot.pruned")
+			return newValidationError(ErrSpeculativeAttempt, fmt.Sprintf("attempts[%d]", i), "pruned attempt missing signed prune receipt", "include SpeculativePruneReceipt")
 		}
 	}
 
+	wReq := speccore.SpeculativeSnapWinnerReq{HasWinner: snap.Winner != nil, CommittedCount: int64(committedCount)}
+	var deciderPub Public
 	if snap.Winner != nil {
 		w := *snap.Winner
-		if committedCount != 1 || committedID != w.AttemptID {
-			return newValidationError(ErrWinnerAlreadyCommitted, "winner", "winner commitment inconsistent with committed attempt status", "ensure exactly one AttemptCommitted matches snapshot.winner")
-		}
-		if prunedIDs[w.AttemptID] {
-			return fmt.Errorf("%w: %w", newValidationError(ErrWinnerAlreadyCommitted, "winner.attempt_id", fmt.Sprintf("winning attempt %q is also pruned", w.AttemptID), "a pruned attempt cannot be committed"), ErrAttemptAlreadyPruned)
-		}
-		if stageWorkers[w.DeciderID] {
-			return newValidationError(ErrProtocolV3SoD, "winner.decider_id", fmt.Sprintf("stage worker %s cannot commit speculative winner", w.DeciderID), "assign winner commitment to an independent decider")
-		}
 		att := attemptByID[w.AttemptID]
-		if w.ProtocolID != snap.ProtocolID || w.SpecDigest != snap.SpecDigest || w.StageID != snap.StageID ||
-			w.WorkerID != att.WorkerID || w.ReportDigest != att.ReportDigest || w.DeciderID == w.WorkerID {
-			return newValidationError(ErrSpeculativeAttempt, "winner", "winner metadata does not match winning attempt or snapshot", "bind winner commitment to snapshot and winning attempt")
-		}
-		if err := validatePositiveTimestamp(ErrSpeculativeAttempt, "winner.committed_at", w.CommittedAt); err != nil {
-			return err
-		}
-		if err := validateUTF8TextField(ErrSpeculativeAttempt, "winner.reason", w.Reason, true, maxProtocolV3TextBytes, "", "keep winner reason <= 4096 bytes"); err != nil {
-			return err
-		}
-		deciderPub, ok := participants[w.DeciderID]
-		if !ok {
-			return newValidationError(ErrProtocolV3Signature, "winner.decider_id", fmt.Sprintf("unknown decider %s", w.DeciderID), "register decider in participants")
-		}
-		if err := protocolV3Verify(deciderPub, ProtocolV3SpeculativeCommitSignDomain, speculativeCommitSignPayload{
-			ProtocolID:   w.ProtocolID,
-			SpecDigest:   w.SpecDigest,
-			StageID:      w.StageID,
-			AttemptID:    w.AttemptID,
-			WorkerID:     w.WorkerID,
-			ReportDigest: w.ReportDigest,
-			DeciderID:    w.DeciderID,
-			Reason:       w.Reason,
-			CommittedAt:  w.CommittedAt,
-		}, w.Signature); err != nil {
-			return err
-		}
-	} else if committedCount != 0 {
-		return newValidationError(ErrWinnerAlreadyCommitted, "winner", "committed attempt present without winner commitment", "include signed SpeculativeWinnerCommitment")
+		var okPub bool
+		deciderPub, okPub = participants[w.DeciderID]
+		wReq.CommittedIdMatches = committedID == w.AttemptID
+		wReq.WinnerIsPruned = prunedIDs[w.AttemptID]
+		wReq.IsStageWorker = stageWorkers[w.DeciderID]
+		wReq.MetaMatches = w.ProtocolID == snap.ProtocolID && w.SpecDigest == snap.SpecDigest && w.StageID == snap.StageID &&
+			w.WorkerID == att.WorkerID && w.ReportDigest == att.ReportDigest && w.DeciderID != w.WorkerID
+		wReq.CommittedAt = w.CommittedAt
+		wReq.ReasonUtf8Ok = validUTF8NoNUL(w.Reason)
+		wReq.ReasonLen = int64(len(w.Reason))
+		wReq.DeciderPubFound = okPub
 	}
-
+	if res, ferr := speccore.TryCheckSpeculativeSnapWinner(wReq); mapSpecCoreErr(res, ferr, "winner.", ErrSpeculativeAttempt) != nil {
+		return mapSpecCoreErr(res, ferr, "winner.", ErrSpeculativeAttempt)
+	}
+	if snap.Winner != nil {
+		w := *snap.Winner
+		return protocolV3Verify(deciderPub, ProtocolV3SpeculativeCommitSignDomain, speculativeCommitSignPayload{
+			ProtocolID: w.ProtocolID, SpecDigest: w.SpecDigest, StageID: w.StageID, AttemptID: w.AttemptID,
+			WorkerID: w.WorkerID, ReportDigest: w.ReportDigest, DeciderID: w.DeciderID, Reason: w.Reason, CommittedAt: w.CommittedAt,
+		}, w.Signature)
+	}
 	return nil
 }
 
@@ -1926,38 +1678,17 @@ type stageReportSignPayload struct {
 }
 
 func validateStageReportFields(report StageReport) error {
-	if err := validateAccordIDField(ErrProtocolV3Transcript, "protocol_id", report.ProtocolID, "provide a valid protocol_id (1..128 bytes, no spaces or control characters)"); err != nil {
-		return err
-	}
-	if err := validateAccordIDField(ErrProtocolV3Transcript, "stage_id", report.StageID, "provide a valid stage_id (1..128 bytes, no spaces or control characters)"); err != nil {
-		return err
-	}
-	if err := validateProtocolHashField(ErrProtocolV3Transcript, "digest", report.Digest, "compute stage report digest via Hash(...)"); err != nil {
-		return err
-	}
-	if report.SpecDigest != "" {
-		if err := validateProtocolHashField(ErrProtocolV3Transcript, "spec_digest", report.SpecDigest, "set spec_digest from spec.Digest() or leave empty"); err != nil {
-			return err
-		}
-	}
-	if err := validateModelFamilyField(ErrProtocolV3Transcript, "model_family", report.ModelFamily); err != nil {
-		return err
-	}
-	if err := validateUTF8TextField(ErrProtocolV3Transcript, "summary", report.Summary, true, maxProtocolV3TextBytes, "", "keep summary <= 4096 bytes"); err != nil {
-		return err
-	}
-	if report.WorkOutcome != "" && !ValidWorkOutcome(report.WorkOutcome) {
-		return newValidationError(
-			ErrProtocolV3Transcript,
-			"work_outcome",
-			fmt.Sprintf("invalid work_outcome %q", report.WorkOutcome),
-			"omit work_outcome or use completed, attempted, rejected, failed_safely, violation_reported, specification_defect_reported, or unreported_at_deadline",
-		)
-	}
-	if err := validatePositiveTimestamp(ErrProtocolV3Transcript, "submitted_at", report.SubmittedAt); err != nil {
-		return err
-	}
-	return nil
+	pidSt, pidLen := streamIDStatus(report.ProtocolID)
+	sidSt, sidLen := streamIDStatus(report.StageID)
+	res, ferr := speccore.TryValidateStageReportFields(speccore.StageReportFieldsReq{
+		ProtocolIdStatus: pidSt, ProtocolIdLen: pidLen, StageIdStatus: sidSt, StageIdLen: sidLen,
+		DigestValid: protocolHash(report.Digest), HasSpecDigest: report.SpecDigest != "", SpecDigestValid: protocolHash(report.SpecDigest),
+		ModelFamilyUtf8Ok: validUTF8NoControl(report.ModelFamily), ModelFamilyLen: int64(len(report.ModelFamily)),
+		SummaryUtf8Ok: validUTF8NoNUL(report.Summary), SummaryLen: int64(len(report.Summary)),
+		HasWorkOutcome: report.WorkOutcome != "", WorkOutcomeValid: ValidWorkOutcome(report.WorkOutcome),
+		SubmittedAt: report.SubmittedAt,
+	})
+	return mapSpecCoreErr(res, ferr, "", ErrProtocolV3Transcript)
 }
 
 // SignStageReport binds WorkerID to worker and signs report under ProtocolV3StageReportSignDomain.
@@ -2045,24 +1776,15 @@ type stageTransitionSignPayload struct {
 }
 
 func validateStageTransitionFields(tr StageTransitionRecord, cond TransitionCondition) error {
-	if err := validateAccordIDField(ErrProtocolV3Transition, "protocol_id", tr.ProtocolID, "provide a valid protocol_id"); err != nil {
-		return err
-	}
-	if err := validateAccordIDField(ErrProtocolV3Transition, "from_stage", tr.FromStage, "provide a valid from_stage id"); err != nil {
-		return err
-	}
-	if err := validateAccordIDField(ErrProtocolV3Transition, "to_stage", tr.ToStage, "provide a valid to_stage id"); err != nil {
-		return err
-	}
-	if tr.SpecDigest != "" {
-		if err := validateProtocolHashField(ErrProtocolV3Transition, "spec_digest", tr.SpecDigest, "set spec_digest from spec.Digest() or leave empty"); err != nil {
-			return err
-		}
-	}
-	if !cond.valid() {
-		return newValidationError(ErrProtocolV3Transition, "condition", fmt.Sprintf("invalid transition condition %q", cond), "use always, on_accepted, on_rejected, or on_winner_commit")
-	}
-	return validatePositiveTimestamp(ErrProtocolV3Transition, "timestamp", tr.Timestamp)
+	pidSt, pidLen := streamIDStatus(tr.ProtocolID)
+	fsSt, fsLen := streamIDStatus(tr.FromStage)
+	tsSt, tsLen := streamIDStatus(tr.ToStage)
+	res, ferr := speccore.TryValidateStageTransitionFields(speccore.StageTransitionFieldsReq{
+		ProtocolIdStatus: pidSt, ProtocolIdLen: pidLen, FromStageStatus: fsSt, FromStageLen: fsLen,
+		ToStageStatus: tsSt, ToStageLen: tsLen, HasSpecDigest: tr.SpecDigest != "", SpecDigestValid: protocolHash(tr.SpecDigest),
+		CondValid: cond.valid(), Timestamp: tr.Timestamp,
+	})
+	return mapSpecCoreErr(res, ferr, "", ErrProtocolV3Transition)
 }
 
 // SignStageTransition signs tr under ProtocolV3TransitionSignDomain.
@@ -2351,12 +2073,6 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 			expectedChallenge [64]byte
 		)
 		for j, rev := range se.Reviews {
-			if rev.ProtocolID != spec.ProtocolID {
-				return newValidationError(ErrProtocolV3Review, fmt.Sprintf("stages[%d].reviews[%d].protocol_id", i, j), fmt.Sprintf("review protocol_id %q does not match spec %q", rev.ProtocolID, spec.ProtocolID), "bind review.protocol_id to spec.protocol_id")
-			}
-			if rev.StageID != se.StageID {
-				return newValidationError(ErrProtocolV3Review, fmt.Sprintf("stages[%d].reviews[%d].stage_id", i, j), fmt.Sprintf("review stage_id %q does not match stage %q", rev.StageID, se.StageID), "bind review.stage_id to stage_id")
-			}
 			dupRev := false
 			if seenReviewers != nil {
 				dupRev = seenReviewers[rev.ReviewerID]
@@ -2369,47 +2085,44 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 					}
 				}
 			}
-			if dupRev {
-				return newValidationError(ErrProtocolV3Review, fmt.Sprintf("stages[%d].reviews[%d].reviewer_id", i, j), fmt.Sprintf("duplicate review from %s on stage %q", rev.ReviewerID, se.StageID), "each witness may submit at most one review per stage")
+			targetValid := protocolHash(rev.TargetDigest)
+			targetMatches := true
+			if targetValid {
+				if reviewTarget == "" {
+					reviewTarget = rev.TargetDigest
+				} else {
+					targetMatches = rev.TargetDigest == reviewTarget
+				}
+				if targetMatches && !challengeComputed {
+					sum := computeReviewChallengeDigestBytes(specDigest, se.StageID, reviewTarget)
+					hex.Encode(expectedChallenge[:], sum[:])
+					challengeComputed = true
+				}
 			}
-			if !protocolHash(rev.TargetDigest) {
-				return validateProtocolHashField(ErrProtocolV3Review, fmt.Sprintf("stages[%d].reviews[%d].target_digest", i, j), rev.TargetDigest, "bind target_digest to a valid 64-char SHA-256 digest")
-			}
-			if reviewTarget == "" {
-				reviewTarget = rev.TargetDigest
-			} else if rev.TargetDigest != reviewTarget {
-				return newValidationError(ErrProtocolV3Review, fmt.Sprintf("stages[%d].reviews[%d].target_digest", i, j), "review target_digest does not match stage target digest", "sign review against the stage deliverable's target_digest")
-			}
-			if !challengeComputed {
-				sum := computeReviewChallengeDigestBytes(specDigest, se.StageID, reviewTarget)
-				hex.Encode(expectedChallenge[:], sum[:])
-				challengeComputed = true
-			}
-			if len(rev.ChallengeDigest) != 64 || string(expectedChallenge[:]) != rev.ChallengeDigest {
-				return newValidationError(ErrProtocolV3Review, fmt.Sprintf("stages[%d].reviews[%d].challenge_digest", i, j), "review challenge_digest does not match spec/stage/target_digest", "compute challenge_digest via ComputeReviewChallengeDigest")
-			}
-			if (st.workerID != "" && rev.ReviewerID == st.workerID) || stageWorkers[rev.ReviewerID] {
-				return newValidationError(ErrProtocolV3SoD, fmt.Sprintf("stages[%d].reviews[%d].reviewer_id", i, j), fmt.Sprintf("stage worker %s cannot review own stage %q", rev.ReviewerID, se.StageID), "assign review to an independent witness")
-			}
-			if len(stSpec.AllowedWitnesses) > 0 && !slices.Contains(stSpec.AllowedWitnesses, rev.ReviewerID) {
-				return newValidationError(ErrProtocolV3Review, fmt.Sprintf("stages[%d].reviews[%d].reviewer_id", i, j), fmt.Sprintf("reviewer %s is not in stage allowed_witnesses", rev.ReviewerID), "submit review from an allowed witness")
-			}
-			rPub, ok := pubByID[rev.ReviewerID]
-			if !ok {
-				return newValidationError(ErrProtocolV3Signature, fmt.Sprintf("stages[%d].reviews[%d].reviewer_id", i, j), fmt.Sprintf("unknown reviewer %s", rev.ReviewerID), "register reviewer in spec.participants")
+			rPub, okPub := pubByID[rev.ReviewerID]
+			pfx := fmt.Sprintf("stages[%d].reviews[%d].", i, j)
+			res, ferr := speccore.TryCheckTranscriptReview(speccore.TranscriptReviewCheckReq{
+				ProtoMatch:       rev.ProtocolID == spec.ProtocolID,
+				StageMatch:       rev.StageID == se.StageID,
+				DupReviewer:      dupRev,
+				TargetValid:      targetValid,
+				TargetMatches:    targetMatches,
+				ChallengeMatches: challengeComputed && len(rev.ChallengeDigest) == 64 && string(expectedChallenge[:]) == rev.ChallengeDigest,
+				IsStageWorker:    (st.workerID != "" && rev.ReviewerID == st.workerID) || stageWorkers[rev.ReviewerID],
+				WitnessAllowed:   len(stSpec.AllowedWitnesses) == 0 || slices.Contains(stSpec.AllowedWitnesses, rev.ReviewerID),
+				PubFound:         okPub,
+			})
+			if err := mapSpecCoreErr(res, ferr, pfx, ErrProtocolV3Review); err != nil {
+				return err
 			}
 			if err := verifyGradedReviewKnownSigner(rPub, rev); err != nil {
 				return err
 			}
 			if spec.SoDValidator != nil {
 				if err := spec.SoDValidator.ValidateSoD(spec, SoDAction{
-					ProtocolID:  spec.ProtocolID,
-					StageID:     se.StageID,
-					ActorID:     rev.ReviewerID,
-					Role:        "witness",
-					ModelFamily: rev.ModelFamily,
+					ProtocolID: spec.ProtocolID, StageID: se.StageID, ActorID: rev.ReviewerID, Role: "witness", ModelFamily: rev.ModelFamily,
 				}); err != nil {
-					return fmt.Errorf("%w: %w", newValidationError(ErrProtocolV3SoD, fmt.Sprintf("stages[%d].reviews[%d].reviewer_id", i, j), fmt.Sprintf("actor %s rejected for witness role on stage %q", rev.ReviewerID, se.StageID), "resolve separation-of-duties conflict for witness"), err)
+					return fmt.Errorf("%w: %w", newValidationError(ErrProtocolV3SoD, pfx+"reviewer_id", "actor rejected for witness role", "resolve SoD conflict"), err)
 				}
 			}
 		}
@@ -2462,72 +2175,44 @@ func VerifyProtocolV3Transcript(spec ProtocolSpecV3, exec ProtocolV3Transcript) 
 
 	seenTransitions := make(map[ruleKey]bool, len(exec.Transitions))
 	for i, tr := range exec.Transitions {
-		if tr.ProtocolID != spec.ProtocolID || tr.SpecDigest != specDigest {
-			return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d]", i), "transition protocol_id or spec_digest does not match spec", "bind transition to spec.protocol_id and spec.Digest()")
-		}
 		cond := tr.Condition.normalized()
 		rk := ruleKey{from: tr.FromStage, to: tr.ToStage, cond: cond}
-		if !declaredRules[rk] {
-			return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d]", i), fmt.Sprintf("undeclared transition (%s -> %s, condition=%s)", tr.FromStage, tr.ToStage, cond), "only execute transitions declared in spec.transitions")
-		}
-		if seenTransitions[rk] {
-			return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d]", i), fmt.Sprintf("duplicate executed transition (%s -> %s, condition=%s)", tr.FromStage, tr.ToStage, cond), "record each transition once")
-		}
-		if !reached[tr.FromStage] {
-			return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].from_stage", i), fmt.Sprintf("source stage %q has not been reached", tr.FromStage), "execute causal upstream transitions first")
-		}
 		fromSpec := stageSpecByID[tr.FromStage]
-		if len(fromSpec.AllowedDeciders) > 0 && !slices.Contains(fromSpec.AllowedDeciders, tr.DeciderID) {
-			return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].decider_id", i), fmt.Sprintf("decider %s is not in stage allowed_deciders", tr.DeciderID), "sign transition using an allowed decider")
+		dPub, okPub := pubByID[tr.DeciderID]
+		fromState, executed := verifiedStages[tr.FromStage]
+		pfx := fmt.Sprintf("transitions[%d].", i)
+		treq := speccore.TranscriptTransitionCheckReq{
+			MetaMatch:         tr.ProtocolID == spec.ProtocolID && tr.SpecDigest == specDigest,
+			Declared:          declaredRules[rk],
+			DupTransition:     seenTransitions[rk],
+			FromReached:       reached[tr.FromStage],
+			DeciderAllowed:    len(fromSpec.AllowedDeciders) == 0 || slices.Contains(fromSpec.AllowedDeciders, tr.DeciderID),
+			PubFound:          okPub,
+			CondCode:          transitionCondCode(cond),
+			FromExecuted:      executed,
+			WorkOutcomeOk:     acceptedReportWorkOutcomeOK(fromState.reportWorkOutcome),
+			HasQuorum:         fromSpec.Quorum != nil,
+			QuorumAccepted:    fromState.quorumStatus == QuorumAccepted,
+			QuorumRejected:    fromState.quorumStatus == QuorumRejected,
+			HasReportOrWinner: fromState.hasReport || fromState.hasWinner,
+			HasWinner:         fromState.hasWinner,
 		}
-		dPub, ok := pubByID[tr.DeciderID]
-		if !ok {
-			return newValidationError(ErrProtocolV3Signature, fmt.Sprintf("transitions[%d].decider_id", i), fmt.Sprintf("unknown decider %s", tr.DeciderID), "register decider in spec.participants")
+		if res, ferr := speccore.TryCheckTranscriptTransition(treq, 0); mapSpecCoreErr(res, ferr, pfx, ErrProtocolV3Transition) != nil {
+			return mapSpecCoreErr(res, ferr, pfx, ErrProtocolV3Transition)
 		}
 		if err := verifyStageTransitionKnownSigner(dPub, tr); err != nil {
 			return err
 		}
 		if spec.SoDValidator != nil {
 			if err := spec.SoDValidator.ValidateSoD(spec, SoDAction{
-				ProtocolID: spec.ProtocolID,
-				StageID:    tr.FromStage,
-				ActorID:    tr.DeciderID,
-				Role:       "decider",
+				ProtocolID: spec.ProtocolID, StageID: tr.FromStage, ActorID: tr.DeciderID, Role: "decider",
 			}); err != nil {
-				return fmt.Errorf("%w: %w", newValidationError(ErrProtocolV3SoD, fmt.Sprintf("transitions[%d].decider_id", i), fmt.Sprintf("actor %s rejected for decider role on stage %q", tr.DeciderID, tr.FromStage), "resolve separation-of-duties conflict for decider"), err)
+				return fmt.Errorf("%w: %w", newValidationError(ErrProtocolV3SoD, pfx+"decider_id", "actor rejected for decider role", "resolve SoD conflict"), err)
 			}
 		}
-
-		fromState, executed := verifiedStages[tr.FromStage]
-		switch cond {
-		case TransitionAlways:
-			// Allowed once FromStage is reached.
-		case TransitionOnAccepted:
-			if !executed {
-				return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q was not executed before on_accepted transition", tr.FromStage), "execute source stage before transitioning on_accepted")
-			}
-			if !acceptedReportWorkOutcomeOK(fromState.reportWorkOutcome) {
-				return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q report work_outcome is %q, cannot transition on_accepted", tr.FromStage, fromState.reportWorkOutcome), "do not transition on_accepted from a non-completed stage report")
-			}
-			if fromSpec.Quorum != nil {
-				if fromState.quorumStatus != QuorumAccepted {
-					return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q quorum status is %q, require %q", tr.FromStage, fromState.quorumStatus, QuorumAccepted), "reach QuorumAccepted before transitioning on_accepted")
-				}
-			} else if !fromState.hasReport && !fromState.hasWinner {
-				return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q has neither stage report nor committed winner", tr.FromStage), "record report or winner commitment before transitioning on_accepted")
-			}
-		case TransitionOnRejected:
-			if !executed || fromState.quorumStatus != QuorumRejected {
-				return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q quorum status is %q, require %q", tr.FromStage, fromState.quorumStatus, QuorumRejected), "transition on_rejected only when quorum rejects")
-			}
-		case TransitionOnWinnerCommit:
-			if !executed || !fromState.hasWinner {
-				return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("stage %q has no committed speculative winner", tr.FromStage), "commit a speculative winner before transitioning on_winner_commit")
-			}
-		default:
-			return newValidationError(ErrProtocolV3Transition, fmt.Sprintf("transitions[%d].condition", i), fmt.Sprintf("invalid transition condition %q", cond), "use always, on_accepted, on_rejected, or on_winner_commit")
+		if res, ferr := speccore.TryCheckTranscriptTransition(treq, 1); mapSpecCoreErr(res, ferr, pfx, ErrProtocolV3Transition) != nil {
+			return mapSpecCoreErr(res, ferr, pfx, ErrProtocolV3Transition)
 		}
-
 		seenTransitions[rk] = true
 		reached[tr.ToStage] = true
 	}

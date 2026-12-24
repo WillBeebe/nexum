@@ -1,0 +1,20 @@
+generator gen_attempts
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 100
+end
+
+property prop_backoff_stays_bounded
+  forall attempts: Int64 from gen_attempts
+  invariant prop_backoff_bounded(attempts)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario lease_handoff_lifecycle
+  entry sample_lease_handoff_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert handoff_active sample_lease_handoff_lifecycle(0) "lease_promoted_gen2"
+end

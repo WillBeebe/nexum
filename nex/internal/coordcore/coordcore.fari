@@ -1,0 +1,1900 @@
+fari 5
+export application coordcore
+
+profile name "nex_coordcore_v1" max_loop_steps 4194304 max_alloc_bytes 268435456 max_call_depth 32
+
+export record ParentLeaseRefSpec
+  parent_goal_id: Utf8<0, 128>
+  parent_task_id: Utf8<0, 128>
+  parent_generation: UInt64
+  parent_worker_id: Utf8<0, 128>
+  parent_protocol_id: Utf8<0, 256>
+  ancestor_workers: Seq<Utf8<0, 128>, 0, 65>
+  ancestor_witnesses: Seq<Utf8<0, 128>, 0, 65>
+end
+
+export record AttenuatedEnvelopeSpec
+  path_prefixes: Seq<Utf8<0, 512>, 0, 129>
+  max_budget_units: UInt64
+  max_depth: Int64
+  current_depth: Int64
+  parent_path_prefixes: Seq<Utf8<0, 512>, 0, 129>
+  parent_max_budget_units: UInt64
+  parent_max_depth: Int64
+end
+
+export record TaskLeaseSpec
+  goal_id: Utf8<0, 128>
+  task_id: Utf8<0, 128>
+  protocol_id: Utf8<0, 256>
+  worker_id: Utf8<0, 128>
+  request_id: Utf8<0, 256>
+  generation: UInt64
+  lease_until_height: UInt64
+  has_parent: Bool
+  parent: ParentLeaseRefSpec
+  has_envelope: Bool
+  envelope: AttenuatedEnvelopeSpec
+end
+
+export record TaskArtifactSpec
+  slot: Utf8<0, 256>
+  digest: Utf8<0, 128>
+end
+
+export record TaskResultSpec
+  lease: TaskLeaseSpec
+  head: Utf8<0, 128>
+  outcome: Utf8<0, 64>
+  artifacts: Seq<TaskArtifactSpec, 0, 65>
+end
+
+export record TaskDepSpec
+  input: Utf8<0, 256>
+  task_id: Utf8<0, 128>
+  protocol_id: Utf8<0, 256>
+  head: Utf8<0, 128>
+  slot: Utf8<0, 256>
+  digest: Utf8<0, 128>
+  outcome: Utf8<0, 64>
+end
+
+export record PlannedDepSpec
+  input: Utf8<0, 256>
+  task_id: Utf8<0, 128>
+  slot: Utf8<0, 256>
+  outcome: Utf8<0, 64>
+end
+
+export record FinalizeTerminalSpec
+  finalized_at_height: UInt64
+  height: UInt64
+  bundle_authority: Utf8<0, 128>
+  term_goal_id: Utf8<0, 128>
+  term_task_id: Utf8<0, 128>
+  term_worker_id: Utf8<0, 128>
+  term_generation: UInt64
+  outcome: Utf8<0, 64>
+  protocol_phase: Utf8<0, 64>
+  resolution_outcome: Utf8<0, 64>
+  work_outcome: Utf8<0, 64>
+  has_manifest: Bool
+  manifest_inputs: Seq<TaskArtifactSpec, 0, 64>
+  artifact_slots: Seq<Utf8<0, 256>, 0, 256>
+end
+
+export record DiscoveryDepInput
+  state_found: Bool
+  task_seen: Bool
+  result_found: Bool
+  matched: Bool
+end
+
+export record DiscoveryPlannedInput
+  state_found: Bool
+  task_seen: Bool
+  matched: Bool
+  accepted_observed: Bool
+  accepted_missing_slot: Bool
+  want_accepted: Bool
+end
+
+export record DiscoveryGateInput
+  gate_found: Bool
+  gate_declared: Bool
+  satisfied: Bool
+end
+
+export record DiscoveryEvalResult
+  gates_ready: Bool
+  gates_mismatch: Bool
+  deps_ready: Bool
+  deps_mismatch: Bool
+end
+
+export record TaskSpecValidationInput
+  goal_id: Utf8<0, 128>
+  nonce_ok: Bool
+  purpose_ok: Bool
+  scope_ok: Bool
+  spec_hash: Utf8<0, 128>
+  acceptance_hash: Utf8<0, 128>
+  failure_policy_hash: Utf8<0, 128>
+  authority_valid: Bool
+  outputs: Seq<Utf8<0, 256>, 0, 33>
+  failure_outputs: Seq<Utf8<0, 256>, 0, 33>
+  deps: Seq<TaskDepSpec, 0, 65>
+  planned_deps: Seq<PlannedDepSpec, 0, 65>
+end
+
+export record ReadyDepCheck
+  found: Bool
+  actual_outcome: Utf8<0, 32>
+  want_outcome: Utf8<0, 32>
+end
+
+export record CachePolicyState
+  max_entries: Int64
+  max_bytes: Int64
+  total_bytes: Int64
+  entry_count: Int64
+  peak_entries: Int64
+  evictions: Int64
+  next_seq: UInt64
+end
+
+export record CachePutPlan
+  action: Int64
+  eff_max_entries: Int64
+  eff_max_bytes: Int64
+  new_total_bytes: Int64
+  new_evictions: Int64
+  new_next_seq: UInt64
+  new_peak_entries: Int64
+  need_evict_loop: Bool
+  need_compact: Bool
+end
+
+export record CacheLimitsPlan
+  disabled: Bool
+  eff_max_entries: Int64
+  eff_max_bytes: Int64
+  new_evictions: Int64
+end
+
+export record CacheCompactPlan
+  clear_all: Bool
+  shrink_map: Bool
+  compact_order: Bool
+  realloc_order: Bool
+  new_order_cap: Int64
+end
+
+pure fn is_unicode_control(r: UInt32) -> Bool
+  r <= 0x1Fu32 || (r >= 0x7Fu32 && r <= 0x9Fu32)
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+pure fn has_no_control_u512(s: Utf8<0, 512>) -> Bool
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 513 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    if is_unicode_control(r) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn has_no_nul_u512(s: Utf8<0, 512>) -> Bool
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 513 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    if s.scalar_at(idx).unwrap_or(0u32) == 0u32 then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn has_no_nul_u256(s: Utf8<0, 256>) -> Bool
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 257 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    if s.scalar_at(idx).unwrap_or(0u32) == 0u32 then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_protocol_hash(s: Utf8<0, 128>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 65 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_digit: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_hex: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_digit && !is_hex then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_accord_id(s: Utf8<0, 256>) -> Bool
+  let blen: UInt64 = s.byte_len()
+  if blen < 1u64 || blen > 128u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  repeat max_iters 129 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    if is_unicode_control(r) || is_unicode_space(r) then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn valid_coord_name(s: Utf8<0, 256>) -> Bool
+  let blen: UInt64 = s.byte_len()
+  if blen < 1u64 || blen > 128u64 then
+    return false
+  end
+  let n: UInt64 = s.scalar_len()
+  if n == 0u64 then
+    return false
+  end
+  let first: UInt32 = s.scalar_at(0u64).unwrap_or(0x20u32)
+  let last: UInt32 = s.scalar_at(n - 1u64).unwrap_or(0x20u32)
+  !is_unicode_space(first) && !is_unicode_space(last)
+end
+
+pure fn valid_task_outcome(o: Utf8<0, 64>) -> Bool
+  o.eq("accepted") || o.eq("rejected") || o.eq("incomplete")
+end
+
+pure fn cmp_u128(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Int8
+  if a < b then -1i8 else if a > b then 1i8 else 0i8 end end
+end
+
+pure fn cmp_u512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Int8
+  if a < b then -1i8 else if a > b then 1i8 else 0i8 end end
+end
+
+pure fn is_ascii_alpha(r: UInt32) -> Bool
+  (r >= 0x41u32 && r <= 0x5Au32) || (r >= 0x61u32 && r <= 0x7Au32)
+end
+
+pure fn ascii_lower_eq(r: UInt32, lower: UInt32) -> Bool
+  r == lower || (r >= 0x41u32 && r <= 0x5Au32 && (r + 32u32) == lower)
+end
+
+pure fn has_file_scheme(s: Utf8<0, 512>, slen: UInt64) -> Bool
+  if slen < 7u64 then
+    return false
+  end
+  let c0: UInt32 = s.scalar_at(0u64).unwrap_or(0u32)
+  let c1: UInt32 = s.scalar_at(1u64).unwrap_or(0u32)
+  let c2: UInt32 = s.scalar_at(2u64).unwrap_or(0u32)
+  let c3: UInt32 = s.scalar_at(3u64).unwrap_or(0u32)
+  let c4: UInt32 = s.scalar_at(4u64).unwrap_or(0u32)
+  let c5: UInt32 = s.scalar_at(5u64).unwrap_or(0u32)
+  let c6: UInt32 = s.scalar_at(6u64).unwrap_or(0u32)
+  ascii_lower_eq(c0, 0x66u32) && ascii_lower_eq(c1, 0x69u32) && ascii_lower_eq(c2, 0x6Cu32) && ascii_lower_eq(c3, 0x65u32) && c4 == 0x3Au32 && c5 == 0x2Fu32 && c6 == 0x2Fu32
+end
+
+export pure fn canonical_sublease_path(raw: Utf8<0, 512>) -> Result<Utf8<0, 512>, Int64>
+  let blen: UInt64 = raw.byte_len()
+  let slen: UInt64 = raw.scalar_len()
+  if blen == 0u64 || blen > 512u64 || slen == 0u64 then
+    return Err(1i64)
+  end
+  let first: UInt32 = raw.scalar_at(0u64).unwrap_or(0x20u32)
+  let last: UInt32 = raw.scalar_at(slen - 1u64).unwrap_or(0x20u32)
+  if is_unicode_space(first) || is_unicode_space(last) then
+    return Err(1i64)
+  end
+  let scan_err: Int64 = repeat max_iters 513 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= slen then
+      break 0i64
+    end
+    let r: UInt32 = raw.scalar_at(idx).unwrap_or(0u32)
+    if is_unicode_control(r) then
+      break 1i64
+    end
+    if r == 0x5Cu32 then
+      break 2i64
+    end
+    continue(idx + 1u64)
+  end
+  if scan_err != 0i64 then
+    return Err(scan_err)
+  end
+  if first == 0x2Fu32 || has_file_scheme(raw, slen) then
+    return Err(3i64)
+  end
+  if slen >= 2u64 && is_ascii_alpha(first) && raw.scalar_at(1u64).unwrap_or(0u32) == 0x3Au32 then
+    return Err(4i64)
+  end
+  if raw.eq(".") then
+    return Ok(".")
+  end
+  let end_idx: UInt64 = if last == 0x2Fu32 then
+    if slen <= 1u64 || raw.scalar_at(slen - 2u64).unwrap_or(0u32) == 0x2Fu32 then
+      return Err(5i64)
+    end
+    slen - 1u64
+  else
+    slen
+  end
+  let seg_ok: Bool = repeat max_iters 513 with i: UInt64 = 0u64, seg_len: UInt64 = 0u64, seg_dots: UInt64 = 0u64
+    let idx: UInt64 = i
+    let cur_len: UInt64 = seg_len
+    let cur_dots: UInt64 = seg_dots
+    if idx >= end_idx then
+      let bad_end: Bool = cur_len == 0u64 || (cur_dots == cur_len && (cur_len == 1u64 || cur_len == 2u64))
+      break !bad_end
+    end
+    let r: UInt32 = raw.scalar_at(idx).unwrap_or(0u32)
+    if r == 0x2Fu32 then
+      let bad_seg: Bool = cur_len == 0u64 || (cur_dots == cur_len && (cur_len == 1u64 || cur_len == 2u64))
+      if bad_seg then
+        break false
+      end
+      continue(idx + 1u64, 0u64, 0u64)
+    else
+      let next_dots: UInt64 = if r == 0x2Eu32 then cur_dots + 1u64 else cur_dots end
+      continue(idx + 1u64, cur_len + 1u64, next_dots)
+    end
+  end
+  if !seg_ok then
+    return Err(6i64)
+  end
+  if end_idx < slen then
+    let sr: Result<Utf8<0, 512>, Unit> = raw.scalar_slice(0u64, end_idx)
+    match sr
+      Ok(trimmed) -> Ok(trimmed)
+      Err(_) -> Err(1i64)
+    end
+  else
+    Ok(raw)
+  end
+end
+
+pure fn canonical_path_contained(child: Utf8<0, 512>, parent: Utf8<0, 512>) -> Bool
+  if parent.eq(".") then
+    return true
+  end
+  if child.eq(".") then
+    return false
+  end
+  if child.eq(parent) then
+    return true
+  end
+  let plen: UInt64 = parent.scalar_len()
+  let clen: UInt64 = child.scalar_len()
+  if clen <= plen then
+    return false
+  end
+  if child.scalar_at(plen).unwrap_or(0u32) != 0x2Fu32 then
+    return false
+  end
+  let sl: Result<Utf8<0, 512>, Unit> = child.scalar_slice(0u64, plen)
+  match sl
+    Ok(pref) -> pref.eq(parent)
+    Err(_) -> false
+  end
+end
+
+export pure fn sublease_path_contained(child: Utf8<0, 512>, parent: Utf8<0, 512>) -> Bool
+  match canonical_sublease_path(child)
+    Ok(c) -> match canonical_sublease_path(parent)
+      Ok(p) -> canonical_path_contained(c, p)
+      Err(_) -> false
+    end
+    Err(_) -> false
+  end
+end
+
+pure fn set_add_u512_128(s: Set<Utf8<0, 512>, 128>, x: Utf8<0, 512>) -> Result<Set<Utf8<0, 512>, 128>, Unit>
+  let r: Result<Set<Utf8<0, 512>, 128>, Unit> = s.add(x)
+  r
+end
+
+pure fn seq_append_u512_128(xs: Seq<Utf8<0, 512>, 0, 128>, x: Utf8<0, 512>) -> Result<Seq<Utf8<0, 512>, 0, 128>, Unit>
+  let r: Result<Seq<Utf8<0, 512>, 0, 128>, Unit> = xs.append(x)
+  r
+end
+
+pure fn seq_append_u512_129(xs: Seq<Utf8<0, 512>, 0, 129>, x: Utf8<0, 512>) -> Seq<Utf8<0, 512>, 0, 129>
+  let r: Result<Seq<Utf8<0, 512>, 0, 129>, Unit> = xs.append(x)
+  match r
+    Ok(v) -> v
+    Err(_) -> xs
+  end
+end
+
+pure fn set_add_u128_64(s: Set<Utf8<0, 128>, 64>, x: Utf8<0, 128>) -> Result<Set<Utf8<0, 128>, 64>, Unit>
+  let r: Result<Set<Utf8<0, 128>, 64>, Unit> = s.add(x)
+  r
+end
+
+pure fn set_add_u128_256(s: Set<Utf8<0, 128>, 256>, x: Utf8<0, 128>) -> Result<Set<Utf8<0, 128>, 256>, Unit>
+  let r: Result<Set<Utf8<0, 128>, 256>, Unit> = s.add(x)
+  r
+end
+
+pure fn set_add_u256_32(s: Set<Utf8<0, 256>, 32>, x: Utf8<0, 256>) -> Result<Set<Utf8<0, 256>, 32>, Unit>
+  let r: Result<Set<Utf8<0, 256>, 32>, Unit> = s.add(x)
+  r
+end
+
+pure fn set_add_u256_64(s: Set<Utf8<0, 256>, 64>, x: Utf8<0, 256>) -> Result<Set<Utf8<0, 256>, 64>, Unit>
+  let r: Result<Set<Utf8<0, 256>, 64>, Unit> = s.add(x)
+  r
+end
+
+pure fn seq_append_u128_65(xs: Seq<Utf8<0, 128>, 0, 65>, x: Utf8<0, 128>) -> Seq<Utf8<0, 128>, 0, 65>
+  let r: Result<Seq<Utf8<0, 128>, 0, 65>, Unit> = xs.append(x)
+  match r
+    Ok(v) -> v
+    Err(_) -> xs
+  end
+end
+
+pure fn map_put_planned_64(m: Map<Utf8<0, 256>, PlannedDepSpec, 64>, k: Utf8<0, 256>, v: PlannedDepSpec) -> Map<Utf8<0, 256>, PlannedDepSpec, 64>
+  let r: Result<Map<Utf8<0, 256>, PlannedDepSpec, 64>, Unit> = m.put(k, v)
+  match r
+    Ok(out) -> out
+    Err(_) -> m
+  end
+end
+
+pure fn canonicalize_paths(paths: Seq<Utf8<0, 512>, 0, 129>) -> Result<Seq<Utf8<0, 512>, 0, 128>, Int64>
+  let n: UInt64 = paths.len()
+  if n > 128u64 then
+    return Err(7i64)
+  end
+  let empty_out: Seq<Utf8<0, 512>, 0, 128> = []
+  let empty_seen: Set<Utf8<0, 512>, 128> = set_new<Utf8<0, 512>, 128>()
+  repeat max_iters 130 with i: UInt64 = 0u64, out: Seq<Utf8<0, 512>, 0, 128> = empty_out, seen: Set<Utf8<0, 512>, 128> = empty_seen
+    let idx: UInt64 = i
+    let cur_out: Seq<Utf8<0, 512>, 0, 128> = out
+    let cur_seen: Set<Utf8<0, 512>, 128> = seen
+    if idx >= n then
+      break Ok(cur_out)
+    end
+    let raw: Utf8<0, 512> = paths.get(idx).unwrap_or("")
+    let cr: Result<Utf8<0, 512>, Int64> = canonical_sublease_path(raw)
+    let cr_err: Int64 = match cr
+      Ok(_) -> 0i64
+      Err(code) -> code
+    end
+    if cr_err != 0i64 then
+      break Err(cr_err)
+    end
+    let c: Utf8<0, 512> = match cr
+      Ok(v) -> v
+      Err(_) -> ""
+    end
+    if cur_seen.has(c) then
+      break Err(8i64)
+    end
+    let sr: Result<Set<Utf8<0, 512>, 128>, Unit> = set_add_u512_128(cur_seen, c)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then
+      break Err(7i64)
+    end
+    let next_seen: Set<Utf8<0, 512>, 128> = match sr
+      Ok(v) -> v
+      Err(_) -> cur_seen
+    end
+    let out_res: Result<Seq<Utf8<0, 512>, 0, 128>, Unit> = seq_append_u512_128(cur_out, c)
+    let out_ok: Bool = match out_res
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !out_ok then
+      break Err(7i64)
+    end
+    let next_out: Seq<Utf8<0, 512>, 0, 128> = match out_res
+      Ok(v) -> v
+      Err(_) -> cur_out
+    end
+    continue(idx + 1u64, next_out, next_seen)
+  end
+end
+
+export pure fn validate_attenuated_envelope(env: AttenuatedEnvelopeSpec, has_parent: Bool) -> Result<Seq<Utf8<0, 512>, 0, 128>, Int64>
+  if env.current_depth < 0i64 || env.max_depth < 0i64 || env.parent_max_depth < 0i64 then
+    return Err(9i64)
+  end
+  if env.current_depth > 1024i64 || env.max_depth > 1024i64 || env.parent_max_depth > 1024i64 then
+    return Err(10i64)
+  end
+  let c_res: Result<Seq<Utf8<0, 512>, 0, 128>, Int64> = canonicalize_paths(env.path_prefixes)
+  let child_paths: Seq<Utf8<0, 512>, 0, 128> = match c_res
+    Ok(xs) -> xs
+    Err(e) -> do return Err(e) end
+  end
+  let p_res: Result<Seq<Utf8<0, 512>, 0, 128>, Int64> = canonicalize_paths(env.parent_path_prefixes)
+  let parent_paths: Seq<Utf8<0, 512>, 0, 128> = match p_res
+    Ok(xs) -> xs
+    Err(e) -> do return Err(e) end
+  end
+  if !has_parent then
+    if parent_paths.len() > 0u64 || env.parent_max_budget_units != 0u64 || env.parent_max_depth != 0i64 then
+      return Err(11i64)
+    end
+    if env.current_depth != 0i64 then
+      return Err(12i64)
+    end
+    return Ok(child_paths)
+  end
+  if parent_paths.len() > 0u64 then
+    if child_paths.len() == 0u64 then
+      return Err(13i64)
+    end
+    let cn: UInt64 = child_paths.len()
+    let pn: UInt64 = parent_paths.len()
+    let all_ok: Bool = repeat max_iters 130 with i: UInt64 = 0u64
+      let ci: UInt64 = i
+      if ci >= cn then
+        break true
+      end
+      let cp: Utf8<0, 512> = child_paths.get(ci).unwrap_or("")
+      let hit: Bool = repeat max_iters 130 with j: UInt64 = 0u64
+        let pj: UInt64 = j
+        if pj >= pn then
+          break false
+        end
+        let pp: Utf8<0, 512> = parent_paths.get(pj).unwrap_or("")
+        if canonical_path_contained(cp, pp) then
+          break true
+        end
+        continue(pj + 1u64)
+      end
+      if !hit then
+        break false
+      end
+      continue(ci + 1u64)
+    end
+    if !all_ok then
+      return Err(14i64)
+    end
+  end
+  if env.parent_max_budget_units > 0u64 then
+    if env.max_budget_units == 0u64 || env.max_budget_units > env.parent_max_budget_units then
+      return Err(15i64)
+    end
+  end
+  if env.current_depth > env.max_depth then
+    return Err(16i64)
+  end
+  if env.max_depth > env.parent_max_depth then
+    return Err(17i64)
+  end
+  if env.parent_max_depth > 0i64 && env.current_depth < 1i64 then
+    return Err(18i64)
+  end
+  Ok(child_paths)
+end
+
+pure fn unique_protocol_hashes_64(xs: Seq<Utf8<0, 128>, 0, 65>) -> Bool
+  let n: UInt64 = xs.len()
+  if n > 64u64 then
+    return false
+  end
+  let empty: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  repeat max_iters 66 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 64> = empty
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 64> = seen
+    if idx >= n then
+      break true
+    end
+    let v: Utf8<0, 128> = xs.get(idx).unwrap_or("")
+    if !valid_protocol_hash(v) || cur.has(v) then
+      break false
+    end
+    let sr: Result<Set<Utf8<0, 128>, 64>, Unit> = set_add_u128_64(cur, v)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then
+      break false
+    end
+    let next: Set<Utf8<0, 128>, 64> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+end
+
+pure fn validate_parent_lease_ref_internal(p: ParentLeaseRefSpec, goal_id: Utf8<0, 128>, task_id: Utf8<0, 128>, protocol_id: Utf8<0, 256>) -> Result<Unit, Int64>
+  if !valid_protocol_hash(p.parent_goal_id) || !valid_protocol_hash(p.parent_task_id) || p.parent_generation == 0u64 || !valid_protocol_hash(p.parent_worker_id) || !valid_accord_id(p.parent_protocol_id) then
+    return Err(19i64)
+  end
+  if (p.parent_goal_id.eq(goal_id) && p.parent_task_id.eq(task_id)) || p.parent_protocol_id.eq(protocol_id) then
+    return Err(20i64)
+  end
+  if !unique_protocol_hashes_64(p.ancestor_workers) then
+    return Err(21i64)
+  end
+  if !unique_protocol_hashes_64(p.ancestor_witnesses) then
+    return Err(22i64)
+  end
+  Ok(())
+end
+
+pure fn valid_sublease_strings_internal(has_parent: Bool, p: ParentLeaseRefSpec, has_env: Bool, e: AttenuatedEnvelopeSpec) -> Bool
+  if has_parent then
+    if !has_no_nul_u256(p.parent_goal_id) || !has_no_nul_u256(p.parent_task_id) || !has_no_nul_u256(p.parent_worker_id) || !has_no_nul_u256(p.parent_protocol_id) then
+      return false
+    end
+    let wn: UInt64 = p.ancestor_workers.len()
+    let wok: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= wn then break true end
+      if !has_no_nul_u256(p.ancestor_workers.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !wok then
+      return false
+    end
+    let tn: UInt64 = p.ancestor_witnesses.len()
+    let tok: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= tn then break true end
+      if !has_no_nul_u256(p.ancestor_witnesses.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !tok then
+      return false
+    end
+  end
+  if has_env then
+    let cn: UInt64 = e.path_prefixes.len()
+    let cok: Bool = repeat max_iters 130 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= cn then break true end
+      if !has_no_nul_u512(e.path_prefixes.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !cok then
+      return false
+    end
+    let pn: UInt64 = e.parent_path_prefixes.len()
+    let pok: Bool = repeat max_iters 130 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= pn then break true end
+      if !has_no_nul_u512(e.parent_path_prefixes.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !pok then
+      return false
+    end
+  end
+  true
+end
+
+pure fn set_add_u128_1024(s: Set<Utf8<0, 128>, 1024>, v: Utf8<0, 128>) -> Set<Utf8<0, 128>, 1024>
+  let r: Result<Set<Utf8<0, 128>, 1024>, Unit> = s.add(v)
+  match r
+    Ok(out) -> out
+    Err(_) -> s
+  end
+end
+
+export pure fn check_sublease_attempt(
+  has_parent: Bool,
+  parent: ParentLeaseRefSpec,
+  has_env: Bool,
+  env: AttenuatedEnvelopeSpec,
+  goal_id: Utf8<0, 128>,
+  task_id: Utf8<0, 128>,
+  protocol_id: Utf8<0, 256>,
+  worker_id: Utf8<0, 128>,
+  stage_workers: Seq<Utf8<0, 128>, 0, 512>,
+  stage_witnesses: Seq<Utf8<0, 128>, 0, 512>
+) -> Result<Unit, Int64>
+  if !has_parent && !has_env then
+    return Ok(())
+  end
+  if !valid_sublease_strings_internal(has_parent, parent, has_env, env) then
+    return Err(23i64)
+  end
+  if has_parent then
+    match validate_parent_lease_ref_internal(parent, goal_id, task_id, protocol_id)
+      Err(ec) -> do return Err(ec) end
+      Ok(_) -> ()
+    end
+    let empty1024: Set<Utf8<0, 128>, 1024> = set_new<Utf8<0, 128>, 1024>()
+    let w0: Set<Utf8<0, 128>, 1024> = set_add_u128_1024(set_add_u128_1024(empty1024, worker_id), parent.parent_worker_id)
+    let awn: UInt64 = parent.ancestor_workers.len()
+    let w1: Set<Utf8<0, 128>, 1024> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 1024> = w0
+      let idx: UInt64 = i
+      let cur: Set<Utf8<0, 128>, 1024> = acc
+      if idx >= awn then break cur end
+      continue(idx + 1u64, set_add_u128_1024(cur, parent.ancestor_workers.get(idx).unwrap_or("")))
+    end
+    let swn: UInt64 = stage_workers.len()
+    let w2: Set<Utf8<0, 128>, 1024> = repeat max_iters 513 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 1024> = w1
+      let idx: UInt64 = i
+      let cur: Set<Utf8<0, 128>, 1024> = acc
+      if idx >= swn then break cur end
+      continue(idx + 1u64, set_add_u128_1024(cur, stage_workers.get(idx).unwrap_or("")))
+    end
+    let atn: UInt64 = parent.ancestor_witnesses.len()
+    let hit_anc: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= atn then break false end
+      if w2.has(parent.ancestor_witnesses.get(idx).unwrap_or("")) then break true end
+      continue(idx + 1u64)
+    end
+    if hit_anc then
+      return Err(24i64)
+    end
+    let stn: UInt64 = stage_witnesses.len()
+    let hit_st: Bool = repeat max_iters 513 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= stn then break false end
+      if w2.has(stage_witnesses.get(idx).unwrap_or("")) then break true end
+      continue(idx + 1u64)
+    end
+    if hit_st then
+      return Err(24i64)
+    end
+  end
+  if has_env then
+    match validate_attenuated_envelope(env, has_parent)
+      Err(ec) -> do return Err(ec) end
+      Ok(_) -> ()
+    end
+  end
+  Ok(())
+end
+
+export pure fn validate_sublease_checkpoint(lease: TaskLeaseSpec) -> Result<Unit, Int64>
+  if !lease.has_parent && !lease.has_envelope then
+    return Ok(())
+  end
+  if !valid_sublease_strings_internal(lease.has_parent, lease.parent, lease.has_envelope, lease.envelope) then
+    return Err(23i64)
+  end
+  if lease.has_parent then
+    match validate_parent_lease_ref_internal(lease.parent, lease.goal_id, lease.task_id, lease.protocol_id)
+      Err(ec) -> do return Err(ec) end
+      Ok(_) -> ()
+    end
+    let empty1024: Set<Utf8<0, 128>, 1024> = set_new<Utf8<0, 128>, 1024>()
+    let w0: Set<Utf8<0, 128>, 1024> = set_add_u128_1024(set_add_u128_1024(empty1024, lease.worker_id), lease.parent.parent_worker_id)
+    let awn: UInt64 = lease.parent.ancestor_workers.len()
+    let w1: Set<Utf8<0, 128>, 1024> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 1024> = w0
+      let idx: UInt64 = i
+      let cur: Set<Utf8<0, 128>, 1024> = acc
+      if idx >= awn then break cur end
+      continue(idx + 1u64, set_add_u128_1024(cur, lease.parent.ancestor_workers.get(idx).unwrap_or("")))
+    end
+    let atn: UInt64 = lease.parent.ancestor_witnesses.len()
+    let hit: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= atn then break false end
+      if w1.has(lease.parent.ancestor_witnesses.get(idx).unwrap_or("")) then break true end
+      continue(idx + 1u64)
+    end
+    if hit then
+      return Err(24i64)
+    end
+  end
+  if lease.has_envelope then
+    match validate_attenuated_envelope(lease.envelope, lease.has_parent)
+      Err(ec) -> do return Err(ec) end
+      Ok(_) -> ()
+    end
+  end
+  Ok(())
+end
+
+export pure fn derive_parent_lease_ref(parent: TaskLeaseSpec, parent_witnesses: Seq<Utf8<0, 128>, 0, 256>) -> Result<ParentLeaseRefSpec, Int64>
+  if !valid_protocol_hash(parent.goal_id) || !valid_protocol_hash(parent.task_id) || parent.generation == 0u64 || !valid_protocol_hash(parent.worker_id) || !valid_accord_id(parent.protocol_id) then
+    return Err(19i64)
+  end
+  let empty_w: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+  let empty_t: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+  let sets0: (Set<Utf8<0, 128>, 256>, Set<Utf8<0, 128>, 256>) = if parent.has_parent then
+    match validate_parent_lease_ref_internal(parent.parent, parent.goal_id, parent.task_id, parent.protocol_id)
+      Err(ec) -> do return Err(ec) end
+      Ok(_) -> do
+        let w_init_r: Result<Set<Utf8<0, 128>, 256>, Unit> = set_add_u128_256(empty_w, parent.parent.parent_worker_id)
+        let w_init: Set<Utf8<0, 128>, 256> = match w_init_r
+          Ok(s) -> s
+          Err(_) -> do return Err(25i64) end
+        end
+        let awn: UInt64 = parent.parent.ancestor_workers.len()
+        let w_done: Set<Utf8<0, 128>, 256> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 256> = w_init
+          let idx: UInt64 = i
+          let cur: Set<Utf8<0, 128>, 256> = acc
+          if idx >= awn then break cur end
+          let v: Utf8<0, 128> = parent.parent.ancestor_workers.get(idx).unwrap_or("")
+          let next: Set<Utf8<0, 128>, 256> = match set_add_u128_256(cur, v)
+            Ok(s) -> s
+            Err(_) -> cur
+          end
+          continue(idx + 1u64, next)
+        end
+        let atn: UInt64 = parent.parent.ancestor_witnesses.len()
+        let t_done: Set<Utf8<0, 128>, 256> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 256> = empty_t
+          let idx: UInt64 = i
+          let cur: Set<Utf8<0, 128>, 256> = acc
+          if idx >= atn then break cur end
+          let v: Utf8<0, 128> = parent.parent.ancestor_witnesses.get(idx).unwrap_or("")
+          let next: Set<Utf8<0, 128>, 256> = match set_add_u128_256(cur, v)
+            Ok(s) -> s
+            Err(_) -> cur
+          end
+          continue(idx + 1u64, next)
+        end
+        (w_done, t_done)
+      end
+    end
+  else
+    (empty_w, empty_t)
+  end
+  let w_set: Set<Utf8<0, 128>, 256> = sets0.0
+  let pwn: UInt64 = parent_witnesses.len()
+  let t_res: Result<Set<Utf8<0, 128>, 256>, Int64> = repeat max_iters 257 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 256> = sets0.1
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 256> = acc
+    if idx >= pwn then break Ok(cur) end
+    let wit: Utf8<0, 128> = parent_witnesses.get(idx).unwrap_or("")
+    if !valid_protocol_hash(wit) then
+      break Err(26i64)
+    end
+    let sr: Result<Set<Utf8<0, 128>, 256>, Unit> = set_add_u128_256(cur, wit)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then
+      break Err(27i64)
+    end
+    let next: Set<Utf8<0, 128>, 256> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+  let t_set: Set<Utf8<0, 128>, 256> = match t_res
+    Ok(s) -> s
+    Err(ec) -> do return Err(ec) end
+  end
+  if t_set.has(parent.worker_id) then
+    return Err(24i64)
+  end
+  let w_items_raw: Seq<Utf8<0, 128>, 0, 256> = w_set.items()
+  let wn: UInt64 = w_items_raw.len()
+  let sod_hit: Bool = repeat max_iters 257 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= wn then break false end
+    if t_set.has(w_items_raw.get(idx).unwrap_or("")) then break true end
+    continue(idx + 1u64)
+  end
+  if sod_hit then
+    return Err(24i64)
+  end
+  if wn > 64u64 then
+    return Err(25i64)
+  end
+  let t_items_raw: Seq<Utf8<0, 128>, 0, 256> = t_set.items()
+  let tn: UInt64 = t_items_raw.len()
+  if tn > 64u64 then
+    return Err(27i64)
+  end
+  let w_sorted_256: Seq<Utf8<0, 128>, 0, 256> = w_items_raw.sort(cmp_u128)
+  let t_sorted_256: Seq<Utf8<0, 128>, 0, 256> = t_items_raw.sort(cmp_u128)
+  let empty_65: Seq<Utf8<0, 128>, 0, 65> = []
+  let anc_w: Seq<Utf8<0, 128>, 0, 65> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Seq<Utf8<0, 128>, 0, 65> = empty_65
+    let idx: UInt64 = i
+    let cur: Seq<Utf8<0, 128>, 0, 65> = acc
+    if idx >= wn then break cur end
+    continue(idx + 1u64, seq_append_u128_65(cur, w_sorted_256.get(idx).unwrap_or("")))
+  end
+  let anc_t: Seq<Utf8<0, 128>, 0, 65> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Seq<Utf8<0, 128>, 0, 65> = empty_65
+    let idx: UInt64 = i
+    let cur: Seq<Utf8<0, 128>, 0, 65> = acc
+    if idx >= tn then break cur end
+    continue(idx + 1u64, seq_append_u128_65(cur, t_sorted_256.get(idx).unwrap_or("")))
+  end
+  Ok(ParentLeaseRefSpec {
+    parent_goal_id: parent.goal_id,
+    parent_task_id: parent.task_id,
+    parent_generation: parent.generation,
+    parent_worker_id: parent.worker_id,
+    parent_protocol_id: parent.protocol_id,
+    ancestor_workers: anc_w,
+    ancestor_witnesses: anc_t
+  })
+end
+
+pure fn widen_paths_128_to_129(xs: Seq<Utf8<0, 512>, 0, 128>) -> Seq<Utf8<0, 512>, 0, 129>
+  let n: UInt64 = xs.len()
+  let empty: Seq<Utf8<0, 512>, 0, 129> = []
+  repeat max_iters 130 with i: UInt64 = 0u64, acc: Seq<Utf8<0, 512>, 0, 129> = empty
+    let idx: UInt64 = i
+    let cur: Seq<Utf8<0, 512>, 0, 129> = acc
+    if idx >= n then break cur end
+    continue(idx + 1u64, seq_append_u512_129(cur, xs.get(idx).unwrap_or("")))
+  end
+end
+
+export pure fn narrow_attenuated_envelope(
+  has_parent: Bool,
+  parent: AttenuatedEnvelopeSpec,
+  path_prefixes: Seq<Utf8<0, 512>, 0, 129>,
+  max_budget: UInt64,
+  max_depth: Int64
+) -> Result<AttenuatedEnvelopeSpec, Int64>
+  if max_depth < 0i64 then
+    return Err(9i64)
+  end
+  let child_paths_128: Seq<Utf8<0, 512>, 0, 128> = match canonicalize_paths(path_prefixes)
+    Ok(xs) -> xs
+    Err(ec) -> do return Err(ec) end
+  end
+  let child_paths: Seq<Utf8<0, 512>, 0, 129> = widen_paths_128_to_129(child_paths_128)
+  let empty_p: Seq<Utf8<0, 512>, 0, 129> = []
+  let env: AttenuatedEnvelopeSpec = if has_parent then
+    let p_has_parent: Bool = parent.parent_max_depth > 0i64 || parent.parent_max_budget_units > 0u64 || parent.parent_path_prefixes.len() > 0u64 || parent.current_depth > 0i64
+    let parent_paths_128: Seq<Utf8<0, 512>, 0, 128> = match validate_attenuated_envelope(parent, p_has_parent)
+      Ok(xs) -> xs
+      Err(ec) -> do return Err(ec) end
+    end
+    let cur_depth: Int64 = if parent.max_depth > 0i64 then parent.current_depth + 1i64 else 0i64 end
+    AttenuatedEnvelopeSpec {
+      path_prefixes: child_paths,
+      max_budget_units: max_budget,
+      max_depth: max_depth,
+      current_depth: cur_depth,
+      parent_path_prefixes: widen_paths_128_to_129(parent_paths_128),
+      parent_max_budget_units: parent.max_budget_units,
+      parent_max_depth: parent.max_depth
+    }
+  else
+    let p_max_d: Int64 = if max_depth > 0i64 then max_depth else 0i64 end
+    let cur_d: Int64 = if max_depth > 0i64 then 1i64 else 0i64 end
+    AttenuatedEnvelopeSpec {
+      path_prefixes: child_paths,
+      max_budget_units: max_budget,
+      max_depth: max_depth,
+      current_depth: cur_d,
+      parent_path_prefixes: empty_p,
+      parent_max_budget_units: 0u64,
+      parent_max_depth: p_max_d
+    }
+  end
+  match validate_attenuated_envelope(env, true)
+    Ok(_) -> Ok(env)
+    Err(ec) -> Err(ec)
+  end
+end
+
+pure fn seq_u512_equal(a: Seq<Utf8<0, 512>, 0, 128>, b: Seq<Utf8<0, 512>, 0, 128>) -> Bool
+  let n: UInt64 = a.len()
+  if n != b.len() then
+    return false
+  end
+  repeat max_iters 130 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    if !a.get(idx).unwrap_or("").eq(b.get(idx).unwrap_or("")) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn seq_u512_129_equal(a: Seq<Utf8<0, 512>, 0, 129>, b: Seq<Utf8<0, 512>, 0, 129>) -> Bool
+  let n: UInt64 = a.len()
+  if n != b.len() then
+    return false
+  end
+  repeat max_iters 130 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    if !a.get(idx).unwrap_or("").eq(b.get(idx).unwrap_or("")) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn seq_u128_65_equal(a: Seq<Utf8<0, 128>, 0, 65>, b: Seq<Utf8<0, 128>, 0, 65>) -> Bool
+  let n: UInt64 = a.len()
+  if n != b.len() then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    if !a.get(idx).unwrap_or("").eq(b.get(idx).unwrap_or("")) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn verify_sublease_chain(parent: TaskLeaseSpec, child: TaskLeaseSpec, parent_witnesses: Seq<Utf8<0, 128>, 0, 256>) -> Result<Unit, Int64>
+  if !child.has_parent then
+    return Err(28i64)
+  end
+  match validate_parent_lease_ref_internal(child.parent, child.goal_id, child.task_id, child.protocol_id)
+    Err(ec) -> do return Err(ec) end
+    Ok(_) -> ()
+  end
+  let ref: ParentLeaseRefSpec = child.parent
+  if !ref.parent_goal_id.eq(parent.goal_id) || !ref.parent_task_id.eq(parent.task_id) || ref.parent_generation != parent.generation || !ref.parent_worker_id.eq(parent.worker_id) || !ref.parent_protocol_id.eq(parent.protocol_id) then
+    return Err(29i64)
+  end
+  let empty1024: Set<Utf8<0, 128>, 1024> = set_new<Utf8<0, 128>, 1024>()
+  let cw0: Set<Utf8<0, 128>, 1024> = set_add_u128_1024(set_add_u128_1024(empty1024, child.worker_id), ref.parent_worker_id)
+  let cwn: UInt64 = ref.ancestor_workers.len()
+  let cw: Set<Utf8<0, 128>, 1024> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 1024> = cw0
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 1024> = acc
+    if idx >= cwn then break cur end
+    continue(idx + 1u64, set_add_u128_1024(cur, ref.ancestor_workers.get(idx).unwrap_or("")))
+  end
+  let ctn: UInt64 = ref.ancestor_witnesses.len()
+  let ct: Set<Utf8<0, 128>, 1024> = repeat max_iters 66 with i: UInt64 = 0u64, acc: Set<Utf8<0, 128>, 1024> = empty1024
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 1024> = acc
+    if idx >= ctn then break cur end
+    continue(idx + 1u64, set_add_u128_1024(cur, ref.ancestor_witnesses.get(idx).unwrap_or("")))
+  end
+  let sod_hit: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= ctn then break false end
+    if cw.has(ref.ancestor_witnesses.get(idx).unwrap_or("")) then break true end
+    continue(idx + 1u64)
+  end
+  if sod_hit then
+    return Err(24i64)
+  end
+  if parent.has_parent then
+    if !cw.has(parent.parent.parent_worker_id) then
+      return Err(30i64)
+    end
+    let pawn: UInt64 = parent.parent.ancestor_workers.len()
+    let w_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= pawn then break true end
+      if !cw.has(parent.parent.ancestor_workers.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !w_ok then
+      return Err(30i64)
+    end
+    let patn: UInt64 = parent.parent.ancestor_witnesses.len()
+    let t_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= patn then break true end
+      if !ct.has(parent.parent.ancestor_witnesses.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !t_ok then
+      return Err(31i64)
+    end
+  end
+  let pwn: UInt64 = parent_witnesses.len()
+  let pw_err: Int64 = repeat max_iters 257 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= pwn then break 0i64 end
+    let wit: Utf8<0, 128> = parent_witnesses.get(idx).unwrap_or("")
+    if !valid_protocol_hash(wit) then break 26i64 end
+    if !ct.has(wit) then break 31i64 end
+    continue(idx + 1u64)
+  end
+  if pw_err != 0i64 then
+    return Err(pw_err)
+  end
+  if parent.has_envelope then
+    if !child.has_envelope then
+      if parent.envelope.path_prefixes.len() > 0u64 || parent.envelope.max_budget_units > 0u64 || parent.envelope.max_depth > 0i64 then
+        return Err(32i64)
+      end
+      return Ok(())
+    end
+    match validate_attenuated_envelope(child.envelope, true)
+      Err(ec) -> do return Err(ec) end
+      Ok(_) -> ()
+    end
+    let p_canon: Seq<Utf8<0, 512>, 0, 128> = match canonicalize_paths(parent.envelope.path_prefixes)
+      Ok(xs) -> xs.sort(cmp_u512)
+      Err(ec) -> do return Err(ec) end
+    end
+    let cp_canon: Seq<Utf8<0, 512>, 0, 128> = match canonicalize_paths(child.envelope.parent_path_prefixes)
+      Ok(xs) -> xs.sort(cmp_u512)
+      Err(ec) -> do return Err(ec) end
+    end
+    if !seq_u512_equal(p_canon, cp_canon) then
+      return Err(33i64)
+    end
+    if child.envelope.parent_max_budget_units != parent.envelope.max_budget_units then
+      return Err(34i64)
+    end
+    if child.envelope.parent_max_depth != parent.envelope.max_depth then
+      return Err(35i64)
+    end
+    if parent.envelope.max_depth > 0i64 && child.envelope.current_depth != parent.envelope.current_depth + 1i64 then
+      return Err(36i64)
+    end
+  else
+    if child.has_envelope then
+      if child.envelope.parent_path_prefixes.len() > 0u64 || child.envelope.parent_max_budget_units != 0u64 then
+        return Err(37i64)
+      end
+      match validate_attenuated_envelope(child.envelope, true)
+        Err(ec) -> do return Err(ec) end
+        Ok(_) -> ()
+      end
+    end
+  end
+  Ok(())
+end
+
+export pure fn task_leases_equal(a: TaskLeaseSpec, b: TaskLeaseSpec) -> Bool
+  let base: Bool = a.goal_id.eq(b.goal_id) && a.task_id.eq(b.task_id) && a.protocol_id.eq(b.protocol_id) && a.worker_id.eq(b.worker_id) && a.request_id.eq(b.request_id) && a.generation == b.generation && a.lease_until_height == b.lease_until_height && a.has_parent == b.has_parent && a.has_envelope == b.has_envelope
+  if !base then
+    return false
+  end
+  let p_ok: Bool = if !a.has_parent then
+    true
+  else
+    a.parent.parent_goal_id.eq(b.parent.parent_goal_id) && a.parent.parent_task_id.eq(b.parent.parent_task_id) && a.parent.parent_generation == b.parent.parent_generation && a.parent.parent_worker_id.eq(b.parent.parent_worker_id) && a.parent.parent_protocol_id.eq(b.parent.parent_protocol_id) && seq_u128_65_equal(a.parent.ancestor_workers, b.parent.ancestor_workers) && seq_u128_65_equal(a.parent.ancestor_witnesses, b.parent.ancestor_witnesses)
+  end
+  if !p_ok then
+    return false
+  end
+  if !a.has_envelope then
+    true
+  else
+    seq_u512_129_equal(a.envelope.path_prefixes, b.envelope.path_prefixes) && a.envelope.max_budget_units == b.envelope.max_budget_units && a.envelope.max_depth == b.envelope.max_depth && a.envelope.current_depth == b.envelope.current_depth && seq_u512_129_equal(a.envelope.parent_path_prefixes, b.envelope.parent_path_prefixes) && a.envelope.parent_max_budget_units == b.envelope.parent_max_budget_units && a.envelope.parent_max_depth == b.envelope.parent_max_depth
+  end
+end
+
+# --- Bounded Cache Policy Engine ---
+
+export pure fn cache_entry_bytes(plain_len: Int64) -> Int64
+  let n: Int64 = if plain_len < 0i64 then 0i64 else plain_len end
+  n + 256i64
+end
+
+export pure fn cache_after_remove_bytes(total_bytes: Int64, approx_bytes: Int64, remaining_entries: Int64) -> Int64
+  let next: Int64 = total_bytes - approx_bytes
+  if next < 0i64 || remaining_entries <= 0i64 then 0i64 else next end
+end
+
+pure fn cache_effective_limits_tuple(max_entries: Int64, max_bytes: Int64, default_max: Int64) -> (Bool, Int64, Int64)
+  if max_entries < 0i64 then
+    return (true, 0i64, 0i64)
+  end
+  if max_entries == 0i64 && max_bytes <= 0i64 then
+    return (false, default_max, 0i64)
+  end
+  if max_entries == 0i64 then
+    return (false, 0i64, max_bytes)
+  end
+  if max_bytes <= 0i64 then
+    return (false, max_entries, 0i64)
+  end
+  (false, max_entries, max_bytes)
+end
+
+export pure fn cache_needs_eviction(eff_max_entries: Int64, eff_max_bytes: Int64, entry_count: Int64, total_bytes: Int64, adding_bytes: Int64, for_insert: Bool) -> Bool
+  let over_entries: Bool = if for_insert then
+    eff_max_entries > 0i64 && entry_count >= eff_max_entries
+  else
+    eff_max_entries > 0i64 && entry_count > eff_max_entries
+  end
+  let over_bytes: Bool = if for_insert then
+    eff_max_bytes > 0i64 && total_bytes + adding_bytes > eff_max_bytes && entry_count > 0i64
+  else
+    eff_max_bytes > 0i64 && total_bytes > eff_max_bytes && entry_count > 0i64
+  end
+  over_entries || over_bytes
+end
+
+# action: 0 = noop, 1 = evict_existing_oversize, 2 = update_existing, 3 = insert_new
+export pure fn cache_plan_put(st: CachePolicyState, default_max: Int64, existed: Bool, prev_newer_sql: Bool, prev_bytes: Int64, approx_bytes: Int64) -> CachePutPlan
+  let ab: Int64 = if approx_bytes < 0i64 then 0i64 else approx_bytes end
+  let lim: (Bool, Int64, Int64) = cache_effective_limits_tuple(st.max_entries, st.max_bytes, default_max)
+  if lim.0 then
+    return CachePutPlan { action: 0i64, eff_max_entries: 0i64, eff_max_bytes: 0i64, new_total_bytes: st.total_bytes, new_evictions: st.evictions, new_next_seq: st.next_seq, new_peak_entries: st.peak_entries, need_evict_loop: false, need_compact: false }
+  end
+  let eff_e: Int64 = lim.1
+  let eff_b: Int64 = lim.2
+  if existed then
+    if prev_newer_sql then
+      return CachePutPlan { action: 0i64, eff_max_entries: eff_e, eff_max_bytes: eff_b, new_total_bytes: st.total_bytes, new_evictions: st.evictions, new_next_seq: st.next_seq, new_peak_entries: st.peak_entries, need_evict_loop: false, need_compact: false }
+    end
+    if eff_b > 0i64 && ab > eff_b then
+      let nt: Int64 = cache_after_remove_bytes(st.total_bytes, prev_bytes, st.entry_count - 1i64)
+      return CachePutPlan { action: 1i64, eff_max_entries: eff_e, eff_max_bytes: eff_b, new_total_bytes: nt, new_evictions: st.evictions + 1i64, new_next_seq: st.next_seq, new_peak_entries: st.peak_entries, need_evict_loop: false, need_compact: true }
+    end
+    let raw_t: Int64 = st.total_bytes + ab - prev_bytes
+    let nt: Int64 = if raw_t < 0i64 then 0i64 else raw_t end
+    let need_ev: Bool = eff_b > 0i64 && nt > eff_b
+    return CachePutPlan { action: 2i64, eff_max_entries: eff_e, eff_max_bytes: eff_b, new_total_bytes: nt, new_evictions: st.evictions, new_next_seq: st.next_seq, new_peak_entries: st.peak_entries, need_evict_loop: need_ev, need_compact: true }
+  end
+  if eff_b > 0i64 && ab > eff_b then
+    return CachePutPlan { action: 0i64, eff_max_entries: eff_e, eff_max_bytes: eff_b, new_total_bytes: st.total_bytes, new_evictions: st.evictions, new_next_seq: st.next_seq, new_peak_entries: st.peak_entries, need_evict_loop: false, need_compact: false }
+  end
+  let need_ev: Bool = cache_needs_eviction(eff_e, eff_b, st.entry_count, st.total_bytes, ab, true)
+  let next_seq: UInt64 = st.next_seq + 1u64
+  CachePutPlan { action: 3i64, eff_max_entries: eff_e, eff_max_bytes: eff_b, new_total_bytes: st.total_bytes, new_evictions: st.evictions, new_next_seq: next_seq, new_peak_entries: st.peak_entries, need_evict_loop: need_ev, need_compact: true }
+end
+
+export pure fn cache_plan_set_limits(st: CachePolicyState, max_entries: Int64, max_bytes: Int64, default_max: Int64) -> CacheLimitsPlan
+  let mb: Int64 = if max_bytes < 0i64 then 0i64 else max_bytes end
+  let lim: (Bool, Int64, Int64) = cache_effective_limits_tuple(max_entries, mb, default_max)
+  if lim.0 then
+    let ev: Int64 = if st.entry_count > 0i64 then st.evictions + st.entry_count else st.evictions end
+    return CacheLimitsPlan { disabled: true, eff_max_entries: 0i64, eff_max_bytes: 0i64, new_evictions: ev }
+  end
+  CacheLimitsPlan { disabled: false, eff_max_entries: lim.1, eff_max_bytes: lim.2, new_evictions: st.evictions }
+end
+
+export pure fn cache_plan_compact(entry_count: Int64, peak_entries: Int64, order_head: Int64, order_len: Int64, order_cap: Int64) -> CacheCompactPlan
+  if entry_count <= 0i64 then
+    return CacheCompactPlan { clear_all: true, shrink_map: false, compact_order: false, realloc_order: false, new_order_cap: 0i64 }
+  end
+  let shrink_map: Bool = peak_entries >= 64i64 && entry_count <= peak_entries / 4i64
+  if order_len <= 0i64 then
+    return CacheCompactPlan { clear_all: false, shrink_map: shrink_map, compact_order: false, realloc_order: false, new_order_cap: 0i64 }
+  end
+  let shrink_limit: Int64 = if entry_count * 4i64 > 256i64 then entry_count * 4i64 else 256i64 end
+  let live_limit: Int64 = if entry_count * 2i64 > 64i64 then entry_count * 2i64 else 64i64 end
+  let skip_order: Bool = order_head < order_cap / 2i64 && (order_len - order_head) < live_limit && order_cap <= shrink_limit
+  if skip_order then
+    return CacheCompactPlan { clear_all: false, shrink_map: shrink_map, compact_order: false, realloc_order: false, new_order_cap: 0i64 }
+  end
+  let realloc: Bool = order_cap > shrink_limit
+  let new_cap: Int64 = if entry_count * 2i64 > 16i64 then entry_count * 2i64 else 16i64 end
+  CacheCompactPlan { clear_all: false, shrink_map: shrink_map, compact_order: true, realloc_order: realloc, new_order_cap: new_cap }
+end
+
+# --- Coordination Store & Task Plan Validation ---
+
+export pure fn validate_task_result(r: TaskResultSpec) -> Result<Unit, Int64>
+  let max_safe: UInt64 = 9007199254740991u64
+  if !valid_protocol_hash(r.lease.goal_id) || !valid_protocol_hash(r.lease.task_id) || !valid_accord_id(r.lease.protocol_id) || !valid_protocol_hash(r.lease.worker_id) || !valid_coord_name(r.lease.request_id) then
+    return Err(1i64)
+  end
+  if r.lease.generation == 0u64 || r.lease.generation > max_safe || r.lease.lease_until_height < 2u64 || r.lease.lease_until_height > max_safe then
+    return Err(2i64)
+  end
+  match validate_sublease_checkpoint(r.lease)
+    Err(_) -> do return Err(3i64) end
+    Ok(_) -> ()
+  end
+  if !valid_protocol_hash(r.head) then
+    return Err(4i64)
+  end
+  if !valid_task_outcome(r.outcome) then
+    return Err(5i64)
+  end
+  let n: UInt64 = r.artifacts.len()
+  if n > 64u64 then
+    return Err(6i64)
+  end
+  let empty: Set<Utf8<0, 256>, 64> = set_new<Utf8<0, 256>, 64>()
+  repeat max_iters 66 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 64> = empty
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 256>, 64> = seen
+    if idx >= n then
+      break Ok(())
+    end
+    let a: TaskArtifactSpec = r.artifacts.get(idx).unwrap_or(TaskArtifactSpec { slot: "", digest: "" })
+    if !valid_coord_name(a.slot) || !valid_protocol_hash(a.digest) then
+      break Err(7i64)
+    end
+    if cur.has(a.slot) then
+      break Err(8i64)
+    end
+    let sr: Result<Set<Utf8<0, 256>, 64>, Unit> = set_add_u256_64(cur, a.slot)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then
+      break Err(6i64)
+    end
+    let next: Set<Utf8<0, 256>, 64> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+end
+
+export pure fn derive_task_status(has_accepted: Bool, lease_gen: UInt64, lease_until: UInt64, lease_finalized: Bool, height: UInt64) -> Utf8<0, 16>
+  if has_accepted then
+    return "accepted"
+  end
+  if lease_gen != 0u64 && height < lease_until && !lease_finalized then
+    return "active"
+  end
+  "reclaimable"
+end
+
+export pure fn validate_task_checkpoint_header(
+  version: Int64,
+  lease_goal: Utf8<0, 128>,
+  lease_task: Utf8<0, 128>,
+  lease_gen: UInt64,
+  results_non_nil: Bool,
+  claim_hash_non_empty: Bool,
+  goal_id: Utf8<0, 128>,
+  task_id: Utf8<0, 128>
+) -> Bool
+  version == 1i64 && lease_task.eq(task_id) && lease_goal.eq(goal_id) && lease_gen != 0u64 && results_non_nil && claim_hash_non_empty
+end
+
+export pure fn validate_task_checkpoint_result_step(
+  accepted_so_far: Int64,
+  key_id: Utf8<0, 256>,
+  proto_id: Utf8<0, 256>,
+  res_goal: Utf8<0, 128>,
+  res_task: Utf8<0, 128>,
+  res_gen: UInt64,
+  head_non_empty: Bool,
+  outcome: Utf8<0, 32>,
+  goal_id: Utf8<0, 128>,
+  task_id: Utf8<0, 128>
+) -> Result<Int64, Int64>
+  if key_id.eq("") || !key_id.eq(proto_id) || !res_goal.eq(goal_id) || !res_task.eq(task_id) || res_gen == 0u64 || !head_non_empty then
+    return Err(1i64)
+  end
+  if outcome.eq("accepted") then
+    let next: Int64 = accepted_so_far + 1i64
+    if next > 1i64 then
+      return Err(2i64)
+    end
+    return Ok(next)
+  end
+  if outcome.eq("rejected") || outcome.eq("incomplete") then
+    return Ok(accepted_so_far)
+  end
+  Err(3i64)
+end
+
+export pure fn match_planned_dependencies(planned: Seq<PlannedDepSpec, 0, 65>, resolved: Seq<TaskDepSpec, 0, 65>) -> Result<Unit, Int64>
+  let pn: UInt64 = planned.len()
+  let rn: UInt64 = resolved.len()
+  if pn == 0u64 then
+    if rn != 0u64 then
+      return Err(1i64)
+    end
+    return Ok(())
+  end
+  if rn != pn || pn > 64u64 then
+    return Err(1i64)
+  end
+  let empty_want: Map<Utf8<0, 256>, PlannedDepSpec, 64> = map_new<Utf8<0, 256>, PlannedDepSpec, 64>()
+  let want: Map<Utf8<0, 256>, PlannedDepSpec, 64> = repeat max_iters 66 with i: UInt64 = 0u64, m: Map<Utf8<0, 256>, PlannedDepSpec, 64> = empty_want
+    let idx: UInt64 = i
+    let cur: Map<Utf8<0, 256>, PlannedDepSpec, 64> = m
+    if idx >= pn then break cur end
+    let p: PlannedDepSpec = planned.get(idx).unwrap_or(PlannedDepSpec { input: "", task_id: "", slot: "", outcome: "" })
+    continue(idx + 1u64, map_put_planned_64(cur, p.input, p))
+  end
+  let empty_seen: Set<Utf8<0, 256>, 64> = set_new<Utf8<0, 256>, 64>()
+  repeat max_iters 66 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 64> = empty_seen
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 256>, 64> = seen
+    if idx >= rn then break Ok(()) end
+    let rd: TaskDepSpec = resolved.get(idx).unwrap_or(TaskDepSpec { input: "", task_id: "", protocol_id: "", head: "", slot: "", digest: "", outcome: "" })
+    if !valid_coord_name(rd.input) || cur.has(rd.input) || !valid_coord_name(rd.slot) || !valid_protocol_hash(rd.task_id) || !valid_accord_id(rd.protocol_id) || !valid_protocol_hash(rd.head) || !valid_protocol_hash(rd.digest) then
+      break Err(1i64)
+    end
+    let p_opt: Option<PlannedDepSpec> = want.get(rd.input)
+    if !p_opt.is_some() then
+      break Err(2i64)
+    end
+    let p: PlannedDepSpec = p_opt.unwrap_or(PlannedDepSpec { input: "", task_id: "", slot: "", outcome: "" })
+    if !rd.task_id.eq(p.task_id) || !rd.slot.eq(p.slot) || !rd.outcome.eq(p.outcome) then
+      break Err(2i64)
+    end
+    let sr: Result<Set<Utf8<0, 256>, 64>, Unit> = set_add_u256_64(cur, rd.input)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then
+      break Err(1i64)
+    end
+    let next: Set<Utf8<0, 256>, 64> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+end
+
+# 0 = advance, 1 = recover, 2 = closed, 3 = stale, 4 = busy
+export pure fn eval_claim_transition(
+  lease_gen: UInt64,
+  lease_until: UInt64,
+  height: UInt64,
+  finalized: Bool,
+  same_claim_hash: Bool,
+  has_any_accepted: Bool,
+  cur_result_accepted: Bool,
+  expected_gen: UInt64,
+  req_until: UInt64
+) -> Int64
+  let active: Bool = lease_gen != 0u64 && height < lease_until && !finalized
+  if active && same_claim_hash then
+    return 1i64
+  end
+  if has_any_accepted then
+    return 2i64
+  end
+  if lease_gen != expected_gen then
+    return 3i64
+  end
+  if cur_result_accepted then
+    return 2i64
+  end
+  if active then
+    return 4i64
+  end
+  if height >= req_until then
+    return 3i64
+  end
+  0i64
+end
+
+pure fn manifest_has_input(inputs: Seq<TaskArtifactSpec, 0, 64>, name: Utf8<0, 256>, digest: Utf8<0, 128>) -> Bool
+  let n: UInt64 = inputs.len()
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break false end
+    let it: TaskArtifactSpec = inputs.get(idx).unwrap_or(TaskArtifactSpec { slot: "", digest: "" })
+    if it.slot.eq(name) && it.digest.eq(digest) then break true end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn slots_contains(slots: Seq<Utf8<0, 256>, 0, 256>, want: Utf8<0, 256>) -> Bool
+  let n: UInt64 = slots.len()
+  repeat max_iters 257 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break false end
+    if slots.get(idx).unwrap_or("").eq(want) then break true end
+    continue(idx + 1u64)
+  end
+end
+
+# Err(1)=ErrTaskResult, Err(2)=ErrTaskDependency, Err(3)=ErrTaskStale
+export pure fn validate_finalize_terminal(
+  term: FinalizeTerminalSpec,
+  lease: TaskLeaseSpec,
+  task_authority: Utf8<0, 128>,
+  task_outputs: Seq<Utf8<0, 256>, 0, 32>,
+  task_failure_outputs: Seq<Utf8<0, 256>, 0, 32>,
+  task_deps: Seq<TaskDepSpec, 0, 65>,
+  planned_deps: Seq<PlannedDepSpec, 0, 65>,
+  resolved_deps: Seq<TaskDepSpec, 0, 65>
+) -> Result<Unit, Int64>
+  if term.finalized_at_height > term.height || term.finalized_at_height >= lease.lease_until_height then
+    return Err(3i64)
+  end
+  if !term.bundle_authority.eq(task_authority) then
+    return Err(1i64)
+  end
+  if !term.term_goal_id.eq("") && !term.term_goal_id.eq(lease.goal_id) then
+    return Err(1i64)
+  end
+  if !term.term_task_id.eq("") && !term.term_task_id.eq(lease.task_id) then
+    return Err(1i64)
+  end
+  if !term.term_worker_id.eq("") && !term.term_worker_id.eq(lease.worker_id) then
+    return Err(1i64)
+  end
+  if term.term_generation != 0u64 && term.term_generation != lease.generation then
+    return Err(1i64)
+  end
+  if term.outcome.eq("incomplete") then
+    if !term.protocol_phase.eq("incomplete") then
+      return Err(1i64)
+    end
+    return Ok(())
+  end
+  if term.outcome.eq("accepted") then
+    if !term.protocol_phase.eq("complete") || !term.resolution_outcome.eq("accept") || !term.work_outcome.eq("completed") || !term.has_manifest then
+      return Err(1i64)
+    end
+    match match_planned_dependencies(planned_deps, resolved_deps)
+      Err(_) -> do return Err(2i64) end
+      Ok(_) -> ()
+    end
+    let dn: UInt64 = task_deps.len()
+    let d_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= dn then break true end
+      let dep: TaskDepSpec = task_deps.get(idx).unwrap_or(TaskDepSpec { input: "", task_id: "", protocol_id: "", head: "", slot: "", digest: "", outcome: "" })
+      if !manifest_has_input(term.manifest_inputs, dep.input, dep.digest) then break false end
+      continue(idx + 1u64)
+    end
+    if !d_ok then
+      return Err(2i64)
+    end
+    let rn: UInt64 = resolved_deps.len()
+    let r_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= rn then break true end
+      let dep: TaskDepSpec = resolved_deps.get(idx).unwrap_or(TaskDepSpec { input: "", task_id: "", protocol_id: "", head: "", slot: "", digest: "", outcome: "" })
+      if !manifest_has_input(term.manifest_inputs, dep.input, dep.digest) then break false end
+      continue(idx + 1u64)
+    end
+    if !r_ok then
+      return Err(2i64)
+    end
+    let on: UInt64 = task_outputs.len()
+    let o_ok: Bool = repeat max_iters 34 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= on then break true end
+      if !slots_contains(term.artifact_slots, task_outputs.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !o_ok then
+      return Err(1i64)
+    end
+    return Ok(())
+  end
+  if term.outcome.eq("rejected") then
+    if !term.protocol_phase.eq("complete") || (!term.resolution_outcome.eq("reject") && !term.resolution_outcome.eq("breach")) then
+      return Err(1i64)
+    end
+    let fn_len: UInt64 = task_failure_outputs.len()
+    let f_ok: Bool = repeat max_iters 34 with i: UInt64 = 0u64
+      let idx: UInt64 = i
+      if idx >= fn_len then break true end
+      if !slots_contains(term.artifact_slots, task_failure_outputs.get(idx).unwrap_or("")) then break false end
+      continue(idx + 1u64)
+    end
+    if !f_ok then
+      return Err(1i64)
+    end
+    return Ok(())
+  end
+  Err(1i64)
+end
+
+export pure fn eval_discovery_task(
+  deps: Seq<DiscoveryDepInput, 0, 65>,
+  planned: Seq<DiscoveryPlannedInput, 0, 65>,
+  gates: Seq<DiscoveryGateInput, 0, 65>
+) -> Result<DiscoveryEvalResult, Int64>
+  let dn: UInt64 = deps.len()
+  let d_res: Result<(Bool, Bool), Int64> = repeat max_iters 66 with i: UInt64 = 0u64, ready: Bool = true, mismatch: Bool = false
+    let idx: UInt64 = i
+    let cr: Bool = ready
+    let cm: Bool = mismatch
+    if idx >= dn then break Ok((cr, cm)) end
+    let d: DiscoveryDepInput = deps.get(idx).unwrap_or(DiscoveryDepInput { state_found: false, task_seen: false, result_found: false, matched: false })
+    if !d.state_found then
+      if !d.task_seen then break Err(1i64) end
+      continue(idx + 1u64, false, cm)
+    else
+      if !d.result_found then
+        continue(idx + 1u64, false, cm)
+      else
+        if !d.matched then
+          continue(idx + 1u64, false, true)
+        else
+          continue(idx + 1u64, cr, cm)
+        end
+      end
+    end
+  end
+  let d_pair: (Bool, Bool) = match d_res
+    Ok(v) -> v
+    Err(ec) -> do return Err(ec) end
+  end
+  let pn: UInt64 = planned.len()
+  let p_res: Result<(Bool, Bool), Int64> = repeat max_iters 66 with i: UInt64 = 0u64, ready: Bool = d_pair.0, mismatch: Bool = d_pair.1
+    let idx: UInt64 = i
+    let cr: Bool = ready
+    let cm: Bool = mismatch
+    if idx >= pn then break Ok((cr, cm)) end
+    let p: DiscoveryPlannedInput = planned.get(idx).unwrap_or(DiscoveryPlannedInput { state_found: false, task_seen: false, matched: false, accepted_observed: false, accepted_missing_slot: false, want_accepted: false })
+    if !p.state_found then
+      if !p.task_seen then break Err(1i64) end
+      continue(idx + 1u64, false, cm)
+    else
+      if !p.matched then
+        let nm: Bool = cm || p.accepted_missing_slot || (p.accepted_observed && !p.want_accepted)
+        continue(idx + 1u64, false, nm)
+      else
+        continue(idx + 1u64, cr, cm)
+      end
+    end
+  end
+  let t_pair: (Bool, Bool) = match p_res
+    Ok(v) -> v
+    Err(ec) -> do return Err(ec) end
+  end
+  let gn: UInt64 = gates.len()
+  let g_res: Result<(Bool, Bool), Int64> = repeat max_iters 66 with i: UInt64 = 0u64, ready: Bool = true, mismatch: Bool = false
+    let idx: UInt64 = i
+    let cr: Bool = ready
+    let cm: Bool = mismatch
+    if idx >= gn then break Ok((cr, cm)) end
+    let g: DiscoveryGateInput = gates.get(idx).unwrap_or(DiscoveryGateInput { gate_found: false, gate_declared: false, satisfied: false })
+    if !g.gate_found then
+      if !g.gate_declared then break Err(1i64) end
+      continue(idx + 1u64, false, cm)
+    else
+      if !g.satisfied then
+        continue(idx + 1u64, false, true)
+      else
+        continue(idx + 1u64, cr, cm)
+      end
+    end
+  end
+  let g_pair: (Bool, Bool) = match g_res
+    Ok(v) -> v
+    Err(ec) -> do return Err(ec) end
+  end
+  Ok(DiscoveryEvalResult {
+    gates_ready: g_pair.0,
+    gates_mismatch: g_pair.1,
+    deps_ready: t_pair.0 && g_pair.0,
+    deps_mismatch: t_pair.1 || g_pair.1
+  })
+end
+
+export pure fn validate_goal_spec(
+  nonce_ok: Bool,
+  purpose_ok: Bool,
+  constraints_hash: Utf8<0, 128>,
+  completion_hash: Utf8<0, 128>,
+  all_planners_valid: Bool,
+  planner_keys: Seq<Utf8<0, 128>, 0, 257>
+) -> Bool
+  let n: UInt64 = planner_keys.len()
+  if !nonce_ok || !purpose_ok || !valid_protocol_hash(constraints_hash) || !valid_protocol_hash(completion_hash) || !all_planners_valid || n == 0u64 || n > 256u64 then
+    return false
+  end
+  let empty: Set<Utf8<0, 128>, 256> = set_new<Utf8<0, 128>, 256>()
+  repeat max_iters 258 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 256> = empty
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 128>, 256> = seen
+    if idx >= n then break true end
+    let k: Utf8<0, 128> = planner_keys.get(idx).unwrap_or("")
+    if cur.has(k) then break false end
+    let sr: Result<Set<Utf8<0, 128>, 256>, Unit> = set_add_u128_256(cur, k)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then break false end
+    let next: Set<Utf8<0, 128>, 256> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+end
+
+pure fn unique_coord_names_32(xs: Seq<Utf8<0, 256>, 0, 33>) -> Bool
+  let n: UInt64 = xs.len()
+  if n > 32u64 then
+    return false
+  end
+  let empty: Set<Utf8<0, 256>, 32> = set_new<Utf8<0, 256>, 32>()
+  repeat max_iters 34 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 32> = empty
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 256>, 32> = seen
+    if idx >= n then break true end
+    let v: Utf8<0, 256> = xs.get(idx).unwrap_or("")
+    if !valid_coord_name(v) || cur.has(v) then break false end
+    let sr: Result<Set<Utf8<0, 256>, 32>, Unit> = set_add_u256_32(cur, v)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then break false end
+    let next: Set<Utf8<0, 256>, 32> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+end
+
+export pure fn validate_task_spec(spec: TaskSpecValidationInput, goal_id: Utf8<0, 128>) -> Bool
+  if !spec.goal_id.eq(goal_id) || !spec.nonce_ok || !spec.purpose_ok || !spec.scope_ok || !valid_protocol_hash(spec.spec_hash) || !valid_protocol_hash(spec.acceptance_hash) || !valid_protocol_hash(spec.failure_policy_hash) || !spec.authority_valid then
+    return false
+  end
+  if !unique_coord_names_32(spec.outputs) || !unique_coord_names_32(spec.failure_outputs) then
+    return false
+  end
+  let dn: UInt64 = spec.deps.len()
+  let pn: UInt64 = spec.planned_deps.len()
+  if dn + pn > 64u64 then
+    return false
+  end
+  let empty: Set<Utf8<0, 256>, 64> = set_new<Utf8<0, 256>, 64>()
+  let s1_opt: Option<Set<Utf8<0, 256>, 64>> = repeat max_iters 66 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 64> = empty
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 256>, 64> = seen
+    if idx >= dn then break Some(cur) end
+    let d: TaskDepSpec = spec.deps.get(idx).unwrap_or(TaskDepSpec { input: "", task_id: "", protocol_id: "", head: "", slot: "", digest: "", outcome: "" })
+    if !valid_coord_name(d.input) || cur.has(d.input) || !valid_coord_name(d.slot) || !valid_protocol_hash(d.task_id) || !valid_accord_id(d.protocol_id) || !valid_protocol_hash(d.head) || !valid_protocol_hash(d.digest) || !valid_task_outcome(d.outcome) then
+      break None<Set<Utf8<0, 256>, 64>>
+    end
+    let sr: Result<Set<Utf8<0, 256>, 64>, Unit> = set_add_u256_64(cur, d.input)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then
+      break None<Set<Utf8<0, 256>, 64>>
+    end
+    let next: Set<Utf8<0, 256>, 64> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+  let s1: Set<Utf8<0, 256>, 64> = match s1_opt
+    Some(s) -> s
+    None -> do return false end
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 64> = s1
+    let idx: UInt64 = i
+    let cur: Set<Utf8<0, 256>, 64> = seen
+    if idx >= pn then break true end
+    let p: PlannedDepSpec = spec.planned_deps.get(idx).unwrap_or(PlannedDepSpec { input: "", task_id: "", slot: "", outcome: "" })
+    if !valid_coord_name(p.input) || cur.has(p.input) || !valid_coord_name(p.slot) || !valid_protocol_hash(p.task_id) || !valid_task_outcome(p.outcome) then
+      break false
+    end
+    let sr: Result<Set<Utf8<0, 256>, 64>, Unit> = set_add_u256_64(cur, p.input)
+    let sr_ok: Bool = match sr
+      Ok(_) -> true
+      Err(_) -> false
+    end
+    if !sr_ok then break false end
+    let next: Set<Utf8<0, 256>, 64> = match sr
+      Ok(s) -> s
+      Err(_) -> cur
+    end
+    continue(idx + 1u64, next)
+  end
+end
+
+pure fn seq_u256_32_has(xs: Seq<Utf8<0, 256>, 0, 32>, want: Utf8<0, 256>) -> Bool
+  let n: UInt64 = xs.len()
+  repeat max_iters 34 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break false end
+    if xs.get(idx).unwrap_or("").eq(want) then break true end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn task_spec_has_output(outputs: Seq<Utf8<0, 256>, 0, 32>, failure_outputs: Seq<Utf8<0, 256>, 0, 32>, slot: Utf8<0, 256>, outcome: Utf8<0, 32>) -> Bool
+  if outcome.eq("accepted") then
+    return seq_u256_32_has(outputs, slot)
+  end
+  if outcome.eq("rejected") then
+    return seq_u256_32_has(failure_outputs, slot)
+  end
+  if outcome.eq("incomplete") then
+    return seq_u256_32_has(outputs, slot) || seq_u256_32_has(failure_outputs, slot)
+  end
+  false
+end
+
+export pure fn eval_ready_task_outcomes(deps: Seq<ReadyDepCheck, 0, 64>) -> Bool
+  let n: UInt64 = deps.len()
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then break true end
+    let d: ReadyDepCheck = deps.get(idx).unwrap_or(ReadyDepCheck { found: false, actual_outcome: "", want_outcome: "" })
+    if !d.found || !d.actual_outcome.eq(d.want_outcome) then break false end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn check_plan_revision_header(
+  rev_goal: Utf8<0, 128>,
+  goal_id: Utf8<0, 128>,
+  rev_head: Utf8<0, 128>,
+  req_id: Utf8<0, 256>,
+  num_tasks: Int64,
+  num_gates: Int64,
+  max_tasks: Int64,
+  max_gates: Int64
+) -> Bool
+  rev_goal.eq(goal_id) && valid_protocol_hash(rev_head) && valid_coord_name(req_id) && (num_tasks > 0i64 || num_gates > 0i64) && num_tasks <= max_tasks && num_gates <= max_gates
+end
+
+# --- Verification Spec Entry Points ---
+
+export pure fn sample_sublease_and_claim_lifecycle(step: Int64) -> Bool
+  let p_ok: Bool = match canonical_sublease_path("nex/sub/")
+    Ok(v) -> v.eq("nex/sub")
+    Err(_) -> false
+  end
+  let c_ok: Bool = sublease_path_contained("nex/sub/a.go", "nex/sub/") && !sublease_path_contained("nex/sub2/a.go", "nex/sub")
+  let root_env: AttenuatedEnvelopeSpec = AttenuatedEnvelopeSpec {
+    path_prefixes: ["nex/"],
+    max_budget_units: 100u64,
+    max_depth: 3i64,
+    current_depth: 0i64,
+    parent_path_prefixes: [],
+    parent_max_budget_units: 0u64,
+    parent_max_depth: 0i64
+  }
+  let n_ok: Bool = match narrow_attenuated_envelope(true, root_env, ["nex/internal"], 50u64, 2i64)
+    Ok(child) -> child.current_depth == 1i64 && child.max_budget_units == 50u64 && child.parent_max_depth == 3i64
+    Err(_) -> false
+  end
+  let esc_rej: Bool = match narrow_attenuated_envelope(true, root_env, ["adapter/fence.go"], 50u64, 2i64)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let claim_adv: Bool = eval_claim_transition(0u64, 0u64, 5u64, false, false, false, false, 0u64, 10u64) == 0i64
+  let claim_busy: Bool = eval_claim_transition(1u64, 10u64, 5u64, false, false, false, false, 1u64, 20u64) == 4i64
+  let claim_closed: Bool = eval_claim_transition(1u64, 10u64, 12u64, true, false, true, true, 1u64, 20u64) == 2i64
+  let status_ok: Bool = derive_task_status(false, 1u64, 10u64, false, 5u64).eq("active") && derive_task_status(true, 1u64, 10u64, true, 5u64).eq("accepted")
+  step >= 0i64 && p_ok && c_ok && n_ok && esc_rej && claim_adv && claim_busy && claim_closed && status_ok
+end
+
+export pure fn prop_sublease_narrowing_sound(budget_i: Int64) -> Bool
+  let budget: UInt64 = if budget_i <= 0i64 then 0u64 else if budget_i <= 300i64 then 1u64 else if budget_i <= 600i64 then 500u64 else if budget_i <= 1000i64 then 1000u64 else 1001u64 end end end end
+  let depth: Int64 = (budget_i % 9i64) - 1i64
+  let root_env: AttenuatedEnvelopeSpec = AttenuatedEnvelopeSpec {
+    path_prefixes: ["nex/internal"],
+    max_budget_units: 1000u64,
+    max_depth: 5i64,
+    current_depth: 0i64,
+    parent_path_prefixes: [],
+    parent_max_budget_units: 0u64,
+    parent_max_depth: 0i64
+  }
+  match narrow_attenuated_envelope(true, root_env, ["nex/internal/coordcore"], budget, depth)
+    Ok(child) -> child.max_budget_units > 0u64 && child.max_budget_units <= 1000u64 && child.current_depth == 1i64 && child.max_depth >= 1i64 && child.max_depth <= 5i64
+    Err(_) -> budget == 0u64 || budget > 1000u64 || depth < 1i64 || depth > 5i64
+  end
+end

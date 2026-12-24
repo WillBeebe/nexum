@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -63,16 +64,15 @@ type SignedPayload struct {
 }
 
 func expectedProtocolWireKindV3(action ProtocolActionV3) (nex.WireKind, bool) {
-	switch action {
-	case ProtocolActionCreateV3:
-		return nex.WireKindProtocolSpecV3, true
-	case ProtocolActionTranscriptV3:
-		return nex.WireKindProtocolTranscriptV3, true
-	case ProtocolActionFinalizeV3:
-		return nex.WireKindTaskTerminalBindingV3, true
-	default:
+	act, ok := boundUTF8(string(action), 32)
+	if !ok {
 		return "", false
 	}
+	res, err := adaptercore.TryEncodeExpectedProtocolWireKind(act)
+	if err != nil || !res.Ok {
+		return "", false
+	}
+	return nex.WireKind(res.Val), true
 }
 
 func normalizeProtocolCommandV3(cmd ProtocolCommandV3) (ProtocolCommandV3, error) {
@@ -103,24 +103,26 @@ func validateProtocolCommandV3(cmd ProtocolCommandV3) error {
 	if err := nex.ValidateWireHeaderV3(cmd.WireGeneration, cmd.WireSchema, cmd.WireKind, wantKind); err != nil {
 		return err
 	}
-	if cmd.RequestID == "" || cmd.ProtocolID == "" {
-		return ErrItem
-	}
+	var bodyMatches bool
 	switch cmd.Action {
 	case ProtocolActionCreateV3:
-		if cmd.Spec == nil || cmd.Transcript != nil || cmd.Authority != nil || cmd.Terminal != nil || cmd.SoDProof != nil {
-			return ErrItem
-		}
-		if cmd.Spec.ProtocolID != cmd.ProtocolID {
-			return ErrForeign
-		}
+		bodyMatches = cmd.Spec != nil && cmd.Spec.ProtocolID == cmd.ProtocolID
 	case ProtocolActionTranscriptV3:
-		if cmd.Transcript == nil || cmd.Spec != nil || cmd.Authority != nil || cmd.Terminal != nil {
-			return ErrItem
-		}
-		if cmd.Transcript.ProtocolID != cmd.ProtocolID {
-			return ErrForeign
-		}
+		bodyMatches = cmd.Transcript != nil && cmd.Transcript.ProtocolID == cmd.ProtocolID
+	case ProtocolActionFinalizeV3:
+		bodyMatches = cmd.Terminal != nil && cmd.Terminal.ProtocolID == cmd.ProtocolID
+	}
+	res, err := adaptercore.TryEncodeValidateProtocolBody(
+		string(cmd.Action), cmd.RequestID != "", cmd.ProtocolID != "",
+		cmd.Spec != nil, cmd.Transcript != nil, cmd.Authority != nil, cmd.Terminal != nil, cmd.SoDProof != nil, bodyMatches,
+	)
+	if err != nil {
+		return ErrItem
+	}
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrItem)
+	}
+	if cmd.Action == ProtocolActionTranscriptV3 {
 		for _, se := range cmd.Transcript.Stages {
 			if se.Report != nil && se.Report.WorkOutcome != "" {
 				if err := nex.ValidateWorkOutcome(se.Report.WorkOutcome); err != nil {
@@ -128,13 +130,7 @@ func validateProtocolCommandV3(cmd ProtocolCommandV3) error {
 				}
 			}
 		}
-	case ProtocolActionFinalizeV3:
-		if cmd.Authority == nil || cmd.Terminal == nil || cmd.Spec != nil || cmd.Transcript != nil {
-			return ErrItem
-		}
-		if cmd.Terminal.ProtocolID != cmd.ProtocolID {
-			return ErrForeign
-		}
+	} else if cmd.Action == ProtocolActionFinalizeV3 {
 		if err := nex.ValidateTerminalOutcome(cmd.Terminal.Outcome, cmd.Terminal.WorkOutcome); err != nil {
 			if !errors.Is(err, nex.ErrTerminalBindingMismatch) {
 				return fmt.Errorf("%w: %w", nex.ErrTerminalBindingMismatch, err)
@@ -289,43 +285,25 @@ func DecodePayload(raw []byte) (SignedPayload, error) {
 	if err := nex.DecodeStrictJSON(raw, maxSignedObjectBytes(KindAccord), &p); err != nil {
 		return SignedPayload{}, fmt.Errorf("%w: %w", ErrItem, err)
 	}
-	if p.Version != Version {
+	kindStr, ok := boundUTF8(string(p.Kind), 32)
+	if !ok {
 		return SignedPayload{}, ErrItem
 	}
-	populated := 0
-	if p.Operation != nil {
-		populated++
-	}
-	if p.Protocol != nil {
-		populated++
-	}
-	if p.Accord != nil {
-		populated++
-	}
-	if populated != 1 || len(p.Signature) == 0 {
+	res, err := adaptercore.TryEncodeValidatePayloadShape(
+		int64(p.Version), kindStr, p.Operation != nil, p.Operation != nil && p.Operation.ID != "",
+		p.Protocol != nil, p.Accord != nil, len(p.Signature) > 0,
+	)
+	if err != nil || !res.Ok {
 		return SignedPayload{}, ErrItem
 	}
-	switch p.Kind {
-	case KindAgreement:
-		if p.Operation == nil || p.Operation.ID == "" {
-			return SignedPayload{}, ErrItem
-		}
-	case KindProtocol:
-		if p.Protocol == nil {
-			return SignedPayload{}, ErrItem
-		}
+	if p.Kind == KindProtocol {
 		if err := validateProtocolCommandV3(*p.Protocol); err != nil {
 			return SignedPayload{}, fmt.Errorf("%w: %w", ErrItem, err)
 		}
-	case KindAccord:
-		if p.Accord == nil {
-			return SignedPayload{}, ErrItem
-		}
+	} else if p.Kind == KindAccord {
 		if err := validateAccordCommandV3(*p.Accord); err != nil {
 			return SignedPayload{}, fmt.Errorf("%w: %w", ErrItem, err)
 		}
-	default:
-		return SignedPayload{}, ErrItem
 	}
 	return p, nil
 }

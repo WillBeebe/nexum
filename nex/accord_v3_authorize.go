@@ -5,8 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"slices"
-	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/accordcore"
 )
 
 // Domain separator for deterministic single-authority TwoPhaseSealedAccord terminal head.
@@ -59,40 +59,15 @@ func NewV3ThresholdAccordExportBundle(b TwoPhaseThresholdAccordBundle) V3AccordE
 }
 
 func validateV3AccordExportBundleEnvelope(b V3AccordExportBundle) error {
-	if b.WireGeneration != WireGenerationV3 {
-		return fmt.Errorf("%w: got %d, want %d", ErrWireUnsupportedGeneration, b.WireGeneration, WireGenerationV3)
+	res, err := accordcore.TryValidateV3ExportBundleEnvelope(
+		int64(b.WireGeneration), b.WireSchema, string(b.WireKind),
+		b.Public != nil, b.TwoPhaseSealed != nil, b.Threshold != nil,
+	)
+	if err != nil {
+		return ErrWireKindMismatch
 	}
-	if b.WireSchema != WireSchemaV3 {
-		return fmt.Errorf("%w: got %q, want %q", ErrWireUnsupportedSchema, b.WireSchema, WireSchemaV3)
-	}
-	bodies := 0
-	if b.Public != nil {
-		bodies++
-	}
-	if b.TwoPhaseSealed != nil {
-		bodies++
-	}
-	if b.Threshold != nil {
-		bodies++
-	}
-	if bodies != 1 {
-		return fmt.Errorf("%w: V3AccordExportBundle must carry exactly one body (got %d)", ErrWireKindMismatch, bodies)
-	}
-	switch b.WireKind {
-	case WireKindAccordPublicV3:
-		if b.Public == nil {
-			return fmt.Errorf("%w: wire_kind %q requires public body", ErrWireKindMismatch, b.WireKind)
-		}
-	case WireKindAccordTwoPhaseSealedV3:
-		if b.TwoPhaseSealed == nil {
-			return fmt.Errorf("%w: wire_kind %q requires two_phase_sealed body", ErrWireKindMismatch, b.WireKind)
-		}
-	case WireKindAccordThresholdV3:
-		if b.Threshold == nil {
-			return fmt.Errorf("%w: wire_kind %q requires threshold body", ErrWireKindMismatch, b.WireKind)
-		}
-	default:
-		return fmt.Errorf("%w: unsupported accord export wire_kind %q", ErrWireKindMismatch, b.WireKind)
+	if !res.Ok {
+		return mapAccordCoreErr(res.Code, false, false, nil)
 	}
 	return nil
 }
@@ -288,42 +263,32 @@ func buildSealedVerifiedResult(
 	facts []VerifiedEvidenceFact,
 	factSet *GovernanceEvidenceSet,
 ) V3AccordVerifiedResult {
+	briefs := make([]accordcore.TallyBrief, len(tallies))
+	for i, t := range tallies {
+		briefs[i] = accordcore.TallyBrief{OptionId: t.OptionID, Eligible: t.Eligible, ApproveWeight: t.ApproveWeight}
+	}
+	ev, err := accordcore.TryEvalSealedVerifiedOutcome(winningOptionID, string(deadlock), briefs)
 	phase := AccordPhaseDeadlocked
+	var tiedIDs []string
+	if err == nil {
+		phase = AccordPhase(ev.Phase)
+		if len(ev.TiedOptionIds) > 0 {
+			tiedIDs = ev.TiedOptionIds
+		}
+	}
 	var winOpt *AccordOption
 	var winBinding *OptionBinding
 	var winCommitment string
 	var winKind BindingKind
 	var winDisp, winAction string
-	if winningOptionID != "" && deadlock == "" {
-		phase = AccordPhaseDecided
+	if phase == AccordPhaseDecided {
 		for _, opt := range frozenOpts {
 			if opt.ID == winningOptionID {
-				co := cloneAccordOption(opt)
-				cb := cloneOptionBinding(opt.Binding)
-				winOpt = &co
-				winBinding = &cb
-				winKind = cb.Kind
-				winCommitment = cb.Commitment()
-				winDisp = cb.Disposition
-				winAction = cb.ActionHash
+				co, cb := cloneAccordOption(opt), cloneOptionBinding(opt.Binding)
+				winOpt, winBinding, winKind, winCommitment, winDisp, winAction = &co, &cb, cb.Kind, cb.Commitment(), cb.Disposition, cb.ActionHash
 				break
 			}
 		}
-	}
-	var tiedIDs []string
-	if deadlock == DeadlockTie {
-		var maxW uint64
-		for _, t := range tallies {
-			if t.Eligible && t.ApproveWeight > maxW {
-				maxW = t.ApproveWeight
-			}
-		}
-		for _, t := range tallies {
-			if t.Eligible && t.ApproveWeight == maxW {
-				tiedIDs = append(tiedIDs, t.OptionID)
-			}
-		}
-		slices.Sort(tiedIDs)
 	}
 	decision := GovernanceDecision{
 		Phase:               phase,
@@ -390,18 +355,22 @@ type V3AuthorizationReceipt struct {
 // Exporting, importing, or verifying a proof NEVER executes the action; callers
 // must separately enforce one-time actuation fences using the returned receipt.
 func AuthorizeV3ActionFromAccord(bundle V3AccordExportBundle, req V3AuthorizationRequest) (V3AuthorizationReceipt, error) {
-	if !validAccordID(req.ExpectedAccordID) || !protocolHash(req.ExpectedHead) {
-		return V3AuthorizationReceipt{}, fmt.Errorf("%w: expected_accord_id and expected_head are required", ErrAccordBinding)
-	}
-	if req.TargetKind == BindingKind("protocol_spec") {
-		return V3AuthorizationReceipt{}, fmt.Errorf("%w: V2 protocol_spec authorization is retired on V3", ErrAccordBinding)
+	pre, err := accordcore.TryValidateV3AuthorizeRequest(accordcore.V3AuthorizeReq{
+		ExpectedAccordIdOk: validAccordID(req.ExpectedAccordID), ExpectedHead: req.ExpectedHead, TargetKind: string(req.TargetKind),
+	})
+	if err != nil || !pre.Ok {
+		return V3AuthorizationReceipt{}, ErrAccordBinding
 	}
 	verified, err := VerifyV3AccordBundle(bundle, req.ExpectedAccordID, req.ExpectedHead, req.SoDContext)
 	if err != nil {
 		return V3AuthorizationReceipt{}, err
 	}
-	if verified.Phase != AccordPhaseDecided || verified.WinningBinding == nil {
-		return V3AuthorizationReceipt{}, fmt.Errorf("%w: accord is not decided (phase=%q)", ErrAccordBinding, verified.Phase)
+	post, err := accordcore.TryValidateV3AuthorizeRequest(accordcore.V3AuthorizeReq{
+		ExpectedAccordIdOk: true, ExpectedHead: req.ExpectedHead, TargetKind: string(req.TargetKind),
+		CheckPostVerify: true, VerifiedPhase: string(verified.Phase), HasWinningBinding: verified.WinningBinding != nil,
+	})
+	if err != nil || !post.Ok {
+		return V3AuthorizationReceipt{}, ErrAccordBinding
 	}
 
 	var candidateCommitment string
@@ -421,32 +390,19 @@ func AuthorizeV3ActionFromAccord(bundle V3AccordExportBundle, req V3Authorizatio
 		}
 		candidateCommitment = req.TaskSpec.ID()
 	case BindingDisposition:
-		cand := OptionBinding{
-			Kind:           BindingDisposition,
-			Disposition:    req.Disposition,
-			ActionHash:     req.ActionHash,
-			ParametersHash: req.ParametersHash,
-		}
-		candidateCommitment = cand.Commitment()
-		if candidateCommitment == "" {
+		cand := OptionBinding{Kind: BindingDisposition, Disposition: req.Disposition, ActionHash: req.ActionHash, ParametersHash: req.ParametersHash}
+		if candidateCommitment = cand.Commitment(); candidateCommitment == "" {
 			return V3AuthorizationReceipt{}, fmt.Errorf("%w: invalid target disposition binding", ErrAccordBinding)
 		}
-	default:
-		return V3AuthorizationReceipt{}, fmt.Errorf("%w: unsupported target kind %q", ErrAccordBinding, req.TargetKind)
 	}
 
 	if err := EvaluateGovernanceAuthorization(verified.Decision, req.TargetKind, candidateCommitment, nil, nil, ""); err != nil {
 		return V3AuthorizationReceipt{}, fmt.Errorf("%w: %w", ErrAccordBinding, err)
 	}
 	return V3AuthorizationReceipt{
-		AccordID:               verified.AccordID,
-		Head:                   verified.Head,
-		Privacy:                verified.Privacy,
-		WinningOptionID:        verified.Decision.WinningOptionID,
-		WinningCommitment:      verified.WinningCommitment,
-		TargetKind:             req.TargetKind,
-		AuthorizedTargetDigest: candidateCommitment,
-		Evidence:               verified.Evidence,
+		AccordID: verified.AccordID, Head: verified.Head, Privacy: verified.Privacy,
+		WinningOptionID: verified.Decision.WinningOptionID, WinningCommitment: verified.WinningCommitment,
+		TargetKind: req.TargetKind, AuthorizedTargetDigest: candidateCommitment, Evidence: verified.Evidence,
 	}, nil
 }
 
@@ -489,42 +445,13 @@ func AuthorizeDispositionFromV3Accord(bundle V3AccordExportBundle, expectedAccor
 }
 
 func collectV3AttestedSuccessorDigests(evidence []VerifiedEvidenceFact, evidenceID string) ([]string, error) {
-	if evidenceID != "" {
-		if !validAccordID(evidenceID) {
-			return nil, fmt.Errorf("%w: %w", ErrAccordBinding, ErrAccordEvidence)
-		}
-		for _, fact := range evidence {
-			if fact.EvidenceID != evidenceID {
-				continue
-			}
-			if fact.ProtocolPhase != "complete" || len(fact.SuccessorSpecs) == 0 {
-				return nil, fmt.Errorf("%w: %w", ErrAccordBinding, ErrAccordEvidence)
-			}
-			out := slices.Clone(fact.SuccessorSpecs)
-			slices.Sort(out)
-			return out, nil
-		}
+	entries := make([]accordcore.SuccessorFactEntry, len(evidence))
+	for i, fact := range evidence {
+		entries[i] = accordcore.SuccessorFactEntry{EvidenceId: fact.EvidenceID, ProtocolPhase: fact.ProtocolPhase, SuccessorSpecs: fact.SuccessorSpecs}
+	}
+	res, err := accordcore.TryCollectV3AttestedSuccessors(entries, evidenceID, validAccordID(evidenceID))
+	if err != nil || !res.Ok {
 		return nil, fmt.Errorf("%w: %w", ErrAccordBinding, ErrAccordEvidence)
 	}
-	seen := make(map[string]bool)
-	var out []string
-	for _, fact := range evidence {
-		if fact.ProtocolPhase != "complete" || len(fact.SuccessorSpecs) == 0 {
-			continue
-		}
-		for _, h := range fact.SuccessorSpecs {
-			if !protocolHash(h) {
-				return nil, fmt.Errorf("%w: %w", ErrAccordBinding, ErrAccordEvidence)
-			}
-			if !seen[h] {
-				seen[h] = true
-				out = append(out, h)
-			}
-		}
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%w: %w", ErrAccordBinding, ErrAccordEvidence)
-	}
-	slices.SortFunc(out, strings.Compare)
-	return out, nil
+	return res.Digests, nil
 }

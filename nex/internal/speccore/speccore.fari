@@ -1,0 +1,957 @@
+fari 5
+export application speccore
+
+profile
+  name "nex_speccore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+end
+
+# Sentinels:
+#  1=ErrProtocolV3Spec, 2=ErrProtocolV3SoD, 3=ErrProtocolV3Review,
+#  4=ErrProtocolV3Signature, 5=ErrProtocolV3Transition, 6=ErrProtocolV3Stage,
+#  7=ErrSpeculativeAttempt, 8=ErrWinnerAlreadyCommitted, 9=ErrAttemptAlreadyPruned,
+# 10=ErrProtocolV3Transcript, 11=ErrWinnerAlreadyCommitted+ErrAttemptAlreadyPruned,
+# 12=ErrTaskHandoffV3, 13=ErrTaskHandoffV3+ErrWireUnsafeNumber,
+# 14=ErrTaskHandoffV3+ErrSoDPolicyMismatchV3, 15=ErrTerminalBindingMismatch,
+# 16=ErrProtocolV3Evidence, 17=ErrAccordSpec, 18=ErrHEKeyWiped,
+# 19=ErrHEDealerUnbound, 20=ErrHEDealerAlreadyBound, 21=ErrTwoPhaseAuthority,
+# 22=ErrTwoPhaseTally, 23=ErrTwoPhaseSignature
+
+# Field codes:
+#  0=(prefix itself), 1=protocol_id, 2=stage_id, 3=max_attempts, 4=max_speculative_attempts,
+#  5=winner, 6=attempt_id, 7=model_family, 8=attempts, 9=worker, 10=worker_id,
+# 11=status, 12=report_digest, 13=report_summary, 14=committed_at, 15=reason,
+# 16=decider, 17=decider_id, 18=pruned_at, 19=spec_digest, 20=winning_attempt,
+# 21=digest, 22=summary, 23=work_outcome, 24=submitted_at, 25=from_stage,
+# 26=to_stage, 27=condition, 28=timestamp, 29=target_digest, 30=challenge_digest,
+# 31=reviewer_id, 32=report, 33=reviews, 34=stages
+
+export record SpecResult
+  ok: Bool
+  sentinel: Int64
+  field_code: Int64
+  has_bound: Bool
+  actual: Int64
+  limit: Int64
+  reason_code: Int64
+end
+
+export record SpeculativeInitReq
+  for_spec: Bool
+  stage_found: Bool
+  protocol_id_status: Int64
+  protocol_id_len: Int64
+  stage_id_status: Int64
+  stage_id_len: Int64
+  max_attempts: Int64
+end
+
+export record SpeculativeRegisterReq
+  has_winner: Bool
+  attempt_id_status: Int64
+  attempt_id_len: Int64
+  model_family_utf8_ok: Bool
+  model_family_len: Int64
+  attempt_count: Int64
+  max_attempts: Int64
+  dup_attempt: Bool
+  worker_pub_ok: Bool
+  participant_ok: Bool
+  worker_allowed: Bool
+  is_decider: Bool
+end
+
+export record SpeculativeReportReq
+  attempt_exists: Bool
+  status_code: Int64
+  digest_valid: Bool
+  summary_utf8_ok: Bool
+  summary_len: Int64
+  worker_pub_ok: Bool
+  participant_ok: Bool
+  owner_matches: Bool
+end
+
+export record SpeculativeDecideReq
+  is_prune: Bool
+  has_winner: Bool
+  attempt_exists: Bool
+  status_code: Int64
+  report_digest_valid: Bool
+  timestamp: Int64
+  reason_utf8_ok: Bool
+  reason_len: Int64
+  decider_pub_ok: Bool
+  participant_ok: Bool
+  decider_allowed: Bool
+  is_stage_worker: Bool
+end
+
+export record SpeculativeSnapAttemptReq
+  proto_match: Bool
+  spec_digest_match: Bool
+  stage_match: Bool
+  attempt_id_status: Int64
+  attempt_id_len: Int64
+  worker_id_valid: Bool
+  model_family_utf8_ok: Bool
+  model_family_len: Int64
+  dup_attempt: Bool
+  worker_pub_found: Bool
+  status_code: Int64
+  has_report_digest: Bool
+  report_digest_valid: Bool
+  has_report_sig: Bool
+  summary_nonempty: Bool
+  summary_utf8_ok: Bool
+  summary_len: Int64
+end
+
+export record SpeculativeSnapPruneReq
+  meta_match: Bool
+  attempt_id_status: Int64
+  attempt_id_len: Int64
+  decider_id_valid: Bool
+  pruned_at: Int64
+  reason_utf8_ok: Bool
+  reason_len: Int64
+  dup_pruned: Bool
+  is_stage_worker: Bool
+  attempt_is_pruned: Bool
+  winning_attempt_valid: Bool
+  decider_pub_found: Bool
+end
+
+export record SpeculativeSnapWinnerReq
+  has_winner: Bool
+  committed_count: Int64
+  committed_id_matches: Bool
+  winner_is_pruned: Bool
+  is_stage_worker: Bool
+  meta_matches: Bool
+  committed_at: Int64
+  reason_utf8_ok: Bool
+  reason_len: Int64
+  decider_pub_found: Bool
+end
+
+export record StageReportFieldsReq
+  protocol_id_status: Int64
+  protocol_id_len: Int64
+  stage_id_status: Int64
+  stage_id_len: Int64
+  digest_valid: Bool
+  has_spec_digest: Bool
+  spec_digest_valid: Bool
+  model_family_utf8_ok: Bool
+  model_family_len: Int64
+  summary_utf8_ok: Bool
+  summary_len: Int64
+  has_work_outcome: Bool
+  work_outcome_valid: Bool
+  submitted_at: Int64
+end
+
+export record StageTransitionFieldsReq
+  protocol_id_status: Int64
+  protocol_id_len: Int64
+  from_stage_status: Int64
+  from_stage_len: Int64
+  to_stage_status: Int64
+  to_stage_len: Int64
+  has_spec_digest: Bool
+  spec_digest_valid: Bool
+  cond_valid: Bool
+  timestamp: Int64
+end
+
+export record TranscriptReviewCheckReq
+  proto_match: Bool
+  stage_match: Bool
+  dup_reviewer: Bool
+  target_valid: Bool
+  target_matches: Bool
+  challenge_matches: Bool
+  is_stage_worker: Bool
+  witness_allowed: Bool
+  pub_found: Bool
+end
+
+export record TranscriptTransitionCheckReq
+  meta_match: Bool
+  declared: Bool
+  dup_transition: Bool
+  from_reached: Bool
+  decider_allowed: Bool
+  pub_found: Bool
+  cond_code: Int64
+  from_executed: Bool
+  work_outcome_ok: Bool
+  has_quorum: Bool
+  quorum_accepted: Bool
+  quorum_rejected: Bool
+  has_report_or_winner: Bool
+  has_winner: Bool
+end
+
+export record TaskClaimV3Req
+  ids_valid: Bool
+  generation: UInt64
+  expected_generation: UInt64
+  lease_until_height: UInt64
+  has_sod_digest: Bool
+  sod_digest_valid: Bool
+  deps_len: Int64
+  sublease_strings_valid: Bool
+end
+
+export record TerminalTranscriptCheckReq
+  spec_digest_match: Bool
+  transcript_digest_match: Bool
+  has_selected_stage: Bool
+  selected_executed: Bool
+  has_selected_report_digest: Bool
+  selected_digest_matches: Bool
+  worker_mismatch: Bool
+  outcome_accepted: Bool
+  has_report_or_winner: Bool
+  work_outcome_ok: Bool
+  has_quorum_or_reviews: Bool
+  quorum_accepted: Bool
+  has_task_claim: Bool
+  task_claim_meta_match: Bool
+  finalized_at_height: UInt64
+  lease_until_height: UInt64
+end
+
+export record HandoffPinsReq
+  mode: Int64
+  required_pins_valid: Bool
+  task_valid: Bool
+  task_id_match: Bool
+  goal_pin_ok: Bool
+  authority_pin_ok: Bool
+  claim_task_goal_match: Bool
+  min_gen_ok: Bool
+  spec_proto_match: Bool
+  sod_digests_conflict: Bool
+  spec_digest_match: Bool
+  expected_spec_digest_ok: Bool
+  head_pin_ok: Bool
+  result_match: Bool
+  result_hash_match: Bool
+end
+
+export record HEOpsResult
+  ok: Bool
+  ops: UInt64
+end
+
+export record DealerStateReq
+  mode: Int64
+  has_dealer: Bool
+  aborted: Bool
+  aborted_explicit: Bool
+  bound: Bool
+  actor_found: Bool
+  already_detached: Bool
+  wiped: Bool
+  created_at: Int64
+  spec_digest_valid: Bool
+  signer_valid: Bool
+  actor_matches: Bool
+end
+
+pure fn ok_spec() -> SpecResult
+  SpecResult {
+    ok: true,
+    sentinel: 0i64,
+    field_code: 0i64,
+    has_bound: false,
+    actual: 0i64,
+    limit: 0i64,
+    reason_code: 0i64
+  }
+end
+
+pure fn err_spec(s: Int64, f: Int64, r: Int64) -> SpecResult
+  SpecResult {
+    ok: false,
+    sentinel: s,
+    field_code: f,
+    has_bound: false,
+    actual: 0i64,
+    limit: 0i64,
+    reason_code: r
+  }
+end
+
+pure fn err_spec_bound(s: Int64, f: Int64, act: Int64, lim: Int64, r: Int64) -> SpecResult
+  SpecResult {
+    ok: false,
+    sentinel: s,
+    field_code: f,
+    has_bound: true,
+    actual: act,
+    limit: lim,
+    reason_code: r
+  }
+end
+
+pure fn check_id_s(sentinel: Int64, field_code: Int64, status: Int64, byte_len: Int64) -> SpecResult
+  if status == 0i64 then
+    return ok_spec()
+  end
+  if status == 3i64 then
+    return err_spec_bound(sentinel, field_code, byte_len, 128i64, 13i64)
+  end
+  err_spec(sentinel, field_code, 10i64 + status)
+end
+
+pure fn check_text_s(sentinel: Int64, field_code: Int64, allow_empty: Bool, utf8_ok: Bool, byte_len: Int64) -> SpecResult
+  if !utf8_ok then
+    return err_spec(sentinel, field_code, 17i64)
+  end
+  if !allow_empty && byte_len == 0i64 then
+    return err_spec(sentinel, field_code, 18i64)
+  end
+  if byte_len > 4096i64 then
+    return err_spec_bound(sentinel, field_code, byte_len, 4096i64, 19i64)
+  end
+  ok_spec()
+end
+
+pure fn check_model_family_s(sentinel: Int64, utf8_ok: Bool, byte_len: Int64) -> SpecResult
+  if !utf8_ok then
+    return err_spec(sentinel, 7i64, 17i64)
+  end
+  if byte_len > 128i64 then
+    return err_spec_bound(sentinel, 7i64, byte_len, 128i64, 19i64)
+  end
+  ok_spec()
+end
+
+export pure fn check_speculative_init(req: SpeculativeInitReq) -> SpecResult
+  if req.for_spec then
+    if !req.stage_found then
+      return err_spec(6i64, 2i64, 20i64)
+    end
+    if req.max_attempts < 1i64 then
+      return err_spec_bound(7i64, 4i64, req.max_attempts, 1i64, 21i64)
+    end
+    if req.max_attempts > 64i64 then
+      return err_spec_bound(7i64, 4i64, req.max_attempts, 64i64, 22i64)
+    end
+    return ok_spec()
+  end
+  let r1: SpecResult = check_id_s(7i64, 1i64, req.protocol_id_status, req.protocol_id_len)
+  if !r1.ok then
+    return r1
+  end
+  let r2: SpecResult = check_id_s(7i64, 2i64, req.stage_id_status, req.stage_id_len)
+  if !r2.ok then
+    return r2
+  end
+  if req.max_attempts < 1i64 then
+    return err_spec_bound(7i64, 3i64, req.max_attempts, 1i64, 21i64)
+  end
+  if req.max_attempts > 64i64 then
+    return err_spec_bound(7i64, 3i64, req.max_attempts, 64i64, 22i64)
+  end
+  ok_spec()
+end
+
+export pure fn check_speculative_register(req: SpeculativeRegisterReq) -> SpecResult
+  if req.has_winner then
+    return err_spec(8i64, 5i64, 25i64)
+  end
+  let r1: SpecResult = check_id_s(7i64, 6i64, req.attempt_id_status, req.attempt_id_len)
+  if !r1.ok then
+    return r1
+  end
+  let r2: SpecResult = check_model_family_s(7i64, req.model_family_utf8_ok, req.model_family_len)
+  if !r2.ok then
+    return r2
+  end
+  if req.attempt_count >= req.max_attempts then
+    return err_spec_bound(7i64, 8i64, req.attempt_count, req.max_attempts, 26i64)
+  end
+  if req.dup_attempt then
+    return err_spec(7i64, 6i64, 27i64)
+  end
+  if !req.worker_pub_ok then
+    return err_spec(4i64, 9i64, 28i64)
+  end
+  if !req.participant_ok then
+    return err_spec(4i64, 0i64, 29i64)
+  end
+  if !req.worker_allowed then
+    return err_spec(7i64, 10i64, 30i64)
+  end
+  if req.is_decider then
+    return err_spec(2i64, 10i64, 31i64)
+  end
+  ok_spec()
+end
+
+# status_code: 1=registered, 2=reported, 3=committed, 4=pruned, 0=invalid
+export pure fn check_speculative_report(req: SpeculativeReportReq) -> SpecResult
+  if !req.attempt_exists then
+    return err_spec(7i64, 6i64, 32i64)
+  end
+  if req.status_code == 4i64 then
+    return err_spec(9i64, 11i64, 33i64)
+  end
+  if req.status_code == 3i64 then
+    return err_spec(8i64, 11i64, 34i64)
+  end
+  if req.status_code == 2i64 then
+    return err_spec(7i64, 11i64, 35i64)
+  end
+  if !req.digest_valid then
+    return err_spec(7i64, 12i64, 36i64)
+  end
+  let rsum: SpecResult = check_text_s(7i64, 13i64, true, req.summary_utf8_ok, req.summary_len)
+  if !rsum.ok then
+    return rsum
+  end
+  if !req.worker_pub_ok then
+    return err_spec(4i64, 9i64, 28i64)
+  end
+  if !req.participant_ok then
+    return err_spec(4i64, 0i64, 29i64)
+  end
+  if !req.owner_matches then
+    return err_spec(4i64, 10i64, 37i64)
+  end
+  ok_spec()
+end
+
+export pure fn check_speculative_decide(req: SpeculativeDecideReq) -> SpecResult
+  if !req.is_prune then
+    if req.has_winner then
+      return err_spec(8i64, 5i64, 25i64)
+    end
+    if !req.attempt_exists then
+      return err_spec(7i64, 6i64, 32i64)
+    end
+    if req.status_code == 4i64 then
+      return err_spec(11i64, 11i64, 38i64)
+    end
+    if req.status_code != 2i64 || !req.report_digest_valid then
+      return err_spec(7i64, 11i64, 39i64)
+    end
+    if req.timestamp <= 0i64 then
+      return err_spec_bound(7i64, 14i64, req.timestamp, 1i64, 40i64)
+    end
+    let rr: SpecResult = check_text_s(7i64, 15i64, true, req.reason_utf8_ok, req.reason_len)
+    if !rr.ok then
+      return rr
+    end
+  else
+    if !req.attempt_exists then
+      return err_spec(7i64, 6i64, 32i64)
+    end
+    if req.status_code == 3i64 then
+      return err_spec(8i64, 11i64, 41i64)
+    end
+    if req.status_code == 4i64 then
+      return err_spec(9i64, 11i64, 33i64)
+    end
+    if req.timestamp <= 0i64 then
+      return err_spec_bound(7i64, 18i64, req.timestamp, 1i64, 40i64)
+    end
+    let rr: SpecResult = check_text_s(7i64, 15i64, false, req.reason_utf8_ok, req.reason_len)
+    if !rr.ok then
+      return rr
+    end
+  end
+  if !req.decider_pub_ok then
+    return err_spec(4i64, 16i64, 28i64)
+  end
+  if !req.participant_ok then
+    return err_spec(4i64, 0i64, 29i64)
+  end
+  if !req.decider_allowed then
+    return err_spec(7i64, 17i64, 42i64)
+  end
+  if req.is_stage_worker then
+    return err_spec(2i64, 17i64, 43i64)
+  end
+  ok_spec()
+end
+
+export pure fn check_speculative_snap_attempt(req: SpeculativeSnapAttemptReq, phase: Int64) -> SpecResult
+  if phase == 0i64 then
+    if !req.proto_match then
+      return err_spec(7i64, 1i64, 45i64)
+    end
+    if !req.spec_digest_match then
+      return err_spec(7i64, 19i64, 46i64)
+    end
+    if !req.stage_match then
+      return err_spec(7i64, 2i64, 47i64)
+    end
+    let r1: SpecResult = check_id_s(7i64, 6i64, req.attempt_id_status, req.attempt_id_len)
+    if !r1.ok then
+      return r1
+    end
+    if !req.worker_id_valid then
+      return err_spec(7i64, 10i64, 48i64)
+    end
+    let r2: SpecResult = check_model_family_s(7i64, req.model_family_utf8_ok, req.model_family_len)
+    if !r2.ok then
+      return r2
+    end
+    if req.dup_attempt then
+      return err_spec(7i64, 6i64, 27i64)
+    end
+    if !req.worker_pub_found then
+      return err_spec(4i64, 10i64, 49i64)
+    end
+    return ok_spec()
+  end
+  # phase == 1: post-register-sig status checks
+  if req.status_code == 1i64 then
+    if req.has_report_digest || req.has_report_sig then
+      return err_spec(7i64, 0i64, 50i64)
+    end
+    return ok_spec()
+  end
+  if req.status_code == 2i64 || req.status_code == 3i64 then
+    if !req.report_digest_valid then
+      return err_spec(7i64, 12i64, 36i64)
+    end
+    return check_text_s(7i64, 13i64, true, req.summary_utf8_ok, req.summary_len)
+  end
+  if req.status_code == 4i64 then
+    if req.has_report_digest then
+      if !req.report_digest_valid then
+        return err_spec(7i64, 12i64, 36i64)
+      end
+      return check_text_s(7i64, 13i64, true, req.summary_utf8_ok, req.summary_len)
+    end
+    if req.has_report_sig || req.summary_nonempty then
+      return err_spec(7i64, 0i64, 51i64)
+    end
+    return ok_spec()
+  end
+  err_spec(7i64, 11i64, 52i64)
+end
+
+export pure fn check_speculative_snap_prune(req: SpeculativeSnapPruneReq) -> SpecResult
+  if !req.meta_match then
+    return err_spec(7i64, 0i64, 53i64)
+  end
+  let r1: SpecResult = check_id_s(7i64, 6i64, req.attempt_id_status, req.attempt_id_len)
+  if !r1.ok then
+    return r1
+  end
+  if !req.decider_id_valid then
+    return err_spec(7i64, 17i64, 54i64)
+  end
+  if req.pruned_at <= 0i64 then
+    return err_spec_bound(7i64, 18i64, req.pruned_at, 1i64, 40i64)
+  end
+  let rr: SpecResult = check_text_s(7i64, 15i64, false, req.reason_utf8_ok, req.reason_len)
+  if !rr.ok then
+    return rr
+  end
+  if req.dup_pruned then
+    return err_spec(9i64, 6i64, 55i64)
+  end
+  if req.is_stage_worker then
+    return err_spec(2i64, 17i64, 43i64)
+  end
+  if !req.attempt_is_pruned then
+    return err_spec(7i64, 6i64, 56i64)
+  end
+  if !req.winning_attempt_valid then
+    return err_spec(7i64, 20i64, 57i64)
+  end
+  if !req.decider_pub_found then
+    return err_spec(4i64, 17i64, 58i64)
+  end
+  ok_spec()
+end
+
+export pure fn check_speculative_snap_winner(req: SpeculativeSnapWinnerReq) -> SpecResult
+  if !req.has_winner then
+    if req.committed_count != 0i64 then
+      return err_spec(8i64, 5i64, 60i64)
+    end
+    return ok_spec()
+  end
+  if req.committed_count != 1i64 || !req.committed_id_matches then
+    return err_spec(8i64, 5i64, 61i64)
+  end
+  if req.winner_is_pruned then
+    return err_spec(11i64, 6i64, 62i64)
+  end
+  if req.is_stage_worker then
+    return err_spec(2i64, 17i64, 43i64)
+  end
+  if !req.meta_matches then
+    return err_spec(7i64, 5i64, 63i64)
+  end
+  if req.committed_at <= 0i64 then
+    return err_spec_bound(7i64, 14i64, req.committed_at, 1i64, 40i64)
+  end
+  let rr: SpecResult = check_text_s(7i64, 15i64, true, req.reason_utf8_ok, req.reason_len)
+  if !rr.ok then
+    return rr
+  end
+  if !req.decider_pub_found then
+    return err_spec(4i64, 17i64, 58i64)
+  end
+  ok_spec()
+end
+
+export pure fn validate_stage_report_fields(req: StageReportFieldsReq) -> SpecResult
+  let r1: SpecResult = check_id_s(10i64, 1i64, req.protocol_id_status, req.protocol_id_len)
+  if !r1.ok then
+    return r1
+  end
+  let r2: SpecResult = check_id_s(10i64, 2i64, req.stage_id_status, req.stage_id_len)
+  if !r2.ok then
+    return r2
+  end
+  if !req.digest_valid then
+    return err_spec(10i64, 21i64, 65i64)
+  end
+  if req.has_spec_digest && !req.spec_digest_valid then
+    return err_spec(10i64, 19i64, 66i64)
+  end
+  let rmf: SpecResult = check_model_family_s(10i64, req.model_family_utf8_ok, req.model_family_len)
+  if !rmf.ok then
+    return rmf
+  end
+  let rsum: SpecResult = check_text_s(10i64, 22i64, true, req.summary_utf8_ok, req.summary_len)
+  if !rsum.ok then
+    return rsum
+  end
+  if req.has_work_outcome && !req.work_outcome_valid then
+    return err_spec(10i64, 23i64, 67i64)
+  end
+  if req.submitted_at <= 0i64 then
+    return err_spec_bound(10i64, 24i64, req.submitted_at, 1i64, 40i64)
+  end
+  ok_spec()
+end
+
+export pure fn validate_stage_transition_fields(req: StageTransitionFieldsReq) -> SpecResult
+  let r1: SpecResult = check_id_s(5i64, 1i64, req.protocol_id_status, req.protocol_id_len)
+  if !r1.ok then
+    return r1
+  end
+  let r2: SpecResult = check_id_s(5i64, 25i64, req.from_stage_status, req.from_stage_len)
+  if !r2.ok then
+    return r2
+  end
+  let r3: SpecResult = check_id_s(5i64, 26i64, req.to_stage_status, req.to_stage_len)
+  if !r3.ok then
+    return r3
+  end
+  if req.has_spec_digest && !req.spec_digest_valid then
+    return err_spec(5i64, 19i64, 66i64)
+  end
+  if !req.cond_valid then
+    return err_spec(5i64, 27i64, 68i64)
+  end
+  if req.timestamp <= 0i64 then
+    return err_spec_bound(5i64, 28i64, req.timestamp, 1i64, 40i64)
+  end
+  ok_spec()
+end
+
+export pure fn check_transcript_review(req: TranscriptReviewCheckReq) -> SpecResult
+  if !req.proto_match then
+    return err_spec(3i64, 1i64, 70i64)
+  end
+  if !req.stage_match then
+    return err_spec(3i64, 2i64, 71i64)
+  end
+  if req.dup_reviewer then
+    return err_spec(3i64, 31i64, 72i64)
+  end
+  if !req.target_valid then
+    return err_spec(3i64, 29i64, 73i64)
+  end
+  if !req.target_matches then
+    return err_spec(3i64, 29i64, 74i64)
+  end
+  if !req.challenge_matches then
+    return err_spec(3i64, 30i64, 75i64)
+  end
+  if req.is_stage_worker then
+    return err_spec(2i64, 31i64, 76i64)
+  end
+  if !req.witness_allowed then
+    return err_spec(3i64, 31i64, 77i64)
+  end
+  if !req.pub_found then
+    return err_spec(4i64, 31i64, 78i64)
+  end
+  ok_spec()
+end
+
+# cond_code: 1=always, 2=on_accepted, 3=on_rejected, 4=on_winner_commit
+export pure fn check_transcript_transition(req: TranscriptTransitionCheckReq, phase: Int64) -> SpecResult
+  if phase == 0i64 then
+    if !req.meta_match then
+      return err_spec(5i64, 0i64, 80i64)
+    end
+    if !req.declared then
+      return err_spec(5i64, 0i64, 81i64)
+    end
+    if req.dup_transition then
+      return err_spec(5i64, 0i64, 82i64)
+    end
+    if !req.from_reached then
+      return err_spec(5i64, 25i64, 83i64)
+    end
+    if !req.decider_allowed then
+      return err_spec(5i64, 17i64, 84i64)
+    end
+    if !req.pub_found then
+      return err_spec(4i64, 17i64, 85i64)
+    end
+    return ok_spec()
+  end
+  # phase == 1: condition evaluation
+  if req.cond_code == 1i64 then
+    return ok_spec()
+  end
+  if req.cond_code == 2i64 then
+    if !req.from_executed || !req.work_outcome_ok then
+      return err_spec(5i64, 27i64, 86i64)
+    end
+    if req.has_quorum then
+      if !req.quorum_accepted then
+        return err_spec(5i64, 27i64, 87i64)
+      end
+      return ok_spec()
+    end
+    if !req.has_report_or_winner then
+      return err_spec(5i64, 27i64, 88i64)
+    end
+    return ok_spec()
+  end
+  if req.cond_code == 3i64 then
+    if !req.from_executed || !req.quorum_rejected then
+      return err_spec(5i64, 27i64, 89i64)
+    end
+    return ok_spec()
+  end
+  if req.cond_code == 4i64 then
+    if !req.from_executed || !req.has_winner then
+      return err_spec(5i64, 27i64, 90i64)
+    end
+    return ok_spec()
+  end
+  err_spec(5i64, 27i64, 68i64)
+end
+
+export pure fn validate_task_claim_v3(req: TaskClaimV3Req) -> SpecResult
+  let max_safe: UInt64 = 9007199254740991u64
+  if !req.ids_valid then
+    return err_spec(12i64, 0i64, 95i64)
+  end
+  if req.generation == 0u64 || req.expected_generation == 18446744073709551615u64 || req.generation != (req.expected_generation + 1u64) || req.lease_until_height < 2u64 then
+    return err_spec(12i64, 0i64, 96i64)
+  end
+  if req.generation > max_safe || req.expected_generation > max_safe || req.lease_until_height > max_safe then
+    return err_spec(13i64, 0i64, 97i64)
+  end
+  if req.has_sod_digest && !req.sod_digest_valid then
+    return err_spec(12i64, 0i64, 98i64)
+  end
+  if req.deps_len > 64i64 then
+    return err_spec(12i64, 0i64, 99i64)
+  end
+  if !req.sublease_strings_valid then
+    return err_spec(12i64, 0i64, 100i64)
+  end
+  ok_spec()
+end
+
+export pure fn verify_terminal_against_transcript(req: TerminalTranscriptCheckReq) -> SpecResult
+  if !req.spec_digest_match || !req.transcript_digest_match then
+    return err_spec(15i64, 0i64, 105i64)
+  end
+  if req.has_selected_stage then
+    if !req.selected_executed then
+      return err_spec(15i64, 0i64, 106i64)
+    end
+    if req.has_selected_report_digest && (!req.has_report_or_winner || !req.selected_digest_matches) then
+      return err_spec(15i64, 0i64, 107i64)
+    end
+    if req.worker_mismatch then
+      return err_spec(15i64, 0i64, 108i64)
+    end
+    if req.outcome_accepted then
+      if !req.has_report_or_winner || !req.work_outcome_ok || (req.has_quorum_or_reviews && !req.quorum_accepted) then
+        return err_spec(15i64, 0i64, 109i64)
+      end
+    end
+  end
+  if req.has_task_claim then
+    if !req.task_claim_meta_match then
+      return err_spec(15i64, 0i64, 110i64)
+    end
+    if req.finalized_at_height >= req.lease_until_height then
+      return err_spec(15i64, 0i64, 111i64)
+    end
+  end
+  ok_spec()
+end
+
+export pure fn verify_handoff_pins(req: HandoffPinsReq) -> SpecResult
+  if req.mode == 0i64 then
+    # VerifyTaskHandoffV3 pre-claim
+    if !req.required_pins_valid || !req.task_valid || !req.task_id_match || !req.goal_pin_ok || !req.authority_pin_ok then
+      return err_spec(12i64, 0i64, 115i64)
+    end
+    return ok_spec()
+  end
+  if req.mode == 1i64 then
+    # VerifyTaskHandoffV3 post-claim / pre-transcript
+    if !req.claim_task_goal_match || !req.min_gen_ok || !req.spec_proto_match then
+      return err_spec(12i64, 0i64, 116i64)
+    end
+    if req.sod_digests_conflict then
+      return err_spec(14i64, 0i64, 117i64)
+    end
+    return ok_spec()
+  end
+  if req.mode == 2i64 then
+    # VerifyTaskHandoffV3 post-transcript
+    if !req.spec_digest_match || !req.expected_spec_digest_ok || !req.result_match || !req.result_hash_match then
+      return err_spec(12i64, 0i64, 118i64)
+    end
+    return ok_spec()
+  end
+  # mode == 3: VerifyProtocolV3EvidenceBundle
+  if !req.required_pins_valid || !req.authority_pin_ok || !req.spec_proto_match || !req.head_pin_ok || !req.expected_spec_digest_ok then
+    return err_spec(16i64, 0i64, 119i64)
+  end
+  ok_spec()
+end
+
+export pure fn required_he_secret_ops(mode: Utf8<0, 64>, local_custody: Bool, local_voter_encrypt: Bool, explicit_ops: UInt64) -> HEOpsResult
+  if mode == "public" then
+    if explicit_ops != 0u64 then
+      return HEOpsResult { ok: false, ops: 0u64 }
+    end
+    return HEOpsResult { ok: true, ops: 0u64 }
+  end
+  if mode == "two_phase_sealed" then
+    if explicit_ops != 0u64 then
+      return HEOpsResult { ok: true, ops: explicit_ops }
+    end
+    let c_ops: UInt64 = if local_custody then 17u64 else 0u64 end
+    let v_ops: UInt64 = if local_voter_encrypt then 6u64 else 0u64 end
+    return HEOpsResult { ok: true, ops: c_ops + v_ops }
+  end
+  if mode == "threshold_paillier" then
+    if explicit_ops != 0u64 then
+      return HEOpsResult { ok: true, ops: explicit_ops }
+    end
+    let c_ops: UInt64 = if local_custody then 448u64 else 0u64 end
+    let v_ops: UInt64 = if local_voter_encrypt then 6u64 else 0u64 end
+    return HEOpsResult { ok: true, ops: c_ops + v_ops }
+  end
+  if mode == "" && explicit_ops != 0u64 then
+    return HEOpsResult { ok: true, ops: explicit_ops }
+  end
+  HEOpsResult { ok: false, ops: 0u64 }
+end
+
+export pure fn check_dealer_state(req: DealerStateReq) -> SpecResult
+  if req.mode == 0i64 then
+    # BindAuthorities
+    if !req.has_dealer || req.aborted then
+      return err_spec(18i64, 0i64, 120i64)
+    end
+    if req.bound then
+      return err_spec(20i64, 0i64, 121i64)
+    end
+    return ok_spec()
+  end
+  if req.mode == 1i64 then
+    # Authorities
+    if req.aborted_explicit then
+      return err_spec(18i64, 0i64, 120i64)
+    end
+    if !req.bound then
+      if !req.has_dealer || req.aborted then
+        return err_spec(18i64, 0i64, 120i64)
+      end
+      return err_spec(19i64, 0i64, 122i64)
+    end
+    return ok_spec()
+  end
+  if req.mode == 2i64 then
+    # DetachShare
+    if !req.has_dealer || req.aborted then
+      return err_spec(18i64, 0i64, 120i64)
+    end
+    if !req.bound then
+      return err_spec(19i64, 0i64, 122i64)
+    end
+    if !req.actor_found then
+      return err_spec(21i64, 0i64, 123i64)
+    end
+    if req.already_detached then
+      return err_spec(18i64, 0i64, 124i64)
+    end
+    return ok_spec()
+  end
+  # mode == 3: ComputePartial pre-check
+  if req.wiped || !req.has_dealer then
+    return err_spec(18i64, 0i64, 120i64)
+  end
+  if req.created_at <= 0i64 || !req.spec_digest_valid then
+    return err_spec(22i64, 0i64, 125i64)
+  end
+  if !req.signer_valid then
+    return err_spec(23i64, 0i64, 126i64)
+  end
+  if !req.actor_matches then
+    return err_spec(21i64, 0i64, 127i64)
+  end
+  ok_spec()
+end
+
+export pure fn prop_speculative_max_attempts_valid(n: Int64) -> Bool
+  let r: SpecResult = check_speculative_init(SpeculativeInitReq {
+    for_spec: false, stage_found: true, protocol_id_status: 0i64, protocol_id_len: 4i64,
+    stage_id_status: 0i64, stage_id_len: 4i64, max_attempts: n
+  })
+  if n >= 1i64 && n <= 64i64 then
+    r.ok
+  else
+    !r.ok
+  end
+end
+
+export pure fn sample_speccore_lifecycle(seed: Int64) -> Bool
+  let init_ok: Bool = check_speculative_init(SpeculativeInitReq {
+    for_spec: false, stage_found: true, protocol_id_status: 0i64, protocol_id_len: 6i64,
+    stage_id_status: 0i64, stage_id_len: 5i64, max_attempts: 3i64
+  }).ok
+  let reg_ok: Bool = check_speculative_register(SpeculativeRegisterReq {
+    has_winner: false, attempt_id_status: 0i64, attempt_id_len: 4i64, model_family_utf8_ok: true,
+    model_family_len: 6i64, attempt_count: 0i64, max_attempts: 3i64, dup_attempt: false,
+    worker_pub_ok: true, participant_ok: true, worker_allowed: true, is_decider: false
+  }).ok
+  let he_pub: HEOpsResult = required_he_secret_ops("public", false, false, 0u64)
+  let he_thr: HEOpsResult = required_he_secret_ops("threshold_paillier", true, true, 0u64)
+  let claim_ok: Bool = validate_task_claim_v3(TaskClaimV3Req {
+    ids_valid: true, generation: 1u64, expected_generation: 0u64, lease_until_height: 10u64,
+    has_sod_digest: false, sod_digest_valid: false, deps_len: 0i64, sublease_strings_valid: true
+  }).ok
+  seed >= 0i64 && init_ok && reg_ok && he_pub.ok && he_pub.ops == 0u64 && he_thr.ok && he_thr.ops == 454u64 && claim_ok
+end

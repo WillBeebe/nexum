@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -874,76 +875,58 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 		if stored.Item.Tenant != tenant {
 			return ErrTenant
 		}
-		if stored.Status == StatusResolved && stored.Original != nil {
+		pre, fErr := adaptercore.TryOutboxReconcilePrecheck(stored.Status, stored.Original != nil, enforceDue, !stored.NextTry.IsZero() && o.clock().Before(stored.NextTry))
+		if fErr != nil {
+			return ErrCorrupt
+		}
+		switch pre {
+		case "return_original":
 			resp = *stored.Original
 			return nil
-		}
-		if stored.Status == StatusConflict {
+		case "ErrConflict":
 			return ErrConflict
-		}
-		if stored.Status == StatusRefused {
+		case "ErrDefinitive":
 			if stored.Original != nil {
 				resp = *stored.Original
 			}
 			return ErrDefinitive
-		}
-		if enforceDue && !stored.NextTry.IsZero() && o.clock().Before(stored.NextTry) {
+		case "ErrNotDue":
 			return ErrNotDue
 		}
 		got, err := auth.Apply(stored.Item)
 		stored.Attempts++
 		stored.NextTry = o.clock().Add(backoff(stored.Item.Retry, stored.Attempts))
-		if err != nil {
-			stored.Status = statusFor(got, err)
-			stored.Candidate = nil
-			if terminalOutbox(stored.Status) {
-				copy := got
-				stored.Original = &copy
-				stored.NextTry = time.Time{}
-			}
-			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
-				return writeErr
-			}
-			resp = got
-			return err
+		rk, _ := boundUTF8(string(got.Kind), 32)
+		isConflict := err == ErrConflict || errors.Is(err, nex.ErrOperationConflict)
+		dec, fErr := adaptercore.TryOutboxReconcileOutcome(err != nil, isConflict, rk, got.Definitive, err == nil && validCandidate(stored.Item, got))
+		if fErr != nil {
+			return ErrCorrupt
 		}
-		if got.Kind == ResultUncertain || got.Kind == ResultRefused {
-			stored.Status = StatusUnknown
+		stored.Status = dec.NextStatus
+		if dec.ClearCandidate {
 			stored.Candidate = nil
-			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
-				return writeErr
-			}
-			resp = got
-			return ErrUnresolved
 		}
-		if got.Kind == ResultConflict {
-			copy := got
-			stored.Original = &copy
-			stored.Candidate = nil
-			stored.Status = StatusConflict
+		if dec.SetCandidate {
+			cp := got
+			stored.Candidate = &cp
+		}
+		if dec.SetOriginal {
+			cp := got
+			stored.Original = &cp
+		}
+		if dec.ClearNextTry {
 			stored.NextTry = time.Time{}
-			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
-				return writeErr
-			}
-			resp = got
-			return ErrConflict
 		}
-		if !validCandidate(stored.Item, got) {
-			stored.Status = StatusUnknown
-			stored.Candidate = nil
-			if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
-				return writeErr
-			}
-			resp = got
-			return ErrResponse
-		}
-		copy := got
-		stored.Candidate = &copy
-		stored.Status = StatusAwaiting
 		if writeErr := o.writeBoxLocked(id, stored); writeErr != nil {
 			return writeErr
 		}
 		resp = got
+		if dec.ErrCode == "apply_err" {
+			return err
+		}
+		if dec.ErrCode != "" {
+			return mapAdapterErr(dec.ErrCode, ErrResponse)
+		}
 		return nil
 	})
 	return resp, err
@@ -985,17 +968,14 @@ func (o *Outbox) RecordVerified(tenant, operationID string, resp AuthenticatedRe
 		if err := VerifyResponse(authority, resp, signature); err != nil {
 			return ErrResponse
 		}
-		if stored.Candidate != nil && !sameTerminal(*stored.Candidate, resp) {
+		candMatch := stored.Candidate != nil && sameTerminal(*stored.Candidate, resp)
+		origMatch := stored.Original != nil && sameTerminal(*stored.Original, resp)
+		ver, fErr := adaptercore.TryOutboxRecordVerifiedCheck(stored.Status, stored.Candidate != nil, candMatch, stored.Original != nil, origMatch)
+		if fErr != nil || ver == "ErrConflict" {
 			return ErrConflict
 		}
-		if stored.Status == StatusResolved && stored.Original != nil {
-			if sameTerminal(*stored.Original, resp) {
-				return nil
-			}
-			return ErrConflict
-		}
-		if stored.Status == StatusConflict || stored.Status == StatusRefused {
-			return ErrConflict
+		if ver == "idempotent_ok" {
+			return nil
 		}
 		copy := resp
 		stored.Original = &copy
@@ -1016,28 +996,16 @@ func (o *Outbox) enforceBounds(tenant string) error {
 }
 
 func (o *Outbox) checkBoundsLocked(tenant string) error {
-	quotaLimit := o.Quota
-	if quotaLimit <= 0 {
-		quotaLimit = DefaultQuota
-	}
-	historyLimit := o.HistoryLimit
-	if historyLimit <= 0 {
-		historyLimit = DefaultHistory
-	}
 	counts := o.tenantCounts[tenant]
-	if counts.pending >= quotaLimit || counts.total >= historyLimit {
+	res, err := adaptercore.TryOutboxCheckBounds(int64(o.Quota), int64(o.HistoryLimit), int64(counts.pending), int64(counts.total))
+	if err != nil || !res.Ok {
 		return ErrQuota
 	}
 	return nil
 }
 
 func validKind(kind Kind) bool {
-	switch kind {
-	case KindAgreement, KindProtocol, KindAccord:
-		return true
-	default:
-		return false
-	}
+	return kind == KindAgreement || kind == KindProtocol || kind == KindAccord
 }
 
 const (
@@ -1049,46 +1017,45 @@ const (
 )
 
 func maxSignedObjectBytes(kind Kind) int {
-	switch kind {
-	case KindProtocol:
-		return maxProtocolSignedObjectBytes
-	case KindAccord:
-		// Native V3 Accord bundles permit up to nex.MaxWireBundleBytes plus envelope overhead.
-		return maxAccordSealedSignedObjectBytes
-	default:
+	k, ok := boundUTF8(string(kind), 32)
+	if !ok {
 		return maxDefaultSignedObjectBytes
 	}
+	n, err := adaptercore.TryOutboxMaxSignedBytes(k, "", "", false, nex.MaxWireSpecBytes, nex.MaxWireBundleBytes, nex.MaxWireAttestBytes)
+	if err != nil {
+		return maxDefaultSignedObjectBytes
+	}
+	return int(n)
 }
 
 func maxProtocolActionSignedObjectBytes(cmd *ProtocolCommandV3) int {
-	if cmd == nil {
+	act := "create"
+	if cmd != nil {
+		if a, ok := boundUTF8(string(cmd.Action), 32); ok {
+			act = a
+		}
+	}
+	n, err := adaptercore.TryOutboxMaxSignedBytes(string(KindProtocol), act, "", false, nex.MaxWireSpecBytes, nex.MaxWireBundleBytes, nex.MaxWireAttestBytes)
+	if err != nil {
 		return maxProtocolSpecSignedObjectBytes
 	}
-	switch cmd.Action {
-	case ProtocolActionCreateV3:
-		return maxProtocolSpecSignedObjectBytes
-	case ProtocolActionTranscriptV3, ProtocolActionFinalizeV3:
-		return maxProtocolSignedObjectBytes
-	default:
-		return maxProtocolSpecSignedObjectBytes
-	}
+	return int(n)
 }
 
 func maxAccordActionSignedObjectBytes(cmd *AccordCommandV3) int {
-	if cmd == nil {
-		return maxAccordPublicSignedObjectBytes
-	}
-	switch cmd.Bundle.WireKind {
-	case nex.WireKindAccordPublicV3:
-		if cmd.Bundle.Public != nil && len(cmd.Bundle.Public.Attests) > 0 {
-			return maxAccordSealedSignedObjectBytes
+	wk := "unknown"
+	hasAttests := false
+	if cmd != nil {
+		if w, ok := boundUTF8(string(cmd.Bundle.WireKind), 64); ok && w != "" {
+			wk = w
 		}
-		return maxAccordPublicSignedObjectBytes
-	case nex.WireKindAccordTwoPhaseSealedV3, nex.WireKindAccordThresholdV3:
-		return maxAccordSealedSignedObjectBytes
-	default:
+		hasAttests = cmd.Bundle.Public != nil && len(cmd.Bundle.Public.Attests) > 0
+	}
+	n, err := adaptercore.TryOutboxMaxSignedBytes(string(KindAccord), "", wk, hasAttests, nex.MaxWireSpecBytes, nex.MaxWireBundleBytes, nex.MaxWireAttestBytes)
+	if err != nil {
 		return maxAccordPublicSignedObjectBytes
 	}
+	return int(n)
 }
 
 func validateItem(item OutboundItem) error {
@@ -1156,7 +1123,12 @@ func validCandidate(item OutboundItem, resp AuthenticatedResponse) bool {
 }
 
 func terminalOutbox(status string) bool {
-	return status == StatusResolved || status == StatusConflict || status == StatusRefused
+	s, ok := boundUTF8(status, 32)
+	if !ok {
+		return false
+	}
+	b, err := adaptercore.TryOutboxIsTerminal(s)
+	return err == nil && b
 }
 
 func validateStored(stored itemRecord) error {
@@ -1166,64 +1138,50 @@ func validateStored(stored itemRecord) error {
 	if err := validateItem(stored.Item); err != nil {
 		return err
 	}
-	switch stored.Status {
-	case StatusPending, StatusUnknown, StatusAwaiting, StatusResolved, StatusConflict, StatusRefused:
-	default:
+	st, ok := boundUTF8(stored.Status, 32)
+	if !ok {
 		return ErrCorrupt
 	}
-	if stored.Status == StatusResolved && (stored.Original == nil || stored.Original.Error != "") {
+	hasSig := len(stored.VerifiedSignature) > 0
+	hasAuth := len(stored.Authority.Signing) > 0
+	sigOK := false
+	if stored.Status == StatusResolved && stored.Original != nil && hasSig && hasAuth {
+		sigOK = VerifyResponse(stored.Authority, *stored.Original, stored.VerifiedSignature) == nil
+	}
+	candValid := stored.Candidate != nil && validCandidate(stored.Item, *stored.Candidate)
+	res, err := adaptercore.TryOutboxValidateStoredStatus(
+		int64(stored.Version), st, stored.Original != nil, stored.Original != nil && stored.Original.Error != "",
+		hasSig, hasAuth, sigOK, stored.Candidate != nil, candValid,
+	)
+	if err != nil {
 		return ErrCorrupt
 	}
-	if stored.Status == StatusResolved {
-		signed := len(stored.VerifiedSignature) > 0
-		identified := len(stored.Authority.Signing) > 0
-		if signed != identified {
-			return ErrCorrupt
-		}
-		if signed {
-			if err := VerifyResponse(stored.Authority, *stored.Original, stored.VerifiedSignature); err != nil {
-				return ErrCorrupt
-			}
-		}
-	}
-	if stored.Status == StatusAwaiting && (stored.Candidate == nil || !validCandidate(stored.Item, *stored.Candidate)) {
-		return ErrCorrupt
+	if !res.Ok {
+		return mapAdapterErr(res.Err, ErrCorrupt)
 	}
 	return nil
 }
 
 func responseMatchesKind(kind Kind, resp AuthenticatedResponse) bool {
-	switch kind {
-	case KindAgreement:
-		return resp.Result != nil && resp.Result.Head != "" && resp.Result.Head == resp.ReceiptHead
-	case KindProtocol, KindAccord:
-		return resp.Result == nil && resp.ReceiptHead != ""
-	default:
+	k, ok := boundUTF8(string(kind), 32)
+	if !ok {
 		return false
 	}
+	res, err := adaptercore.TryOutboxResponseMatchesKind(
+		k, resp.Result != nil, resp.Result != nil && resp.Result.Head != "",
+		resp.Result != nil && resp.Result.Head == resp.ReceiptHead, resp.ReceiptHead != "",
+	)
+	return err == nil && res
 }
 
 func sameTerminal(a, b AuthenticatedResponse) bool {
-	if a.Version != b.Version ||
-		a.Tenant != b.Tenant ||
-		a.AgreementID != b.AgreementID ||
-		a.RequestID != b.RequestID ||
-		a.CommandHash != b.CommandHash ||
-		a.Kind != b.Kind ||
-		a.ReceiptHead != b.ReceiptHead ||
-		a.Phase != b.Phase ||
-		a.WorkOutcome != b.WorkOutcome ||
-		a.Error != b.Error ||
-		a.Definitive != b.Definitive {
+	if a.Version != b.Version || a.Tenant != b.Tenant || a.AgreementID != b.AgreementID ||
+		a.RequestID != b.RequestID || a.CommandHash != b.CommandHash || a.Kind != b.Kind ||
+		a.ReceiptHead != b.ReceiptHead || a.Phase != b.Phase || a.WorkOutcome != b.WorkOutcome ||
+		a.Error != b.Error || a.Definitive != b.Definitive || (a.Result == nil) != (b.Result == nil) {
 		return false
 	}
-	if (a.Result == nil) != (b.Result == nil) {
-		return false
-	}
-	if a.Result != nil && *a.Result != *b.Result {
-		return false
-	}
-	return true
+	return a.Result == nil || *a.Result == *b.Result
 }
 
 func recorded(s itemRecord) RecordedItem {
@@ -1231,26 +1189,19 @@ func recorded(s itemRecord) RecordedItem {
 }
 
 func statusFor(got AuthenticatedResponse, err error) string {
-	if got.Kind == ResultConflict || err == ErrConflict || errors.Is(err, nex.ErrOperationConflict) {
-		return StatusConflict
+	rk, _ := boundUTF8(string(got.Kind), 32)
+	isConflict := err == ErrConflict || errors.Is(err, nex.ErrOperationConflict)
+	st, fErr := adaptercore.TryOutboxStatusFor(rk, got.Definitive, isConflict)
+	if fErr != nil {
+		return StatusUnknown
 	}
-	if got.Kind == ResultRefused && got.Definitive {
-		return StatusRefused
-	}
-	return StatusUnknown
+	return st
 }
 
 func backoff(p RetryPolicy, attempts int) time.Duration {
-	p = p.normalized()
-	d := p.InitialBackoff
-	for i := 1; i < attempts; i++ {
-		if d >= p.MaxBackoff/2 {
-			return p.MaxBackoff
-		}
-		d *= 2
+	res, err := adaptercore.TryRetryNormalizeAndBackoffNs(int64(p.InitialBackoff), int64(p.MaxBackoff), int64(attempts))
+	if err != nil {
+		return 2 * time.Second
 	}
-	if d > p.MaxBackoff {
-		return p.MaxBackoff
-	}
-	return d
+	return time.Duration(res.F2)
 }

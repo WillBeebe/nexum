@@ -3,6 +3,7 @@ package nex
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nexum/v3/nex/internal/coordcore"
 	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
 	"github.com/WillBeebe/nexum/v3/nex/internal/protov3"
 )
@@ -47,17 +49,21 @@ func (s GoalSpec) ID() string {
 }
 
 func (s GoalSpec) validate() error {
-	if !coordinationText(s.Nonce) || !coordinationText(s.Purpose) ||
-		!protocolHash(s.ConstraintsHash) || !protocolHash(s.CompletionPolicyHash) ||
-		len(s.Planners) == 0 || len(s.Planners) > maxPlanPlanners {
+	if len(s.Planners) > maxPlanPlanners {
 		return ErrGoalSpec
 	}
-	signers := make(map[string]bool, len(s.Planners))
-	for _, planner := range s.Planners {
-		if planner.Validate() != nil || signers[string(planner.Signing)] {
-			return ErrGoalSpec
+	keys := make([]string, len(s.Planners))
+	allValid := true
+	for i, planner := range s.Planners {
+		if planner.Validate() != nil {
+			allValid = false
+			break
 		}
-		signers[string(planner.Signing)] = true
+		keys[i] = hex.EncodeToString(planner.Signing)
+	}
+	ok, err := coordcore.TryValidateGoalSpec(coordinationText(s.Nonce), coordinationText(s.Purpose), s.ConstraintsHash, s.CompletionPolicyHash, allValid, keys)
+	if err != nil || !ok {
+		return ErrGoalSpec
 	}
 	return nil
 }
@@ -133,31 +139,14 @@ func (s TaskSpec) ID() string {
 }
 
 func (s TaskSpec) validate(goalID string) error {
-	if s.GoalID != goalID || !coordinationText(s.Nonce) || !coordinationText(s.Purpose) ||
-		!coordinationText(s.Scope) || !protocolHash(s.SpecificationHash) ||
-		!protocolHash(s.AcceptanceHash) || !protocolHash(s.FailurePolicyHash) ||
-		s.Authority.Validate() != nil || !uniqueStrings(s.Outputs, 32, coordinationName) ||
-		!uniqueStrings(s.FailureOutputs, 32, coordinationName) ||
-		len(s.Dependencies)+len(s.PlannedDependencies) > 64 {
+	ok, err := coordcore.TryValidateTaskSpec(coordcore.TaskSpecValidationInput{
+		GoalId: s.GoalID, NonceOk: coordinationText(s.Nonce), PurposeOk: coordinationText(s.Purpose), ScopeOk: coordinationText(s.Scope),
+		SpecHash: s.SpecificationHash, AcceptanceHash: s.AcceptanceHash, FailurePolicyHash: s.FailurePolicyHash,
+		AuthorityValid: s.Authority.Validate() == nil, Outputs: s.Outputs, FailureOutputs: s.FailureOutputs,
+		Deps: toCoordTaskDeps(s.Dependencies), PlannedDeps: toCoordPlannedDeps(s.PlannedDependencies),
+	}, goalID)
+	if err != nil || !ok {
 		return ErrTaskSpec
-	}
-	inputs := make(map[string]bool, len(s.Dependencies)+len(s.PlannedDependencies))
-	for _, dep := range s.Dependencies {
-		if !coordinationName(dep.Input) || inputs[dep.Input] || !coordinationName(dep.Slot) ||
-			!protocolHash(dep.TaskID) || !validAccordID(dep.ProtocolID) ||
-			!protocolHash(dep.Head) || !protocolHash(dep.Digest) ||
-			(dep.Outcome != TaskAccepted && dep.Outcome != TaskRejected && dep.Outcome != TaskIncomplete) {
-			return ErrTaskSpec
-		}
-		inputs[dep.Input] = true
-	}
-	for _, dep := range s.PlannedDependencies {
-		if !coordinationName(dep.Input) || inputs[dep.Input] || !coordinationName(dep.Slot) ||
-			!protocolHash(dep.TaskID) ||
-			(dep.Outcome != TaskAccepted && dep.Outcome != TaskRejected && dep.Outcome != TaskIncomplete) {
-			return ErrTaskSpec
-		}
-		inputs[dep.Input] = true
 	}
 	return validateTaskGateDependencies(s.GateDependencies)
 }
@@ -188,14 +177,20 @@ type GoalPlan struct {
 	Revisions []SignedPlanRevision
 }
 
-// ReadyTasks returns detached copies of all tasks in plan that are not yet in
-// completed and whose declared task dependencies are all satisfied by the exact
-// TaskOutcome recorded in completed. Tasks are returned in deterministic
-// revision and declaration order so coordinators can schedule fine-grained DAG
-// work without coarse wave barriers.
-//
-// ReadyTasks evaluates task-to-task Dependencies only; use ReadyTasksWithGates
-// when the plan includes AccordGate dependencies.
+func taskPlanDepsSatisfied(task TaskSpec, completed map[string]TaskOutcome) bool {
+	checks := make([]coordcore.ReadyDepCheck, 0, len(task.Dependencies)+len(task.PlannedDependencies))
+	for _, dep := range task.Dependencies {
+		out, ok := completed[dep.TaskID]
+		checks = append(checks, coordcore.ReadyDepCheck{Found: ok, ActualOutcome: string(out), WantOutcome: string(dep.Outcome)})
+	}
+	for _, dep := range task.PlannedDependencies {
+		out, ok := completed[dep.TaskID]
+		checks = append(checks, coordcore.ReadyDepCheck{Found: ok, ActualOutcome: string(out), WantOutcome: string(dep.Outcome)})
+	}
+	ok, err := coordcore.TryEvalReadyTaskOutcomes(checks)
+	return err == nil && ok
+}
+
 func (p GoalPlan) ReadyTasks(completed map[string]TaskOutcome) []TaskSpec {
 	var ready []TaskSpec
 	seenTasks := make(map[string]bool)
@@ -206,25 +201,7 @@ func (p GoalPlan) ReadyTasks(completed map[string]TaskOutcome) []TaskSpec {
 				continue
 			}
 			seenTasks[id] = true
-			if _, done := completed[id]; done {
-				continue
-			}
-			satisfied := true
-			for _, dep := range task.Dependencies {
-				if out, ok := completed[dep.TaskID]; !ok || out != dep.Outcome {
-					satisfied = false
-					break
-				}
-			}
-			if satisfied {
-				for _, dep := range task.PlannedDependencies {
-					if out, ok := completed[dep.TaskID]; !ok || out != dep.Outcome {
-						satisfied = false
-						break
-					}
-				}
-			}
-			if !satisfied {
+			if _, done := completed[id]; done || !taskPlanDepsSatisfied(task, completed) {
 				continue
 			}
 			ready = append(ready, cloneTaskSpec(task))
@@ -233,23 +210,14 @@ func (p GoalPlan) ReadyTasks(completed map[string]TaskOutcome) []TaskSpec {
 	return ready
 }
 
-// ReadyTasksWithGates returns detached copies of all uncompleted tasks in plan
-// whose declared task Dependencies are satisfied by completed and whose declared
-// GateDependencies are satisfied by the terminal GateResolution entries in gates
-// (keyed by GateID). Tasks with unresolved, mismatched, undeclared, or
-// out-of-policy gates remain blocked. Tasks are returned in deterministic
-// revision and declaration order.
 func (p GoalPlan) ReadyTasksWithGates(completed map[string]TaskOutcome, gates map[string]GateResolution) []TaskSpec {
 	var ready []TaskSpec
 	declaredGates := make(map[string]AccordGate)
 	seenTasks := make(map[string]bool)
 	for _, signed := range p.Revisions {
 		for _, g := range signed.Revision.Gates {
-			if _, dup := declaredGates[g.ID]; dup {
-				return nil
-			}
-			if !validAccordGateStrings(g) || !coordinationName(g.ID) || !protocolHash(g.GoalID) ||
-				!validAccordID(g.AccordID) || !coordinationText(g.Purpose) ||
+			if _, dup := declaredGates[g.ID]; dup || !validAccordGateStrings(g) || !coordinationName(g.ID) ||
+				!protocolHash(g.GoalID) || !validAccordID(g.AccordID) || !coordinationText(g.Purpose) ||
 				!uniqueStrings(g.AllowedOptions, maxAccordOptions, validAccordID) {
 				return nil
 			}
@@ -261,39 +229,18 @@ func (p GoalPlan) ReadyTasksWithGates(completed map[string]TaskOutcome, gates ma
 				continue
 			}
 			seenTasks[id] = true
-			if _, done := completed[id]; done {
-				continue
-			}
-			satisfied := true
-			for _, dep := range task.Dependencies {
-				if out, ok := completed[dep.TaskID]; !ok || out != dep.Outcome {
-					satisfied = false
-					break
-				}
-			}
-			if satisfied {
-				for _, dep := range task.PlannedDependencies {
-					if out, ok := completed[dep.TaskID]; !ok || out != dep.Outcome {
-						satisfied = false
-						break
-					}
-				}
-			}
-			if !satisfied {
+			if _, done := completed[id]; done || !taskPlanDepsSatisfied(task, completed) {
 				continue
 			}
 			if len(task.GateDependencies) > 0 {
 				if validateTaskGateDependencies(task.GateDependencies) != nil {
 					continue
 				}
+				satisfied := true
 				for _, gd := range task.GateDependencies {
 					gate, declared := declaredGates[gd.GateID]
-					if !declared || gate.GoalID != task.GoalID {
-						satisfied = false
-						break
-					}
-					if gd.RequiredPhase == AccordPhaseDecided && len(gate.AllowedOptions) > 0 &&
-						!slices.Contains(gate.AllowedOptions, gd.OptionID) {
+					if !declared || gate.GoalID != task.GoalID ||
+						(gd.RequiredPhase == AccordPhaseDecided && len(gate.AllowedOptions) > 0 && !slices.Contains(gate.AllowedOptions, gd.OptionID)) {
 						satisfied = false
 						break
 					}
@@ -386,9 +333,7 @@ func (r goalRecord) gate(id string) (AccordGate, bool) {
 
 func (r *goalRecord) apply(goalID string, signed SignedPlanRevision) (head string, advanced bool, err error) {
 	rev := signed.Revision
-	if rev.GoalID != goalID || !protocolHash(rev.Head) || validateOperationID(rev.RequestID) != nil ||
-		(len(rev.Tasks) == 0 && len(rev.Gates) == 0) ||
-		len(rev.Tasks) > maxPlanTasks || len(rev.Gates) > maxPlanGates {
+	if hdrOK, herr := coordcore.TryCheckPlanRevisionHeader(rev.GoalID, goalID, rev.Head, rev.RequestID, int64(len(rev.Tasks)), int64(len(rev.Gates)), maxPlanTasks, maxPlanGates); herr != nil || !hdrOK {
 		return "", false, ErrPlan
 	}
 	for _, g := range rev.Gates {
@@ -522,16 +467,8 @@ func (r *goalRecord) apply(goalID string, signed SignedPlanRevision) (head strin
 }
 
 func (s TaskSpec) hasOutput(slot string, outcome TaskOutcome) bool {
-	switch outcome {
-	case TaskAccepted:
-		return slices.Contains(s.Outputs, slot)
-	case TaskRejected:
-		return slices.Contains(s.FailureOutputs, slot)
-	case TaskIncomplete:
-		return slices.Contains(s.Outputs, slot) || slices.Contains(s.FailureOutputs, slot)
-	default:
-		return false
-	}
+	ok, err := coordcore.TryTaskSpecHasOutput(s.Outputs, s.FailureOutputs, slot, string(outcome))
+	return err == nil && ok
 }
 
 // VerifyGoalPlan checks the signed revision chain against independently pinned

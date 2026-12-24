@@ -1,5 +1,7 @@
 package nex
 
+import "github.com/WillBeebe/nexum/v3/nex/internal/coordcore"
+
 const cacheEntryOverheadBytes int64 = 256
 
 type cacheOrderItem struct {
@@ -15,16 +17,11 @@ type boundedCacheEntry[V any] struct {
 }
 
 type boundedCacheStats struct {
-	entries   int64
-	bytes     int64
-	evictions int64
+	entries, bytes, evictions int64
 }
 
 // boundedCache is a generation-tagged FIFO cache with optional entry-count and
 // approximate-byte bounds. Callers must hold the owning store's mutex.
-//
-// Zero values are ready to use; defaultMaxEntries is passed lazily into put
-// and setLimits so zero-valued store structs in tests remain bounded.
 type boundedCache[V any] struct {
 	entries     map[string]boundedCacheEntry[V]
 	order       []cacheOrderItem
@@ -38,65 +35,46 @@ type boundedCache[V any] struct {
 }
 
 func cacheEntryBytes(plainLen int) int64 {
-	if plainLen < 0 {
-		plainLen = 0
+	v, err := coordcore.TryCacheEntryBytes(int64(plainLen))
+	if err != nil {
+		return cacheEntryOverheadBytes
 	}
-	return int64(plainLen) + cacheEntryOverheadBytes
+	return v
 }
 
-func (c *boundedCache[V]) effectiveLimits(defaultMaxEntries int) (disabled bool, effMaxEntries int, effMaxBytes int64) {
-	if c.maxEntries < 0 {
-		return true, 0, 0
+func (c *boundedCache[V]) policyState() coordcore.CachePolicyState {
+	return coordcore.CachePolicyState{
+		MaxEntries: int64(c.maxEntries), MaxBytes: c.maxBytes, TotalBytes: c.totalBytes,
+		EntryCount: int64(len(c.entries)), PeakEntries: int64(c.peakEntries),
+		Evictions: c.evictions, NextSeq: c.nextSeq,
 	}
-	if c.maxEntries == 0 && c.maxBytes <= 0 {
-		return false, defaultMaxEntries, 0
-	}
-	if c.maxEntries == 0 {
-		return false, 0, c.maxBytes
-	}
-	if c.maxBytes <= 0 {
-		return false, c.maxEntries, 0
-	}
-	return false, c.maxEntries, c.maxBytes
 }
 
 func (c *boundedCache[V]) get(key string) (V, bool) {
-	if c.entries == nil {
-		var zero V
-		return zero, false
+	if c.entries != nil {
+		if entry, ok := c.entries[key]; ok {
+			return entry.val, true
+		}
 	}
-	entry, ok := c.entries[key]
-	if !ok {
-		var zero V
-		return zero, false
-	}
-	return entry.val, true
+	var zero V
+	return zero, false
 }
 
 func (c *boundedCache[V]) removeEntry(key string, approxBytes int64) {
 	delete(c.entries, key)
-	c.totalBytes -= approxBytes
-	if c.totalBytes < 0 || len(c.entries) == 0 {
+	if nb, err := coordcore.TryCacheAfterRemoveBytes(c.totalBytes, approxBytes, int64(len(c.entries))); err == nil {
+		c.totalBytes = nb
+	} else {
 		c.totalBytes = 0
 	}
 }
 
 func (c *boundedCache[V]) delete(key string) {
-	if c.entries == nil {
-		return
-	}
 	prev, ok := c.entries[key]
 	if !ok {
 		return
 	}
 	c.removeEntry(key, prev.approxBytes)
-	if len(c.entries) == 0 {
-		c.entries = nil
-		c.peakEntries = 0
-		c.order = nil
-		c.head = 0
-		return
-	}
 	c.compactIfNeeded()
 }
 
@@ -115,7 +93,6 @@ func (c *boundedCache[V]) evictOne(skipKey string) bool {
 			continue
 		}
 		if skipKey != "" && item.key == skipKey {
-			// Never self-evict on overwrite; re-tag and re-enqueue at tail.
 			c.nextSeq++
 			victim.seq = c.nextSeq
 			c.entries[skipKey] = victim
@@ -133,88 +110,66 @@ func (c *boundedCache[V]) put(key string, val V, meta checkpointMeta, approxByte
 	if approxBytes < 0 {
 		approxBytes = 0
 	}
-	disabled, effMaxEntries, effMaxBytes := c.effectiveLimits(defaultMaxEntries)
-	if disabled {
+	prev, existed := c.entries[key]
+	plan, err := coordcore.TryCachePlanPut(c.policyState(), int64(defaultMaxEntries), existed, existed && prev.meta.isNewerSQLThan(meta), prev.approxBytes, approxBytes)
+	if err != nil || plan.Action == 0 {
 		return
 	}
-
-	if prev, existed := c.entries[key]; existed {
-		if prev.meta.isNewerSQLThan(meta) {
-			return
-		}
-		if effMaxBytes > 0 && approxBytes > effMaxBytes {
-			c.removeEntry(key, prev.approxBytes)
-			c.evictions++
-			c.compactIfNeeded()
-			return
-		}
-		c.totalBytes += approxBytes - prev.approxBytes
-		if c.totalBytes < 0 {
-			c.totalBytes = 0
-		}
-		prev.val = val
-		prev.meta = meta
-		prev.approxBytes = approxBytes
+	switch plan.Action {
+	case 1:
+		delete(c.entries, key)
+		c.totalBytes = plan.NewTotalBytes
+		c.evictions = plan.NewEvictions
+	case 2:
+		c.totalBytes = plan.NewTotalBytes
+		prev.val, prev.meta, prev.approxBytes = val, meta, approxBytes
 		c.entries[key] = prev
-
-		for effMaxBytes > 0 && c.totalBytes > effMaxBytes {
+		for plan.EffMaxBytes > 0 && c.totalBytes > plan.EffMaxBytes {
 			if !c.evictOne(key) {
 				break
 			}
 		}
-		c.compactIfNeeded()
-		return
-	}
-
-	if effMaxBytes > 0 && approxBytes > effMaxBytes {
-		return
-	}
-	for (effMaxEntries > 0 && len(c.entries) >= effMaxEntries) ||
-		(effMaxBytes > 0 && c.totalBytes+approxBytes > effMaxBytes && len(c.entries) > 0) {
-		if !c.evictOne("") {
-			break
+	case 3:
+		for {
+			need, nerr := coordcore.TryCacheNeedsEviction(plan.EffMaxEntries, plan.EffMaxBytes, int64(len(c.entries)), c.totalBytes, approxBytes, true)
+			if nerr != nil || !need || !c.evictOne("") {
+				break
+			}
 		}
+		c.compactIfNeeded()
+		if c.entries == nil {
+			c.entries = make(map[string]boundedCacheEntry[V])
+		}
+		c.nextSeq++
+		c.entries[key] = boundedCacheEntry[V]{val: val, meta: meta, seq: c.nextSeq, approxBytes: approxBytes}
+		if len(c.entries) > c.peakEntries {
+			c.peakEntries = len(c.entries)
+		}
+		c.totalBytes += approxBytes
+		c.order = append(c.order, cacheOrderItem{key: key, seq: c.nextSeq})
+		return
 	}
-	c.compactIfNeeded()
-	if c.entries == nil {
-		c.entries = make(map[string]boundedCacheEntry[V])
+	if plan.NeedCompact {
+		c.compactIfNeeded()
 	}
-	c.nextSeq++
-	c.entries[key] = boundedCacheEntry[V]{
-		val:         val,
-		meta:        meta,
-		seq:         c.nextSeq,
-		approxBytes: approxBytes,
-	}
-	if len(c.entries) > c.peakEntries {
-		c.peakEntries = len(c.entries)
-	}
-	c.totalBytes += approxBytes
-	c.order = append(c.order, cacheOrderItem{key: key, seq: c.nextSeq})
 }
 
 func (c *boundedCache[V]) setLimits(maxEntries int, maxBytes int64, defaultMaxEntries int) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
-	c.maxEntries = maxEntries
-	c.maxBytes = maxBytes
-	disabled, effMaxEntries, effMaxBytes := c.effectiveLimits(defaultMaxEntries)
-	if disabled {
-		c.maxBytes = 0
-		if len(c.entries) > 0 {
-			c.evictions += int64(len(c.entries))
-		}
-		c.entries = nil
-		c.peakEntries = 0
-		c.order = nil
-		c.head = 0
-		c.totalBytes = 0
+	c.maxEntries, c.maxBytes = maxEntries, maxBytes
+	plan, err := coordcore.TryCachePlanSetLimits(c.policyState(), int64(maxEntries), maxBytes, int64(defaultMaxEntries))
+	if err != nil {
 		return
 	}
-	for (effMaxEntries > 0 && len(c.entries) > effMaxEntries) ||
-		(effMaxBytes > 0 && c.totalBytes > effMaxBytes && len(c.entries) > 0) {
-		if !c.evictOne("") {
+	if plan.Disabled {
+		c.maxBytes, c.evictions, c.entries, c.peakEntries, c.order, c.head, c.totalBytes = 0, plan.NewEvictions, nil, 0, nil, 0, 0
+		return
+	}
+	for {
+		need, nerr := coordcore.TryCacheNeedsEviction(plan.EffMaxEntries, plan.EffMaxBytes, int64(len(c.entries)), c.totalBytes, 0, false)
+		if nerr != nil || !need || !c.evictOne("") {
 			break
 		}
 	}
@@ -222,55 +177,41 @@ func (c *boundedCache[V]) setLimits(maxEntries int, maxBytes int64, defaultMaxEn
 }
 
 func (c *boundedCache[V]) compactIfNeeded() {
-	if len(c.entries) == 0 {
-		c.entries = nil
-		c.peakEntries = 0
-		c.order = nil
-		c.head = 0
+	plan, err := coordcore.TryCachePlanCompact(int64(len(c.entries)), int64(c.peakEntries), int64(c.head), int64(len(c.order)), int64(cap(c.order)))
+	if err != nil {
 		return
 	}
-	// Go maps never shrink bucket arrays after deletions; reallocate once live
-	// occupancy falls to <=25% of high-watermark above a small floor.
-	if c.peakEntries >= 64 && len(c.entries) <= c.peakEntries/4 {
+	if plan.ClearAll {
+		c.entries, c.peakEntries, c.order, c.head = nil, 0, nil, 0
+		return
+	}
+	if plan.ShrinkMap {
 		shrunk := make(map[string]boundedCacheEntry[V], len(c.entries))
 		for k, v := range c.entries {
 			shrunk[k] = v
 		}
-		c.entries = shrunk
-		c.peakEntries = len(shrunk)
+		c.entries, c.peakEntries = shrunk, len(shrunk)
 	}
-	if len(c.order) == 0 {
-		return
-	}
-	shrinkLimit := max(len(c.entries)*4, 256)
-	if c.head < cap(c.order)/2 &&
-		len(c.order)-c.head < max(len(c.entries)*2, 64) &&
-		cap(c.order) <= shrinkLimit {
+	if !plan.CompactOrder {
 		return
 	}
 	var compacted []cacheOrderItem
-	if cap(c.order) > shrinkLimit {
-		compacted = make([]cacheOrderItem, 0, max(len(c.entries)*2, 16))
+	if plan.ReallocOrder {
+		compacted = make([]cacheOrderItem, 0, int(plan.NewOrderCap))
 	} else {
 		compacted = c.order[:0]
 	}
 	for i := c.head; i < len(c.order); i++ {
-		item := c.order[i]
-		if entry, live := c.entries[item.key]; live && entry.seq == item.seq {
-			compacted = append(compacted, item)
+		if entry, live := c.entries[c.order[i].key]; live && entry.seq == c.order[i].seq {
+			compacted = append(compacted, c.order[i])
 		}
 	}
-	if cap(c.order) <= shrinkLimit {
+	if !plan.ReallocOrder {
 		clear(c.order[len(compacted):])
 	}
-	c.order = compacted
-	c.head = 0
+	c.order, c.head = compacted, 0
 }
 
 func (c *boundedCache[V]) stats() boundedCacheStats {
-	return boundedCacheStats{
-		entries:   int64(len(c.entries)),
-		bytes:     c.totalBytes,
-		evictions: c.evictions,
-	}
+	return boundedCacheStats{entries: int64(len(c.entries)), bytes: c.totalBytes, evictions: c.evictions}
 }

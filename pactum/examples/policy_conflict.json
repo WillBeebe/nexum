@@ -1,0 +1,28 @@
+{
+  "schema": "pactum-policy/v1",
+  "party_id": "orion-conflict",
+  "tools": {
+    "allowed": ["shell-exec"],
+    "required": ["shell-exec"]
+  },
+  "data_regions": ["ap-south"],
+  "budget": {
+    "currency": "USD",
+    "min_cents": 50000,
+    "max_cents": 90000
+  },
+  "completion_window": {
+    "earliest": "2026-12-25T00:00:00Z",
+    "latest": "2026-12-26T00:00:00Z",
+    "min_duration_seconds": 3600,
+    "max_duration_seconds": 7200
+  },
+  "review": {
+    "min_reviewers": 4,
+    "max_reviewers": 5,
+    "require_independent_witness": true,
+    "require_human_approval": true,
+    "allowed_modes": ["manual_audit"],
+    "required_modes": ["manual_audit"]
+  }
+}
