@@ -1,0 +1,27 @@
+generator gen_bounds
+  kind int_range
+  output Int64
+  min_int -16
+  max_int 256
+end
+
+property prop_wire_safe_int_bounds_check
+  forall n: Int64 from gen_bounds
+  invariant prop_wire_safe_int_bounds(n)
+  max_cases 64
+  shrink_max_steps 4
+end
+
+property prop_validation_field_bounds_check
+  forall n: Int64 from gen_bounds
+  invariant prop_validation_field_bounds(n)
+  max_cases 64
+  shrink_max_steps 4
+end
+
+scenario nexw5_lifecycle
+  entry sample_nexw5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_nexw5_lifecycle(0) "nexw5_lifecycle_ok"
+end

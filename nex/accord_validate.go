@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
 )
 
 func validAccordID(s string) bool {
@@ -30,66 +31,76 @@ func allowedBindingDisposition(d string) bool {
 	return len(d) <= 128 && govcore.AllowedBindingDisposition(d)
 }
 
-func (b OptionBinding) validateReason() string {
-	switch b.Kind {
-	case BindingProtocolSpecV3:
-		if b.ProtocolSpecV3 == nil {
-			return "OptionBinding(protocol_spec_v3) requires ProtocolSpecV3"
+func (b OptionBinding) evalBinding(v3Only bool) (nexw5.ReasonResult, error) {
+	kind := string(b.Kind)
+	if len(kind) > 64 {
+		kind = "__oversize__"
+	}
+	req := nexw5.OptionBindingReq{
+		V3Only: v3Only, Kind: kind, HasProtocolSpecV3: b.ProtocolSpecV3 != nil, HasTaskSpec: b.TaskSpec != nil,
+		DispositionEmpty: b.Disposition == "", ActionHashEmpty: b.ActionHash == "", ParametersHashEmpty: b.ParametersHash == "",
+		DispositionAllowed: allowedBindingDisposition(b.Disposition), ActionHashOk: protocolHash(b.ActionHash), ParametersHashOk: protocolHash(b.ParametersHash),
+	}
+	var embeddedErr error
+	if b.Kind == BindingProtocolSpecV3 && b.ProtocolSpecV3 != nil {
+		req.ProtocolV3Version = int64(b.ProtocolSpecV3.Version)
+		if b.TaskSpec == nil && b.Disposition == "" && b.ActionHash == "" && b.ParametersHash == "" && b.ProtocolSpecV3.Version == ProtocolVersionV3 {
+			embeddedErr = b.ProtocolSpecV3.Validate()
+			req.ProtocolV3Valid = embeddedErr == nil
 		}
-		if b.TaskSpec != nil || b.Disposition != "" || b.ActionHash != "" || b.ParametersHash != "" {
-			return "OptionBinding(protocol_spec_v3) must not set TaskSpec, Disposition, ActionHash, or ParametersHash"
+	}
+	if b.Kind == BindingTaskSpec && b.TaskSpec != nil {
+		req.TaskSpecStringsOk, req.TaskSpecGoalIdOk = validTaskSpecStrings(*b.TaskSpec), protocolHash(b.TaskSpec.GoalID)
+		if b.ProtocolSpecV3 == nil && b.Disposition == "" && b.ActionHash == "" && b.ParametersHash == "" && req.TaskSpecStringsOk && req.TaskSpecGoalIdOk {
+			embeddedErr = b.TaskSpec.validate(b.TaskSpec.GoalID)
+			req.TaskSpecValid = embeddedErr == nil
 		}
-		if b.ProtocolSpecV3.Version != ProtocolVersionV3 {
-			return fmt.Sprintf("OptionBinding(protocol_spec_v3) requires ProtocolVersionV3 (got %d)", b.ProtocolSpecV3.Version)
-		}
-		if err := b.ProtocolSpecV3.Validate(); err != nil {
-			return fmt.Sprintf("invalid embedded ProtocolSpecV3: %v", err)
-		}
+	}
+	res, err := nexw5.TryValidateOptionBinding(req)
+	if err != nil {
+		return nexw5.ReasonResult{Code: 15}, nil
+	}
+	return res, embeddedErr
+}
+
+func (b OptionBinding) reasonForResult(res nexw5.ReasonResult, embeddedErr error) string {
+	if res.Ok {
 		return ""
-	case BindingTaskSpec:
-		if b.TaskSpec == nil {
-			return "OptionBinding(task_spec) requires TaskSpec"
-		}
-		if b.ProtocolSpecV3 != nil || b.Disposition != "" || b.ActionHash != "" || b.ParametersHash != "" {
-			return "OptionBinding(task_spec) must not set ProtocolSpecV3, Disposition, ActionHash, or ParametersHash"
-		}
-		if !validTaskSpecStrings(*b.TaskSpec) {
-			return "OptionBinding(task_spec) contains invalid UTF-8 or NUL bytes"
-		}
-		if !protocolHash(b.TaskSpec.GoalID) {
-			return "OptionBinding(task_spec) TaskSpec.GoalID must be a 64-char lowercase hex SHA-256"
-		}
-		if err := b.TaskSpec.validate(b.TaskSpec.GoalID); err != nil {
-			return fmt.Sprintf("invalid embedded TaskSpec: %v", err)
-		}
-		return ""
-	case BindingDisposition:
-		if b.ProtocolSpecV3 != nil || b.TaskSpec != nil {
-			return "OptionBinding(disposition) must not set ProtocolSpecV3 or TaskSpec"
-		}
-		if !allowedBindingDisposition(b.Disposition) {
-			return fmt.Sprintf("invalid OptionBinding.Disposition %s (allowed: continue, retry, renegotiate, refuse, hold, remediate)", shortQuote(b.Disposition))
-		}
-		if !protocolHash(b.ActionHash) {
-			return "OptionBinding(disposition) ActionHash must be a 64-char lowercase hex SHA-256"
-		}
-		if b.ParametersHash != "" && !protocolHash(b.ParametersHash) {
-			return "OptionBinding(disposition) ParametersHash must be a 64-char lowercase hex SHA-256 when set"
-		}
-		return ""
+	}
+	if res.Reason != "" {
+		return res.Reason
+	}
+	switch res.Code {
+	case 4:
+		return fmt.Sprintf("OptionBinding(protocol_spec_v3) requires ProtocolVersionV3 (got %d)", b.ProtocolSpecV3.Version)
+	case 5:
+		return fmt.Sprintf("invalid embedded ProtocolSpecV3: %v", embeddedErr)
+	case 10:
+		return fmt.Sprintf("invalid embedded TaskSpec: %v", embeddedErr)
+	case 12:
+		return fmt.Sprintf("invalid OptionBinding.Disposition %s (allowed: continue, retry, renegotiate, refuse, hold, remediate)", shortQuote(b.Disposition))
 	default:
 		return fmt.Sprintf("unknown OptionBinding.Kind %s", shortQuote(string(b.Kind)))
 	}
+}
+
+func (b OptionBinding) validateReason() string {
+	res, embeddedErr := b.evalBinding(false)
+	return b.reasonForResult(res, embeddedErr)
 }
 
 // validateOptionBindingV3Only validates native V3 option bindings
 // (BindingProtocolSpecV3, BindingTaskSpec, BindingDisposition), rejecting
 // retired or unknown binding kinds fail-closed.
 func validateOptionBindingV3Only(b OptionBinding) error {
-	if b.Kind == BindingKind("protocol_spec") {
-		return fmt.Errorf("%w: V2 protocol_spec binding is retired on V3", ErrAccordBinding)
+	res, embeddedErr := b.evalBinding(true)
+	if res.Ok {
+		return nil
 	}
-	return b.validate()
+	if res.Code == 1 {
+		return fmt.Errorf("%w: %s", ErrAccordBinding, res.Reason)
+	}
+	return fmt.Errorf("%w: %s", ErrAccordSpec, b.reasonForResult(res, embeddedErr))
 }
 
 func validateAccordOptionV3Only(opt AccordOption, evidenceByID map[string]EvidenceSlot, roleVoterCount, roleVoterWeight map[string]uint64) error {

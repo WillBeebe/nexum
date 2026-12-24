@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
 	"github.com/WillBeebe/nexum/v3/nex/internal/nexpolicy"
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
 )
 
 // Disposition values identify allowed post-protocol return dispositions and
@@ -164,36 +164,31 @@ type ExecutionAttestation struct {
 	MetadataHash   string `json:"metadata_hash,omitempty"`
 }
 
+func toNexw5AttestationField(s string) nexw5.AttestationFieldSpec {
+	ok := utf8.ValidString(s)
+	return nexw5.AttestationFieldSpec{ValidUtf8: ok, ByteLen: int64(len(s)), Sample: boundedUTF8Sample(s, 128, ok)}
+}
+
 func validAttestationField(s string) bool {
-	if len(s) > 128 || !utf8.ValidString(s) {
-		return false
-	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	return true
+	f := toNexw5AttestationField(s)
+	ok, err := nexw5.TryValidAttestationField(f.ValidUtf8, f.ByteLen, f.Sample)
+	return err == nil && ok
 }
 
 func validateExecutionAttestation(att *ExecutionAttestation) error {
 	if att == nil {
 		return nil
 	}
-	if !validAttestationField(att.ProviderFamily) {
-		return fmt.Errorf("%w: ExecutionAttestation.ProviderFamily must be <= 128 printable valid UTF-8 bytes", ErrProtocolEvidence)
+	res, err := nexw5.TryValidateExecutionAttestation(nexw5.ExecutionAttestationReq{
+		ProviderFamily: toNexw5AttestationField(att.ProviderFamily), ModelId: toNexw5AttestationField(att.ModelID),
+		CostTier: toNexw5AttestationField(att.CostTier), MetadataHash: toNexw5AttestationField(att.MetadataHash),
+		MetadataHashHexOk: protocolHash(att.MetadataHash),
+	})
+	if err != nil {
+		return fmt.Errorf("%w: ExecutionAttestation validation failed", ErrProtocolEvidence)
 	}
-	if !validAttestationField(att.ModelID) {
-		return fmt.Errorf("%w: ExecutionAttestation.ModelID must be <= 128 printable valid UTF-8 bytes", ErrProtocolEvidence)
-	}
-	if !validAttestationField(att.CostTier) {
-		return fmt.Errorf("%w: ExecutionAttestation.CostTier must be <= 128 printable valid UTF-8 bytes", ErrProtocolEvidence)
-	}
-	if !validAttestationField(att.MetadataHash) {
-		return fmt.Errorf("%w: ExecutionAttestation.MetadataHash must be <= 128 printable valid UTF-8 bytes", ErrProtocolEvidence)
-	}
-	if att.MetadataHash != "" && !protocolHash(att.MetadataHash) {
-		return fmt.Errorf("%w: ExecutionAttestation.MetadataHash must be a 64-char lowercase hex SHA-256", ErrProtocolEvidence)
+	if !res.Ok {
+		return fmt.Errorf("%w: %s", ErrProtocolEvidence, res.Reason)
 	}
 	return nil
 }
@@ -214,21 +209,39 @@ type ArtifactRef struct {
 	MediaType string
 }
 
-func validateArtifactRefReason(a ArtifactRef) string {
-	if !protocolHash(a.Digest) {
+func toNexw5ArtifactRefReq(a ArtifactRef) nexw5.ArtifactRefReq {
+	utf8OK := utf8.ValidString(a.MediaType)
+	mimeOK := false
+	if len(a.MediaType) <= 255 && utf8OK {
+		mediaType, _, err := mime.ParseMediaType(a.MediaType)
+		mimeOK = err == nil && strings.Contains(mediaType, "/")
+	}
+	return nexw5.ArtifactRefReq{DigestHexOk: protocolHash(a.Digest), Size: a.Size, MediaTypeLen: int64(len(a.MediaType)), MediaTypeUtf8Ok: utf8OK, MimeOk: mimeOK}
+}
+
+func artifactRefReasonFromCode(code int64, a ArtifactRef) string {
+	switch code {
+	case 0:
+		return ""
+	case 1:
 		return "ArtifactRef.Digest must be a 64-char lowercase hex SHA-256"
-	}
-	if a.Size >= math.MaxInt64 {
+	case 2:
 		return fmt.Sprintf("ArtifactRef.Size (%d) exceeds maximum", a.Size)
-	}
-	if len(a.MediaType) > 255 || !utf8.ValidString(a.MediaType) {
+	case 3:
 		return "ArtifactRef.MediaType must be <= 255 valid UTF-8 bytes"
-	}
-	mediaType, _, err := mime.ParseMediaType(a.MediaType)
-	if err != nil || !strings.Contains(mediaType, "/") {
+	case 4:
 		return fmt.Sprintf("ArtifactRef.MediaType %s is not a valid MIME type", shortQuote(a.MediaType))
+	default:
+		return "ArtifactRef validation failed"
 	}
-	return ""
+}
+
+func validateArtifactRefReason(a ArtifactRef) string {
+	code, err := nexw5.TryValidateArtifactRef(toNexw5ArtifactRefReq(a))
+	if err != nil {
+		return "ArtifactRef validation failed"
+	}
+	return artifactRefReasonFromCode(code, a)
 }
 
 // Validate checks structural invariants on a.
@@ -276,41 +289,73 @@ type EvidenceManifest struct {
 	Claims          []string
 }
 
+func toNexw5NamedArtifactEntries(artifacts []NamedArtifact) []nexw5.NamedArtifactEntry {
+	if len(artifacts) > 64 {
+		return nil
+	}
+	entries := make([]nexw5.NamedArtifactEntry, len(artifacts))
+	for i, a := range artifacts {
+		ok := utf8.ValidString(a.Name)
+		entries[i] = nexw5.NamedArtifactEntry{NameValidUtf8: ok, NameLen: int64(len(a.Name)), Name: boundedUTF8Sample(a.Name, 128, ok), RefReq: toNexw5ArtifactRefReq(a.Ref)}
+	}
+	return entries
+}
+
+func mapNamedArtifactsErr(field string, artifacts []NamedArtifact, code, idx, refCode int64) error {
+	switch code {
+	case 1:
+		return fmt.Errorf("%w: %s count (%d) exceeds maximum 64", ErrProtocolEvidence, field, len(artifacts))
+	case 2:
+		return fmt.Errorf("%w: %s[%d].Name must be 1..128 valid UTF-8 bytes", ErrProtocolEvidence, field, idx)
+	case 3:
+		return fmt.Errorf("%w: duplicate artifact name %q in %s", ErrProtocolEvidence, artifacts[idx].Name, field)
+	case 4:
+		return fmt.Errorf("%w: %s[%q]: %s", ErrProtocolEvidence, field, artifacts[idx].Name, artifactRefReasonFromCode(refCode, artifacts[idx].Ref))
+	default:
+		return fmt.Errorf("%w: %s validation failed", ErrProtocolEvidence, field)
+	}
+}
+
 // Validate checks structural invariants on m.
 func (m EvidenceManifest) Validate() error {
-	if !protocolHash(m.MethodHash) {
+	var claims []nexw5.HashSliceEntry
+	if len(m.Claims) <= 64 {
+		claims = toNexw5HashSliceEntries(m.Claims)
+	}
+	res, err := nexw5.TryValidateEvidenceManifest(nexw5.EvidenceManifestReq{
+		MethodHashOk: protocolHash(m.MethodHash), ClaimsTotal: int64(len(m.Claims)), Claims: claims,
+		InputsTotal: int64(len(m.Inputs)), Inputs: toNexw5NamedArtifactEntries(m.Inputs),
+		OutputsTotal: int64(len(m.Outputs)), Outputs: toNexw5NamedArtifactEntries(m.Outputs),
+	})
+	if err != nil {
+		return fmt.Errorf("%w: EvidenceManifest validation failed", ErrProtocolEvidence)
+	}
+	if res.Ok {
+		return nil
+	}
+	switch res.Section {
+	case 1:
 		return fmt.Errorf("%w: EvidenceManifest.MethodHash must be a 64-char lowercase hex SHA-256", ErrProtocolEvidence)
-	}
-	if !uniqueStrings(m.Claims, 64, protocolHash) {
+	case 2:
 		return fmt.Errorf("%w: EvidenceManifest.Claims must contain at most 64 unique SHA-256 hashes", ErrProtocolEvidence)
+	case 3:
+		return mapNamedArtifactsErr("EvidenceManifest.Inputs", m.Inputs, res.Code, res.FailIndex, res.RefCode)
+	case 4:
+		return mapNamedArtifactsErr("EvidenceManifest.Outputs", m.Outputs, res.Code, res.FailIndex, res.RefCode)
+	default:
+		return fmt.Errorf("%w: EvidenceManifest validation failed", ErrProtocolEvidence)
 	}
-	if err := validateNamedArtifacts("EvidenceManifest.Inputs", m.Inputs); err != nil {
-		return err
-	}
-	if err := validateNamedArtifacts("EvidenceManifest.Outputs", m.Outputs); err != nil {
-		return err
-	}
-	return nil
 }
 
 func validateNamedArtifacts(field string, artifacts []NamedArtifact) error {
-	if len(artifacts) > 64 {
-		return fmt.Errorf("%w: %s count (%d) exceeds maximum 64", ErrProtocolEvidence, field, len(artifacts))
+	res, err := nexw5.TryValidateNamedArtifacts(toNexw5NamedArtifactEntries(artifacts), int64(len(artifacts)))
+	if err != nil {
+		return fmt.Errorf("%w: %s validation failed", ErrProtocolEvidence, field)
 	}
-	names := map[string]bool{}
-	for i, a := range artifacts {
-		if len(a.Name) == 0 || len(a.Name) > 128 || !utf8.ValidString(a.Name) {
-			return fmt.Errorf("%w: %s[%d].Name must be 1..128 valid UTF-8 bytes", ErrProtocolEvidence, field, i)
-		}
-		if names[a.Name] {
-			return fmt.Errorf("%w: duplicate artifact name %q in %s", ErrProtocolEvidence, a.Name, field)
-		}
-		if reason := validateArtifactRefReason(a.Ref); reason != "" {
-			return fmt.Errorf("%w: %s[%q]: %s", ErrProtocolEvidence, field, a.Name, reason)
-		}
-		names[a.Name] = true
+	if res.Ok {
+		return nil
 	}
-	return nil
+	return mapNamedArtifactsErr(field, artifacts, res.Code, res.FailIndex, res.RefCode)
 }
 
 var (

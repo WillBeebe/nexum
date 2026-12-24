@@ -15,8 +15,10 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/internal/consensus"
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
 )
 
 // QuorumMode selects the fault-tolerance quorum formula for an AuthorityCluster.
@@ -508,16 +510,15 @@ const (
 )
 
 func (d CheckpointDomain) validEntryDomain() bool {
-	switch d {
-	case CheckpointProtocol, CheckpointAccord, CheckpointGoal:
-		return true
-	default:
-		return false
-	}
+	s := string(d)
+	ok, err := nexw5.TryValidCheckpointEntryDomain(boundedUTF8Sample(s, 32, utf8.ValidString(s)))
+	return len(s) <= 32 && err == nil && ok
 }
 
 func (d CheckpointDomain) validPayloadDomain() bool {
-	return d.validEntryDomain() || d == CheckpointBundle
+	s := string(d)
+	ok, err := nexw5.TryValidCheckpointPayloadDomain(boundedUTF8Sample(s, 32, utf8.ValidString(s)))
+	return len(s) <= 32 && err == nil && ok
 }
 
 // StateRootEntry anchors one Nexum Protocol, Accord, or Goal object ID to its cryptographic Head.
@@ -591,35 +592,45 @@ func ComputeCheckpointPayloadHash(payload CheckpointPayload) (string, Checkpoint
 	return encodeDigestHex(sum), canon, nil
 }
 
+func fromNexw5StateRootEntries(src []nexw5.StateRootEntrySpec) []StateRootEntry {
+	out := make([]StateRootEntry, len(src))
+	for i, e := range src {
+		out[i] = StateRootEntry{Domain: CheckpointDomain(e.Domain), ObjectID: e.ObjectId, Head: e.Head}
+	}
+	return out
+}
+
 // ComputeCumulativeStateRoot computes the deterministic cumulative state root hash
 // over sorted (Domain, ObjectID -> Head) Nexum checkpoint anchors.
 func ComputeCumulativeStateRoot(entries []StateRootEntry) (string, error) {
 	if len(entries) == 0 {
 		return emptyStateRoot, nil
 	}
-	sortedStrict := true
-	for i, e := range entries {
+	if len(entries) <= maxCheckpointEntriesPerLog {
+		res, err := nexw5.TryCanonicalizeStateRootEntries(toNexw5StateRootEntries(entries))
+		if err != nil {
+			return "", ErrInvalidCheckpointPayload
+		}
+		if !res.Ok {
+			if res.Code == 7 {
+				dup := res.SortedEntries[res.FailIndex]
+				return "", fmt.Errorf("%w: duplicate state root entry (%s, %s)", ErrInvalidCheckpointPayload, dup.Domain, dup.ObjectId)
+			}
+			return "", ErrInvalidCheckpointPayload
+		}
+		return hashSortedStateRootEntries(nil, fromNexw5StateRootEntries(res.SortedEntries)), nil
+	}
+	sorted := slices.Clone(entries)
+	for _, e := range sorted {
 		if !e.Domain.validEntryDomain() || !validStateRootHex(e.ObjectID) || !validStateRootHex(e.Head) {
 			return "", ErrInvalidCheckpointPayload
 		}
-		if i > 0 {
-			c := compareStateRootEntries(entries[i-1], e)
-			if c == 0 {
-				return "", fmt.Errorf("%w: duplicate state root entry (%s, %s)", ErrInvalidCheckpointPayload, e.Domain, e.ObjectID)
-			}
-			if c > 0 {
-				sortedStrict = false
-			}
-		}
 	}
-	sorted := entries
-	if !sortedStrict {
-		sorted = slices.Clone(entries)
+	if !stateRootEntriesStrictlySorted(sorted) {
 		slices.SortFunc(sorted, compareStateRootEntries)
 		for i := 1; i < len(sorted); i++ {
-			e := sorted[i]
-			if sorted[i-1].Domain == e.Domain && sorted[i-1].ObjectID == e.ObjectID {
-				return "", fmt.Errorf("%w: duplicate state root entry (%s, %s)", ErrInvalidCheckpointPayload, e.Domain, e.ObjectID)
+			if sorted[i-1].Domain == sorted[i].Domain && sorted[i-1].ObjectID == sorted[i].ObjectID {
+				return "", fmt.Errorf("%w: duplicate state root entry (%s, %s)", ErrInvalidCheckpointPayload, sorted[i].Domain, sorted[i].ObjectID)
 			}
 		}
 	}
@@ -967,17 +978,27 @@ func (l *ReplicatedAuthorityLog) ApplyCertifiedCheckpoint(cp CertifiedCheckpoint
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if uint64(len(l.entries)) != l.cluster.Height() {
+	var lastView uint64
+	if len(l.entries) > 0 {
+		lastView = l.entries[len(l.entries)-1].Commit.View
+	}
+	progCode, err := nexw5.TryCheckCertifiedCheckpointProgression(nexw5.CertifiedCheckpointProgressionReq{
+		LogLen: uint64(len(l.entries)), ClusterHeight: l.cluster.Height(), CommitHeight: cp.Commit.Height,
+		PrevHashMatches: cp.Commit.PrevCommitHash == l.cluster.HeadHash(), HasLastEntry: len(l.entries) > 0,
+		CommitView: cp.Commit.View, LastView: lastView,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: checkpoint progression validation failed", ErrCheckpointMismatch)
+	}
+	switch progCode {
+	case 1:
 		return fmt.Errorf("%w: log length %d diverges from cluster height %d", ErrCheckpointMismatch, len(l.entries), l.cluster.Height())
-	}
-	if cp.Commit.Height != l.cluster.Height()+1 {
+	case 2:
 		return fmt.Errorf("%w: checkpoint height %d != expected %d", ErrStaleHeight, cp.Commit.Height, l.cluster.Height()+1)
-	}
-	if cp.Commit.PrevCommitHash != l.cluster.HeadHash() {
+	case 3:
 		return fmt.Errorf("%w: prev_commit_hash mismatch", ErrPrevCommitMismatch)
-	}
-	if len(l.entries) > 0 && cp.Commit.View < l.entries[len(l.entries)-1].Commit.View {
-		return fmt.Errorf("%w: commit view %d < last committed view %d", ErrStaleView, cp.Commit.View, l.entries[len(l.entries)-1].Commit.View)
+	case 4:
+		return fmt.Errorf("%w: commit view %d < last committed view %d", ErrStaleView, cp.Commit.View, lastView)
 	}
 
 	nextRoots := mergeSortedStateRoots(l.scratchRoots, l.sortedRoots, canon.Entries)
@@ -1018,11 +1039,13 @@ func (l *ReplicatedAuthorityLog) CommitProtocolV3Index(idx ProtocolV3DerivedInde
 		return CertifiedCheckpoint{}, ErrInvalidCheckpointPayload
 	}
 	head := idx.TerminalHead
-	if head == "" {
+	if sel, err := nexw5.TrySelectProtocolV3AnchorHead(boundedUTF8Sample(idx.TerminalHead, 64, true), boundedUTF8Sample(idx.TranscriptDigest, 64, true), boundedUTF8Sample(idx.SpecDigest, 64, true)); err == nil && len(idx.TerminalHead) <= 64 && len(idx.TranscriptDigest) <= 64 && len(idx.SpecDigest) <= 64 {
+		head = sel
+	} else if head == "" {
 		head = idx.TranscriptDigest
-	}
-	if head == "" {
-		head = idx.SpecDigest
+		if head == "" {
+			head = idx.SpecDigest
+		}
 	}
 	return l.CommitCheckpoint(CheckpointPayload{
 		Domain: CheckpointProtocol,
@@ -1145,7 +1168,7 @@ func readAuthorityWALFrames(store *Store, storeID, walPath string, startSeq uint
 			return nil, true, ErrCorruptStore
 		}
 		frameLen := binary.BigEndian.Uint32(hdr[4:8])
-		if int(frameLen) < minPayload || int(frameLen) > maxCheckpoint {
+		if ok, err := nexw5.TryCheckAuthorityWalFrameLen(int64(frameLen), int64(minPayload), int64(maxCheckpoint)); err != nil || !ok {
 			return nil, true, ErrCorruptStore
 		}
 		frame := make([]byte, int(frameLen))
@@ -1352,51 +1375,56 @@ func hashSortedStateRootEntries(bufPtr *[]byte, entries []StateRootEntry) string
 	return encodeDigestHex(sum)
 }
 
-func canonicalizeCheckpointPayload(payload CheckpointPayload) (CheckpointPayload, error) {
-	if !payload.Domain.validPayloadDomain() {
-		return CheckpointPayload{}, fmt.Errorf("%w: unsupported domain %q", ErrInvalidCheckpointPayload, string(payload.Domain))
+func safeCheckpointDomain(d CheckpointDomain) string {
+	if s := string(d); len(s) <= 32 && utf8.ValidString(s) {
+		return s
 	}
-	if len(payload.Entries) == 0 || len(payload.Entries) > maxCheckpointEntriesPerLog {
-		return CheckpointPayload{}, fmt.Errorf("%w: entries count %d out of bounds [1,%d]", ErrInvalidCheckpointPayload, len(payload.Entries), maxCheckpointEntriesPerLog)
-	}
-	if payload.SummaryHash != "" && !validStateRootHex(payload.SummaryHash) {
-		return CheckpointPayload{}, fmt.Errorf("%w: invalid summary_hash", ErrInvalidCheckpointPayload)
-	}
-	entries := slices.Clone(payload.Entries)
-	sortedStrict := true
+	return "__invalid__"
+}
+
+func toNexw5StateRootEntries(entries []StateRootEntry) []nexw5.StateRootEntrySpec {
+	specs := make([]nexw5.StateRootEntrySpec, len(entries))
 	for i, e := range entries {
-		if !e.Domain.validEntryDomain() {
-			return CheckpointPayload{}, fmt.Errorf("%w: invalid entry domain %q", ErrInvalidCheckpointPayload, string(e.Domain))
+		objOK, headOK := validStateRootHex(e.ObjectID), validStateRootHex(e.Head)
+		specs[i] = nexw5.StateRootEntrySpec{
+			Domain: safeCheckpointDomain(e.Domain), ObjectId: boundedUTF8Sample(e.ObjectID, 64, objOK),
+			Head: boundedUTF8Sample(e.Head, 64, headOK), ObjectIdHexOk: objOK, HeadHexOk: headOK,
 		}
-		if payload.Domain != CheckpointBundle && e.Domain != payload.Domain {
-			return CheckpointPayload{}, fmt.Errorf("%w: entry domain %q does not match payload domain %q", ErrInvalidCheckpointPayload, string(e.Domain), string(payload.Domain))
-		}
-		if !validStateRootHex(e.ObjectID) || !validStateRootHex(e.Head) {
+	}
+	return specs
+}
+
+func canonicalizeCheckpointPayload(payload CheckpointPayload) (CheckpointPayload, error) {
+	var specs []nexw5.StateRootEntrySpec
+	if len(payload.Entries) > 0 && len(payload.Entries) <= maxCheckpointEntriesPerLog {
+		specs = toNexw5StateRootEntries(payload.Entries)
+	}
+	res, err := nexw5.TryCanonicalizeCheckpointPayload(safeCheckpointDomain(payload.Domain), payload.SummaryHash == "", validStateRootHex(payload.SummaryHash), int64(len(payload.Entries)), specs)
+	if err != nil {
+		return CheckpointPayload{}, fmt.Errorf("%w: checkpoint payload validation failed", ErrInvalidCheckpointPayload)
+	}
+	if !res.Ok {
+		switch res.Code {
+		case 1:
+			return CheckpointPayload{}, fmt.Errorf("%w: unsupported domain %q", ErrInvalidCheckpointPayload, string(payload.Domain))
+		case 2:
+			return CheckpointPayload{}, fmt.Errorf("%w: entries count %d out of bounds [1,%d]", ErrInvalidCheckpointPayload, len(payload.Entries), maxCheckpointEntriesPerLog)
+		case 3:
+			return CheckpointPayload{}, fmt.Errorf("%w: invalid summary_hash", ErrInvalidCheckpointPayload)
+		case 4:
+			return CheckpointPayload{}, fmt.Errorf("%w: invalid entry domain %q", ErrInvalidCheckpointPayload, string(payload.Entries[res.FailIndex].Domain))
+		case 5:
+			return CheckpointPayload{}, fmt.Errorf("%w: entry domain %q does not match payload domain %q", ErrInvalidCheckpointPayload, string(payload.Entries[res.FailIndex].Domain), string(payload.Domain))
+		case 6:
 			return CheckpointPayload{}, fmt.Errorf("%w: entry object_id and head must be lowercase SHA-256 hex digests", ErrInvalidCheckpointPayload)
-		}
-		if i > 0 {
-			c := compareStateRootEntries(entries[i-1], e)
-			if c == 0 {
-				return CheckpointPayload{}, fmt.Errorf("%w: duplicate entry (%s, %s)", ErrInvalidCheckpointPayload, e.Domain, e.ObjectID)
-			}
-			if c > 0 {
-				sortedStrict = false
-			}
+		case 7:
+			dup := res.SortedEntries[res.FailIndex]
+			return CheckpointPayload{}, fmt.Errorf("%w: duplicate entry (%s, %s)", ErrInvalidCheckpointPayload, dup.Domain, dup.ObjectId)
+		default:
+			return CheckpointPayload{}, ErrInvalidCheckpointPayload
 		}
 	}
-	if !sortedStrict {
-		slices.SortFunc(entries, compareStateRootEntries)
-		for i := 1; i < len(entries); i++ {
-			if entries[i-1].Domain == entries[i].Domain && entries[i-1].ObjectID == entries[i].ObjectID {
-				return CheckpointPayload{}, fmt.Errorf("%w: duplicate entry (%s, %s)", ErrInvalidCheckpointPayload, entries[i].Domain, entries[i].ObjectID)
-			}
-		}
-	}
-	return CheckpointPayload{
-		Domain:      payload.Domain,
-		Entries:     entries,
-		SummaryHash: payload.SummaryHash,
-	}, nil
+	return CheckpointPayload{Domain: payload.Domain, Entries: fromNexw5StateRootEntries(res.SortedEntries), SummaryHash: payload.SummaryHash}, nil
 }
 
 func compareStateRootEntries(a, b StateRootEntry) int {
@@ -1407,9 +1435,17 @@ func compareStateRootEntries(a, b StateRootEntry) int {
 }
 
 func stateRootEntriesStrictlySorted(entries []StateRootEntry) bool {
-	for i := 1; i < len(entries); i++ {
-		if compareStateRootEntries(entries[i-1], entries[i]) >= 0 {
+	if len(entries) <= 1 {
+		return true
+	}
+	for start := 0; start < len(entries)-1; start += maxCheckpointEntriesPerLog - 1 {
+		end := min(start+maxCheckpointEntriesPerLog, len(entries))
+		ok, err := nexw5.TryStateRootEntriesStrictlySorted(toNexw5StateRootEntries(entries[start:end]))
+		if err != nil || !ok {
 			return false
+		}
+		if end == len(entries) {
+			break
 		}
 	}
 	return true

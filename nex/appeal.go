@@ -1,11 +1,12 @@
 package nex
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
+	"unicode/utf8"
 
-	"github.com/WillBeebe/nexum/v3/nex/internal/govcore"
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
 )
 
 const (
@@ -85,8 +86,8 @@ type AppealDecision struct {
 // derives exclusions from the original task authority and protocol participants,
 // and constructs the appeal's immutable native V3 PublicAccordV3Spec.
 func BuildAppealAccordSpec(c AppealCase, handoff TaskHandoffV3) (PublicAccordV3Spec, error) {
-	if !validAccordID(c.Nonce) || !validAccordText(c.Dispute) || len(c.Panel) == 0 || len(c.Panel) >= maxAccordParticipants ||
-		len(c.InterestedParties) > maxAccordParticipants || c.Rules.Quorum == 0 {
+	preOK, err := nexw5.TryCheckAppealCasePre(validAccordID(c.Nonce), validAccordText(c.Dispute), int64(len(c.Panel)), int64(len(c.InterestedParties)), c.Rules.Quorum)
+	if err != nil || !preOK {
 		return PublicAccordV3Spec{}, ErrAppealCase
 	}
 	result, fact, err := VerifyTaskHandoffV3(handoff, TaskHandoffV3Pins{
@@ -97,58 +98,87 @@ func BuildAppealAccordSpec(c AppealCase, handoff TaskHandoffV3) (PublicAccordV3S
 	if err != nil {
 		return PublicAccordV3Spec{}, fmt.Errorf("%w: %w", ErrAppealCase, err)
 	}
-	excludedIDs := map[string]bool{handoff.Task.Authority.ID(): true, handoff.Claim.WorkerID: true}
-	excludedKeys := map[string]bool{string(handoff.Task.Authority.Signing): true}
+	excludedIDs := []string{handoff.Task.Authority.ID(), handoff.Claim.WorkerID}
+	excludedKeys := []string{hex.EncodeToString(handoff.Task.Authority.Signing)}
 	for _, group := range [][]Public{handoff.Spec.Participants, c.InterestedParties} {
 		for _, party := range group {
 			if err := party.Validate(); err != nil {
 				return PublicAccordV3Spec{}, fmt.Errorf("%w: invalid excluded identity", ErrAppealCase)
 			}
-			excludedIDs[party.ID()] = true
-			excludedKeys[string(party.Signing)] = true
+			excludedIDs = append(excludedIDs, party.ID())
+			excludedKeys = append(excludedKeys, hex.EncodeToString(party.Signing))
+		}
+	}
+	panelEntries := make([]nexw5.AppealPanelEntry, len(c.Panel))
+	for i, reviewer := range c.Panel {
+		pub := reviewer.Identity
+		valid := pub.Validate() == nil
+		id, skHex := "", ""
+		if valid {
+			id, skHex = pub.ID(), hex.EncodeToString(pub.Signing)
+		}
+		panelEntries[i] = nexw5.AppealPanelEntry{ActorId: id, SigningHex: skHex, PubValid: valid, Weight: reviewer.Weight}
+	}
+	resolverValid := c.Resolver.Validate() == nil
+	resolverID, resolverKeyHex := "", ""
+	if resolverValid {
+		resolverID, resolverKeyHex = c.Resolver.ID(), hex.EncodeToString(c.Resolver.Signing)
+	}
+	artSlot := c.ArtifactSlot
+	if len(artSlot) > 128 || !utf8.ValidString(artSlot) {
+		artSlot = "__oversize__"
+	}
+	resArts := make([]nexw5.NamedDigestPair, 0, len(result.Artifacts))
+	for _, a := range result.Artifacts {
+		if len(resArts) < 256 && len(a.Slot) <= 128 && len(a.Digest) <= 64 {
+			resArts = append(resArts, nexw5.NamedDigestPair{Name: a.Slot, Digest: a.Digest})
+		}
+	}
+	tbIn := string(c.Rules.TieBreak)
+	tbPreserved := false
+	if len(tbIn) > 32 || !utf8.ValidString(tbIn) {
+		tbIn = "__custom__"
+		tbPreserved = true
+	}
+	plan, err := nexw5.TryEvalAppealCasePanel(nexw5.AppealCasePanelReq{
+		ExcludedIds: excludedIDs, ExcludedSigningHexes: excludedKeys, Panel: panelEntries,
+		ResolverId: resolverID, ResolverSigningHex: resolverKeyHex, ResolverPubValid: resolverValid,
+		ArtifactSlot: artSlot, ResultArtifacts: resArts, TieBreak: tbIn,
+		MinWinningVotes: c.Rules.MinWinningVotes, MinWinningWeight: c.Rules.MinWinningWeight,
+	})
+	if err != nil {
+		return PublicAccordV3Spec{}, ErrAppealCase
+	}
+	if !plan.Ok {
+		switch plan.Code {
+		case 2:
+			return PublicAccordV3Spec{}, fmt.Errorf("%w: invalid panel identity", ErrAppealCase)
+		case 3:
+			return PublicAccordV3Spec{}, ErrAppealConflict
+		case 4:
+			return PublicAccordV3Spec{}, fmt.Errorf("%w: invalid resolver identity", ErrAppealCase)
+		case 5:
+			return PublicAccordV3Spec{}, fmt.Errorf("%w: disputed artifact slot is absent", ErrAppealCase)
+		default:
+			return PublicAccordV3Spec{}, ErrAppealCase
 		}
 	}
 
 	participants := make([]Public, 0, len(c.Panel)+1)
 	voters := make([]TwoPhaseVoter, 0, len(c.Panel))
 	scope := "appeal/" + c.TaskID
-	for _, reviewer := range c.Panel {
-		pub := reviewer.Identity
-		if pub.Validate() != nil {
-			return PublicAccordV3Spec{}, fmt.Errorf("%w: invalid panel identity", ErrAppealCase)
-		}
-		if excludedIDs[pub.ID()] || excludedKeys[string(pub.Signing)] {
-			return PublicAccordV3Spec{}, ErrAppealConflict
-		}
-		participants = append(participants, clonePublic(pub))
-		voters = append(voters, TwoPhaseVoter{
-			Actor:  pub.ID(),
-			Weight: max(1, reviewer.Weight),
-		})
-	}
-	if c.Resolver.Validate() != nil {
-		return PublicAccordV3Spec{}, fmt.Errorf("%w: invalid resolver identity", ErrAppealCase)
-	}
-	resolverID := c.Resolver.ID()
-	if excludedIDs[resolverID] || excludedKeys[string(c.Resolver.Signing)] {
-		return PublicAccordV3Spec{}, ErrAppealConflict
+	for i, reviewer := range c.Panel {
+		participants = append(participants, clonePublic(reviewer.Identity))
+		voters = append(voters, TwoPhaseVoter{Actor: panelEntries[i].ActorId, Weight: plan.NormalizedWeights[i]})
 	}
 	participants = append(participants, clonePublic(c.Resolver))
 
 	guard := EvidencePredicate{EvidenceID: AppealHandoffEvidence, Op: GuardAttested}
-	if c.ArtifactSlot != "" {
-		for _, artifact := range result.Artifacts {
-			if artifact.Slot == c.ArtifactSlot {
-				guard.Op = GuardArtifactSlot
-				guard.Outcomes = []TaskOutcome{result.Outcome}
-				guard.Slot = artifact.Slot
-				guard.Digest = artifact.Digest
-				break
-			}
-		}
-		if guard.Op != GuardArtifactSlot {
-			return PublicAccordV3Spec{}, fmt.Errorf("%w: disputed artifact slot is absent", ErrAppealCase)
-		}
+	if plan.UseArtifactGuard {
+		guard.Op = GuardArtifactSlot
+		guard.Outcomes = []TaskOutcome{result.Outcome}
+		guard.Slot = c.ArtifactSlot
+		guard.Digest = plan.MatchedArtifactDigest
 	}
 	policyHash := Hash(struct {
 		Domain      string
@@ -174,14 +204,9 @@ func BuildAppealAccordSpec(c AppealCase, handoff TaskHandoffV3) (PublicAccordV3S
 			Binding: OptionBinding{Kind: BindingDisposition, Disposition: choice.disposition, ActionHash: actionHash, ParametersHash: policyHash},
 		})
 	}
-	tieBreak := c.Rules.TieBreak
-	if tieBreak == "" {
-		tieBreak = TieBreakDeadlock
-	}
-	minWinningVotes := max(1, c.Rules.MinWinningVotes)
-	minWinningWeight := c.Rules.MinWinningWeight
-	if minWinningWeight == 0 {
-		minWinningWeight = minWinningVotes
+	tieBreak := TieBreakPolicy(plan.EffectiveTieBreak)
+	if tbPreserved {
+		tieBreak = c.Rules.TieBreak
 	}
 	accordID := Hash(struct {
 		Domain     string
@@ -209,8 +234,8 @@ func BuildAppealAccordSpec(c AppealCase, handoff TaskHandoffV3) (PublicAccordV3S
 		BallotMode:                 BallotSingleChoice,
 		MinParticipationCount:      c.Rules.Quorum,
 		MinParticipationWeight:     c.Rules.MinParticipationWeight,
-		MinApprovalCount:           minWinningVotes,
-		MinApprovalWeight:          minWinningWeight,
+		MinApprovalCount:           plan.EffectiveMinWinningVotes,
+		MinApprovalWeight:          plan.EffectiveMinWinningWeight,
 		Veto:                       VetoPolicy{Mode: VetoDisabled},
 		TieBreak:                   tieBreak,
 		RequireIndependentResolver: true,
@@ -229,7 +254,13 @@ func BuildAppealAccordSpec(c AppealCase, handoff TaskHandoffV3) (PublicAccordV3S
 // AppealRationaleHash commits exact UTF-8 rationale text for an Accord ballot.
 // An empty result means the rationale is blank, invalid UTF-8, or over 4096 bytes.
 func AppealRationaleHash(rationale string) string {
-	if !small(rationale) || strings.TrimSpace(rationale) == "" {
+	utf8OK := utf8.ValidString(rationale)
+	sample := ""
+	if utf8OK && len(rationale) <= 4096 {
+		sample = rationale
+	}
+	ok, err := nexw5.TryValidAppealRationale(utf8OK, int64(len(rationale)), sample)
+	if err != nil || !ok {
 		return ""
 	}
 	return Hash(struct {
@@ -243,8 +274,9 @@ func AppealRationaleHash(rationale string) string {
 // head, and checks that each reviewer cast at most one ballot with a matching
 // rationale. An abstention uses the AppealUphold option with position BallotAbstain.
 func VerifyAppeal(c AppealCase, proof AppealProof, expectedHead string) (AppealDecision, error) {
-	if len(proof.Accord.Attests) != 1 || proof.Accord.Attests[0].Payload.HandoffV3 == nil ||
-		len(proof.Rationales) > len(c.Panel) {
+	hasHandoff := len(proof.Accord.Attests) > 0 && proof.Accord.Attests[0].Payload.HandoffV3 != nil
+	preOK, err := nexw5.TryCheckAppealProofPre(int64(len(proof.Accord.Attests)), hasHandoff, int64(len(proof.Rationales)), int64(len(c.Panel)))
+	if err != nil || !preOK {
 		return AppealDecision{}, fmt.Errorf("%w: appeal proof must attest the disputed V3 handoff", ErrAppealProof)
 	}
 	spec, err := BuildAppealAccordSpec(c, *proof.Accord.Attests[0].Payload.HandoffV3)
@@ -259,11 +291,50 @@ func VerifyAppeal(c AppealCase, proof AppealProof, expectedHead string) (AppealD
 	if err != nil {
 		return AppealDecision{}, fmt.Errorf("%w: %w", ErrAppealProof, err)
 	}
-	if view.AccordID != spec.AccordID || view.SpecDigest != wantSpecDigest || view.Head != expectedHead {
-		return AppealDecision{}, fmt.Errorf("%w: %w: appeal accord spec or head mismatch", ErrAppealProof, ErrAccordStale)
+	if len(proof.Accord.Ballots) > 512 {
+		return AppealDecision{}, fmt.Errorf("%w: too many appeal ballots", ErrAppealProof)
 	}
-	if view.Outcome == nil {
-		return AppealDecision{}, fmt.Errorf("%w: terminal ruling required", ErrAppealProof)
+	ballots := make([]nexw5.AppealBallotEntry, len(proof.Accord.Ballots))
+	for i, ballot := range proof.Accord.Ballots {
+		var optID, pos string
+		if len(ballot.Choices) == 1 {
+			optID, pos = ballot.Choices[0].OptionID, string(ballot.Choices[0].Position)
+		}
+		ratHashMatch := AppealRationaleHash(proof.Rationales[ballot.VoterID]) == ballot.RationaleHash
+		ballots[i] = nexw5.AppealBallotEntry{
+			VoterId: ballot.VoterID, ChoicesLen: int64(len(ballot.Choices)),
+			OptionId: optID, Position: pos, RationaleHashMatches: ratHashMatch,
+		}
+	}
+	winOpt := ""
+	if view.Outcome != nil {
+		winOpt = view.Outcome.WinningOptionID
+	}
+	vRes, err := nexw5.TryVerifyAppealBallots(nexw5.AppealVerifyReq{
+		AccordIdMatches: view.AccordID == spec.AccordID, SpecDigestMatches: view.SpecDigest == wantSpecDigest,
+		HeadMatches: view.Head == expectedHead, HasOutcome: view.Outcome != nil,
+		Phase: string(view.Phase), WinningOptionId: winOpt, RationalesLen: int64(len(proof.Rationales)), Ballots: ballots,
+	})
+	if err != nil {
+		return AppealDecision{}, fmt.Errorf("%w: appeal ballot verification failed", ErrAppealProof)
+	}
+	if !vRes.Ok {
+		switch vRes.Code {
+		case 2:
+			return AppealDecision{}, fmt.Errorf("%w: %w: appeal accord spec or head mismatch", ErrAppealProof, ErrAccordStale)
+		case 3:
+			return AppealDecision{}, fmt.Errorf("%w: terminal ruling required", ErrAppealProof)
+		case 4:
+			return AppealDecision{}, fmt.Errorf("%w: %w", ErrAppealProof, ErrAccordEquivocation)
+		case 5:
+			return AppealDecision{}, fmt.Errorf("%w: ballot must select exactly one verdict or abstain", ErrAppealProof)
+		case 6:
+			return AppealDecision{}, fmt.Errorf("%w: ballot must select one verdict or abstain", ErrAppealProof)
+		case 7, 8:
+			return AppealDecision{}, ErrAppealRationale
+		default:
+			return AppealDecision{}, fmt.Errorf("%w: appeal ballot verification failed", ErrAppealProof)
+		}
 	}
 
 	voterWeights := make(map[string]uint64, len(spec.Voters))
@@ -271,41 +342,25 @@ func VerifyAppeal(c AppealCase, proof AppealProof, expectedHead string) (AppealD
 		voterWeights[v.Actor] = v.Weight
 	}
 	decision := AppealDecision{Accord: view}
-	seen := make(map[string]bool, len(proof.Accord.Ballots))
-	for _, ballot := range proof.Accord.Ballots {
-		if seen[ballot.VoterID] {
-			return AppealDecision{}, fmt.Errorf("%w: %w", ErrAppealProof, ErrAccordEquivocation)
-		}
-		seen[ballot.VoterID] = true
-		if len(ballot.Choices) != 1 {
-			return AppealDecision{}, fmt.Errorf("%w: ballot must select exactly one verdict or abstain", ErrAppealProof)
-		}
+	for i, ballot := range proof.Accord.Ballots {
 		ch := ballot.Choices[0]
-		if !govcore.CheckAppealBallotChoice(ch.OptionID, string(ch.Position)) {
-			return AppealDecision{}, fmt.Errorf("%w: ballot must select one verdict or abstain", ErrAppealProof)
+		record := AppealVote{
+			RecordedVote: RecordedVote{
+				Actor:         ballot.VoterID,
+				GrantID:       fmt.Sprintf("v3-public-rev-%d", ballot.Revision),
+				OptionID:      ch.OptionID,
+				Position:      ch.Position,
+				Weight:        voterWeights[ballot.VoterID],
+				RationaleHash: ballot.RationaleHash,
+				Height:        uint64(ballot.CastAt),
+				ReceiptHash:   Hash(ballot),
+			},
+			Rationale: proof.Rationales[ballot.VoterID],
 		}
-		rationale := proof.Rationales[ballot.VoterID]
-		if AppealRationaleHash(rationale) != ballot.RationaleHash {
-			return AppealDecision{}, ErrAppealRationale
-		}
-		rv := RecordedVote{
-			Actor:         ballot.VoterID,
-			GrantID:       fmt.Sprintf("v3-public-rev-%d", ballot.Revision),
-			OptionID:      ch.OptionID,
-			Position:      ch.Position,
-			Weight:        voterWeights[ballot.VoterID],
-			RationaleHash: ballot.RationaleHash,
-			Height:        uint64(ballot.CastAt),
-			ReceiptHash:   Hash(ballot),
-		}
-		record := AppealVote{RecordedVote: rv, Rationale: rationale}
 		decision.Votes = append(decision.Votes, record)
-		if view.Phase == AccordPhaseDecided && ch.Position == BallotApprove && ch.OptionID != view.Outcome.WinningOptionID {
+		if vRes.IsDissent[i] {
 			decision.Dissents = append(decision.Dissents, record)
 		}
-	}
-	if len(proof.Rationales) != len(seen) {
-		return AppealDecision{}, ErrAppealRationale
 	}
 	return decision, nil
 }

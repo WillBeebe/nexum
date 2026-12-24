@@ -4,6 +4,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
 )
 
 const (
@@ -136,6 +138,14 @@ type RecordedVeto struct {
 }
 
 func slicesIntersect(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	if len(a) <= 64 && len(b) <= 64 {
+		if ok, err := nexw5.TrySlicesIntersect(a, b); err == nil {
+			return ok
+		}
+	}
 	for _, x := range a {
 		if slices.Contains(b, x) {
 			return true
