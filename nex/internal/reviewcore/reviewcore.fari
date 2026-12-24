@@ -388,7 +388,7 @@ pure fn valid_utf8_text_nonempty(s: Utf8<0, 4096>) -> Bool
   repeat max_iters 4097 with i: UInt64 = 0u64
     let idx: UInt64 = i
     if idx >= n then break true end
-    if is_unicode_control(s.scalar_at(idx).unwrap_or(0u32)) then break false end
+    if s.scalar_at(idx).unwrap_or(0u32) == 0u32 then break false end
     continue(idx + 1u64)
   end
 end

@@ -19,9 +19,9 @@ const (
 	FariTarget          = "go_lib"
 	FariSchemaVersion   = "1"
 	FariCompilerProfile = "nex_reviewcore_v1"
-	FariSourceDigest    = "720f59753c030ece64907db5b950517229e96c943d53625122f7eb8ab1b7db79"
+	FariSourceDigest    = "126f3d87d951a692a5e89f783fac887be8bd887300ffca6606b2bd9a2b76ac20"
 	FariInterfaceDigest = "43bb67186bd4d2291399b59c71a5812894ec18708b4fb44afd8e5fffcb3eb9ca"
-	FariPlanDigest      = "165a73f0d0959b78ea4097de29e565691feb221f4c970e7a7869939f2012b0cc"
+	FariPlanDigest      = "6041731151f3ee5a359ad0df11cac68cb6a234a63c5e0228c0c273e974787199"
 )
 
 type F5TrapError struct {
@@ -2562,7 +2562,7 @@ func f5Impl_valid_utf8_text_nonempty(f5Depth int, v_s_160 string) bool {
 					} else {
 						_tmp_180 = uint32(0)
 					}
-					_tmp_179 = f5Impl_is_unicode_control(f5Depth, _tmp_180)
+					_tmp_179 = f5Eq_16(_tmp_180, uint32(0))
 					if _tmp_179 {
 						var _tmp_182 bool
 						_ = _tmp_182
