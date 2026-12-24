@@ -106,7 +106,7 @@ func (a *Agenda) Next(owner, id string, s Signal, packet string, at time.Time) (
 		}
 	}
 	sigRev := s.Revision
-	if id != "" && (len(sigRev) > 64 || !utf8.ValidString(sigRev)) {
+	if len(sigRev) > 64 || !utf8.ValidString(sigRev) {
 		sigRev = "__bad_rev__"
 	}
 	res, err := initiativecore.TryPlanNext(initiativecore.NextReq{
@@ -149,8 +149,8 @@ func (a *Agenda) Reserve(owner string, r Attempt, at time.Time) error {
 		return err
 	}
 	res, err := initiativecore.TryCheckReserveEqual(
-		want.ID, want.Inquiry, want.Signal.Event.Kind, want.Signal.Event.Ref, want.Signal.Revision, want.Packet,
-		r.ID, r.Inquiry, r.Signal.Event.Kind, r.Signal.Event.Ref, r.Signal.Revision, r.Packet,
+		want.ID, want.Inquiry == r.Inquiry, want.Signal.Event.Kind, want.Signal.Event.Ref, want.Signal.Revision, want.Packet,
+		r.ID, r.Signal.Event.Kind, r.Signal.Event.Ref, r.Signal.Revision, r.Packet,
 	)
 	if err != nil || !res.Ok {
 		return ErrInvalid
@@ -174,8 +174,6 @@ func (a *Agenda) Decide(attempt string, d Decision, at time.Time) error {
 		if p.Inquiry != "" {
 			cur := a.Items[p.Inquiry]
 			req.CurState = safeStr(cur.State, 32, "__invalid__")
-			req.CurWhen = cur.When.toSafeCore()
-			req.CurDraft = safeStr(cur.Draft, 512, "")
 		}
 	}
 	req.Action = d.Action
@@ -211,13 +209,19 @@ func (a *Agenda) Decide(attempt string, d Decision, at time.Time) error {
 		if out.UsePendingId {
 			id = p.ID
 		}
-		item = Item{ID: id, State: out.NextState, Question: *d.Question, Reason: out.NextReason}
+		item = Item{ID: id, State: out.NextState, Question: *d.Question, Reason: d.Reason}
 	} else {
 		item = a.Items[p.Inquiry]
-		item.State = out.NextState
-		item.When = fromCoreTrigger(out.NextWhen)
-		item.Draft = out.NextDraft
-		item.Reason = out.NextReason
+		if out.SetState {
+			item.State = out.NextState
+		}
+		if out.SetWhen {
+			item.When = *d.Until
+		}
+		if out.SetDraft {
+			item.Draft = d.Draft
+		}
+		item.Reason = d.Reason
 	}
 	a.Items[item.ID] = item
 	a.Pending = nil
@@ -250,8 +254,8 @@ func (a *Agenda) Link(id, task, head, status string) error {
 	item := a.Items[id]
 	res, err := initiativecore.TryPlanLink(
 		a.Pending != nil, safeStr(item.State, 32, "__invalid__"),
-		safeStr(item.Task, 64, "__invalid__"), safeStr(item.BookHead, 64, "__invalid__"),
-		task, head, status,
+		item.Task == task, item.BookHead == head,
+		head, safeStr(status, 32, "__invalid__"),
 	)
 	if err != nil {
 		return ErrInvalid

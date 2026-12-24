@@ -104,7 +104,7 @@ func replayMoves(a Agreement, moves []Move, head string) (negotiation, delegatio
 		}
 		n.core = stepRes.Val
 	}
-	finRes, err := delegationcore.TryFinalizeNegotiation(n.core, head)
+	finRes, err := delegationcore.TryFinalizeNegotiation(n.core, safeHead(head))
 	if err != nil {
 		return negotiation{}, ai, ErrInvalid
 	}

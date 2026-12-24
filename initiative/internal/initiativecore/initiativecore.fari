@@ -51,6 +51,8 @@ export record DecideReq
   attempt_matches: Bool
   p_inquiry_empty: Bool
   action: Utf8<0, 32>
+  # Canonical v3 initiative text fields (unchanged from v3.10.1 agenda.go:68):
+  # valid non-whitespace UTF-8 of at most 512 bytes.
   reason: Utf8<0, 512>
   has_question: Bool
   q_ask: Utf8<0, 512>
@@ -61,8 +63,6 @@ export record DecideReq
   has_until: Bool
   until: TriggerSpec
   cur_state: Utf8<0, 32>
-  cur_when: TriggerSpec
-  cur_draft: Utf8<0, 512>
   at: DateParts
 end
 
@@ -70,11 +70,11 @@ export record DecideOut
   clear_only: Bool
   upsert_item: Bool
   use_pending_id: Bool
-  next_state: Utf8<0, 32>
-  next_when: TriggerSpec
-  next_draft: Utf8<0, 512>
-  next_reason: Utf8<0, 512>
   replace_question: Bool
+  set_state: Bool
+  next_state: Utf8<0, 32>
+  set_when: Bool
+  set_draft: Bool
 end
 
 export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
@@ -102,6 +102,8 @@ pure fn is_unicode_space(r: UInt32) -> Bool
   latin || unicode
 end
 
+# Canonical v3.10.1 text() contract (initiative/agenda.go:68):
+# len(s) <= 512 && strings.TrimSpace(s) != "" && utf8.ValidString(s).
 export pure fn valid_text(s: Utf8<0, 512>) -> Bool
   let bl: UInt64 = s.byte_len()
   let n: UInt64 = s.scalar_len()
@@ -304,10 +306,10 @@ export pure fn check_next_consumed(consumed: Bool) -> Result<Unit, Utf8<0, 32>>
 end
 
 export pure fn check_reserve_equal(
-  want_id: Utf8<0, 64>, want_inq: Utf8<0, 64>, want_ev_kind: Utf8<0, 32>, want_ev_ref: Utf8<0, 128>, want_rev: Utf8<0, 64>, want_pkt: Utf8<0, 64>,
-  got_id: Utf8<0, 64>, got_inq: Utf8<0, 64>, got_ev_kind: Utf8<0, 32>, got_ev_ref: Utf8<0, 128>, got_rev: Utf8<0, 64>, got_pkt: Utf8<0, 64>
+  want_id: Utf8<0, 64>, inq_matches: Bool, want_ev_kind: Utf8<0, 32>, want_ev_ref: Utf8<0, 128>, want_rev: Utf8<0, 64>, want_pkt: Utf8<0, 64>,
+  got_id: Utf8<0, 64>, got_ev_kind: Utf8<0, 32>, got_ev_ref: Utf8<0, 128>, got_rev: Utf8<0, 64>, got_pkt: Utf8<0, 64>
 ) -> Result<Unit, Utf8<0, 32>>
-  if !want_id.eq(got_id) || !want_inq.eq(got_inq) || !want_ev_kind.eq(got_ev_kind) || !want_ev_ref.eq(got_ev_ref) || !want_rev.eq(got_rev) || !want_pkt.eq(got_pkt) then
+  if !want_id.eq(got_id) || !inq_matches || !want_ev_kind.eq(got_ev_kind) || !want_ev_ref.eq(got_ev_ref) || !want_rev.eq(got_rev) || !want_pkt.eq(got_pkt) then
     return Err("ErrInvalid")
   end
   Ok(())
@@ -323,8 +325,8 @@ export pure fn plan_decide(req: DecideReq) -> Result<DecideOut, Utf8<0, 32>>
     end
     return Ok(DecideOut {
       clear_only: true, upsert_item: false, use_pending_id: false,
-      next_state: "", next_when: TriggerSpec { kind: "", ref: "" },
-      next_draft: "", next_reason: "", replace_question: false
+      replace_question: false, set_state: false, next_state: "",
+      set_when: false, set_draft: false
     })
   end
   if req.p_inquiry_empty || req.action.eq("revise") then
@@ -337,44 +339,44 @@ export pure fn plan_decide(req: DecideReq) -> Result<DecideOut, Utf8<0, 32>>
     end
     return Ok(DecideOut {
       clear_only: false, upsert_item: true, use_pending_id: req.p_inquiry_empty,
-      next_state: "waiting", next_when: req.q_when,
-      next_draft: "", next_reason: req.reason, replace_question: true
+      replace_question: true, set_state: true, next_state: "waiting",
+      set_when: false, set_draft: false
     })
   end
   if req.has_question || (!req.action.eq("draft") && !req.draft.eq("")) || (!req.action.eq("wait") && req.has_until) then
     return Err("ErrInvalid")
   end
-  let mut ns: Utf8<0, 32> = req.cur_state
-  let mut nw: TriggerSpec = req.cur_when
-  let mut nd: Utf8<0, 512> = req.cur_draft
   if req.action.eq("draft") then
     if !valid_text(req.draft) then
       return Err("ErrInvalid")
     end
-    ns = "draft"
-    nd = req.draft
-  else
-    if req.action.eq("wait") then
-      if !req.has_until || !trigger_valid(req.until) then
-        return Err("ErrInvalid")
-      end
-      nw = req.until
-    else
-      if req.action.eq("close") || req.action.eq("decline") then
-        ns = req.action
-      else
-        return Err("ErrInvalid")
-      end
+    return Ok(DecideOut {
+      clear_only: false, upsert_item: true, use_pending_id: false,
+      replace_question: false, set_state: true, next_state: "draft",
+      set_when: false, set_draft: true
+    })
+  end
+  if req.action.eq("wait") then
+    if !req.has_until || !trigger_valid(req.until) then
+      return Err("ErrInvalid")
     end
+    if req.cur_state.eq("waiting") && req.until.kind.eq("date") && trigger_match(req.until, TriggerSpec { kind: "", ref: "" }, req.at) then
+      return Err("ErrInvalid")
+    end
+    return Ok(DecideOut {
+      clear_only: false, upsert_item: true, use_pending_id: false,
+      replace_question: false, set_state: false, next_state: "",
+      set_when: true, set_draft: false
+    })
   end
-  if ns.eq("waiting") && nw.kind.eq("date") && trigger_match(nw, TriggerSpec { kind: "", ref: "" }, req.at) then
-    return Err("ErrInvalid")
+  if req.action.eq("close") || req.action.eq("decline") then
+    return Ok(DecideOut {
+      clear_only: false, upsert_item: true, use_pending_id: false,
+      replace_question: false, set_state: true, next_state: req.action,
+      set_when: false, set_draft: false
+    })
   end
-  Ok(DecideOut {
-    clear_only: false, upsert_item: true, use_pending_id: false,
-    next_state: ns, next_when: nw, next_draft: nd,
-    next_reason: req.reason, replace_question: false
-  })
+  Err("ErrInvalid")
 end
 
 export pure fn plan_hold(has_pending: Bool, item_state: Utf8<0, 32>, task: Utf8<0, 64>, terms: Utf8<0, 64>, task_dup: Bool) -> Result<Utf8<0, 32>, Utf8<0, 32>>
@@ -387,19 +389,18 @@ end
 export pure fn plan_link(
   has_pending: Bool,
   item_state: Utf8<0, 32>,
-  item_task: Utf8<0, 64>,
-  item_book_head: Utf8<0, 64>,
-  task: Utf8<0, 64>,
+  task_matches: Bool,
+  book_head_matches: Bool,
   head: Utf8<0, 64>,
   status: Utf8<0, 32>
 ) -> Result<Utf8<0, 32>, Utf8<0, 32>>
-  if !item_task.eq(task) || !is_hex64(head) || has_pending then
+  if !task_matches || !is_hex64(head) || has_pending then
     return Err("ErrInvalid")
   end
   if !item_state.eq("prepared") && !item_state.eq("linked") && !(status.eq("withdrawn") && item_state.eq("settled")) then
     return Err("ErrInvalid")
   end
-  if item_book_head.eq(head) then
+  if book_head_matches then
     return Err("ErrQuiet")
   end
   if status.eq("open") then
@@ -481,21 +482,34 @@ export pure fn sample_initiative_lifecycle(_tick: Int64) -> Bool
     has_pending: true, attempt_matches: true, p_inquiry_empty: true, action: "open", reason: "Investigate",
     has_question: true, q_ask: "Ask", q_stakes: "Stakes", q_stop: "Stop", q_when: trig,
     draft: "", has_until: false, until: TriggerSpec { kind: "", ref: "" },
-    cur_state: "", cur_when: TriggerSpec { kind: "", ref: "" }, cur_draft: "", at: at
+    cur_state: "", at: at
   }
   let do1: DecideOut = match plan_decide(dr1) Ok(o) -> o Err(_) -> do return false end end
-  if !do1.next_state.eq("waiting") then
+  if !do1.next_state.eq("waiting") || !do1.replace_question || do1.set_draft || do1.set_when then
+    return false
+  end
+  let dr_wait: DecideReq = DecideReq {
+    has_pending: true, attempt_matches: true, p_inquiry_empty: false, action: "wait", reason: "Later",
+    has_question: false, q_ask: "", q_stakes: "", q_stop: "", q_when: TriggerSpec { kind: "", ref: "" },
+    draft: "", has_until: true, until: TriggerSpec { kind: "reply", ref: "followup" },
+    cur_state: "waiting", at: at
+  }
+  let do_wait: DecideOut = match plan_decide(dr_wait) Ok(o) -> o Err(_) -> do return false end end
+  if do_wait.set_state || !do_wait.set_when || do_wait.set_draft then
     return false
   end
   let dr2: DecideReq = DecideReq {
     has_pending: true, attempt_matches: true, p_inquiry_empty: false, action: "draft", reason: "Done",
     has_question: false, q_ask: "", q_stakes: "", q_stop: "", q_when: TriggerSpec { kind: "", ref: "" },
     draft: "Design", has_until: false, until: TriggerSpec { kind: "", ref: "" },
-    cur_state: "waiting", cur_when: trig, cur_draft: "", at: at
+    cur_state: "waiting", at: at
   }
   let do2: DecideOut = match plan_decide(dr2) Ok(o) -> o Err(_) -> do return false end end
+  if !do2.set_state || !do2.set_draft || do2.set_when then
+    return false
+  end
   let hs: Utf8<0, 32> = match plan_hold(false, do2.next_state, task, terms, false) Ok(s) -> s Err(_) -> do return false end end
-  let ls1: Utf8<0, 32> = match plan_link(false, hs, task, "", task, head1, "open") Ok(s) -> s Err(_) -> do return false end end
-  let ls2: Utf8<0, 32> = match plan_link(false, ls1, task, head1, task, head2, reconcile_link_status("completed")) Ok(s) -> s Err(_) -> do return false end end
+  let ls1: Utf8<0, 32> = match plan_link(false, hs, true, false, head1, "open") Ok(s) -> s Err(_) -> do return false end end
+  let ls2: Utf8<0, 32> = match plan_link(false, ls1, true, false, head2, reconcile_link_status("completed")) Ok(s) -> s Err(_) -> do return false end end
   ls2.eq("settled")
 end

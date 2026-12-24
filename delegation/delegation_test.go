@@ -285,3 +285,23 @@ func TestConflictsAndEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestStaleHeadErrorsOnOversizedAndNonUTF8(t *testing.T) {
+	a := setup(t)
+	ask := a.make(t, nil, delegation.Ask)
+	for _, badHead := range []string{
+		strings.Repeat("x", 65),
+		strings.Repeat("y", 200),
+		"bad\xff",
+	} {
+		if _, err := delegation.Verify(a.spec, nil, badHead); !errors.Is(err, delegation.ErrStale) {
+			t.Fatalf("Verify(nil, %q) = %v, want ErrStale", badHead, err)
+		}
+		if _, err := delegation.Sign(a.spec, nil, badHead, a.owner, delegation.Ask, ""); !errors.Is(err, delegation.ErrStale) {
+			t.Fatalf("Sign(nil, %q) = %v, want ErrStale", badHead, err)
+		}
+		if _, err := delegation.Receive(a.spec, nil, badHead, ask); !errors.Is(err, delegation.ErrStale) {
+			t.Fatalf("Receive(nil, %q) = %v, want ErrStale", badHead, err)
+		}
+	}
+}

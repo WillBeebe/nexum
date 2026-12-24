@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/decision"
 	"github.com/WillBeebe/nexum/v3/delegation/internal/delegationcore"
@@ -44,6 +45,13 @@ func mapErr(code string) error {
 		return ErrStale
 	}
 	return ErrInvalid
+}
+
+func safeHead(head string) string {
+	if len(head) > 128 || !utf8.ValidString(head) {
+		return "__invalid_head__"
+	}
+	return head
 }
 
 // Spec binds a unique assignment to two distinct signing identities. Task
@@ -196,7 +204,7 @@ func replay(s Spec, steps []Step, head string) (cursor, error) {
 			return cursor{}, err
 		}
 	}
-	finRes, err := delegationcore.TryFinalizeDelegation(c.core, head)
+	finRes, err := delegationcore.TryFinalizeDelegation(c.core, safeHead(head))
 	if err != nil {
 		return cursor{}, ErrInvalid
 	}

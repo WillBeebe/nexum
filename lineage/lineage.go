@@ -29,6 +29,13 @@ func mapLinErr(code string) error {
 	return ErrInvalid
 }
 
+func safeHead(head string) string {
+	if len(head) > 128 || !utf8.ValidString(head) {
+		return "__invalid_head__"
+	}
+	return head
+}
+
 // Origin is an immutable registration. A new random nonce separates even
 // identical charters with the same signing authority.
 type Origin struct {
@@ -94,7 +101,7 @@ func content(hidden, summary string) string {
 	return nex.Hash([]string{Namespace + "/content", hidden, summary})
 }
 func (o Origin) Record(key nex.Identity, previous, scope string, parents []string, body []byte, summary string) (Event, error) {
-	res, err := lineagecore.TryCheckRecordInputs(o.Verify(o.ID()) == nil, int64(len(body)), summary)
+	res, err := lineagecore.TryCheckRecordInputs(o.Verify(o.ID()) == nil, int64(len(body)), utf8.ValidString(summary), int64(len(summary)))
 	if err != nil || !res.Ok {
 		return Event{}, ErrInvalid
 	}
@@ -118,7 +125,8 @@ func (o Origin) Restore(pin, head string, events []Event) (*decision.Graph, erro
 	prev := ""
 	for _, e := range events {
 		stepRes, err := lineagecore.TryStepRestore(
-			e.Node.Record.Previous, prev, e.Salt, int64(len(e.Body)), e.Summary,
+			e.Node.Record.Previous, prev, e.Salt, int64(len(e.Body)),
+			utf8.ValidString(e.Summary), int64(len(e.Summary)),
 			content(e.hidden(), e.Summary) == e.Node.Record.Content,
 		)
 		if err != nil || !stepRes.Ok {
@@ -127,11 +135,7 @@ func (o Origin) Restore(pin, head string, events []Event) (*decision.Graph, erro
 		nodes = append(nodes, e.Node)
 		prev = e.Node.ID()
 	}
-	safeHead := head
-	if len(safeHead) > 128 || !utf8.ValidString(safeHead) {
-		safeHead = "__invalid_head__"
-	}
-	hRes, err := lineagecore.TryCheckRestoreHead(prev, safeHead)
+	hRes, err := lineagecore.TryCheckRestoreHead(prev, safeHead(head))
 	if err != nil {
 		return nil, ErrInvalid
 	}

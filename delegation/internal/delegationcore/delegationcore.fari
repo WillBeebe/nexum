@@ -196,7 +196,7 @@ export pure fn apply_delegation_step(
   })
 end
 
-export pure fn finalize_delegation(cur: DelegationCursor, head: Utf8<0, 64>) -> Result<DelegationCursor, Utf8<0, 32>>
+export pure fn finalize_delegation(cur: DelegationCursor, head: Utf8<0, 128>) -> Result<DelegationCursor, Utf8<0, 32>>
   if !head.eq(cur.head) then
     return Err("ErrStale")
   end
@@ -327,7 +327,7 @@ export pure fn apply_move_step(
   })
 end
 
-export pure fn finalize_negotiation(neg: NegotiationCursor, head: Utf8<0, 64>) -> Result<Unit, Utf8<0, 32>>
+export pure fn finalize_negotiation(neg: NegotiationCursor, head: Utf8<0, 128>) -> Result<Unit, Utf8<0, 32>>
   if !neg.head.eq(head) then
     return Err("ErrStale")
   end
@@ -376,6 +376,7 @@ export pure fn sample_delegation_and_agreement_lifecycle(_tick: Int64) -> Bool
   let v3: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: task, content: h3, previous: h1, parents_len: 1i64, parent0: h2 }
   let c3: DelegationCursor = match apply_delegation_step(c2, e3, v3, h3, true, h3, "fulfill", ev) Ok(c) -> c Err(_) -> do return false end end
   let del_ok: Bool = match finalize_delegation(c3, h3) Ok(cf) -> cf.completed_by.eq(p_id) && cf.liable.eq("") && cf.evidence.eq(ev) Err(_) -> false end
+  let del_stale: Bool = match finalize_delegation(c3, "__invalid_head__") Ok(_) -> false Err(e) -> e.eq("ErrStale") end
   let ai: AgreementInput = AgreementInput { agreement_id: spec_id, principal_id: p_id, partner_id: d_id, nonce: nonce, principal_valid: true, partner_valid: true, distinct_keys: true }
   let n0: NegotiationCursor = match start_negotiation(ai, 6i64) Ok(n) -> n Err(_) -> do return false end end
   let m1: RecordExpectation = match plan_move_record(n0, ai, "invite", ev) Ok(m) -> m Err(_) -> do return false end end
@@ -397,5 +398,6 @@ export pure fn sample_delegation_and_agreement_lifecycle(_tick: Int64) -> Bool
   let mv6: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: nonce, content: h6, previous: h5, parents_len: 0i64, parent0: "" }
   let n6: NegotiationCursor = match apply_move_step(n5, ai, m6, mv6, h6, true, h6, "solo") Ok(n) -> n Err(_) -> do return false end end
   let agr_ok: Bool = match finalize_negotiation(n6, h6) Ok(_) -> true Err(_) -> false end
-  del_ok && agr_ok
+  let agr_stale: Bool = match finalize_negotiation(n6, "__invalid_head__") Ok(_) -> false Err(e) -> e.eq("ErrStale") end
+  del_ok && del_stale && agr_ok && agr_stale
 end

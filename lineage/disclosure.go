@@ -1,6 +1,8 @@
 package lineage
 
 import (
+	"unicode/utf8"
+
 	"github.com/WillBeebe/nexum/v3/decision"
 	"github.com/WillBeebe/nexum/v3/lineage/internal/lineagecore"
 	"github.com/WillBeebe/nexum/v3/nex"
@@ -22,7 +24,12 @@ func (d Disclosure) binding() string {
 // Publish requires a verified source graph and a separate signature. Receiving
 // a private record is insufficient to authorize disclosure of even its summary.
 func (o Origin) Publish(key nex.Identity, private *decision.Graph, e Event, audience, previous string, parents []string) (Disclosure, error) {
-	preRes, err := lineagecore.TryCheckPublishPre(private != nil, audience, e.Summary, o.Verify(o.ID()) == nil)
+	preRes, err := lineagecore.TryCheckPublishPre(
+		private != nil,
+		utf8.ValidString(audience), int64(len(audience)),
+		utf8.ValidString(e.Summary), int64(len(e.Summary)),
+		o.Verify(o.ID()) == nil,
+	)
 	if err != nil || !preRes.Ok {
 		return Disclosure{}, ErrInvalid
 	}
@@ -47,7 +54,11 @@ func (o Origin) Publish(key nex.Identity, private *decision.Graph, e Event, audi
 // once in the disclosed sources. Unseen private ancestry remains unverified.
 // A private reviewer can additionally require Source.ID() in a restored graph.
 func (o Origin) VerifyShared(pin, head, audience string, proofs []Disclosure) (*decision.Graph, error) {
-	preRes, err := lineagecore.TryCheckVerifySharedPre(o.Verify(pin) == nil, audience, int64(len(proofs)), decision.MaxNodes)
+	preRes, err := lineagecore.TryCheckVerifySharedPre(
+		o.Verify(pin) == nil,
+		utf8.ValidString(audience), int64(len(audience)),
+		int64(len(proofs)), decision.MaxNodes,
+	)
 	if err != nil || !preRes.Ok {
 		return nil, ErrInvalid
 	}
@@ -63,7 +74,7 @@ func (o Origin) VerifyShared(pin, head, audience string, proofs []Disclosure) (*
 		r := d.Source.Record
 		p := d.Publication.Record
 		sRes, err := lineagecore.TryStepVerifyShared(
-			d.Audience, audience, d.Summary, d.Hidden,
+			d.Audience == audience, utf8.ValidString(d.Summary), int64(len(d.Summary)), d.Hidden,
 			r.Author, o.Authority.ID(), r.Ledger, o.Private(),
 			r.Content == content(d.Hidden, d.Summary), p.Content, d.binding(),
 			p.Previous, prev, p.Scope, expectedScope,
@@ -76,8 +87,12 @@ func (o Origin) VerifyShared(pin, head, audience string, proofs []Disclosure) (*
 		nodes = append(nodes, d.Publication)
 		prev = d.Publication.ID()
 	}
-	if prev != head {
-		return nil, ErrStale
+	hRes, err := lineagecore.TryCheckRestoreHead(prev, safeHead(head))
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if !hRes.Ok {
+		return nil, mapLinErr(hRes.Err)
 	}
 	if err = graph.Merge(nodes); err != nil {
 		return nil, err

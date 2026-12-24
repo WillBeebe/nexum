@@ -110,6 +110,8 @@ func readDisclosures(raw []byte) ([]Disclosure, error) {
 			return nil, ErrInvalid
 		}
 		var d Disclosure
+		// Both nodes can have 256 extra parents. Audience and summary each
+		// allow 4096 bytes with up to six bytes of JSON escaping per byte.
 		canonOK := len(item) <= 128<<10 && bytes.HasPrefix(raw[offset:], item) && canonicalJSON(item, &d)
 		iRes, err := lineagecore.TryCheckDisclosureItem(
 			int64(len(proofs)), decision.MaxNodes, int64(len(item)), bytes.HasPrefix(raw[offset:], item), canonOK,

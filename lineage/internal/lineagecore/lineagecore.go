@@ -16,9 +16,9 @@ const (
 	FariTarget          = "go_app"
 	FariSchemaVersion   = "1"
 	FariCompilerProfile = "nex_lineagecore_v1"
-	FariSourceDigest    = "36b5f2a5bcfd7a7f3ea3bd3a16f8d5f4813dcae11ba6e2cf8d410e1ecbcf7c2f"
-	FariInterfaceDigest = "236645c8d936182469e297fde0babc8743594cf098c4380e6f38b3980de74486"
-	FariPlanDigest      = "f46d26b92990ea6fa0bd024ab735f5845c3a3a7ff644601157aaa783f3fb7b2d"
+	FariSourceDigest    = "ec81458d8798143cd6ec9c1b18eb8012fb40571ff77ada256ec466db97d7cb23"
+	FariInterfaceDigest = "db379f2b0c7477b51d3bb58312a6685ecef2eb12db77af3f4da7332a9391a97f"
+	FariPlanDigest      = "dadf31fd01e9feb131bf31154a849e306f784d3688722c87bd3d0fbf7b776d41"
 )
 
 type F5TrapError struct {
@@ -396,18 +396,17 @@ func f5Cmp_25(a, b uint32) int {
 	return 0
 }
 
-func f5Valid_35(v string) error {
-	if !f5utf8.ValidString(v) {
-		return f5fmt.Errorf("invalid UTF-8 string")
+func f5Cmp_38(a, b int64) int {
+	if a < b {
+		return -1
 	}
-	if uint64(len(v)) > 4096 {
-		return f5fmt.Errorf("utf8 length %d exceeds max 4096", len(v))
+	if a > b {
+		return 1
 	}
-	_ = v
-	return nil
+	return 0
 }
 
-func f5Valid_42(v string) error {
+func f5Valid_43(v string) error {
 	if !f5utf8.ValidString(v) {
 		return f5fmt.Errorf("invalid UTF-8 string")
 	}
@@ -418,7 +417,9 @@ func f5Valid_42(v string) error {
 	return nil
 }
 
-func f5Cmp_59(a, b int64) int {
+func f5Eq_223(a, b int64) bool { return f5Cmp_38(a, b) == 0 }
+
+func f5Cmp_241(a, b uint8) int {
 	if a < b {
 		return -1
 	}
@@ -428,19 +429,7 @@ func f5Cmp_59(a, b int64) int {
 	return 0
 }
 
-func f5Eq_219(a, b int64) bool { return f5Cmp_59(a, b) == 0 }
-
-func f5Cmp_237(a, b uint8) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_238(a, b uint8) bool { return f5Cmp_237(a, b) == 0 }
+func f5Eq_242(a, b uint8) bool { return f5Cmp_241(a, b) == 0 }
 
 func f5Impl_is_hex64(f5Depth int, v_s_1 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
@@ -580,27 +569,33 @@ func TryIsHex64(v_s_1 string) (ret bool, err error) {
 	return IsHex64(v_s_1), nil
 }
 
-func f5Impl_valid_summary(f5Depth int, v_s_34 string) bool {
+func f5Impl_valid_summary(f5Depth int, v_utf8_ok_34 bool, v_byte_len_35 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_s_34
-	if err := f5Valid_35(v_s_34); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
+	_ = v_utf8_ok_34
+	_ = v_byte_len_35
 	var _f5Ret_36 bool
-	var _tmp_37 uint64
+	var _tmp_37 bool
 	_ = _tmp_37
-	_tmp_37 = uint64(len(v_s_34))
-	_f5Ret_36 = f5Cmp_7(_tmp_37, uint64(4096)) <= 0
+	if v_utf8_ok_34 {
+		_tmp_37 = f5Cmp_38(v_byte_len_35, int64(0)) >= 0
+	} else {
+		_tmp_37 = false
+	}
+	if _tmp_37 {
+		_f5Ret_36 = f5Cmp_38(v_byte_len_35, int64(4096)) <= 0
+	} else {
+		_f5Ret_36 = false
+	}
 	return _f5Ret_36
 }
 
-func ValidSummary(v_s_34 string) bool {
-	return f5Impl_valid_summary(0, v_s_34)
+func ValidSummary(v_utf8_ok_34 bool, v_byte_len_35 int64) bool {
+	return f5Impl_valid_summary(0, v_utf8_ok_34, v_byte_len_35)
 }
 
 // TryValidSummary validates bounds before evaluation and converts runtime traps to error.
-func TryValidSummary(v_s_34 string) (ret bool, err error) {
+func TryValidSummary(v_utf8_ok_34 bool, v_byte_len_35 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -610,68 +605,68 @@ func TryValidSummary(v_s_34 string) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return ValidSummary(v_s_34), nil
+	return ValidSummary(v_utf8_ok_34, v_byte_len_35), nil
 }
 
-func f5Impl_check_origin_verify(f5Depth int, v_nonce_38 string, v_id_39 string, v_pin_40 string, v_sig_ok_41 bool) F5Result[F5Unit, string] {
+func f5Impl_check_origin_verify(f5Depth int, v_nonce_39 string, v_id_40 string, v_pin_41 string, v_sig_ok_42 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_nonce_38
-	if err := f5Valid_2(v_nonce_38); err != nil {
+	_ = v_nonce_39
+	if err := f5Valid_2(v_nonce_39); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_id_39
-	if err := f5Valid_2(v_id_39); err != nil {
+	_ = v_id_40
+	if err := f5Valid_2(v_id_40); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_pin_40
-	if err := f5Valid_42(v_pin_40); err != nil {
+	_ = v_pin_41
+	if err := f5Valid_43(v_pin_41); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_sig_ok_41
-	var _f5Ret_43 F5Result[F5Unit, string]
+	_ = v_sig_ok_42
+	var _f5Ret_44 F5Result[F5Unit, string]
 	{
-		var _tmp_44 bool
-		_ = _tmp_44
 		var _tmp_45 bool
 		_ = _tmp_45
 		var _tmp_46 bool
 		_ = _tmp_46
 		var _tmp_47 bool
 		_ = _tmp_47
-		_tmp_47 = f5Impl_is_hex64(f5Depth, v_nonce_38)
-		_tmp_46 = !_tmp_47
+		var _tmp_48 bool
+		_ = _tmp_48
+		_tmp_48 = f5Impl_is_hex64(f5Depth, v_nonce_39)
+		_tmp_47 = !_tmp_48
+		if _tmp_47 {
+			_tmp_46 = true
+		} else {
+			var _tmp_49 bool
+			_ = _tmp_49
+			_tmp_49 = (v_id_40 == v_pin_41)
+			_tmp_46 = !_tmp_49
+		}
 		if _tmp_46 {
 			_tmp_45 = true
 		} else {
-			var _tmp_48 bool
-			_ = _tmp_48
-			_tmp_48 = (v_id_39 == v_pin_40)
-			_tmp_45 = !_tmp_48
+			_tmp_45 = !v_sig_ok_42
 		}
 		if _tmp_45 {
-			_tmp_44 = true
-		} else {
-			_tmp_44 = !v_sig_ok_41
+			var _tmp_50 F5Result[F5Unit, string]
+			_ = _tmp_50
+			_tmp_50 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_51 F5Result[F5Unit, string] = _tmp_50
+			return _retV_51
 		}
-		if _tmp_44 {
-			var _tmp_49 F5Result[F5Unit, string]
-			_ = _tmp_49
-			_tmp_49 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_50 F5Result[F5Unit, string] = _tmp_49
-			return _retV_50
-		}
-		_f5Ret_43 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_44 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_43
+	return _f5Ret_44
 }
 
-func CheckOriginVerify(v_nonce_38 string, v_id_39 string, v_pin_40 string, v_sig_ok_41 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_origin_verify(0, v_nonce_38, v_id_39, v_pin_40, v_sig_ok_41)
+func CheckOriginVerify(v_nonce_39 string, v_id_40 string, v_pin_41 string, v_sig_ok_42 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_origin_verify(0, v_nonce_39, v_id_40, v_pin_41, v_sig_ok_42)
 }
 
 // TryCheckOriginVerify validates bounds before evaluation and converts runtime traps to error.
-func TryCheckOriginVerify(v_nonce_38 string, v_id_39 string, v_pin_40 string, v_sig_ok_41 bool) (ret F5Result[F5Unit, string], err error) {
+func TryCheckOriginVerify(v_nonce_39 string, v_id_40 string, v_pin_41 string, v_sig_ok_42 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -681,65 +676,63 @@ func TryCheckOriginVerify(v_nonce_38 string, v_id_39 string, v_pin_40 string, v_
 			panic(r)
 		}
 	}()
-	return CheckOriginVerify(v_nonce_38, v_id_39, v_pin_40, v_sig_ok_41), nil
+	return CheckOriginVerify(v_nonce_39, v_id_40, v_pin_41, v_sig_ok_42), nil
 }
 
-func f5Impl_check_record_inputs(f5Depth int, v_origin_ok_51 bool, v_body_len_52 int64, v_summary_53 string) F5Result[F5Unit, string] {
+func f5Impl_check_record_inputs(f5Depth int, v_origin_ok_52 bool, v_body_len_53 int64, v_summary_utf8_54 bool, v_summary_len_55 int64) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_origin_ok_51
-	_ = v_body_len_52
-	_ = v_summary_53
-	if err := f5Valid_35(v_summary_53); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	var _f5Ret_54 F5Result[F5Unit, string]
+	_ = v_origin_ok_52
+	_ = v_body_len_53
+	_ = v_summary_utf8_54
+	_ = v_summary_len_55
+	var _f5Ret_56 F5Result[F5Unit, string]
 	{
-		var _tmp_55 bool
-		_ = _tmp_55
-		var _tmp_56 bool
-		_ = _tmp_56
 		var _tmp_57 bool
 		_ = _tmp_57
 		var _tmp_58 bool
 		_ = _tmp_58
-		_tmp_58 = !v_origin_ok_51
+		var _tmp_59 bool
+		_ = _tmp_59
+		var _tmp_60 bool
+		_ = _tmp_60
+		_tmp_60 = !v_origin_ok_52
+		if _tmp_60 {
+			_tmp_59 = true
+		} else {
+			_tmp_59 = f5Cmp_38(v_body_len_53, int64(0)) <= 0
+		}
+		if _tmp_59 {
+			_tmp_58 = true
+		} else {
+			_tmp_58 = f5Cmp_38(v_body_len_53, int64(1048576)) > 0
+		}
 		if _tmp_58 {
 			_tmp_57 = true
 		} else {
-			_tmp_57 = f5Cmp_59(v_body_len_52, int64(0)) <= 0
+			var _tmp_61 bool
+			_ = _tmp_61
+			_tmp_61 = f5Impl_valid_summary(f5Depth, v_summary_utf8_54, v_summary_len_55)
+			_tmp_57 = !_tmp_61
 		}
 		if _tmp_57 {
-			_tmp_56 = true
-		} else {
-			_tmp_56 = f5Cmp_59(v_body_len_52, int64(1048576)) > 0
+			var _tmp_62 F5Result[F5Unit, string]
+			_ = _tmp_62
+			_tmp_62 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_63 F5Result[F5Unit, string] = _tmp_62
+			return _retV_63
 		}
-		if _tmp_56 {
-			_tmp_55 = true
-		} else {
-			var _tmp_60 bool
-			_ = _tmp_60
-			_tmp_60 = f5Impl_valid_summary(f5Depth, v_summary_53)
-			_tmp_55 = !_tmp_60
-		}
-		if _tmp_55 {
-			var _tmp_61 F5Result[F5Unit, string]
-			_ = _tmp_61
-			_tmp_61 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_62 F5Result[F5Unit, string] = _tmp_61
-			return _retV_62
-		}
-		_f5Ret_54 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_56 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_54
+	return _f5Ret_56
 }
 
-func CheckRecordInputs(v_origin_ok_51 bool, v_body_len_52 int64, v_summary_53 string) F5Result[F5Unit, string] {
-	return f5Impl_check_record_inputs(0, v_origin_ok_51, v_body_len_52, v_summary_53)
+func CheckRecordInputs(v_origin_ok_52 bool, v_body_len_53 int64, v_summary_utf8_54 bool, v_summary_len_55 int64) F5Result[F5Unit, string] {
+	return f5Impl_check_record_inputs(0, v_origin_ok_52, v_body_len_53, v_summary_utf8_54, v_summary_len_55)
 }
 
 // TryCheckRecordInputs validates bounds before evaluation and converts runtime traps to error.
-func TryCheckRecordInputs(v_origin_ok_51 bool, v_body_len_52 int64, v_summary_53 string) (ret F5Result[F5Unit, string], err error) {
+func TryCheckRecordInputs(v_origin_ok_52 bool, v_body_len_53 int64, v_summary_utf8_54 bool, v_summary_len_55 int64) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -749,52 +742,52 @@ func TryCheckRecordInputs(v_origin_ok_51 bool, v_body_len_52 int64, v_summary_53
 			panic(r)
 		}
 	}()
-	return CheckRecordInputs(v_origin_ok_51, v_body_len_52, v_summary_53), nil
+	return CheckRecordInputs(v_origin_ok_52, v_body_len_53, v_summary_utf8_54, v_summary_len_55), nil
 }
 
-func f5Impl_check_restore_pre(f5Depth int, v_origin_ok_63 bool, v_events_len_64 int64, v_max_nodes_65 int64) F5Result[F5Unit, string] {
+func f5Impl_check_restore_pre(f5Depth int, v_origin_ok_64 bool, v_events_len_65 int64, v_max_nodes_66 int64) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_origin_ok_63
-	_ = v_events_len_64
-	_ = v_max_nodes_65
-	var _f5Ret_66 F5Result[F5Unit, string]
+	_ = v_origin_ok_64
+	_ = v_events_len_65
+	_ = v_max_nodes_66
+	var _f5Ret_67 F5Result[F5Unit, string]
 	{
-		var _tmp_67 bool
-		_ = _tmp_67
 		var _tmp_68 bool
 		_ = _tmp_68
 		var _tmp_69 bool
 		_ = _tmp_69
-		_tmp_69 = !v_origin_ok_63
+		var _tmp_70 bool
+		_ = _tmp_70
+		_tmp_70 = !v_origin_ok_64
+		if _tmp_70 {
+			_tmp_69 = true
+		} else {
+			_tmp_69 = f5Cmp_38(v_events_len_65, int64(0)) < 0
+		}
 		if _tmp_69 {
 			_tmp_68 = true
 		} else {
-			_tmp_68 = f5Cmp_59(v_events_len_64, int64(0)) < 0
+			_tmp_68 = f5Cmp_38(v_events_len_65, v_max_nodes_66) > 0
 		}
 		if _tmp_68 {
-			_tmp_67 = true
-		} else {
-			_tmp_67 = f5Cmp_59(v_events_len_64, v_max_nodes_65) > 0
+			var _tmp_71 F5Result[F5Unit, string]
+			_ = _tmp_71
+			_tmp_71 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_72 F5Result[F5Unit, string] = _tmp_71
+			return _retV_72
 		}
-		if _tmp_67 {
-			var _tmp_70 F5Result[F5Unit, string]
-			_ = _tmp_70
-			_tmp_70 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_71 F5Result[F5Unit, string] = _tmp_70
-			return _retV_71
-		}
-		_f5Ret_66 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_67 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_66
+	return _f5Ret_67
 }
 
-func CheckRestorePre(v_origin_ok_63 bool, v_events_len_64 int64, v_max_nodes_65 int64) F5Result[F5Unit, string] {
-	return f5Impl_check_restore_pre(0, v_origin_ok_63, v_events_len_64, v_max_nodes_65)
+func CheckRestorePre(v_origin_ok_64 bool, v_events_len_65 int64, v_max_nodes_66 int64) F5Result[F5Unit, string] {
+	return f5Impl_check_restore_pre(0, v_origin_ok_64, v_events_len_65, v_max_nodes_66)
 }
 
 // TryCheckRestorePre validates bounds before evaluation and converts runtime traps to error.
-func TryCheckRestorePre(v_origin_ok_63 bool, v_events_len_64 int64, v_max_nodes_65 int64) (ret F5Result[F5Unit, string], err error) {
+func TryCheckRestorePre(v_origin_ok_64 bool, v_events_len_65 int64, v_max_nodes_66 int64) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -804,36 +797,30 @@ func TryCheckRestorePre(v_origin_ok_63 bool, v_events_len_64 int64, v_max_nodes_
 			panic(r)
 		}
 	}()
-	return CheckRestorePre(v_origin_ok_63, v_events_len_64, v_max_nodes_65), nil
+	return CheckRestorePre(v_origin_ok_64, v_events_len_65, v_max_nodes_66), nil
 }
 
-func f5Impl_step_restore(f5Depth int, v_rec_prev_72 string, v_expected_prev_73 string, v_salt_74 string, v_body_len_75 int64, v_summary_76 string, v_content_matches_77 bool) F5Result[F5Unit, string] {
+func f5Impl_step_restore(f5Depth int, v_rec_prev_73 string, v_expected_prev_74 string, v_salt_75 string, v_body_len_76 int64, v_summary_utf8_77 bool, v_summary_len_78 int64, v_content_matches_79 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_rec_prev_72
-	if err := f5Valid_2(v_rec_prev_72); err != nil {
+	_ = v_rec_prev_73
+	if err := f5Valid_2(v_rec_prev_73); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_expected_prev_73
-	if err := f5Valid_2(v_expected_prev_73); err != nil {
+	_ = v_expected_prev_74
+	if err := f5Valid_2(v_expected_prev_74); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_salt_74
-	if err := f5Valid_2(v_salt_74); err != nil {
+	_ = v_salt_75
+	if err := f5Valid_2(v_salt_75); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_body_len_75
-	_ = v_summary_76
-	if err := f5Valid_35(v_summary_76); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_content_matches_77
-	var _f5Ret_78 F5Result[F5Unit, string]
+	_ = v_body_len_76
+	_ = v_summary_utf8_77
+	_ = v_summary_len_78
+	_ = v_content_matches_79
+	var _f5Ret_80 F5Result[F5Unit, string]
 	{
-		var _tmp_79 bool
-		_ = _tmp_79
-		var _tmp_80 bool
-		_ = _tmp_80
 		var _tmp_81 bool
 		_ = _tmp_81
 		var _tmp_82 bool
@@ -844,57 +831,61 @@ func f5Impl_step_restore(f5Depth int, v_rec_prev_72 string, v_expected_prev_73 s
 		_ = _tmp_84
 		var _tmp_85 bool
 		_ = _tmp_85
-		_tmp_85 = (v_rec_prev_72 == v_expected_prev_73)
-		_tmp_84 = !_tmp_85
+		var _tmp_86 bool
+		_ = _tmp_86
+		var _tmp_87 bool
+		_ = _tmp_87
+		_tmp_87 = (v_rec_prev_73 == v_expected_prev_74)
+		_tmp_86 = !_tmp_87
+		if _tmp_86 {
+			_tmp_85 = true
+		} else {
+			var _tmp_88 bool
+			_ = _tmp_88
+			_tmp_88 = f5Impl_is_hex64(f5Depth, v_salt_75)
+			_tmp_85 = !_tmp_88
+		}
+		if _tmp_85 {
+			_tmp_84 = true
+		} else {
+			_tmp_84 = f5Cmp_38(v_body_len_76, int64(0)) <= 0
+		}
 		if _tmp_84 {
 			_tmp_83 = true
 		} else {
-			var _tmp_86 bool
-			_ = _tmp_86
-			_tmp_86 = f5Impl_is_hex64(f5Depth, v_salt_74)
-			_tmp_83 = !_tmp_86
+			_tmp_83 = f5Cmp_38(v_body_len_76, int64(1048576)) > 0
 		}
 		if _tmp_83 {
 			_tmp_82 = true
 		} else {
-			_tmp_82 = f5Cmp_59(v_body_len_75, int64(0)) <= 0
+			var _tmp_89 bool
+			_ = _tmp_89
+			_tmp_89 = f5Impl_valid_summary(f5Depth, v_summary_utf8_77, v_summary_len_78)
+			_tmp_82 = !_tmp_89
 		}
 		if _tmp_82 {
 			_tmp_81 = true
 		} else {
-			_tmp_81 = f5Cmp_59(v_body_len_75, int64(1048576)) > 0
+			_tmp_81 = !v_content_matches_79
 		}
 		if _tmp_81 {
-			_tmp_80 = true
-		} else {
-			var _tmp_87 bool
-			_ = _tmp_87
-			_tmp_87 = f5Impl_valid_summary(f5Depth, v_summary_76)
-			_tmp_80 = !_tmp_87
+			var _tmp_90 F5Result[F5Unit, string]
+			_ = _tmp_90
+			_tmp_90 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_91 F5Result[F5Unit, string] = _tmp_90
+			return _retV_91
 		}
-		if _tmp_80 {
-			_tmp_79 = true
-		} else {
-			_tmp_79 = !v_content_matches_77
-		}
-		if _tmp_79 {
-			var _tmp_88 F5Result[F5Unit, string]
-			_ = _tmp_88
-			_tmp_88 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_89 F5Result[F5Unit, string] = _tmp_88
-			return _retV_89
-		}
-		_f5Ret_78 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_80 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_78
+	return _f5Ret_80
 }
 
-func StepRestore(v_rec_prev_72 string, v_expected_prev_73 string, v_salt_74 string, v_body_len_75 int64, v_summary_76 string, v_content_matches_77 bool) F5Result[F5Unit, string] {
-	return f5Impl_step_restore(0, v_rec_prev_72, v_expected_prev_73, v_salt_74, v_body_len_75, v_summary_76, v_content_matches_77)
+func StepRestore(v_rec_prev_73 string, v_expected_prev_74 string, v_salt_75 string, v_body_len_76 int64, v_summary_utf8_77 bool, v_summary_len_78 int64, v_content_matches_79 bool) F5Result[F5Unit, string] {
+	return f5Impl_step_restore(0, v_rec_prev_73, v_expected_prev_74, v_salt_75, v_body_len_76, v_summary_utf8_77, v_summary_len_78, v_content_matches_79)
 }
 
 // TryStepRestore validates bounds before evaluation and converts runtime traps to error.
-func TryStepRestore(v_rec_prev_72 string, v_expected_prev_73 string, v_salt_74 string, v_body_len_75 int64, v_summary_76 string, v_content_matches_77 bool) (ret F5Result[F5Unit, string], err error) {
+func TryStepRestore(v_rec_prev_73 string, v_expected_prev_74 string, v_salt_75 string, v_body_len_76 int64, v_summary_utf8_77 bool, v_summary_len_78 int64, v_content_matches_79 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -904,46 +895,46 @@ func TryStepRestore(v_rec_prev_72 string, v_expected_prev_73 string, v_salt_74 s
 			panic(r)
 		}
 	}()
-	return StepRestore(v_rec_prev_72, v_expected_prev_73, v_salt_74, v_body_len_75, v_summary_76, v_content_matches_77), nil
+	return StepRestore(v_rec_prev_73, v_expected_prev_74, v_salt_75, v_body_len_76, v_summary_utf8_77, v_summary_len_78, v_content_matches_79), nil
 }
 
-func f5Impl_check_restore_head(f5Depth int, v_prev_90 string, v_head_91 string) F5Result[F5Unit, string] {
+func f5Impl_check_restore_head(f5Depth int, v_prev_92 string, v_head_93 string) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_prev_90
-	if err := f5Valid_2(v_prev_90); err != nil {
+	_ = v_prev_92
+	if err := f5Valid_2(v_prev_92); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_head_91
-	if err := f5Valid_42(v_head_91); err != nil {
+	_ = v_head_93
+	if err := f5Valid_43(v_head_93); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_92 F5Result[F5Unit, string]
+	var _f5Ret_94 F5Result[F5Unit, string]
 	{
-		var _tmp_93 bool
-		_ = _tmp_93
-		var _tmp_94 bool
-		_ = _tmp_94
-		_tmp_94 = (v_prev_90 == v_head_91)
-		_tmp_93 = !_tmp_94
-		if _tmp_93 {
-			var _tmp_95 F5Result[F5Unit, string]
-			_ = _tmp_95
-			_tmp_95 = F5Result[F5Unit, string]{Ok: false, Err: "ErrStale"}
-			var _retV_96 F5Result[F5Unit, string] = _tmp_95
-			return _retV_96
+		var _tmp_95 bool
+		_ = _tmp_95
+		var _tmp_96 bool
+		_ = _tmp_96
+		_tmp_96 = (v_prev_92 == v_head_93)
+		_tmp_95 = !_tmp_96
+		if _tmp_95 {
+			var _tmp_97 F5Result[F5Unit, string]
+			_ = _tmp_97
+			_tmp_97 = F5Result[F5Unit, string]{Ok: false, Err: "ErrStale"}
+			var _retV_98 F5Result[F5Unit, string] = _tmp_97
+			return _retV_98
 		}
-		_f5Ret_92 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_94 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_92
+	return _f5Ret_94
 }
 
-func CheckRestoreHead(v_prev_90 string, v_head_91 string) F5Result[F5Unit, string] {
-	return f5Impl_check_restore_head(0, v_prev_90, v_head_91)
+func CheckRestoreHead(v_prev_92 string, v_head_93 string) F5Result[F5Unit, string] {
+	return f5Impl_check_restore_head(0, v_prev_92, v_head_93)
 }
 
 // TryCheckRestoreHead validates bounds before evaluation and converts runtime traps to error.
-func TryCheckRestoreHead(v_prev_90 string, v_head_91 string) (ret F5Result[F5Unit, string], err error) {
+func TryCheckRestoreHead(v_prev_92 string, v_head_93 string) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -953,86 +944,82 @@ func TryCheckRestoreHead(v_prev_90 string, v_head_91 string) (ret F5Result[F5Uni
 			panic(r)
 		}
 	}()
-	return CheckRestoreHead(v_prev_90, v_head_91), nil
+	return CheckRestoreHead(v_prev_92, v_head_93), nil
 }
 
-func f5Impl_check_publish_pre(f5Depth int, v_has_private_97 bool, v_audience_98 string, v_summary_99 string, v_origin_ok_100 bool) F5Result[F5Unit, string] {
+func f5Impl_check_publish_pre(f5Depth int, v_has_private_99 bool, v_audience_utf8_100 bool, v_audience_len_101 int64, v_summary_utf8_102 bool, v_summary_len_103 int64, v_origin_ok_104 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_has_private_97
-	_ = v_audience_98
-	if err := f5Valid_35(v_audience_98); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_summary_99
-	if err := f5Valid_35(v_summary_99); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_origin_ok_100
-	var _f5Ret_101 F5Result[F5Unit, string]
+	_ = v_has_private_99
+	_ = v_audience_utf8_100
+	_ = v_audience_len_101
+	_ = v_summary_utf8_102
+	_ = v_summary_len_103
+	_ = v_origin_ok_104
+	var _f5Ret_105 F5Result[F5Unit, string]
 	{
-		var _tmp_102 bool
-		_ = _tmp_102
-		var _tmp_103 bool
-		_ = _tmp_103
-		var _tmp_104 bool
-		_ = _tmp_104
-		var _tmp_105 bool
-		_ = _tmp_105
 		var _tmp_106 bool
 		_ = _tmp_106
 		var _tmp_107 bool
 		_ = _tmp_107
-		_tmp_107 = !v_has_private_97
+		var _tmp_108 bool
+		_ = _tmp_108
+		var _tmp_109 bool
+		_ = _tmp_109
+		var _tmp_110 bool
+		_ = _tmp_110
+		var _tmp_111 bool
+		_ = _tmp_111
+		_tmp_111 = !v_has_private_99
+		if _tmp_111 {
+			_tmp_110 = true
+		} else {
+			_tmp_110 = f5Cmp_38(v_audience_len_101, int64(0)) <= 0
+		}
+		if _tmp_110 {
+			_tmp_109 = true
+		} else {
+			var _tmp_112 bool
+			_ = _tmp_112
+			_tmp_112 = f5Impl_valid_summary(f5Depth, v_audience_utf8_100, v_audience_len_101)
+			_tmp_109 = !_tmp_112
+		}
+		if _tmp_109 {
+			_tmp_108 = true
+		} else {
+			_tmp_108 = f5Cmp_38(v_summary_len_103, int64(0)) <= 0
+		}
+		if _tmp_108 {
+			_tmp_107 = true
+		} else {
+			var _tmp_113 bool
+			_ = _tmp_113
+			_tmp_113 = f5Impl_valid_summary(f5Depth, v_summary_utf8_102, v_summary_len_103)
+			_tmp_107 = !_tmp_113
+		}
 		if _tmp_107 {
 			_tmp_106 = true
 		} else {
-			var _tmp_108 bool
-			_ = _tmp_108
-			_tmp_108 = f5Impl_valid_summary(f5Depth, v_audience_98)
-			_tmp_106 = !_tmp_108
+			_tmp_106 = !v_origin_ok_104
 		}
 		if _tmp_106 {
-			_tmp_105 = true
-		} else {
-			_tmp_105 = (v_audience_98 == "")
+			var _tmp_114 F5Result[F5Unit, string]
+			_ = _tmp_114
+			_tmp_114 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_115 F5Result[F5Unit, string] = _tmp_114
+			return _retV_115
 		}
-		if _tmp_105 {
-			_tmp_104 = true
-		} else {
-			_tmp_104 = (v_summary_99 == "")
-		}
-		if _tmp_104 {
-			_tmp_103 = true
-		} else {
-			var _tmp_109 bool
-			_ = _tmp_109
-			_tmp_109 = f5Impl_valid_summary(f5Depth, v_summary_99)
-			_tmp_103 = !_tmp_109
-		}
-		if _tmp_103 {
-			_tmp_102 = true
-		} else {
-			_tmp_102 = !v_origin_ok_100
-		}
-		if _tmp_102 {
-			var _tmp_110 F5Result[F5Unit, string]
-			_ = _tmp_110
-			_tmp_110 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_111 F5Result[F5Unit, string] = _tmp_110
-			return _retV_111
-		}
-		_f5Ret_101 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_105 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_101
+	return _f5Ret_105
 }
 
-func CheckPublishPre(v_has_private_97 bool, v_audience_98 string, v_summary_99 string, v_origin_ok_100 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_publish_pre(0, v_has_private_97, v_audience_98, v_summary_99, v_origin_ok_100)
+func CheckPublishPre(v_has_private_99 bool, v_audience_utf8_100 bool, v_audience_len_101 int64, v_summary_utf8_102 bool, v_summary_len_103 int64, v_origin_ok_104 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_publish_pre(0, v_has_private_99, v_audience_utf8_100, v_audience_len_101, v_summary_utf8_102, v_summary_len_103, v_origin_ok_104)
 }
 
 // TryCheckPublishPre validates bounds before evaluation and converts runtime traps to error.
-func TryCheckPublishPre(v_has_private_97 bool, v_audience_98 string, v_summary_99 string, v_origin_ok_100 bool) (ret F5Result[F5Unit, string], err error) {
+func TryCheckPublishPre(v_has_private_99 bool, v_audience_utf8_100 bool, v_audience_len_101 int64, v_summary_utf8_102 bool, v_summary_len_103 int64, v_origin_ok_104 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1042,74 +1029,74 @@ func TryCheckPublishPre(v_has_private_97 bool, v_audience_98 string, v_summary_9
 			panic(r)
 		}
 	}()
-	return CheckPublishPre(v_has_private_97, v_audience_98, v_summary_99, v_origin_ok_100), nil
+	return CheckPublishPre(v_has_private_99, v_audience_utf8_100, v_audience_len_101, v_summary_utf8_102, v_summary_len_103, v_origin_ok_104), nil
 }
 
-func f5Impl_check_publish_node(f5Depth int, v_node_found_112 bool, v_ledger_matches_113 bool, v_author_matches_114 bool, v_salt_115 string, v_content_matches_116 bool) F5Result[F5Unit, string] {
+func f5Impl_check_publish_node(f5Depth int, v_node_found_116 bool, v_ledger_matches_117 bool, v_author_matches_118 bool, v_salt_119 string, v_content_matches_120 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_node_found_112
-	_ = v_ledger_matches_113
-	_ = v_author_matches_114
-	_ = v_salt_115
-	if err := f5Valid_2(v_salt_115); err != nil {
+	_ = v_node_found_116
+	_ = v_ledger_matches_117
+	_ = v_author_matches_118
+	_ = v_salt_119
+	if err := f5Valid_2(v_salt_119); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_content_matches_116
-	var _f5Ret_117 F5Result[F5Unit, string]
+	_ = v_content_matches_120
+	var _f5Ret_121 F5Result[F5Unit, string]
 	{
-		var _tmp_118 bool
-		_ = _tmp_118
-		var _tmp_119 bool
-		_ = _tmp_119
-		var _tmp_120 bool
-		_ = _tmp_120
-		var _tmp_121 bool
-		_ = _tmp_121
 		var _tmp_122 bool
 		_ = _tmp_122
-		_tmp_122 = !v_node_found_112
+		var _tmp_123 bool
+		_ = _tmp_123
+		var _tmp_124 bool
+		_ = _tmp_124
+		var _tmp_125 bool
+		_ = _tmp_125
+		var _tmp_126 bool
+		_ = _tmp_126
+		_tmp_126 = !v_node_found_116
+		if _tmp_126 {
+			_tmp_125 = true
+		} else {
+			_tmp_125 = !v_ledger_matches_117
+		}
+		if _tmp_125 {
+			_tmp_124 = true
+		} else {
+			_tmp_124 = !v_author_matches_118
+		}
+		if _tmp_124 {
+			_tmp_123 = true
+		} else {
+			var _tmp_127 bool
+			_ = _tmp_127
+			_tmp_127 = f5Impl_is_hex64(f5Depth, v_salt_119)
+			_tmp_123 = !_tmp_127
+		}
+		if _tmp_123 {
+			_tmp_122 = true
+		} else {
+			_tmp_122 = !v_content_matches_120
+		}
 		if _tmp_122 {
-			_tmp_121 = true
-		} else {
-			_tmp_121 = !v_ledger_matches_113
+			var _tmp_128 F5Result[F5Unit, string]
+			_ = _tmp_128
+			_tmp_128 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_129 F5Result[F5Unit, string] = _tmp_128
+			return _retV_129
 		}
-		if _tmp_121 {
-			_tmp_120 = true
-		} else {
-			_tmp_120 = !v_author_matches_114
-		}
-		if _tmp_120 {
-			_tmp_119 = true
-		} else {
-			var _tmp_123 bool
-			_ = _tmp_123
-			_tmp_123 = f5Impl_is_hex64(f5Depth, v_salt_115)
-			_tmp_119 = !_tmp_123
-		}
-		if _tmp_119 {
-			_tmp_118 = true
-		} else {
-			_tmp_118 = !v_content_matches_116
-		}
-		if _tmp_118 {
-			var _tmp_124 F5Result[F5Unit, string]
-			_ = _tmp_124
-			_tmp_124 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_125 F5Result[F5Unit, string] = _tmp_124
-			return _retV_125
-		}
-		_f5Ret_117 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_121 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_117
+	return _f5Ret_121
 }
 
-func CheckPublishNode(v_node_found_112 bool, v_ledger_matches_113 bool, v_author_matches_114 bool, v_salt_115 string, v_content_matches_116 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_publish_node(0, v_node_found_112, v_ledger_matches_113, v_author_matches_114, v_salt_115, v_content_matches_116)
+func CheckPublishNode(v_node_found_116 bool, v_ledger_matches_117 bool, v_author_matches_118 bool, v_salt_119 string, v_content_matches_120 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_publish_node(0, v_node_found_116, v_ledger_matches_117, v_author_matches_118, v_salt_119, v_content_matches_120)
 }
 
 // TryCheckPublishNode validates bounds before evaluation and converts runtime traps to error.
-func TryCheckPublishNode(v_node_found_112 bool, v_ledger_matches_113 bool, v_author_matches_114 bool, v_salt_115 string, v_content_matches_116 bool) (ret F5Result[F5Unit, string], err error) {
+func TryCheckPublishNode(v_node_found_116 bool, v_ledger_matches_117 bool, v_author_matches_118 bool, v_salt_119 string, v_content_matches_120 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1119,73 +1106,71 @@ func TryCheckPublishNode(v_node_found_112 bool, v_ledger_matches_113 bool, v_aut
 			panic(r)
 		}
 	}()
-	return CheckPublishNode(v_node_found_112, v_ledger_matches_113, v_author_matches_114, v_salt_115, v_content_matches_116), nil
+	return CheckPublishNode(v_node_found_116, v_ledger_matches_117, v_author_matches_118, v_salt_119, v_content_matches_120), nil
 }
 
-func f5Impl_check_verify_shared_pre(f5Depth int, v_origin_ok_126 bool, v_audience_127 string, v_proofs_len_128 int64, v_max_nodes_129 int64) F5Result[F5Unit, string] {
+func f5Impl_check_verify_shared_pre(f5Depth int, v_origin_ok_130 bool, v_audience_utf8_131 bool, v_audience_len_132 int64, v_proofs_len_133 int64, v_max_nodes_134 int64) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_origin_ok_126
-	_ = v_audience_127
-	if err := f5Valid_35(v_audience_127); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_proofs_len_128
-	_ = v_max_nodes_129
-	var _f5Ret_130 F5Result[F5Unit, string]
+	_ = v_origin_ok_130
+	_ = v_audience_utf8_131
+	_ = v_audience_len_132
+	_ = v_proofs_len_133
+	_ = v_max_nodes_134
+	var _f5Ret_135 F5Result[F5Unit, string]
 	{
-		var _tmp_131 bool
-		_ = _tmp_131
-		var _tmp_132 bool
-		_ = _tmp_132
-		var _tmp_133 bool
-		_ = _tmp_133
-		var _tmp_134 bool
-		_ = _tmp_134
-		var _tmp_135 bool
-		_ = _tmp_135
-		_tmp_135 = !v_origin_ok_126
-		if _tmp_135 {
-			_tmp_134 = true
+		var _tmp_136 bool
+		_ = _tmp_136
+		var _tmp_137 bool
+		_ = _tmp_137
+		var _tmp_138 bool
+		_ = _tmp_138
+		var _tmp_139 bool
+		_ = _tmp_139
+		var _tmp_140 bool
+		_ = _tmp_140
+		_tmp_140 = !v_origin_ok_130
+		if _tmp_140 {
+			_tmp_139 = true
 		} else {
-			_tmp_134 = (v_audience_127 == "")
+			_tmp_139 = f5Cmp_38(v_audience_len_132, int64(0)) <= 0
 		}
-		if _tmp_134 {
-			_tmp_133 = true
+		if _tmp_139 {
+			_tmp_138 = true
 		} else {
-			var _tmp_136 bool
-			_ = _tmp_136
-			_tmp_136 = f5Impl_valid_summary(f5Depth, v_audience_127)
-			_tmp_133 = !_tmp_136
+			var _tmp_141 bool
+			_ = _tmp_141
+			_tmp_141 = f5Impl_valid_summary(f5Depth, v_audience_utf8_131, v_audience_len_132)
+			_tmp_138 = !_tmp_141
 		}
-		if _tmp_133 {
-			_tmp_132 = true
+		if _tmp_138 {
+			_tmp_137 = true
 		} else {
-			_tmp_132 = f5Cmp_59(v_proofs_len_128, int64(0)) < 0
+			_tmp_137 = f5Cmp_38(v_proofs_len_133, int64(0)) < 0
 		}
-		if _tmp_132 {
-			_tmp_131 = true
+		if _tmp_137 {
+			_tmp_136 = true
 		} else {
-			_tmp_131 = f5Cmp_59(v_proofs_len_128, v_max_nodes_129) > 0
+			_tmp_136 = f5Cmp_38(v_proofs_len_133, v_max_nodes_134) > 0
 		}
-		if _tmp_131 {
-			var _tmp_137 F5Result[F5Unit, string]
-			_ = _tmp_137
-			_tmp_137 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_138 F5Result[F5Unit, string] = _tmp_137
-			return _retV_138
+		if _tmp_136 {
+			var _tmp_142 F5Result[F5Unit, string]
+			_ = _tmp_142
+			_tmp_142 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_143 F5Result[F5Unit, string] = _tmp_142
+			return _retV_143
 		}
-		_f5Ret_130 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_135 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_130
+	return _f5Ret_135
 }
 
-func CheckVerifySharedPre(v_origin_ok_126 bool, v_audience_127 string, v_proofs_len_128 int64, v_max_nodes_129 int64) F5Result[F5Unit, string] {
-	return f5Impl_check_verify_shared_pre(0, v_origin_ok_126, v_audience_127, v_proofs_len_128, v_max_nodes_129)
+func CheckVerifySharedPre(v_origin_ok_130 bool, v_audience_utf8_131 bool, v_audience_len_132 int64, v_proofs_len_133 int64, v_max_nodes_134 int64) F5Result[F5Unit, string] {
+	return f5Impl_check_verify_shared_pre(0, v_origin_ok_130, v_audience_utf8_131, v_audience_len_132, v_proofs_len_133, v_max_nodes_134)
 }
 
 // TryCheckVerifySharedPre validates bounds before evaluation and converts runtime traps to error.
-func TryCheckVerifySharedPre(v_origin_ok_126 bool, v_audience_127 string, v_proofs_len_128 int64, v_max_nodes_129 int64) (ret F5Result[F5Unit, string], err error) {
+func TryCheckVerifySharedPre(v_origin_ok_130 bool, v_audience_utf8_131 bool, v_audience_len_132 int64, v_proofs_len_133 int64, v_max_nodes_134 int64) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1195,201 +1180,189 @@ func TryCheckVerifySharedPre(v_origin_ok_126 bool, v_audience_127 string, v_proo
 			panic(r)
 		}
 	}()
-	return CheckVerifySharedPre(v_origin_ok_126, v_audience_127, v_proofs_len_128, v_max_nodes_129), nil
+	return CheckVerifySharedPre(v_origin_ok_130, v_audience_utf8_131, v_audience_len_132, v_proofs_len_133, v_max_nodes_134), nil
 }
 
-func f5Impl_step_verify_shared(f5Depth int, v_d_audience_139 string, v_audience_140 string, v_d_summary_141 string, v_d_hidden_142 string, v_src_author_143 string, v_origin_author_144 string, v_src_ledger_145 string, v_origin_private_146 string, v_content_matches_147 bool, v_pub_content_148 string, v_d_binding_149 string, v_pub_prev_150 string, v_expected_prev_151 string, v_pub_scope_152 string, v_expected_scope_153 string, v_src_sig_ok_154 bool, v_seen_prev_155 bool) F5Result[F5Unit, string] {
+func f5Impl_step_verify_shared(f5Depth int, v_audience_matches_144 bool, v_d_summary_utf8_145 bool, v_d_summary_len_146 int64, v_d_hidden_147 string, v_src_author_148 string, v_origin_author_149 string, v_src_ledger_150 string, v_origin_private_151 string, v_content_matches_152 bool, v_pub_content_153 string, v_d_binding_154 string, v_pub_prev_155 string, v_expected_prev_156 string, v_pub_scope_157 string, v_expected_scope_158 string, v_src_sig_ok_159 bool, v_seen_prev_160 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_d_audience_139
-	if err := f5Valid_35(v_d_audience_139); err != nil {
+	_ = v_audience_matches_144
+	_ = v_d_summary_utf8_145
+	_ = v_d_summary_len_146
+	_ = v_d_hidden_147
+	if err := f5Valid_2(v_d_hidden_147); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_audience_140
-	if err := f5Valid_35(v_audience_140); err != nil {
+	_ = v_src_author_148
+	if err := f5Valid_2(v_src_author_148); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_d_summary_141
-	if err := f5Valid_35(v_d_summary_141); err != nil {
+	_ = v_origin_author_149
+	if err := f5Valid_2(v_origin_author_149); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_d_hidden_142
-	if err := f5Valid_2(v_d_hidden_142); err != nil {
+	_ = v_src_ledger_150
+	if err := f5Valid_2(v_src_ledger_150); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_src_author_143
-	if err := f5Valid_2(v_src_author_143); err != nil {
+	_ = v_origin_private_151
+	if err := f5Valid_2(v_origin_private_151); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_origin_author_144
-	if err := f5Valid_2(v_origin_author_144); err != nil {
+	_ = v_content_matches_152
+	_ = v_pub_content_153
+	if err := f5Valid_2(v_pub_content_153); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_src_ledger_145
-	if err := f5Valid_2(v_src_ledger_145); err != nil {
+	_ = v_d_binding_154
+	if err := f5Valid_2(v_d_binding_154); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_origin_private_146
-	if err := f5Valid_2(v_origin_private_146); err != nil {
+	_ = v_pub_prev_155
+	if err := f5Valid_2(v_pub_prev_155); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_content_matches_147
-	_ = v_pub_content_148
-	if err := f5Valid_2(v_pub_content_148); err != nil {
+	_ = v_expected_prev_156
+	if err := f5Valid_2(v_expected_prev_156); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_d_binding_149
-	if err := f5Valid_2(v_d_binding_149); err != nil {
+	_ = v_pub_scope_157
+	if err := f5Valid_2(v_pub_scope_157); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_pub_prev_150
-	if err := f5Valid_2(v_pub_prev_150); err != nil {
+	_ = v_expected_scope_158
+	if err := f5Valid_2(v_expected_scope_158); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_expected_prev_151
-	if err := f5Valid_2(v_expected_prev_151); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_pub_scope_152
-	if err := f5Valid_2(v_pub_scope_152); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_expected_scope_153
-	if err := f5Valid_2(v_expected_scope_153); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_src_sig_ok_154
-	_ = v_seen_prev_155
-	var _f5Ret_156 F5Result[F5Unit, string]
+	_ = v_src_sig_ok_159
+	_ = v_seen_prev_160
+	var _f5Ret_161 F5Result[F5Unit, string]
 	{
-		var _tmp_157 bool
-		_ = _tmp_157
-		var _tmp_158 bool
-		_ = _tmp_158
-		var _tmp_159 bool
-		_ = _tmp_159
-		var _tmp_160 bool
-		_ = _tmp_160
-		var _tmp_161 bool
-		_ = _tmp_161
-		_tmp_161 = (v_d_audience_139 == v_audience_140)
-		_tmp_160 = !_tmp_161
-		if _tmp_160 {
-			_tmp_159 = true
+		var _tmp_162 bool
+		_ = _tmp_162
+		var _tmp_163 bool
+		_ = _tmp_163
+		var _tmp_164 bool
+		_ = _tmp_164
+		var _tmp_165 bool
+		_ = _tmp_165
+		_tmp_165 = !v_audience_matches_144
+		if _tmp_165 {
+			_tmp_164 = true
 		} else {
-			_tmp_159 = (v_d_summary_141 == "")
+			_tmp_164 = f5Cmp_38(v_d_summary_len_146, int64(0)) <= 0
 		}
-		if _tmp_159 {
-			_tmp_158 = true
+		if _tmp_164 {
+			_tmp_163 = true
 		} else {
-			var _tmp_162 bool
-			_ = _tmp_162
-			_tmp_162 = f5Impl_valid_summary(f5Depth, v_d_summary_141)
-			_tmp_158 = !_tmp_162
+			var _tmp_166 bool
+			_ = _tmp_166
+			_tmp_166 = f5Impl_valid_summary(f5Depth, v_d_summary_utf8_145, v_d_summary_len_146)
+			_tmp_163 = !_tmp_166
 		}
-		if _tmp_158 {
-			_tmp_157 = true
+		if _tmp_163 {
+			_tmp_162 = true
 		} else {
-			var _tmp_163 bool
-			_ = _tmp_163
-			_tmp_163 = f5Impl_is_hex64(f5Depth, v_d_hidden_142)
-			_tmp_157 = !_tmp_163
+			var _tmp_167 bool
+			_ = _tmp_167
+			_tmp_167 = f5Impl_is_hex64(f5Depth, v_d_hidden_147)
+			_tmp_162 = !_tmp_167
 		}
-		if _tmp_157 {
-			var _tmp_164 F5Result[F5Unit, string]
-			_ = _tmp_164
-			_tmp_164 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_165 F5Result[F5Unit, string] = _tmp_164
-			return _retV_165
+		if _tmp_162 {
+			var _tmp_168 F5Result[F5Unit, string]
+			_ = _tmp_168
+			_tmp_168 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_169 F5Result[F5Unit, string] = _tmp_168
+			return _retV_169
 		}
-		var _tmp_166 bool
-		_ = _tmp_166
-		var _tmp_167 bool
-		_ = _tmp_167
-		var _tmp_168 bool
-		_ = _tmp_168
-		var _tmp_169 bool
-		_ = _tmp_169
 		var _tmp_170 bool
 		_ = _tmp_170
 		var _tmp_171 bool
 		_ = _tmp_171
 		var _tmp_172 bool
 		_ = _tmp_172
-		_tmp_172 = (v_src_author_143 == v_origin_author_144)
-		_tmp_171 = !_tmp_172
+		var _tmp_173 bool
+		_ = _tmp_173
+		var _tmp_174 bool
+		_ = _tmp_174
+		var _tmp_175 bool
+		_ = _tmp_175
+		var _tmp_176 bool
+		_ = _tmp_176
+		_tmp_176 = (v_src_author_148 == v_origin_author_149)
+		_tmp_175 = !_tmp_176
+		if _tmp_175 {
+			_tmp_174 = true
+		} else {
+			var _tmp_177 bool
+			_ = _tmp_177
+			_tmp_177 = (v_src_ledger_150 == v_origin_private_151)
+			_tmp_174 = !_tmp_177
+		}
+		if _tmp_174 {
+			_tmp_173 = true
+		} else {
+			_tmp_173 = !v_content_matches_152
+		}
+		if _tmp_173 {
+			_tmp_172 = true
+		} else {
+			var _tmp_178 bool
+			_ = _tmp_178
+			_tmp_178 = (v_pub_content_153 == v_d_binding_154)
+			_tmp_172 = !_tmp_178
+		}
+		if _tmp_172 {
+			_tmp_171 = true
+		} else {
+			var _tmp_179 bool
+			_ = _tmp_179
+			_tmp_179 = (v_pub_prev_155 == v_expected_prev_156)
+			_tmp_171 = !_tmp_179
+		}
 		if _tmp_171 {
 			_tmp_170 = true
 		} else {
-			var _tmp_173 bool
-			_ = _tmp_173
-			_tmp_173 = (v_src_ledger_145 == v_origin_private_146)
-			_tmp_170 = !_tmp_173
+			var _tmp_180 bool
+			_ = _tmp_180
+			_tmp_180 = (v_pub_scope_157 == v_expected_scope_158)
+			_tmp_170 = !_tmp_180
 		}
 		if _tmp_170 {
-			_tmp_169 = true
-		} else {
-			_tmp_169 = !v_content_matches_147
-		}
-		if _tmp_169 {
-			_tmp_168 = true
-		} else {
-			var _tmp_174 bool
-			_ = _tmp_174
-			_tmp_174 = (v_pub_content_148 == v_d_binding_149)
-			_tmp_168 = !_tmp_174
-		}
-		if _tmp_168 {
-			_tmp_167 = true
-		} else {
-			var _tmp_175 bool
-			_ = _tmp_175
-			_tmp_175 = (v_pub_prev_150 == v_expected_prev_151)
-			_tmp_167 = !_tmp_175
-		}
-		if _tmp_167 {
-			_tmp_166 = true
-		} else {
-			var _tmp_176 bool
-			_ = _tmp_176
-			_tmp_176 = (v_pub_scope_152 == v_expected_scope_153)
-			_tmp_166 = !_tmp_176
-		}
-		if _tmp_166 {
-			var _tmp_177 F5Result[F5Unit, string]
-			_ = _tmp_177
-			_tmp_177 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_178 F5Result[F5Unit, string] = _tmp_177
-			return _retV_178
-		}
-		var _tmp_179 bool
-		_ = _tmp_179
-		var _tmp_180 bool
-		_ = _tmp_180
-		_tmp_180 = !v_src_sig_ok_154
-		if _tmp_180 {
-			_tmp_179 = true
-		} else {
-			_tmp_179 = v_seen_prev_155
-		}
-		if _tmp_179 {
 			var _tmp_181 F5Result[F5Unit, string]
 			_ = _tmp_181
 			_tmp_181 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
 			var _retV_182 F5Result[F5Unit, string] = _tmp_181
 			return _retV_182
 		}
-		_f5Ret_156 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		var _tmp_183 bool
+		_ = _tmp_183
+		var _tmp_184 bool
+		_ = _tmp_184
+		_tmp_184 = !v_src_sig_ok_159
+		if _tmp_184 {
+			_tmp_183 = true
+		} else {
+			_tmp_183 = v_seen_prev_160
+		}
+		if _tmp_183 {
+			var _tmp_185 F5Result[F5Unit, string]
+			_ = _tmp_185
+			_tmp_185 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_186 F5Result[F5Unit, string] = _tmp_185
+			return _retV_186
+		}
+		_f5Ret_161 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_156
+	return _f5Ret_161
 }
 
-func StepVerifyShared(v_d_audience_139 string, v_audience_140 string, v_d_summary_141 string, v_d_hidden_142 string, v_src_author_143 string, v_origin_author_144 string, v_src_ledger_145 string, v_origin_private_146 string, v_content_matches_147 bool, v_pub_content_148 string, v_d_binding_149 string, v_pub_prev_150 string, v_expected_prev_151 string, v_pub_scope_152 string, v_expected_scope_153 string, v_src_sig_ok_154 bool, v_seen_prev_155 bool) F5Result[F5Unit, string] {
-	return f5Impl_step_verify_shared(0, v_d_audience_139, v_audience_140, v_d_summary_141, v_d_hidden_142, v_src_author_143, v_origin_author_144, v_src_ledger_145, v_origin_private_146, v_content_matches_147, v_pub_content_148, v_d_binding_149, v_pub_prev_150, v_expected_prev_151, v_pub_scope_152, v_expected_scope_153, v_src_sig_ok_154, v_seen_prev_155)
+func StepVerifyShared(v_audience_matches_144 bool, v_d_summary_utf8_145 bool, v_d_summary_len_146 int64, v_d_hidden_147 string, v_src_author_148 string, v_origin_author_149 string, v_src_ledger_150 string, v_origin_private_151 string, v_content_matches_152 bool, v_pub_content_153 string, v_d_binding_154 string, v_pub_prev_155 string, v_expected_prev_156 string, v_pub_scope_157 string, v_expected_scope_158 string, v_src_sig_ok_159 bool, v_seen_prev_160 bool) F5Result[F5Unit, string] {
+	return f5Impl_step_verify_shared(0, v_audience_matches_144, v_d_summary_utf8_145, v_d_summary_len_146, v_d_hidden_147, v_src_author_148, v_origin_author_149, v_src_ledger_150, v_origin_private_151, v_content_matches_152, v_pub_content_153, v_d_binding_154, v_pub_prev_155, v_expected_prev_156, v_pub_scope_157, v_expected_scope_158, v_src_sig_ok_159, v_seen_prev_160)
 }
 
 // TryStepVerifyShared validates bounds before evaluation and converts runtime traps to error.
-func TryStepVerifyShared(v_d_audience_139 string, v_audience_140 string, v_d_summary_141 string, v_d_hidden_142 string, v_src_author_143 string, v_origin_author_144 string, v_src_ledger_145 string, v_origin_private_146 string, v_content_matches_147 bool, v_pub_content_148 string, v_d_binding_149 string, v_pub_prev_150 string, v_expected_prev_151 string, v_pub_scope_152 string, v_expected_scope_153 string, v_src_sig_ok_154 bool, v_seen_prev_155 bool) (ret F5Result[F5Unit, string], err error) {
+func TryStepVerifyShared(v_audience_matches_144 bool, v_d_summary_utf8_145 bool, v_d_summary_len_146 int64, v_d_hidden_147 string, v_src_author_148 string, v_origin_author_149 string, v_src_ledger_150 string, v_origin_private_151 string, v_content_matches_152 bool, v_pub_content_153 string, v_d_binding_154 string, v_pub_prev_155 string, v_expected_prev_156 string, v_pub_scope_157 string, v_expected_scope_158 string, v_src_sig_ok_159 bool, v_seen_prev_160 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1399,60 +1372,60 @@ func TryStepVerifyShared(v_d_audience_139 string, v_audience_140 string, v_d_sum
 			panic(r)
 		}
 	}()
-	return StepVerifyShared(v_d_audience_139, v_audience_140, v_d_summary_141, v_d_hidden_142, v_src_author_143, v_origin_author_144, v_src_ledger_145, v_origin_private_146, v_content_matches_147, v_pub_content_148, v_d_binding_149, v_pub_prev_150, v_expected_prev_151, v_pub_scope_152, v_expected_scope_153, v_src_sig_ok_154, v_seen_prev_155), nil
+	return StepVerifyShared(v_audience_matches_144, v_d_summary_utf8_145, v_d_summary_len_146, v_d_hidden_147, v_src_author_148, v_origin_author_149, v_src_ledger_150, v_origin_private_151, v_content_matches_152, v_pub_content_153, v_d_binding_154, v_pub_prev_155, v_expected_prev_156, v_pub_scope_157, v_expected_scope_158, v_src_sig_ok_159, v_seen_prev_160), nil
 }
 
-func f5Impl_check_pack_shared_pre(f5Depth int, v_key_ok_183 bool, v_approved_len_184 int64, v_origin_pub_ok_185 bool, v_author_eq_origin_186 bool) F5Result[F5Unit, string] {
+func f5Impl_check_pack_shared_pre(f5Depth int, v_key_ok_187 bool, v_approved_len_188 int64, v_origin_pub_ok_189 bool, v_author_eq_origin_190 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_key_ok_183
-	_ = v_approved_len_184
-	_ = v_origin_pub_ok_185
-	_ = v_author_eq_origin_186
-	var _f5Ret_187 F5Result[F5Unit, string]
+	_ = v_key_ok_187
+	_ = v_approved_len_188
+	_ = v_origin_pub_ok_189
+	_ = v_author_eq_origin_190
+	var _f5Ret_191 F5Result[F5Unit, string]
 	{
-		var _tmp_188 bool
-		_ = _tmp_188
-		var _tmp_189 bool
-		_ = _tmp_189
-		var _tmp_190 bool
-		_ = _tmp_190
-		var _tmp_191 bool
-		_ = _tmp_191
-		_tmp_191 = !v_key_ok_183
-		if _tmp_191 {
-			_tmp_190 = true
+		var _tmp_192 bool
+		_ = _tmp_192
+		var _tmp_193 bool
+		_ = _tmp_193
+		var _tmp_194 bool
+		_ = _tmp_194
+		var _tmp_195 bool
+		_ = _tmp_195
+		_tmp_195 = !v_key_ok_187
+		if _tmp_195 {
+			_tmp_194 = true
 		} else {
-			_tmp_190 = f5Cmp_59(v_approved_len_184, int64(0)) <= 0
+			_tmp_194 = f5Cmp_38(v_approved_len_188, int64(0)) <= 0
 		}
-		if _tmp_190 {
-			_tmp_189 = true
+		if _tmp_194 {
+			_tmp_193 = true
 		} else {
-			_tmp_189 = !v_origin_pub_ok_185
+			_tmp_193 = !v_origin_pub_ok_189
 		}
-		if _tmp_189 {
-			_tmp_188 = true
+		if _tmp_193 {
+			_tmp_192 = true
 		} else {
-			_tmp_188 = !v_author_eq_origin_186
+			_tmp_192 = !v_author_eq_origin_190
 		}
-		if _tmp_188 {
-			var _tmp_192 F5Result[F5Unit, string]
-			_ = _tmp_192
-			_tmp_192 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_193 F5Result[F5Unit, string] = _tmp_192
-			return _retV_193
+		if _tmp_192 {
+			var _tmp_196 F5Result[F5Unit, string]
+			_ = _tmp_196
+			_tmp_196 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_197 F5Result[F5Unit, string] = _tmp_196
+			return _retV_197
 		}
-		_f5Ret_187 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_191 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_187
+	return _f5Ret_191
 }
 
-func CheckPackSharedPre(v_key_ok_183 bool, v_approved_len_184 int64, v_origin_pub_ok_185 bool, v_author_eq_origin_186 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_pack_shared_pre(0, v_key_ok_183, v_approved_len_184, v_origin_pub_ok_185, v_author_eq_origin_186)
+func CheckPackSharedPre(v_key_ok_187 bool, v_approved_len_188 int64, v_origin_pub_ok_189 bool, v_author_eq_origin_190 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_pack_shared_pre(0, v_key_ok_187, v_approved_len_188, v_origin_pub_ok_189, v_author_eq_origin_190)
 }
 
 // TryCheckPackSharedPre validates bounds before evaluation and converts runtime traps to error.
-func TryCheckPackSharedPre(v_key_ok_183 bool, v_approved_len_184 int64, v_origin_pub_ok_185 bool, v_author_eq_origin_186 bool) (ret F5Result[F5Unit, string], err error) {
+func TryCheckPackSharedPre(v_key_ok_187 bool, v_approved_len_188 int64, v_origin_pub_ok_189 bool, v_author_eq_origin_190 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1462,55 +1435,55 @@ func TryCheckPackSharedPre(v_key_ok_183 bool, v_approved_len_184 int64, v_origin
 			panic(r)
 		}
 	}()
-	return CheckPackSharedPre(v_key_ok_183, v_approved_len_184, v_origin_pub_ok_185, v_author_eq_origin_186), nil
+	return CheckPackSharedPre(v_key_ok_187, v_approved_len_188, v_origin_pub_ok_189, v_author_eq_origin_190), nil
 }
 
-func f5Impl_check_pack_decisions_append(f5Depth int, v_item_len_194 int64, v_max_bytes_195 int64, v_origin_len_196 int64, v_buf_len_197 int64) F5Result[F5Unit, string] {
+func f5Impl_check_pack_decisions_append(f5Depth int, v_item_len_198 int64, v_max_bytes_199 int64, v_origin_len_200 int64, v_buf_len_201 int64) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_item_len_194
-	_ = v_max_bytes_195
-	_ = v_origin_len_196
-	_ = v_buf_len_197
-	var _f5Ret_198 F5Result[F5Unit, string]
+	_ = v_item_len_198
+	_ = v_max_bytes_199
+	_ = v_origin_len_200
+	_ = v_buf_len_201
+	var _f5Ret_202 F5Result[F5Unit, string]
 	{
-		var _tmp_199 bool
-		_ = _tmp_199
-		var _tmp_200 bool
-		_ = _tmp_200
-		_tmp_200 = f5Cmp_59(v_item_len_194, int64(0)) < 0
-		if _tmp_200 {
-			_tmp_199 = true
+		var _tmp_203 bool
+		_ = _tmp_203
+		var _tmp_204 bool
+		_ = _tmp_204
+		_tmp_204 = f5Cmp_38(v_item_len_198, int64(0)) < 0
+		if _tmp_204 {
+			_tmp_203 = true
 		} else {
-			var _tmp_201 int64
-			_ = _tmp_201
-			var _tmp_202 int64
-			_ = _tmp_202
-			var _tmp_203 int64
-			_ = _tmp_203
-			_tmp_203 = f5SignedBinOp("sub", v_max_bytes_195, v_origin_len_196, "checked")
-			_tmp_202 = f5SignedBinOp("sub", _tmp_203, v_buf_len_197, "checked")
-			_tmp_201 = f5SignedBinOp("sub", _tmp_202, int64(1), "checked")
-			_tmp_199 = f5Cmp_59(v_item_len_194, _tmp_201) > 0
+			var _tmp_205 int64
+			_ = _tmp_205
+			var _tmp_206 int64
+			_ = _tmp_206
+			var _tmp_207 int64
+			_ = _tmp_207
+			_tmp_207 = f5SignedBinOp("sub", v_max_bytes_199, v_origin_len_200, "checked")
+			_tmp_206 = f5SignedBinOp("sub", _tmp_207, v_buf_len_201, "checked")
+			_tmp_205 = f5SignedBinOp("sub", _tmp_206, int64(1), "checked")
+			_tmp_203 = f5Cmp_38(v_item_len_198, _tmp_205) > 0
 		}
-		if _tmp_199 {
-			var _tmp_204 F5Result[F5Unit, string]
-			_ = _tmp_204
-			_tmp_204 = F5Result[F5Unit, string]{Ok: false, Err: "ErrMuxInvalid"}
-			var _retV_205 F5Result[F5Unit, string] = _tmp_204
-			return _retV_205
+		if _tmp_203 {
+			var _tmp_208 F5Result[F5Unit, string]
+			_ = _tmp_208
+			_tmp_208 = F5Result[F5Unit, string]{Ok: false, Err: "ErrMuxInvalid"}
+			var _retV_209 F5Result[F5Unit, string] = _tmp_208
+			return _retV_209
 		}
-		_f5Ret_198 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_202 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_198
+	return _f5Ret_202
 }
 
-func CheckPackDecisionsAppend(v_item_len_194 int64, v_max_bytes_195 int64, v_origin_len_196 int64, v_buf_len_197 int64) F5Result[F5Unit, string] {
-	return f5Impl_check_pack_decisions_append(0, v_item_len_194, v_max_bytes_195, v_origin_len_196, v_buf_len_197)
+func CheckPackDecisionsAppend(v_item_len_198 int64, v_max_bytes_199 int64, v_origin_len_200 int64, v_buf_len_201 int64) F5Result[F5Unit, string] {
+	return f5Impl_check_pack_decisions_append(0, v_item_len_198, v_max_bytes_199, v_origin_len_200, v_buf_len_201)
 }
 
 // TryCheckPackDecisionsAppend validates bounds before evaluation and converts runtime traps to error.
-func TryCheckPackDecisionsAppend(v_item_len_194 int64, v_max_bytes_195 int64, v_origin_len_196 int64, v_buf_len_197 int64) (ret F5Result[F5Unit, string], err error) {
+func TryCheckPackDecisionsAppend(v_item_len_198 int64, v_max_bytes_199 int64, v_origin_len_200 int64, v_buf_len_201 int64) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1520,107 +1493,107 @@ func TryCheckPackDecisionsAppend(v_item_len_194 int64, v_max_bytes_195 int64, v_
 			panic(r)
 		}
 	}()
-	return CheckPackDecisionsAppend(v_item_len_194, v_max_bytes_195, v_origin_len_196, v_buf_len_197), nil
+	return CheckPackDecisionsAppend(v_item_len_198, v_max_bytes_199, v_origin_len_200, v_buf_len_201), nil
 }
 
-func f5Impl_check_packet_book_header(f5Depth int, v_head_nonempty_206 bool, v_dir_len_207 int64, v_packets_len_208 int64, v_max_packets_209 int64, v_d0_stream_210 string, v_d1_stream_211 string, v_d0_kind_audit_212 bool, v_d1_kind_audit_213 bool) F5Result[F5Unit, string] {
+func f5Impl_check_packet_book_header(f5Depth int, v_head_nonempty_210 bool, v_dir_len_211 int64, v_packets_len_212 int64, v_max_packets_213 int64, v_d0_stream_214 string, v_d1_stream_215 string, v_d0_kind_audit_216 bool, v_d1_kind_audit_217 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_head_nonempty_206
-	_ = v_dir_len_207
-	_ = v_packets_len_208
-	_ = v_max_packets_209
-	_ = v_d0_stream_210
-	if err := f5Valid_42(v_d0_stream_210); err != nil {
+	_ = v_head_nonempty_210
+	_ = v_dir_len_211
+	_ = v_packets_len_212
+	_ = v_max_packets_213
+	_ = v_d0_stream_214
+	if err := f5Valid_43(v_d0_stream_214); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_d1_stream_211
-	if err := f5Valid_42(v_d1_stream_211); err != nil {
+	_ = v_d1_stream_215
+	if err := f5Valid_43(v_d1_stream_215); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_d0_kind_audit_212
-	_ = v_d1_kind_audit_213
-	var _f5Ret_214 F5Result[F5Unit, string]
+	_ = v_d0_kind_audit_216
+	_ = v_d1_kind_audit_217
+	var _f5Ret_218 F5Result[F5Unit, string]
 	{
-		var _tmp_215 bool
-		_ = _tmp_215
-		var _tmp_216 bool
-		_ = _tmp_216
-		var _tmp_217 bool
-		_ = _tmp_217
-		var _tmp_218 bool
-		_ = _tmp_218
-		_tmp_218 = !v_head_nonempty_206
-		if _tmp_218 {
-			_tmp_217 = true
-		} else {
-			_tmp_217 = !f5Eq_219(v_dir_len_207, int64(2))
-		}
-		if _tmp_217 {
-			_tmp_216 = true
-		} else {
-			_tmp_216 = f5Cmp_59(v_packets_len_208, int64(0)) < 0
-		}
-		if _tmp_216 {
-			_tmp_215 = true
-		} else {
-			_tmp_215 = f5Cmp_59(v_packets_len_208, v_max_packets_209) > 0
-		}
-		if _tmp_215 {
-			var _tmp_220 F5Result[F5Unit, string]
-			_ = _tmp_220
-			_tmp_220 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_221 F5Result[F5Unit, string] = _tmp_220
-			return _retV_221
-		}
+		var _tmp_219 bool
+		_ = _tmp_219
+		var _tmp_220 bool
+		_ = _tmp_220
+		var _tmp_221 bool
+		_ = _tmp_221
 		var _tmp_222 bool
 		_ = _tmp_222
-		var _tmp_223 bool
-		_ = _tmp_223
-		var _tmp_224 bool
-		_ = _tmp_224
-		var _tmp_225 bool
-		_ = _tmp_225
+		_tmp_222 = !v_head_nonempty_210
+		if _tmp_222 {
+			_tmp_221 = true
+		} else {
+			_tmp_221 = !f5Eq_223(v_dir_len_211, int64(2))
+		}
+		if _tmp_221 {
+			_tmp_220 = true
+		} else {
+			_tmp_220 = f5Cmp_38(v_packets_len_212, int64(0)) < 0
+		}
+		if _tmp_220 {
+			_tmp_219 = true
+		} else {
+			_tmp_219 = f5Cmp_38(v_packets_len_212, v_max_packets_213) > 0
+		}
+		if _tmp_219 {
+			var _tmp_224 F5Result[F5Unit, string]
+			_ = _tmp_224
+			_tmp_224 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_225 F5Result[F5Unit, string] = _tmp_224
+			return _retV_225
+		}
 		var _tmp_226 bool
 		_ = _tmp_226
-		_tmp_226 = (v_d0_stream_210 == "decisions")
-		_tmp_225 = !_tmp_226
-		if _tmp_225 {
-			_tmp_224 = true
+		var _tmp_227 bool
+		_ = _tmp_227
+		var _tmp_228 bool
+		_ = _tmp_228
+		var _tmp_229 bool
+		_ = _tmp_229
+		var _tmp_230 bool
+		_ = _tmp_230
+		_tmp_230 = (v_d0_stream_214 == "decisions")
+		_tmp_229 = !_tmp_230
+		if _tmp_229 {
+			_tmp_228 = true
 		} else {
-			var _tmp_227 bool
-			_ = _tmp_227
-			_tmp_227 = (v_d1_stream_211 == "origin")
-			_tmp_224 = !_tmp_227
+			var _tmp_231 bool
+			_ = _tmp_231
+			_tmp_231 = (v_d1_stream_215 == "origin")
+			_tmp_228 = !_tmp_231
 		}
-		if _tmp_224 {
-			_tmp_223 = true
+		if _tmp_228 {
+			_tmp_227 = true
 		} else {
-			_tmp_223 = !v_d0_kind_audit_212
+			_tmp_227 = !v_d0_kind_audit_216
 		}
-		if _tmp_223 {
-			_tmp_222 = true
+		if _tmp_227 {
+			_tmp_226 = true
 		} else {
-			_tmp_222 = !v_d1_kind_audit_213
+			_tmp_226 = !v_d1_kind_audit_217
 		}
-		if _tmp_222 {
-			var _tmp_228 F5Result[F5Unit, string]
-			_ = _tmp_228
-			_tmp_228 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_229 F5Result[F5Unit, string] = _tmp_228
-			return _retV_229
+		if _tmp_226 {
+			var _tmp_232 F5Result[F5Unit, string]
+			_ = _tmp_232
+			_tmp_232 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_233 F5Result[F5Unit, string] = _tmp_232
+			return _retV_233
 		}
-		_f5Ret_214 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_218 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_214
+	return _f5Ret_218
 }
 
-func CheckPacketBookHeader(v_head_nonempty_206 bool, v_dir_len_207 int64, v_packets_len_208 int64, v_max_packets_209 int64, v_d0_stream_210 string, v_d1_stream_211 string, v_d0_kind_audit_212 bool, v_d1_kind_audit_213 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_packet_book_header(0, v_head_nonempty_206, v_dir_len_207, v_packets_len_208, v_max_packets_209, v_d0_stream_210, v_d1_stream_211, v_d0_kind_audit_212, v_d1_kind_audit_213)
+func CheckPacketBookHeader(v_head_nonempty_210 bool, v_dir_len_211 int64, v_packets_len_212 int64, v_max_packets_213 int64, v_d0_stream_214 string, v_d1_stream_215 string, v_d0_kind_audit_216 bool, v_d1_kind_audit_217 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_packet_book_header(0, v_head_nonempty_210, v_dir_len_211, v_packets_len_212, v_max_packets_213, v_d0_stream_214, v_d1_stream_215, v_d0_kind_audit_216, v_d1_kind_audit_217)
 }
 
 // TryCheckPacketBookHeader validates bounds before evaluation and converts runtime traps to error.
-func TryCheckPacketBookHeader(v_head_nonempty_206 bool, v_dir_len_207 int64, v_packets_len_208 int64, v_max_packets_209 int64, v_d0_stream_210 string, v_d1_stream_211 string, v_d0_kind_audit_212 bool, v_d1_kind_audit_213 bool) (ret F5Result[F5Unit, string], err error) {
+func TryCheckPacketBookHeader(v_head_nonempty_210 bool, v_dir_len_211 int64, v_packets_len_212 int64, v_max_packets_213 int64, v_d0_stream_214 string, v_d1_stream_215 string, v_d0_kind_audit_216 bool, v_d1_kind_audit_217 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1630,52 +1603,52 @@ func TryCheckPacketBookHeader(v_head_nonempty_206 bool, v_dir_len_207 int64, v_p
 			panic(r)
 		}
 	}()
-	return CheckPacketBookHeader(v_head_nonempty_206, v_dir_len_207, v_packets_len_208, v_max_packets_209, v_d0_stream_210, v_d1_stream_211, v_d0_kind_audit_212, v_d1_kind_audit_213), nil
+	return CheckPacketBookHeader(v_head_nonempty_210, v_dir_len_211, v_packets_len_212, v_max_packets_213, v_d0_stream_214, v_d1_stream_215, v_d0_kind_audit_216, v_d1_kind_audit_217), nil
 }
 
-func f5Impl_check_disclosure_array_pre(f5Depth int, v_raw_len_230 int64, v_first_byte_231 uint8, v_last_byte_232 uint8) F5Result[F5Unit, string] {
+func f5Impl_check_disclosure_array_pre(f5Depth int, v_raw_len_234 int64, v_first_byte_235 uint8, v_last_byte_236 uint8) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_raw_len_230
-	_ = v_first_byte_231
-	_ = v_last_byte_232
-	var _f5Ret_233 F5Result[F5Unit, string]
+	_ = v_raw_len_234
+	_ = v_first_byte_235
+	_ = v_last_byte_236
+	var _f5Ret_237 F5Result[F5Unit, string]
 	{
-		var _tmp_234 bool
-		_ = _tmp_234
-		var _tmp_235 bool
-		_ = _tmp_235
-		var _tmp_236 bool
-		_ = _tmp_236
-		_tmp_236 = f5Cmp_59(v_raw_len_230, int64(3)) < 0
-		if _tmp_236 {
-			_tmp_235 = true
+		var _tmp_238 bool
+		_ = _tmp_238
+		var _tmp_239 bool
+		_ = _tmp_239
+		var _tmp_240 bool
+		_ = _tmp_240
+		_tmp_240 = f5Cmp_38(v_raw_len_234, int64(3)) < 0
+		if _tmp_240 {
+			_tmp_239 = true
 		} else {
-			_tmp_235 = !f5Eq_238(v_first_byte_231, uint8(91))
+			_tmp_239 = !f5Eq_242(v_first_byte_235, uint8(91))
 		}
-		if _tmp_235 {
-			_tmp_234 = true
+		if _tmp_239 {
+			_tmp_238 = true
 		} else {
-			_tmp_234 = !f5Eq_238(v_last_byte_232, uint8(93))
+			_tmp_238 = !f5Eq_242(v_last_byte_236, uint8(93))
 		}
-		if _tmp_234 {
-			var _tmp_239 F5Result[F5Unit, string]
-			_ = _tmp_239
-			_tmp_239 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_240 F5Result[F5Unit, string] = _tmp_239
-			return _retV_240
+		if _tmp_238 {
+			var _tmp_243 F5Result[F5Unit, string]
+			_ = _tmp_243
+			_tmp_243 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_244 F5Result[F5Unit, string] = _tmp_243
+			return _retV_244
 		}
-		_f5Ret_233 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_237 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_233
+	return _f5Ret_237
 }
 
-func CheckDisclosureArrayPre(v_raw_len_230 int64, v_first_byte_231 uint8, v_last_byte_232 uint8) F5Result[F5Unit, string] {
-	return f5Impl_check_disclosure_array_pre(0, v_raw_len_230, v_first_byte_231, v_last_byte_232)
+func CheckDisclosureArrayPre(v_raw_len_234 int64, v_first_byte_235 uint8, v_last_byte_236 uint8) F5Result[F5Unit, string] {
+	return f5Impl_check_disclosure_array_pre(0, v_raw_len_234, v_first_byte_235, v_last_byte_236)
 }
 
 // TryCheckDisclosureArrayPre validates bounds before evaluation and converts runtime traps to error.
-func TryCheckDisclosureArrayPre(v_raw_len_230 int64, v_first_byte_231 uint8, v_last_byte_232 uint8) (ret F5Result[F5Unit, string], err error) {
+func TryCheckDisclosureArrayPre(v_raw_len_234 int64, v_first_byte_235 uint8, v_last_byte_236 uint8) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1685,78 +1658,78 @@ func TryCheckDisclosureArrayPre(v_raw_len_230 int64, v_first_byte_231 uint8, v_l
 			panic(r)
 		}
 	}()
-	return CheckDisclosureArrayPre(v_raw_len_230, v_first_byte_231, v_last_byte_232), nil
+	return CheckDisclosureArrayPre(v_raw_len_234, v_first_byte_235, v_last_byte_236), nil
 }
 
-func f5Impl_check_disclosure_item(f5Depth int, v_proofs_len_241 int64, v_max_nodes_242 int64, v_item_len_243 int64, v_has_prefix_244 bool, v_canonical_ok_245 bool) F5Result[F5Unit, string] {
+func f5Impl_check_disclosure_item(f5Depth int, v_proofs_len_245 int64, v_max_nodes_246 int64, v_item_len_247 int64, v_has_prefix_248 bool, v_canonical_ok_249 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_proofs_len_241
-	_ = v_max_nodes_242
-	_ = v_item_len_243
-	_ = v_has_prefix_244
-	_ = v_canonical_ok_245
-	var _f5Ret_246 F5Result[F5Unit, string]
+	_ = v_proofs_len_245
+	_ = v_max_nodes_246
+	_ = v_item_len_247
+	_ = v_has_prefix_248
+	_ = v_canonical_ok_249
+	var _f5Ret_250 F5Result[F5Unit, string]
 	{
-		var _tmp_247 bool
-		_ = _tmp_247
-		var _tmp_248 bool
-		_ = _tmp_248
-		_tmp_248 = f5Cmp_59(v_proofs_len_241, int64(0)) < 0
-		if _tmp_248 {
-			_tmp_247 = true
-		} else {
-			_tmp_247 = f5Cmp_59(v_proofs_len_241, v_max_nodes_242) >= 0
-		}
-		if _tmp_247 {
-			var _tmp_249 F5Result[F5Unit, string]
-			_ = _tmp_249
-			_tmp_249 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_250 F5Result[F5Unit, string] = _tmp_249
-			return _retV_250
-		}
 		var _tmp_251 bool
 		_ = _tmp_251
 		var _tmp_252 bool
 		_ = _tmp_252
-		var _tmp_253 bool
-		_ = _tmp_253
-		var _tmp_254 bool
-		_ = _tmp_254
-		_tmp_254 = f5Cmp_59(v_item_len_243, int64(0)) <= 0
-		if _tmp_254 {
-			_tmp_253 = true
-		} else {
-			_tmp_253 = f5Cmp_59(v_item_len_243, int64(131072)) > 0
-		}
-		if _tmp_253 {
-			_tmp_252 = true
-		} else {
-			_tmp_252 = !v_has_prefix_244
-		}
+		_tmp_252 = f5Cmp_38(v_proofs_len_245, int64(0)) < 0
 		if _tmp_252 {
 			_tmp_251 = true
 		} else {
-			_tmp_251 = !v_canonical_ok_245
+			_tmp_251 = f5Cmp_38(v_proofs_len_245, v_max_nodes_246) >= 0
 		}
 		if _tmp_251 {
-			var _tmp_255 F5Result[F5Unit, string]
-			_ = _tmp_255
-			_tmp_255 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_256 F5Result[F5Unit, string] = _tmp_255
-			return _retV_256
+			var _tmp_253 F5Result[F5Unit, string]
+			_ = _tmp_253
+			_tmp_253 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_254 F5Result[F5Unit, string] = _tmp_253
+			return _retV_254
 		}
-		_f5Ret_246 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		var _tmp_255 bool
+		_ = _tmp_255
+		var _tmp_256 bool
+		_ = _tmp_256
+		var _tmp_257 bool
+		_ = _tmp_257
+		var _tmp_258 bool
+		_ = _tmp_258
+		_tmp_258 = f5Cmp_38(v_item_len_247, int64(0)) <= 0
+		if _tmp_258 {
+			_tmp_257 = true
+		} else {
+			_tmp_257 = f5Cmp_38(v_item_len_247, int64(131072)) > 0
+		}
+		if _tmp_257 {
+			_tmp_256 = true
+		} else {
+			_tmp_256 = !v_has_prefix_248
+		}
+		if _tmp_256 {
+			_tmp_255 = true
+		} else {
+			_tmp_255 = !v_canonical_ok_249
+		}
+		if _tmp_255 {
+			var _tmp_259 F5Result[F5Unit, string]
+			_ = _tmp_259
+			_tmp_259 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_260 F5Result[F5Unit, string] = _tmp_259
+			return _retV_260
+		}
+		_f5Ret_250 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_246
+	return _f5Ret_250
 }
 
-func CheckDisclosureItem(v_proofs_len_241 int64, v_max_nodes_242 int64, v_item_len_243 int64, v_has_prefix_244 bool, v_canonical_ok_245 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_disclosure_item(0, v_proofs_len_241, v_max_nodes_242, v_item_len_243, v_has_prefix_244, v_canonical_ok_245)
+func CheckDisclosureItem(v_proofs_len_245 int64, v_max_nodes_246 int64, v_item_len_247 int64, v_has_prefix_248 bool, v_canonical_ok_249 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_disclosure_item(0, v_proofs_len_245, v_max_nodes_246, v_item_len_247, v_has_prefix_248, v_canonical_ok_249)
 }
 
 // TryCheckDisclosureItem validates bounds before evaluation and converts runtime traps to error.
-func TryCheckDisclosureItem(v_proofs_len_241 int64, v_max_nodes_242 int64, v_item_len_243 int64, v_has_prefix_244 bool, v_canonical_ok_245 bool) (ret F5Result[F5Unit, string], err error) {
+func TryCheckDisclosureItem(v_proofs_len_245 int64, v_max_nodes_246 int64, v_item_len_247 int64, v_has_prefix_248 bool, v_canonical_ok_249 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1766,58 +1739,58 @@ func TryCheckDisclosureItem(v_proofs_len_241 int64, v_max_nodes_242 int64, v_ite
 			panic(r)
 		}
 	}()
-	return CheckDisclosureItem(v_proofs_len_241, v_max_nodes_242, v_item_len_243, v_has_prefix_244, v_canonical_ok_245), nil
+	return CheckDisclosureItem(v_proofs_len_245, v_max_nodes_246, v_item_len_247, v_has_prefix_248, v_canonical_ok_249), nil
 }
 
-func f5Impl_check_disclosure_sep(f5Depth int, v_offset_257 int64, v_raw_len_258 int64, v_sep_byte_259 uint8) F5Result[int64, string] {
+func f5Impl_check_disclosure_sep(f5Depth int, v_offset_261 int64, v_raw_len_262 int64, v_sep_byte_263 uint8) F5Result[int64, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_offset_257
-	_ = v_raw_len_258
-	_ = v_sep_byte_259
-	var _f5Ret_260 F5Result[int64, string]
+	_ = v_offset_261
+	_ = v_raw_len_262
+	_ = v_sep_byte_263
+	var _f5Ret_264 F5Result[int64, string]
 	{
-		var _tmp_261 bool
-		_ = _tmp_261
-		var _tmp_262 int64
-		_ = _tmp_262
-		_tmp_262 = f5SignedBinOp("sub", v_raw_len_258, int64(1), "checked")
-		_tmp_261 = f5Eq_219(v_offset_257, _tmp_262)
-		if _tmp_261 {
-			var _tmp_263 F5Result[int64, string]
-			_ = _tmp_263
-			_tmp_263 = F5Result[int64, string]{Ok: true, Val: int64(1)}
-			var _retV_264 F5Result[int64, string] = _tmp_263
-			return _retV_264
-		}
 		var _tmp_265 bool
 		_ = _tmp_265
-		var _tmp_266 bool
+		var _tmp_266 int64
 		_ = _tmp_266
-		_tmp_266 = f5Cmp_59(v_offset_257, v_raw_len_258) >= 0
-		if _tmp_266 {
-			_tmp_265 = true
-		} else {
-			_tmp_265 = !f5Eq_238(v_sep_byte_259, uint8(44))
-		}
+		_tmp_266 = f5SignedBinOp("sub", v_raw_len_262, int64(1), "checked")
+		_tmp_265 = f5Eq_223(v_offset_261, _tmp_266)
 		if _tmp_265 {
 			var _tmp_267 F5Result[int64, string]
 			_ = _tmp_267
-			_tmp_267 = F5Result[int64, string]{Ok: false, Err: "ErrInvalid"}
+			_tmp_267 = F5Result[int64, string]{Ok: true, Val: int64(1)}
 			var _retV_268 F5Result[int64, string] = _tmp_267
 			return _retV_268
 		}
-		_f5Ret_260 = F5Result[int64, string]{Ok: true, Val: int64(0)}
+		var _tmp_269 bool
+		_ = _tmp_269
+		var _tmp_270 bool
+		_ = _tmp_270
+		_tmp_270 = f5Cmp_38(v_offset_261, v_raw_len_262) >= 0
+		if _tmp_270 {
+			_tmp_269 = true
+		} else {
+			_tmp_269 = !f5Eq_242(v_sep_byte_263, uint8(44))
+		}
+		if _tmp_269 {
+			var _tmp_271 F5Result[int64, string]
+			_ = _tmp_271
+			_tmp_271 = F5Result[int64, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_272 F5Result[int64, string] = _tmp_271
+			return _retV_272
+		}
+		_f5Ret_264 = F5Result[int64, string]{Ok: true, Val: int64(0)}
 	}
-	return _f5Ret_260
+	return _f5Ret_264
 }
 
-func CheckDisclosureSep(v_offset_257 int64, v_raw_len_258 int64, v_sep_byte_259 uint8) F5Result[int64, string] {
-	return f5Impl_check_disclosure_sep(0, v_offset_257, v_raw_len_258, v_sep_byte_259)
+func CheckDisclosureSep(v_offset_261 int64, v_raw_len_262 int64, v_sep_byte_263 uint8) F5Result[int64, string] {
+	return f5Impl_check_disclosure_sep(0, v_offset_261, v_raw_len_262, v_sep_byte_263)
 }
 
 // TryCheckDisclosureSep validates bounds before evaluation and converts runtime traps to error.
-func TryCheckDisclosureSep(v_offset_257 int64, v_raw_len_258 int64, v_sep_byte_259 uint8) (ret F5Result[int64, string], err error) {
+func TryCheckDisclosureSep(v_offset_261 int64, v_raw_len_262 int64, v_sep_byte_263 uint8) (ret F5Result[int64, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1827,59 +1800,59 @@ func TryCheckDisclosureSep(v_offset_257 int64, v_raw_len_258 int64, v_sep_byte_2
 			panic(r)
 		}
 	}()
-	return CheckDisclosureSep(v_offset_257, v_raw_len_258, v_sep_byte_259), nil
+	return CheckDisclosureSep(v_offset_261, v_raw_len_262, v_sep_byte_263), nil
 }
 
-func f5Impl_check_origin_payload(f5Depth int, v_origin_len_269 int64, v_canonical_ok_270 bool, v_auth_eq_271 bool) F5Result[F5Unit, string] {
+func f5Impl_check_origin_payload(f5Depth int, v_origin_len_273 int64, v_canonical_ok_274 bool, v_auth_eq_275 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_origin_len_269
-	_ = v_canonical_ok_270
-	_ = v_auth_eq_271
-	var _f5Ret_272 F5Result[F5Unit, string]
+	_ = v_origin_len_273
+	_ = v_canonical_ok_274
+	_ = v_auth_eq_275
+	var _f5Ret_276 F5Result[F5Unit, string]
 	{
-		var _tmp_273 bool
-		_ = _tmp_273
-		var _tmp_274 bool
-		_ = _tmp_274
-		var _tmp_275 bool
-		_ = _tmp_275
-		var _tmp_276 bool
-		_ = _tmp_276
-		_tmp_276 = f5Cmp_59(v_origin_len_269, int64(0)) < 0
-		if _tmp_276 {
-			_tmp_275 = true
+		var _tmp_277 bool
+		_ = _tmp_277
+		var _tmp_278 bool
+		_ = _tmp_278
+		var _tmp_279 bool
+		_ = _tmp_279
+		var _tmp_280 bool
+		_ = _tmp_280
+		_tmp_280 = f5Cmp_38(v_origin_len_273, int64(0)) < 0
+		if _tmp_280 {
+			_tmp_279 = true
 		} else {
-			_tmp_275 = f5Cmp_59(v_origin_len_269, int64(1024)) > 0
+			_tmp_279 = f5Cmp_38(v_origin_len_273, int64(1024)) > 0
 		}
-		if _tmp_275 {
-			_tmp_274 = true
+		if _tmp_279 {
+			_tmp_278 = true
 		} else {
-			_tmp_274 = !v_canonical_ok_270
+			_tmp_278 = !v_canonical_ok_274
 		}
-		if _tmp_274 {
-			_tmp_273 = true
+		if _tmp_278 {
+			_tmp_277 = true
 		} else {
-			_tmp_273 = !v_auth_eq_271
+			_tmp_277 = !v_auth_eq_275
 		}
-		if _tmp_273 {
-			var _tmp_277 F5Result[F5Unit, string]
-			_ = _tmp_277
-			_tmp_277 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
-			var _retV_278 F5Result[F5Unit, string] = _tmp_277
-			return _retV_278
+		if _tmp_277 {
+			var _tmp_281 F5Result[F5Unit, string]
+			_ = _tmp_281
+			_tmp_281 = F5Result[F5Unit, string]{Ok: false, Err: "ErrInvalid"}
+			var _retV_282 F5Result[F5Unit, string] = _tmp_281
+			return _retV_282
 		}
-		_f5Ret_272 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_276 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_272
+	return _f5Ret_276
 }
 
-func CheckOriginPayload(v_origin_len_269 int64, v_canonical_ok_270 bool, v_auth_eq_271 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_origin_payload(0, v_origin_len_269, v_canonical_ok_270, v_auth_eq_271)
+func CheckOriginPayload(v_origin_len_273 int64, v_canonical_ok_274 bool, v_auth_eq_275 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_origin_payload(0, v_origin_len_273, v_canonical_ok_274, v_auth_eq_275)
 }
 
 // TryCheckOriginPayload validates bounds before evaluation and converts runtime traps to error.
-func TryCheckOriginPayload(v_origin_len_269 int64, v_canonical_ok_270 bool, v_auth_eq_271 bool) (ret F5Result[F5Unit, string], err error) {
+func TryCheckOriginPayload(v_origin_len_273 int64, v_canonical_ok_274 bool, v_auth_eq_275 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1889,310 +1862,426 @@ func TryCheckOriginPayload(v_origin_len_269 int64, v_canonical_ok_270 bool, v_au
 			panic(r)
 		}
 	}()
-	return CheckOriginPayload(v_origin_len_269, v_canonical_ok_270, v_auth_eq_271), nil
+	return CheckOriginPayload(v_origin_len_273, v_canonical_ok_274, v_auth_eq_275), nil
 }
 
-func f5Impl_prop_lineage_boundaries(f5Depth int, v_idx_279 int64) bool {
+func f5Impl_prop_lineage_boundaries(f5Depth int, v_idx_283 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_idx_279
-	var _f5Ret_280 bool
+	_ = v_idx_283
+	var _f5Ret_284 bool
 	{
-		var v_h1_281 string = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		_ = v_h1_281
-		var _tmp_282 bool
-		_ = _tmp_282
-		_tmp_282 = f5Eq_219(v_idx_279, int64(0))
-		if _tmp_282 {
-			var _tmp_283 bool
-			_ = _tmp_283
-			var _tmp_284 F5Result[F5Unit, string]
-			_ = _tmp_284
-			_tmp_284 = f5Impl_check_record_inputs(f5Depth, true, int64(1048576), "ok")
-			_scrut_285 := _tmp_284
-			_ = _scrut_285
-			_matched_286 := false
-			if !_matched_286 {
-				if _scrut_285.Ok {
-					_okV_287 := _scrut_285.Val
-					_ = _okV_287
-					_matched_286 = true
-					_tmp_283 = true
+		var v_h1_285 string = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		_ = v_h1_285
+		var _tmp_286 bool
+		_ = _tmp_286
+		_tmp_286 = f5Eq_223(v_idx_283, int64(0))
+		if _tmp_286 {
+			var _tmp_287 bool
+			_ = _tmp_287
+			var _tmp_288 F5Result[F5Unit, string]
+			_ = _tmp_288
+			_tmp_288 = f5Impl_check_record_inputs(f5Depth, true, int64(1048576), true, int64(4096))
+			_scrut_289 := _tmp_288
+			_ = _scrut_289
+			_matched_290 := false
+			if !_matched_290 {
+				if _scrut_289.Ok {
+					_okV_291 := _scrut_289.Val
+					_ = _okV_291
+					_matched_290 = true
+					_tmp_287 = true
 				}
 			}
-			if !_matched_286 {
-				if !_scrut_285.Ok {
-					_errV_288 := _scrut_285.Err
-					_ = _errV_288
-					_matched_286 = true
-					_tmp_283 = false
+			if !_matched_290 {
+				if !_scrut_289.Ok {
+					_errV_292 := _scrut_289.Err
+					_ = _errV_292
+					_matched_290 = true
+					_tmp_287 = false
 				}
 			}
-			if !_matched_286 {
+			if !_matched_290 {
 				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 			}
-			var v_ok1_289 bool = _tmp_283
-			_ = v_ok1_289
-			var _tmp_290 bool
-			_ = _tmp_290
-			var _tmp_291 F5Result[F5Unit, string]
-			_ = _tmp_291
-			_tmp_291 = f5Impl_check_record_inputs(f5Depth, true, int64(0), "ok")
-			_scrut_292 := _tmp_291
-			_ = _scrut_292
-			_matched_293 := false
-			if !_matched_293 {
-				if _scrut_292.Ok {
-					_okV_294 := _scrut_292.Val
-					_ = _okV_294
-					_matched_293 = true
-					_tmp_290 = false
+			var v_ok1_293 bool = _tmp_287
+			_ = v_ok1_293
+			var _tmp_294 bool
+			_ = _tmp_294
+			var _tmp_295 F5Result[F5Unit, string]
+			_ = _tmp_295
+			_tmp_295 = f5Impl_check_record_inputs(f5Depth, true, int64(0), true, int64(2))
+			_scrut_296 := _tmp_295
+			_ = _scrut_296
+			_matched_297 := false
+			if !_matched_297 {
+				if _scrut_296.Ok {
+					_okV_298 := _scrut_296.Val
+					_ = _okV_298
+					_matched_297 = true
+					_tmp_294 = false
 				}
 			}
-			if !_matched_293 {
-				if !_scrut_292.Ok {
-					_errV_295 := _scrut_292.Err
-					_ = _errV_295
-					_matched_293 = true
-					_tmp_290 = true
+			if !_matched_297 {
+				if !_scrut_296.Ok {
+					_errV_299 := _scrut_296.Err
+					_ = _errV_299
+					_matched_297 = true
+					_tmp_294 = true
 				}
 			}
-			if !_matched_293 {
+			if !_matched_297 {
 				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 			}
-			var v_bad_zero_296 bool = _tmp_290
-			_ = v_bad_zero_296
-			var _tmp_297 bool
-			_ = _tmp_297
-			var _tmp_298 F5Result[F5Unit, string]
-			_ = _tmp_298
-			_tmp_298 = f5Impl_check_record_inputs(f5Depth, true, int64(1048577), "ok")
-			_scrut_299 := _tmp_298
-			_ = _scrut_299
-			_matched_300 := false
-			if !_matched_300 {
-				if _scrut_299.Ok {
-					_okV_301 := _scrut_299.Val
-					_ = _okV_301
-					_matched_300 = true
-					_tmp_297 = false
+			var v_bad_zero_300 bool = _tmp_294
+			_ = v_bad_zero_300
+			var _tmp_301 bool
+			_ = _tmp_301
+			var _tmp_302 F5Result[F5Unit, string]
+			_ = _tmp_302
+			_tmp_302 = f5Impl_check_record_inputs(f5Depth, true, int64(1048577), true, int64(2))
+			_scrut_303 := _tmp_302
+			_ = _scrut_303
+			_matched_304 := false
+			if !_matched_304 {
+				if _scrut_303.Ok {
+					_okV_305 := _scrut_303.Val
+					_ = _okV_305
+					_matched_304 = true
+					_tmp_301 = false
 				}
 			}
-			if !_matched_300 {
-				if !_scrut_299.Ok {
-					_errV_302 := _scrut_299.Err
-					_ = _errV_302
-					_matched_300 = true
-					_tmp_297 = true
+			if !_matched_304 {
+				if !_scrut_303.Ok {
+					_errV_306 := _scrut_303.Err
+					_ = _errV_306
+					_matched_304 = true
+					_tmp_301 = true
 				}
 			}
-			if !_matched_300 {
+			if !_matched_304 {
 				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 			}
-			var v_bad_big_303 bool = _tmp_297
-			_ = v_bad_big_303
-			var _tmp_304 bool
-			_ = _tmp_304
-			var _tmp_305 bool
-			_ = _tmp_305
-			if v_ok1_289 {
-				_tmp_305 = v_bad_zero_296
-			} else {
-				_tmp_305 = false
-			}
-			if _tmp_305 {
-				_tmp_304 = v_bad_big_303
-			} else {
-				_tmp_304 = false
-			}
-			var _retV_306 bool = _tmp_304
-			return _retV_306
-		}
-		var _tmp_307 bool
-		_ = _tmp_307
-		_tmp_307 = f5Eq_219(v_idx_279, int64(1))
-		if _tmp_307 {
+			var v_bad_big_307 bool = _tmp_301
+			_ = v_bad_big_307
 			var _tmp_308 bool
 			_ = _tmp_308
-			var _tmp_309 F5Result[int64, string]
+			var _tmp_309 bool
 			_ = _tmp_309
-			_tmp_309 = f5Impl_check_disclosure_sep(f5Depth, int64(9), int64(10), uint8(0))
-			_scrut_310 := _tmp_309
-			_ = _scrut_310
-			_matched_311 := false
-			if !_matched_311 {
-				if _scrut_310.Ok {
-					_okV_312 := _scrut_310.Val
-					_ = _okV_312
-					var v_v_313 int64 = _okV_312
-					_ = v_v_313
-					_matched_311 = true
-					_tmp_308 = f5Eq_219(v_v_313, int64(1))
-				}
-			}
-			if !_matched_311 {
-				if !_scrut_310.Ok {
-					_errV_314 := _scrut_310.Err
-					_ = _errV_314
-					_matched_311 = true
-					_tmp_308 = false
-				}
-			}
-			if !_matched_311 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_ok_s_315 bool = _tmp_308
-			_ = v_ok_s_315
-			var _tmp_316 bool
-			_ = _tmp_316
-			var _tmp_317 F5Result[int64, string]
-			_ = _tmp_317
-			_tmp_317 = f5Impl_check_disclosure_sep(f5Depth, int64(5), int64(10), uint8(44))
-			_scrut_318 := _tmp_317
-			_ = _scrut_318
-			_matched_319 := false
-			if !_matched_319 {
-				if _scrut_318.Ok {
-					_okV_320 := _scrut_318.Val
-					_ = _okV_320
-					var v_v_321 int64 = _okV_320
-					_ = v_v_321
-					_matched_319 = true
-					_tmp_316 = f5Eq_219(v_v_321, int64(0))
-				}
-			}
-			if !_matched_319 {
-				if !_scrut_318.Ok {
-					_errV_322 := _scrut_318.Err
-					_ = _errV_322
-					_matched_319 = true
-					_tmp_316 = false
-				}
-			}
-			if !_matched_319 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_ok_c_323 bool = _tmp_316
-			_ = v_ok_c_323
-			var _tmp_324 bool
-			_ = _tmp_324
-			var _tmp_325 F5Result[int64, string]
-			_ = _tmp_325
-			_tmp_325 = f5Impl_check_disclosure_sep(f5Depth, int64(5), int64(10), uint8(32))
-			_scrut_326 := _tmp_325
-			_ = _scrut_326
-			_matched_327 := false
-			if !_matched_327 {
-				if _scrut_326.Ok {
-					_okV_328 := _scrut_326.Val
-					_ = _okV_328
-					_matched_327 = true
-					_tmp_324 = false
-				}
-			}
-			if !_matched_327 {
-				if !_scrut_326.Ok {
-					_errV_329 := _scrut_326.Err
-					_ = _errV_329
-					_matched_327 = true
-					_tmp_324 = true
-				}
-			}
-			if !_matched_327 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_bad_s_330 bool = _tmp_324
-			_ = v_bad_s_330
-			var _tmp_331 bool
-			_ = _tmp_331
-			var _tmp_332 bool
-			_ = _tmp_332
-			if v_ok_s_315 {
-				_tmp_332 = v_ok_c_323
+			if v_ok1_293 {
+				_tmp_309 = v_bad_zero_300
 			} else {
-				_tmp_332 = false
+				_tmp_309 = false
 			}
-			if _tmp_332 {
-				_tmp_331 = v_bad_s_330
+			if _tmp_309 {
+				_tmp_308 = v_bad_big_307
 			} else {
-				_tmp_331 = false
+				_tmp_308 = false
 			}
-			var _retV_333 bool = _tmp_331
-			return _retV_333
+			var _retV_310 bool = _tmp_308
+			return _retV_310
 		}
-		var _tmp_334 bool
-		_ = _tmp_334
-		var _tmp_335 F5Result[F5Unit, string]
-		_ = _tmp_335
-		_tmp_335 = f5Impl_check_origin_verify(f5Depth, v_h1_281, v_h1_281, v_h1_281, true)
-		_scrut_336 := _tmp_335
-		_ = _scrut_336
-		_matched_337 := false
-		if !_matched_337 {
-			if _scrut_336.Ok {
-				_okV_338 := _scrut_336.Val
-				_ = _okV_338
-				_matched_337 = true
-				_tmp_334 = true
+		var _tmp_311 bool
+		_ = _tmp_311
+		_tmp_311 = f5Eq_223(v_idx_283, int64(1))
+		if _tmp_311 {
+			var _tmp_312 bool
+			_ = _tmp_312
+			var _tmp_313 F5Result[int64, string]
+			_ = _tmp_313
+			_tmp_313 = f5Impl_check_disclosure_sep(f5Depth, int64(9), int64(10), uint8(0))
+			_scrut_314 := _tmp_313
+			_ = _scrut_314
+			_matched_315 := false
+			if !_matched_315 {
+				if _scrut_314.Ok {
+					_okV_316 := _scrut_314.Val
+					_ = _okV_316
+					var v_v_317 int64 = _okV_316
+					_ = v_v_317
+					_matched_315 = true
+					_tmp_312 = f5Eq_223(v_v_317, int64(1))
+				}
 			}
-		}
-		if !_matched_337 {
-			if !_scrut_336.Ok {
-				_errV_339 := _scrut_336.Err
-				_ = _errV_339
-				_matched_337 = true
-				_tmp_334 = false
+			if !_matched_315 {
+				if !_scrut_314.Ok {
+					_errV_318 := _scrut_314.Err
+					_ = _errV_318
+					_matched_315 = true
+					_tmp_312 = false
+				}
 			}
-		}
-		if !_matched_337 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		var v_ok_v_340 bool = _tmp_334
-		_ = v_ok_v_340
-		var _tmp_341 bool
-		_ = _tmp_341
-		var _tmp_342 F5Result[F5Unit, string]
-		_ = _tmp_342
-		_tmp_342 = f5Impl_check_origin_verify(f5Depth, v_h1_281, v_h1_281, "wrong", true)
-		_scrut_343 := _tmp_342
-		_ = _scrut_343
-		_matched_344 := false
-		if !_matched_344 {
-			if _scrut_343.Ok {
-				_okV_345 := _scrut_343.Val
-				_ = _okV_345
-				_matched_344 = true
-				_tmp_341 = false
+			if !_matched_315 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 			}
-		}
-		if !_matched_344 {
-			if !_scrut_343.Ok {
-				_errV_346 := _scrut_343.Err
-				_ = _errV_346
-				_matched_344 = true
-				_tmp_341 = true
+			var v_ok_s_319 bool = _tmp_312
+			_ = v_ok_s_319
+			var _tmp_320 bool
+			_ = _tmp_320
+			var _tmp_321 F5Result[int64, string]
+			_ = _tmp_321
+			_tmp_321 = f5Impl_check_disclosure_sep(f5Depth, int64(5), int64(10), uint8(44))
+			_scrut_322 := _tmp_321
+			_ = _scrut_322
+			_matched_323 := false
+			if !_matched_323 {
+				if _scrut_322.Ok {
+					_okV_324 := _scrut_322.Val
+					_ = _okV_324
+					var v_v_325 int64 = _okV_324
+					_ = v_v_325
+					_matched_323 = true
+					_tmp_320 = f5Eq_223(v_v_325, int64(0))
+				}
 			}
+			if !_matched_323 {
+				if !_scrut_322.Ok {
+					_errV_326 := _scrut_322.Err
+					_ = _errV_326
+					_matched_323 = true
+					_tmp_320 = false
+				}
+			}
+			if !_matched_323 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+			}
+			var v_ok_c_327 bool = _tmp_320
+			_ = v_ok_c_327
+			var _tmp_328 bool
+			_ = _tmp_328
+			var _tmp_329 F5Result[int64, string]
+			_ = _tmp_329
+			_tmp_329 = f5Impl_check_disclosure_sep(f5Depth, int64(5), int64(10), uint8(32))
+			_scrut_330 := _tmp_329
+			_ = _scrut_330
+			_matched_331 := false
+			if !_matched_331 {
+				if _scrut_330.Ok {
+					_okV_332 := _scrut_330.Val
+					_ = _okV_332
+					_matched_331 = true
+					_tmp_328 = false
+				}
+			}
+			if !_matched_331 {
+				if !_scrut_330.Ok {
+					_errV_333 := _scrut_330.Err
+					_ = _errV_333
+					_matched_331 = true
+					_tmp_328 = true
+				}
+			}
+			if !_matched_331 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+			}
+			var v_bad_s_334 bool = _tmp_328
+			_ = v_bad_s_334
+			var _tmp_335 bool
+			_ = _tmp_335
+			var _tmp_336 bool
+			_ = _tmp_336
+			if v_ok_s_319 {
+				_tmp_336 = v_ok_c_327
+			} else {
+				_tmp_336 = false
+			}
+			if _tmp_336 {
+				_tmp_335 = v_bad_s_334
+			} else {
+				_tmp_335 = false
+			}
+			var _retV_337 bool = _tmp_335
+			return _retV_337
 		}
-		if !_matched_344 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		var _tmp_338 bool
+		_ = _tmp_338
+		_tmp_338 = f5Eq_223(v_idx_283, int64(2))
+		if _tmp_338 {
+			var _tmp_339 bool
+			_ = _tmp_339
+			var _tmp_340 F5Result[F5Unit, string]
+			_ = _tmp_340
+			_tmp_340 = f5Impl_check_origin_verify(f5Depth, v_h1_285, v_h1_285, v_h1_285, true)
+			_scrut_341 := _tmp_340
+			_ = _scrut_341
+			_matched_342 := false
+			if !_matched_342 {
+				if _scrut_341.Ok {
+					_okV_343 := _scrut_341.Val
+					_ = _okV_343
+					_matched_342 = true
+					_tmp_339 = true
+				}
+			}
+			if !_matched_342 {
+				if !_scrut_341.Ok {
+					_errV_344 := _scrut_341.Err
+					_ = _errV_344
+					_matched_342 = true
+					_tmp_339 = false
+				}
+			}
+			if !_matched_342 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+			}
+			var v_ok_v_345 bool = _tmp_339
+			_ = v_ok_v_345
+			var _tmp_346 bool
+			_ = _tmp_346
+			var _tmp_347 F5Result[F5Unit, string]
+			_ = _tmp_347
+			_tmp_347 = f5Impl_check_origin_verify(f5Depth, v_h1_285, v_h1_285, "wrong", true)
+			_scrut_348 := _tmp_347
+			_ = _scrut_348
+			_matched_349 := false
+			if !_matched_349 {
+				if _scrut_348.Ok {
+					_okV_350 := _scrut_348.Val
+					_ = _okV_350
+					_matched_349 = true
+					_tmp_346 = false
+				}
+			}
+			if !_matched_349 {
+				if !_scrut_348.Ok {
+					_errV_351 := _scrut_348.Err
+					_ = _errV_351
+					_matched_349 = true
+					_tmp_346 = true
+				}
+			}
+			if !_matched_349 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+			}
+			var v_bad_v_352 bool = _tmp_346
+			_ = v_bad_v_352
+			var _tmp_353 bool
+			_ = _tmp_353
+			if v_ok_v_345 {
+				_tmp_353 = v_bad_v_352
+			} else {
+				_tmp_353 = false
+			}
+			var _retV_354 bool = _tmp_353
+			return _retV_354
 		}
-		var v_bad_v_347 bool = _tmp_341
-		_ = v_bad_v_347
-		if v_ok_v_340 {
-			_f5Ret_280 = v_bad_v_347
+		var _tmp_355 bool
+		_ = _tmp_355
+		var _tmp_356 bool
+		_ = _tmp_356
+		_tmp_356 = f5Impl_valid_summary(f5Depth, true, int64(0))
+		if _tmp_356 {
+			_tmp_355 = f5Impl_valid_summary(f5Depth, true, int64(4096))
 		} else {
-			_f5Ret_280 = false
+			_tmp_355 = false
+		}
+		var v_ok_empty_rec_357 bool = _tmp_355
+		_ = v_ok_empty_rec_357
+		var _tmp_358 bool
+		_ = _tmp_358
+		var _tmp_359 bool
+		_ = _tmp_359
+		var _tmp_360 bool
+		_ = _tmp_360
+		_tmp_360 = f5Impl_valid_summary(f5Depth, true, int64(4097))
+		_tmp_359 = !_tmp_360
+		if _tmp_359 {
+			var _tmp_361 bool
+			_ = _tmp_361
+			_tmp_361 = f5Impl_valid_summary(f5Depth, false, int64(10))
+			_tmp_358 = !_tmp_361
+		} else {
+			_tmp_358 = false
+		}
+		var v_bad_over_362 bool = _tmp_358
+		_ = v_bad_over_362
+		var _tmp_363 bool
+		_ = _tmp_363
+		var _tmp_364 F5Result[F5Unit, string]
+		_ = _tmp_364
+		_tmp_364 = f5Impl_check_publish_pre(f5Depth, true, true, int64(0), true, int64(4), true)
+		_scrut_365 := _tmp_364
+		_ = _scrut_365
+		_matched_366 := false
+		if !_matched_366 {
+			if _scrut_365.Ok {
+				_okV_367 := _scrut_365.Val
+				_ = _okV_367
+				_matched_366 = true
+				_tmp_363 = false
+			}
+		}
+		if !_matched_366 {
+			if !_scrut_365.Ok {
+				_errV_368 := _scrut_365.Err
+				_ = _errV_368
+				_matched_366 = true
+				_tmp_363 = true
+			}
+		}
+		if !_matched_366 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_bad_pub_empty_369 bool = _tmp_363
+		_ = v_bad_pub_empty_369
+		var _tmp_370 bool
+		_ = _tmp_370
+		var _tmp_371 F5Result[F5Unit, string]
+		_ = _tmp_371
+		_tmp_371 = f5Impl_check_publish_pre(f5Depth, true, true, int64(4097), true, int64(4), true)
+		_scrut_372 := _tmp_371
+		_ = _scrut_372
+		_matched_373 := false
+		if !_matched_373 {
+			if _scrut_372.Ok {
+				_okV_374 := _scrut_372.Val
+				_ = _okV_374
+				_matched_373 = true
+				_tmp_370 = false
+			}
+		}
+		if !_matched_373 {
+			if !_scrut_372.Ok {
+				_errV_375 := _scrut_372.Err
+				_ = _errV_375
+				_matched_373 = true
+				_tmp_370 = true
+			}
+		}
+		if !_matched_373 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_bad_pub_over_376 bool = _tmp_370
+		_ = v_bad_pub_over_376
+		var _tmp_377 bool
+		_ = _tmp_377
+		var _tmp_378 bool
+		_ = _tmp_378
+		if v_ok_empty_rec_357 {
+			_tmp_378 = v_bad_over_362
+		} else {
+			_tmp_378 = false
+		}
+		if _tmp_378 {
+			_tmp_377 = v_bad_pub_empty_369
+		} else {
+			_tmp_377 = false
+		}
+		if _tmp_377 {
+			_f5Ret_284 = v_bad_pub_over_376
+		} else {
+			_f5Ret_284 = false
 		}
 	}
-	return _f5Ret_280
+	return _f5Ret_284
 }
 
-func PropLineageBoundaries(v_idx_279 int64) bool {
-	return f5Impl_prop_lineage_boundaries(0, v_idx_279)
+func PropLineageBoundaries(v_idx_283 int64) bool {
+	return f5Impl_prop_lineage_boundaries(0, v_idx_283)
 }
 
 // TryPropLineageBoundaries validates bounds before evaluation and converts runtime traps to error.
-func TryPropLineageBoundaries(v_idx_279 int64) (ret bool, err error) {
+func TryPropLineageBoundaries(v_idx_283 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -2202,242 +2291,280 @@ func TryPropLineageBoundaries(v_idx_279 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return PropLineageBoundaries(v_idx_279), nil
+	return PropLineageBoundaries(v_idx_283), nil
 }
 
-func f5Impl_sample_lineage_lifecycle(f5Depth int, v__tick_348 int64) bool {
+func f5Impl_sample_lineage_lifecycle(f5Depth int, v__tick_379 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v__tick_348
-	var _f5Ret_349 bool
+	_ = v__tick_379
+	var _f5Ret_380 bool
 	{
-		var v_h1_350 string = "1111111111111111111111111111111111111111111111111111111111111111"
-		_ = v_h1_350
-		var v_h2_351 string = "2222222222222222222222222222222222222222222222222222222222222222"
-		_ = v_h2_351
-		var v_h3_352 string = "3333333333333333333333333333333333333333333333333333333333333333"
-		_ = v_h3_352
-		var _tmp_353 F5Unit
-		_ = _tmp_353
-		var _tmp_354 F5Result[F5Unit, string]
-		_ = _tmp_354
-		_tmp_354 = f5Impl_check_origin_verify(f5Depth, v_h1_350, v_h2_351, v_h2_351, true)
-		_scrut_355 := _tmp_354
-		_ = _scrut_355
-		_matched_356 := false
-		if !_matched_356 {
-			if _scrut_355.Ok {
-				_okV_357 := _scrut_355.Val
-				_ = _okV_357
-				_matched_356 = true
-				_tmp_353 = F5Unit{}
+		var v_h1_381 string = "1111111111111111111111111111111111111111111111111111111111111111"
+		_ = v_h1_381
+		var v_h2_382 string = "2222222222222222222222222222222222222222222222222222222222222222"
+		_ = v_h2_382
+		var v_h3_383 string = "3333333333333333333333333333333333333333333333333333333333333333"
+		_ = v_h3_383
+		var _tmp_384 F5Unit
+		_ = _tmp_384
+		var _tmp_385 F5Result[F5Unit, string]
+		_ = _tmp_385
+		_tmp_385 = f5Impl_check_origin_verify(f5Depth, v_h1_381, v_h2_382, v_h2_382, true)
+		_scrut_386 := _tmp_385
+		_ = _scrut_386
+		_matched_387 := false
+		if !_matched_387 {
+			if _scrut_386.Ok {
+				_okV_388 := _scrut_386.Val
+				_ = _okV_388
+				_matched_387 = true
+				_tmp_384 = F5Unit{}
 			}
 		}
-		if !_matched_356 {
-			if !_scrut_355.Ok {
-				_errV_358 := _scrut_355.Err
-				_ = _errV_358
-				_matched_356 = true
+		if !_matched_387 {
+			if !_scrut_386.Ok {
+				_errV_389 := _scrut_386.Err
+				_ = _errV_389
+				_matched_387 = true
 				{
-					var _retV_359 bool = false
-					return _retV_359
+					var _retV_390 bool = false
+					return _retV_390
 				}
 			}
 		}
-		if !_matched_356 {
+		if !_matched_387 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
-		_ = _tmp_353
-		var _tmp_360 F5Unit
-		_ = _tmp_360
-		var _tmp_361 F5Result[F5Unit, string]
-		_ = _tmp_361
-		_tmp_361 = f5Impl_check_record_inputs(f5Depth, true, int64(128), "summary")
-		_scrut_362 := _tmp_361
-		_ = _scrut_362
-		_matched_363 := false
-		if !_matched_363 {
-			if _scrut_362.Ok {
-				_okV_364 := _scrut_362.Val
-				_ = _okV_364
-				_matched_363 = true
-				_tmp_360 = F5Unit{}
+		_ = _tmp_384
+		var _tmp_391 F5Unit
+		_ = _tmp_391
+		var _tmp_392 F5Result[F5Unit, string]
+		_ = _tmp_392
+		_tmp_392 = f5Impl_check_record_inputs(f5Depth, true, int64(128), true, int64(7))
+		_scrut_393 := _tmp_392
+		_ = _scrut_393
+		_matched_394 := false
+		if !_matched_394 {
+			if _scrut_393.Ok {
+				_okV_395 := _scrut_393.Val
+				_ = _okV_395
+				_matched_394 = true
+				_tmp_391 = F5Unit{}
 			}
 		}
-		if !_matched_363 {
-			if !_scrut_362.Ok {
-				_errV_365 := _scrut_362.Err
-				_ = _errV_365
-				_matched_363 = true
+		if !_matched_394 {
+			if !_scrut_393.Ok {
+				_errV_396 := _scrut_393.Err
+				_ = _errV_396
+				_matched_394 = true
 				{
-					var _retV_366 bool = false
-					return _retV_366
+					var _retV_397 bool = false
+					return _retV_397
 				}
 			}
 		}
-		if !_matched_363 {
+		if !_matched_394 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
-		_ = _tmp_360
-		var _tmp_367 F5Unit
-		_ = _tmp_367
-		var _tmp_368 F5Result[F5Unit, string]
-		_ = _tmp_368
-		_tmp_368 = f5Impl_step_restore(f5Depth, "", "", v_h1_350, int64(128), "summary", true)
-		_scrut_369 := _tmp_368
-		_ = _scrut_369
-		_matched_370 := false
-		if !_matched_370 {
-			if _scrut_369.Ok {
-				_okV_371 := _scrut_369.Val
-				_ = _okV_371
-				_matched_370 = true
-				_tmp_367 = F5Unit{}
+		_ = _tmp_391
+		var _tmp_398 F5Unit
+		_ = _tmp_398
+		var _tmp_399 F5Result[F5Unit, string]
+		_ = _tmp_399
+		_tmp_399 = f5Impl_step_restore(f5Depth, "", "", v_h1_381, int64(128), true, int64(7), true)
+		_scrut_400 := _tmp_399
+		_ = _scrut_400
+		_matched_401 := false
+		if !_matched_401 {
+			if _scrut_400.Ok {
+				_okV_402 := _scrut_400.Val
+				_ = _okV_402
+				_matched_401 = true
+				_tmp_398 = F5Unit{}
 			}
 		}
-		if !_matched_370 {
-			if !_scrut_369.Ok {
-				_errV_372 := _scrut_369.Err
-				_ = _errV_372
-				_matched_370 = true
+		if !_matched_401 {
+			if !_scrut_400.Ok {
+				_errV_403 := _scrut_400.Err
+				_ = _errV_403
+				_matched_401 = true
 				{
-					var _retV_373 bool = false
-					return _retV_373
+					var _retV_404 bool = false
+					return _retV_404
 				}
 			}
 		}
-		if !_matched_370 {
+		if !_matched_401 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
-		_ = _tmp_367
-		var _tmp_374 F5Unit
-		_ = _tmp_374
-		var _tmp_375 F5Result[F5Unit, string]
-		_ = _tmp_375
-		_tmp_375 = f5Impl_check_restore_head(f5Depth, v_h3_352, v_h3_352)
-		_scrut_376 := _tmp_375
-		_ = _scrut_376
-		_matched_377 := false
-		if !_matched_377 {
-			if _scrut_376.Ok {
-				_okV_378 := _scrut_376.Val
-				_ = _okV_378
-				_matched_377 = true
-				_tmp_374 = F5Unit{}
+		_ = _tmp_398
+		var _tmp_405 F5Unit
+		_ = _tmp_405
+		var _tmp_406 F5Result[F5Unit, string]
+		_ = _tmp_406
+		_tmp_406 = f5Impl_check_restore_head(f5Depth, v_h3_383, v_h3_383)
+		_scrut_407 := _tmp_406
+		_ = _scrut_407
+		_matched_408 := false
+		if !_matched_408 {
+			if _scrut_407.Ok {
+				_okV_409 := _scrut_407.Val
+				_ = _okV_409
+				_matched_408 = true
+				_tmp_405 = F5Unit{}
 			}
 		}
-		if !_matched_377 {
-			if !_scrut_376.Ok {
-				_errV_379 := _scrut_376.Err
-				_ = _errV_379
-				_matched_377 = true
+		if !_matched_408 {
+			if !_scrut_407.Ok {
+				_errV_410 := _scrut_407.Err
+				_ = _errV_410
+				_matched_408 = true
 				{
-					var _retV_380 bool = false
-					return _retV_380
+					var _retV_411 bool = false
+					return _retV_411
 				}
 			}
 		}
-		if !_matched_377 {
+		if !_matched_408 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
-		_ = _tmp_374
-		var _tmp_381 F5Unit
-		_ = _tmp_381
-		var _tmp_382 F5Result[F5Unit, string]
-		_ = _tmp_382
-		_tmp_382 = f5Impl_check_publish_pre(f5Depth, true, "catalog", "summary", true)
-		_scrut_383 := _tmp_382
-		_ = _scrut_383
-		_matched_384 := false
-		if !_matched_384 {
-			if _scrut_383.Ok {
-				_okV_385 := _scrut_383.Val
-				_ = _okV_385
-				_matched_384 = true
-				_tmp_381 = F5Unit{}
+		_ = _tmp_405
+		var _tmp_412 bool
+		_ = _tmp_412
+		var _tmp_413 F5Result[F5Unit, string]
+		_ = _tmp_413
+		_tmp_413 = f5Impl_check_restore_head(f5Depth, v_h3_383, "__invalid_head__")
+		_scrut_414 := _tmp_413
+		_ = _scrut_414
+		_matched_415 := false
+		if !_matched_415 {
+			if _scrut_414.Ok {
+				_okV_416 := _scrut_414.Val
+				_ = _okV_416
+				_matched_415 = true
+				_tmp_412 = false
 			}
 		}
-		if !_matched_384 {
-			if !_scrut_383.Ok {
-				_errV_386 := _scrut_383.Err
-				_ = _errV_386
-				_matched_384 = true
+		if !_matched_415 {
+			if !_scrut_414.Ok {
+				_errV_417 := _scrut_414.Err
+				_ = _errV_417
+				var v_e_418 string = _errV_417
+				_ = v_e_418
+				_matched_415 = true
+				_tmp_412 = (v_e_418 == "ErrStale")
+			}
+		}
+		if !_matched_415 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_stale_ok_419 bool = _tmp_412
+		_ = v_stale_ok_419
+		var _tmp_420 bool
+		_ = _tmp_420
+		_tmp_420 = !v_stale_ok_419
+		if _tmp_420 {
+			var _retV_421 bool = false
+			return _retV_421
+		}
+		var _tmp_422 F5Unit
+		_ = _tmp_422
+		var _tmp_423 F5Result[F5Unit, string]
+		_ = _tmp_423
+		_tmp_423 = f5Impl_check_publish_pre(f5Depth, true, true, int64(7), true, int64(7), true)
+		_scrut_424 := _tmp_423
+		_ = _scrut_424
+		_matched_425 := false
+		if !_matched_425 {
+			if _scrut_424.Ok {
+				_okV_426 := _scrut_424.Val
+				_ = _okV_426
+				_matched_425 = true
+				_tmp_422 = F5Unit{}
+			}
+		}
+		if !_matched_425 {
+			if !_scrut_424.Ok {
+				_errV_427 := _scrut_424.Err
+				_ = _errV_427
+				_matched_425 = true
 				{
-					var _retV_387 bool = false
-					return _retV_387
+					var _retV_428 bool = false
+					return _retV_428
 				}
 			}
 		}
-		if !_matched_384 {
+		if !_matched_425 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
-		_ = _tmp_381
-		var _tmp_388 F5Unit
-		_ = _tmp_388
-		var _tmp_389 F5Result[F5Unit, string]
-		_ = _tmp_389
-		_tmp_389 = f5Impl_step_verify_shared(f5Depth, "catalog", "catalog", "summary", v_h1_350, v_h2_351, v_h2_351, v_h3_352, v_h3_352, true, v_h1_350, v_h1_350, "", "", v_h2_351, v_h2_351, true, false)
-		_scrut_390 := _tmp_389
-		_ = _scrut_390
-		_matched_391 := false
-		if !_matched_391 {
-			if _scrut_390.Ok {
-				_okV_392 := _scrut_390.Val
-				_ = _okV_392
-				_matched_391 = true
-				_tmp_388 = F5Unit{}
+		_ = _tmp_422
+		var _tmp_429 F5Unit
+		_ = _tmp_429
+		var _tmp_430 F5Result[F5Unit, string]
+		_ = _tmp_430
+		_tmp_430 = f5Impl_step_verify_shared(f5Depth, true, true, int64(7), v_h1_381, v_h2_382, v_h2_382, v_h3_383, v_h3_383, true, v_h1_381, v_h1_381, "", "", v_h2_382, v_h2_382, true, false)
+		_scrut_431 := _tmp_430
+		_ = _scrut_431
+		_matched_432 := false
+		if !_matched_432 {
+			if _scrut_431.Ok {
+				_okV_433 := _scrut_431.Val
+				_ = _okV_433
+				_matched_432 = true
+				_tmp_429 = F5Unit{}
 			}
 		}
-		if !_matched_391 {
-			if !_scrut_390.Ok {
-				_errV_393 := _scrut_390.Err
-				_ = _errV_393
-				_matched_391 = true
+		if !_matched_432 {
+			if !_scrut_431.Ok {
+				_errV_434 := _scrut_431.Err
+				_ = _errV_434
+				_matched_432 = true
 				{
-					var _retV_394 bool = false
-					return _retV_394
+					var _retV_435 bool = false
+					return _retV_435
 				}
 			}
 		}
-		if !_matched_391 {
+		if !_matched_432 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
-		_ = _tmp_388
-		var _tmp_395 F5Result[F5Unit, string]
-		_ = _tmp_395
-		_tmp_395 = f5Impl_check_packet_book_header(f5Depth, true, int64(2), int64(4), int64(16384), "decisions", "origin", true, true)
-		_scrut_396 := _tmp_395
-		_ = _scrut_396
-		_matched_397 := false
-		if !_matched_397 {
-			if _scrut_396.Ok {
-				_okV_398 := _scrut_396.Val
-				_ = _okV_398
-				_matched_397 = true
-				_f5Ret_349 = true
+		_ = _tmp_429
+		var _tmp_436 F5Result[F5Unit, string]
+		_ = _tmp_436
+		_tmp_436 = f5Impl_check_packet_book_header(f5Depth, true, int64(2), int64(4), int64(16384), "decisions", "origin", true, true)
+		_scrut_437 := _tmp_436
+		_ = _scrut_437
+		_matched_438 := false
+		if !_matched_438 {
+			if _scrut_437.Ok {
+				_okV_439 := _scrut_437.Val
+				_ = _okV_439
+				_matched_438 = true
+				_f5Ret_380 = true
 			}
 		}
-		if !_matched_397 {
-			if !_scrut_396.Ok {
-				_errV_399 := _scrut_396.Err
-				_ = _errV_399
-				_matched_397 = true
-				_f5Ret_349 = false
+		if !_matched_438 {
+			if !_scrut_437.Ok {
+				_errV_440 := _scrut_437.Err
+				_ = _errV_440
+				_matched_438 = true
+				_f5Ret_380 = false
 			}
 		}
-		if !_matched_397 {
+		if !_matched_438 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
 	}
-	return _f5Ret_349
+	return _f5Ret_380
 }
 
-func SampleLineageLifecycle(v__tick_348 int64) bool {
-	return f5Impl_sample_lineage_lifecycle(0, v__tick_348)
+func SampleLineageLifecycle(v__tick_379 int64) bool {
+	return f5Impl_sample_lineage_lifecycle(0, v__tick_379)
 }
 
 // TrySampleLineageLifecycle validates bounds before evaluation and converts runtime traps to error.
-func TrySampleLineageLifecycle(v__tick_348 int64) (ret bool, err error) {
+func TrySampleLineageLifecycle(v__tick_379 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -2447,5 +2574,5 @@ func TrySampleLineageLifecycle(v__tick_348 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SampleLineageLifecycle(v__tick_348), nil
+	return SampleLineageLifecycle(v__tick_379), nil
 }
