@@ -149,7 +149,7 @@ func TestPublicFilesAndBrief(t *testing.T) {
 	if !bytes.Equal([]byte(html.UnescapeString(brief)), agentsBytes) {
 		t.Fatal("#agent-instructions textarea does not match agents.md bytes")
 	}
-	for _, needle := range []string{"v3.7.0", "engineering.html", "GenerateThresholdKey"} {
+	for _, needle := range []string{"v3.10.1", "engineering.html", "GenerateThresholdKey"} {
 		if !strings.Contains(brief, needle) {
 			t.Errorf("agent brief missing %q", needle)
 		}

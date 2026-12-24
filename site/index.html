@@ -154,7 +154,7 @@
         <li data-gate="scope" class="g-pass"><span>Part of this goal</span><b>Yes</b></li>
         <li data-gate="budget" class="g-pass"><span>Budget left</span><b>Yes</b></li>
       </ul>
-      <p class="loop-meta">These are Nectere 2’s own rules. This answer comes from <a id="loop-meta" href="https://github.com/WillBeebe/nectere/blob/v2.0.0/internal/turnloop/contract/policy.fari#L109">policy.fari, line 109</a>.</p>
+      <p class="loop-meta">These are Nectere 2’s own rules. This answer comes from <a id="loop-meta" href="https://github.com/WillBeebe/nectere/blob/v2.5.2/internal/turnloop/contract/policy.fari#L109">policy.fari, line 109</a>.</p>
     </div>
   </div>
   <p class="gap mut">The engineering page draws <a href="./engineering.html#loop">all six checks as seals on one cord</a>. Cogitamus explains <a href="https://cogitamus.fyi/engineering.html#loop">how its advice is scored</a>, and Fari shows <a href="https://fari.fyi/#fari-5">how the rules are written</a>.</p>
@@ -162,13 +162,13 @@
 
 <section class="sec band" id="whats-new">
   <div class="split lean">
-    <h2>What’s new in Nexum 3.7</h2>
-    <p class="lede"><a href="https://catena.fyi/">Catena 1.0.1</a> ships with Nexum 3.7.0, alongside Nectere 2 and Fari 5. Here’s what changed in Nexum.</p>
+    <h2>What’s new in Nexum 3</h2>
+    <p class="lede"><a href="https://catena.fyi/">Catena 1.0.1</a> ships with Nexum 3.7.0, alongside Nectere 2 and Fari 5. The newest version is 3.10.1.</p>
   </div>
   <div class="trio gap">
     <div>
       <h3>Seats you can reassign</h3>
-      <p>Each reviewer’s seat now has its own record. If someone goes quiet, you can seat a replacement and keep every review you already have. This is the new part of <a href="https://github.com/WillBeebe/nexum/tree/v3.7.0">3.7.0</a>.</p>
+      <p>Each reviewer’s seat now has its own record. If someone goes quiet, you can seat a replacement and keep every review you already have. This came in with <a href="https://github.com/WillBeebe/nexum/tree/v3.7.0">3.7.0</a>.</p>
     </div>
     <div>
       <h3>One way to hand work over</h3>
@@ -238,7 +238,7 @@
   <div class="notes">
     <details id="example-output">
       <summary>What does the example print?</summary>
-      <p>Run <code>go run ./examples/coordination</code> in a copy of Nexum 3.7.0. The advice to wait is a result too, so it goes through review like everything else.</p>
+      <p>Run <code>go run ./examples/coordination</code> in a copy of Nexum 3.10.1. The advice to wait is a result too, so it goes through review like everything else.</p>
       <pre><code>{
   "patch": "accepted",
   "window": "accepted",
@@ -254,18 +254,18 @@
       <summary>What does a signed handoff prove?</summary>
       <p>That the result came from the worker who held the job, that the right reviewers signed it, and that nothing changed on the way. The receiver starts from two things it already knows: which job it asked for, and the fingerprint of the result it expects.</p>
       <p>It doesn’t prove the result is right about the world. You still choose whose signature to trust.</p>
-      <p><a href="./engineering.html#dwg-04">See the three checks drawn</a>, or read <a href="https://github.com/WillBeebe/nexum/blob/v3.7.0/examples/coordination/README.md">how to connect it to your own program</a>.</p>
+      <p><a href="./engineering.html#dwg-04">See the three checks drawn</a>, or read <a href="https://github.com/WillBeebe/nexum/blob/v3.10.1/examples/coordination/README.md">how to connect it to your own program</a>.</p>
     </details>
     <details id="architecture">
       <summary>What if a reviewer says no, or never answers?</summary>
       <p>A firm no stops the job, and the objection stays on the record. If a review never comes and the deadline passes, the job closes as incomplete. Whatever was found is kept, along with the name of whoever was missing.</p>
       <p>A later job can read an unfinished result only if it says so up front. That way a team can learn from a failed check without treating it as passed.</p>
-      <p><a href="https://github.com/WillBeebe/nexum/blob/v3.7.0/docs/NEXUM_V3_ARCHITECTURE.md">Read how version 3 works</a></p>
+      <p><a href="https://github.com/WillBeebe/nexum/blob/v3.10.1/docs/NEXUM_V3_ARCHITECTURE.md">Read how version 3 works</a></p>
     </details>
     <details id="scale-proof">
       <summary>Has it run at a large size?</summary>
       <p>Once, in a controlled test of an older version. It held 10,000 encrypted connections open at the same time for four hours, spread across ten Comlink groups. That tells you about that test. It isn’t a speed claim for today’s version.</p>
-      <p><a href="https://github.com/WillBeebe/nexum/blob/v3.7.0/CHANGELOG.md">Read the release history</a></p>
+      <p><a href="https://github.com/WillBeebe/nexum/blob/v3.10.1/CHANGELOG.md">Read the release history</a></p>
     </details>
     <details id="deployments">
       <summary>Where does Nexum fit in the family?</summary>
@@ -295,7 +295,7 @@
     <article data-chapter="start">
       <p>You’ll need Git and Go 1.26 or newer. Start in an empty folder. If you’d rather have your coding agent do it, <a href="#agent-brief">give it the brief below</a>.</p>
       <div class="commands">
-        <pre id="cmd-start"><code>git clone --depth 1 --branch v3.7.0 https://github.com/WillBeebe/nexum.git nexum-demo
+        <pre id="cmd-start"><code>git clone --depth 1 --branch v3.10.1 https://github.com/WillBeebe/nexum.git nexum-demo
 cd nexum-demo</code></pre>
         <button class="small" type="button" data-copy="cmd-start">Copy commands</button>
       </div>
@@ -324,21 +324,21 @@ cd nexum-demo</code></pre>
       <summary>How do I add it to my own Go project?</summary>
       <p>The first command adds the library. The second installs the small demo program.</p>
       <div class="commands">
-        <pre id="cmd-mod"><code>go get github.com/WillBeebe/nexum/v3/nex@v3.7.0
-go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.7.0</code></pre>
+        <pre id="cmd-mod"><code>go get github.com/WillBeebe/nexum/v3/nex@v3.10.1
+go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.10.1</code></pre>
         <button class="small" type="button" data-copy="cmd-mod">Copy commands</button>
       </div>
-      <p>It brings along one package from outside Go’s standard library, <code>golang.org/x/sys</code>. <a href="https://github.com/WillBeebe/nexum/blob/v3.7.0/docs/INSTALL.md">Read the install guide</a>.</p>
+      <p>It brings along two packages from outside Go’s standard library: <code>golang.org/x/sys</code> and <a href="https://github.com/WillBeebe/mater">Mater</a>. <a href="https://github.com/WillBeebe/nexum/blob/v3.10.1/docs/INSTALL.md">Read the install guide</a>.</p>
     </details>
     <details id="examples">
       <summary>What should I try next?</summary>
       <ul class="examples">
-        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.7.0/examples/durable-retry">Pick up again after a restart</a></li>
-        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.7.0/examples/return-handoff">Hand a result back</a></li>
-        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.7.0/examples/delegation">Pass a job on to someone else</a></li>
-        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.7.0/examples/accord">Hold a group vote</a></li>
-        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.7.0/examples/dag-orchestrator">Run jobs that depend on each other</a></li>
-        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.7.0/examples">See every example</a></li>
+        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.10.1/examples/durable-retry">Pick up again after a restart</a></li>
+        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.10.1/examples/return-handoff">Hand a result back</a></li>
+        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.10.1/examples/delegation">Pass a job on to someone else</a></li>
+        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.10.1/examples/accord">Hold a group vote</a></li>
+        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.10.1/examples/dag-orchestrator">Run jobs that depend on each other</a></li>
+        <li><a href="https://github.com/WillBeebe/nexum/tree/v3.10.1/examples">See every example</a></li>
       </ul>
     </details>
     <details>
@@ -354,7 +354,7 @@ go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.7.0</code></pre>
   <div class="split lean">
     <div>
       <h2 id="brief-title">Give it to your coding agent</h2>
-      <p class="lede gap-s">Paste this in. Your agent will fetch Nexum 3.7.0, run both demos and check what they print before it adapts anything.</p>
+      <p class="lede gap-s">Paste this in. Your agent will fetch Nexum 3.10.1, run both demos and check what they print before it adapts anything.</p>
       <div class="acts">
         <button type="button" class="cta solid" data-copy="agent-instructions">Copy the brief</button>
         <a class="cta" href="./agents.md">Open it as a file</a>
@@ -373,7 +373,7 @@ go install github.com/WillBeebe/nexum/v3/cmd/nex@v3.7.0</code></pre>
   <div class="w">
     <p class="foot-me">Nexum</p>
     <ul><li><a href="./engineering.html">Engineering</a></li><li><a href="#loop">The thinking loop</a></li><li><a href="#agreement">Follow a release</a></li><li><a href="#guide">Run it locally</a></li><li><a href="./agents.md">Agent brief</a></li><li><a href="https://github.com/WillBeebe/nexum">Source on GitHub</a></li></ul>
-    <p class="foot-note">Nexum 3.7.0, Apache-2.0. Experimental, and its cryptography has not yet received an independent third-party security audit.</p>
+    <p class="foot-note">Nexum 3.10.1, Apache-2.0. Experimental, and its cryptography has not yet received an independent third-party security audit.</p>
   </div>
 </footer>
 <script src="./ecosystem.js" defer></script>
