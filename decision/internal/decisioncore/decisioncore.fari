@@ -1,0 +1,225 @@
+fari 5
+export application decisioncore
+
+profile
+  name "nex_decisioncore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 false
+end
+
+export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_record_header(
+  ledger: Utf8<0, 64>,
+  author: Utf8<0, 64>,
+  scope: Utf8<0, 64>,
+  content: Utf8<0, 64>,
+  previous: Utf8<0, 64>,
+  parents_len: Int64,
+  max_parents: Int64
+) -> Result<Unit, Utf8<0, 32>>
+  if parents_len < 0i64 || parents_len > max_parents then
+    return Err("ErrLimit")
+  end
+  if !is_hex64(ledger) || !is_hex64(author) || !is_hex64(scope) || !is_hex64(content) || (!previous.eq("") && !is_hex64(previous)) then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn validate_parents(
+  parents: Seq<Utf8<0, 64>, 0, 256>,
+  previous: Utf8<0, 64>,
+  check_canonical: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  let n: UInt64 = parents.len()
+  if n > 256u64 then
+    return Err("ErrLimit")
+  end
+  repeat max_iters 258 with i: UInt64 = 0u64, prev_id: Utf8<0, 64> = ""
+    let idx: UInt64 = i
+    let prev: Utf8<0, 64> = prev_id
+    if idx >= n then
+      break Ok(())
+    end
+    let cur: Utf8<0, 64> = parents.get(idx).unwrap_or("")
+    if !is_hex64(cur) || cur.eq(previous) then
+      break Err("ErrInvalid")
+    end
+    if check_canonical && idx > 0u64 && !(prev < cur) then
+      break Err("ErrInvalid")
+    end
+    continue(idx + 1u64, cur)
+  end
+end
+
+export pure fn check_sig_len(sig_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if sig_len != 64i64 then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_new_graph(
+  ledger: Utf8<0, 64>,
+  pins_len: Int64,
+  max_authors: Int64,
+  all_pins_valid: Bool,
+  distinct_keys: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if pins_len < 0i64 || pins_len > max_authors then
+    return Err("ErrLimit")
+  end
+  if !is_hex64(ledger) || pins_len == 0i64 || !all_pins_valid || !distinct_keys then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_merge_batch_len(batch_len: Int64, max_nodes: Int64) -> Result<Unit, Utf8<0, 32>>
+  if batch_len < 0i64 || batch_len > max_nodes then
+    return Err("ErrLimit")
+  end
+  Ok(())
+end
+
+export pure fn plan_merge_step(
+  pin_ok: Bool,
+  ledger_matches: Bool,
+  parents_len: Int64,
+  has_previous: Bool,
+  batch_edges: Int64,
+  seen: Bool,
+  staged_plus_nodes: Int64,
+  total_edges: Int64,
+  sig_ok: Bool,
+  max_nodes: Int64,
+  max_edges: Int64
+) -> Result<(Int64, Int64, Bool), Utf8<0, 32>>
+  if !pin_ok || !ledger_matches then
+    return Err("ErrInvalid")
+  end
+  let count: Int64 = parents_len + (if has_previous then 1i64 else 0i64 end)
+  let next_batch_edges: Int64 = batch_edges + count
+  if next_batch_edges > max_edges then
+    return Err("ErrLimit")
+  end
+  if seen then
+    return Ok((next_batch_edges, total_edges, false))
+  end
+  let next_edges: Int64 = total_edges + count
+  if staged_plus_nodes >= max_nodes || next_edges > max_edges then
+    return Err("ErrLimit")
+  end
+  if !sig_ok then
+    return Err("ErrInvalid")
+  end
+  Ok((next_batch_edges, next_edges, true))
+end
+
+export pure fn check_merge_head_step(r_prev: Utf8<0, 64>, tip: Utf8<0, 64>) -> Result<Unit, Utf8<0, 32>>
+  if !r_prev.eq(tip) then
+    return Err("ErrFork")
+  end
+  Ok(())
+end
+
+export pure fn check_export_roots_len(roots_len: Int64, max_nodes: Int64) -> Result<Unit, Utf8<0, 32>>
+  if roots_len < 0i64 || roots_len > max_nodes then
+    return Err("ErrLimit")
+  end
+  Ok(())
+end
+
+export pure fn check_export_roots_chunk(chunk: Seq<Utf8<0, 64>, 0, 256>) -> Result<Unit, Utf8<0, 32>>
+  let n: UInt64 = chunk.len()
+  if n > 256u64 then
+    return Err("ErrLimit")
+  end
+  repeat max_iters 258 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break Ok(())
+    end
+    let id: Utf8<0, 64> = chunk.get(idx).unwrap_or("")
+    if !is_hex64(id) then
+      break Err("ErrInvalid")
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn check_export_root_lookup(found: Bool, complement: Bool) -> Result<Bool, Utf8<0, 32>>
+  if !found then
+    if complement then
+      return Ok(false)
+    end
+    return Err("ErrMissing")
+  end
+  Ok(true)
+end
+
+export pure fn check_ordered_final(order_len: Int64, nodes_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if order_len != nodes_len then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn prop_decision_boundaries(idx: Int64) -> Bool
+  let h1: Utf8<0, 64> = "1111111111111111111111111111111111111111111111111111111111111111"
+  let h2: Utf8<0, 64> = "2222222222222222222222222222222222222222222222222222222222222222"
+  if idx == 0i64 then
+    let ok1: Bool = match validate_record_header(h1, h1, h1, h1, "", 256i64, 256i64) Ok(_) -> true Err(_) -> false end
+    let bad1: Bool = match validate_record_header(h1, h1, h1, h1, "", 257i64, 256i64) Ok(_) -> false Err(e) -> e.eq("ErrLimit") end
+    return ok1 && bad1
+  end
+  if idx == 1i64 then
+    let ok_p: Bool = match validate_parents([h1, h2], "", true) Ok(_) -> true Err(_) -> false end
+    let bad_order: Bool = match validate_parents([h2, h1], "", true) Ok(_) -> false Err(e) -> e.eq("ErrInvalid") end
+    let bad_dup_prev: Bool = match validate_parents([h1], h1, true) Ok(_) -> false Err(e) -> e.eq("ErrInvalid") end
+    return ok_p && bad_order && bad_dup_prev
+  end
+  let ok_g: Bool = match check_new_graph(h1, 4096i64, 4096i64, true, true) Ok(_) -> true Err(_) -> false end
+  let bad_g: Bool = match check_new_graph(h1, 4097i64, 4096i64, true, true) Ok(_) -> false Err(e) -> e.eq("ErrLimit") end
+  ok_g && bad_g
+end
+
+export pure fn sample_decision_lifecycle(_tick: Int64) -> Bool
+  let l: Utf8<0, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let a: Utf8<0, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let s: Utf8<0, 64> = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let c: Utf8<0, 64> = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let n1: Utf8<0, 64> = "1111111111111111111111111111111111111111111111111111111111111111"
+  match check_new_graph(l, 1i64, 4096i64, true, true) Ok(_) -> () Err(_) -> do return false end end
+  match check_merge_batch_len(1i64, 65536i64) Ok(_) -> () Err(_) -> do return false end end
+  match validate_record_header(l, a, s, c, "", 0i64, 256i64) Ok(_) -> () Err(_) -> do return false end end
+  match check_sig_len(64i64) Ok(_) -> () Err(_) -> do return false end end
+  let ms: (Int64, Int64, Bool) = match plan_merge_step(true, true, 0i64, false, 0i64, false, 0i64, 0i64, true, 65536i64, 262144i64) Ok(v) -> v Err(_) -> do return false end end
+  if !ms.2 then
+    return false
+  end
+  match check_merge_head_step("", "") Ok(_) -> () Err(_) -> do return false end end
+  let fork_bad: Bool = match check_merge_head_step(n1, "") Ok(_) -> false Err(e) -> e.eq("ErrFork") end
+  let miss_bad: Bool = match check_export_root_lookup(false, false) Ok(_) -> false Err(e) -> e.eq("ErrMissing") end
+  fork_bad && miss_bad
+end

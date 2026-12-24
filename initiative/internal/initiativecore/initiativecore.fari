@@ -1,0 +1,501 @@
+fari 5
+export application initiativecore
+
+profile
+  name "nex_initiativecore_v1"
+  max_loop_steps 65536
+  max_alloc_bytes 16777216
+  max_call_depth 32
+  allow_float64 false
+end
+
+export record TriggerSpec
+  kind: Utf8<0, 32>
+  ref: Utf8<0, 128>
+end
+
+export record DateParts
+  year: Int64
+  month: Int64
+  day: Int64
+  hour: Int64
+  minute: Int64
+  second: Int64
+end
+
+export record NextReq
+  agenda_nonnil: Bool
+  namespace_text: Utf8<0, 512>
+  consumed_nonnil: Bool
+  items_nonnil: Bool
+  owner: Utf8<0, 64>
+  agenda_owner: Utf8<0, 64>
+  has_pending: Bool
+  id_empty: Bool
+  item_exists: Bool
+  item_state: Utf8<0, 32>
+  item_when: TriggerSpec
+  sig_event: TriggerSpec
+  sig_revision: Utf8<0, 64>
+  packet: Utf8<0, 64>
+  at: DateParts
+end
+
+export record NextPlan
+  trigger: TriggerSpec
+  revision: Utf8<0, 64>
+end
+
+export record DecideReq
+  has_pending: Bool
+  attempt_matches: Bool
+  p_inquiry_empty: Bool
+  action: Utf8<0, 32>
+  reason: Utf8<0, 512>
+  has_question: Bool
+  q_ask: Utf8<0, 512>
+  q_stakes: Utf8<0, 512>
+  q_stop: Utf8<0, 512>
+  q_when: TriggerSpec
+  draft: Utf8<0, 512>
+  has_until: Bool
+  until: TriggerSpec
+  cur_state: Utf8<0, 32>
+  cur_when: TriggerSpec
+  cur_draft: Utf8<0, 512>
+  at: DateParts
+end
+
+export record DecideOut
+  clear_only: Bool
+  upsert_item: Bool
+  use_pending_id: Bool
+  next_state: Utf8<0, 32>
+  next_when: TriggerSpec
+  next_draft: Utf8<0, 512>
+  next_reason: Utf8<0, 512>
+  replace_question: Bool
+end
+
+export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+export pure fn valid_text(s: Utf8<0, 512>) -> Bool
+  let bl: UInt64 = s.byte_len()
+  let n: UInt64 = s.scalar_len()
+  if bl == 0u64 || bl > 512u64 || n == 0u64 then
+    return false
+  end
+  repeat max_iters 514 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break false
+    end
+    if !is_unicode_space(s.scalar_at(idx).unwrap_or(0x20u32)) then
+      break true
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn is_lower_alnum(r: UInt32) -> Bool
+  (r >= 0x61u32 && r <= 0x7Au32) || (r >= 0x30u32 && r <= 0x39u32)
+end
+
+export pure fn valid_label(s: Utf8<0, 128>) -> Bool
+  let bl: UInt64 = s.byte_len()
+  let n: UInt64 = s.scalar_len()
+  if bl == 0u64 || bl > 80u64 || bl != n then
+    return false
+  end
+  if !is_lower_alnum(s.scalar_at(0u64).unwrap_or(0u32)) then
+    return false
+  end
+  repeat max_iters 82 with i: UInt64 = 1u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    if !is_lower_alnum(r) && r != 0x2Eu32 && r != 0x5Fu32 && r != 0x2Du32 then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn digit_at(s: Utf8<0, 128>, idx: UInt64) -> Int64
+  let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+  if r < 0x30u32 || r > 0x39u32 then
+    return -1i64
+  end
+  (r - 0x30u32) as Int64
+end
+
+pure fn is_leap_year(y: Int64) -> Bool
+  (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+end
+
+pure fn days_in_month(y: Int64, m: Int64) -> Int64
+  if m == 1i64 || m == 3i64 || m == 5i64 || m == 7i64 || m == 8i64 || m == 10i64 || m == 12i64 then
+    return 31i64
+  end
+  if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 then
+    return 30i64
+  end
+  if m == 2i64 then
+    return if is_leap_year(y) then 29i64 else 28i64 end
+  end
+  0i64
+end
+
+export pure fn parse_utc_date(s: Utf8<0, 128>) -> Option<DateParts>
+  if s.byte_len() != 20u64 || s.scalar_len() != 20u64 then
+    return None<DateParts>
+  end
+  if s.scalar_at(4u64).unwrap_or(0u32) != 0x2Du32 || s.scalar_at(7u64).unwrap_or(0u32) != 0x2Du32 || s.scalar_at(10u64).unwrap_or(0u32) != 0x54u32 || s.scalar_at(13u64).unwrap_or(0u32) != 0x3Au32 || s.scalar_at(16u64).unwrap_or(0u32) != 0x3Au32 || s.scalar_at(19u64).unwrap_or(0u32) != 0x5Au32 then
+    return None<DateParts>
+  end
+  let d0: Int64 = digit_at(s, 0u64)
+  let d1: Int64 = digit_at(s, 1u64)
+  let d2: Int64 = digit_at(s, 2u64)
+  let d3: Int64 = digit_at(s, 3u64)
+  let m0: Int64 = digit_at(s, 5u64)
+  let m1: Int64 = digit_at(s, 6u64)
+  let day0: Int64 = digit_at(s, 8u64)
+  let day1: Int64 = digit_at(s, 9u64)
+  let h0: Int64 = digit_at(s, 11u64)
+  let h1: Int64 = digit_at(s, 12u64)
+  let min0: Int64 = digit_at(s, 14u64)
+  let min1: Int64 = digit_at(s, 15u64)
+  let s0: Int64 = digit_at(s, 17u64)
+  let s1: Int64 = digit_at(s, 18u64)
+  if d0 < 0i64 || d1 < 0i64 || d2 < 0i64 || d3 < 0i64 || m0 < 0i64 || m1 < 0i64 || day0 < 0i64 || day1 < 0i64 || h0 < 0i64 || h1 < 0i64 || min0 < 0i64 || min1 < 0i64 || s0 < 0i64 || s1 < 0i64 then
+    return None<DateParts>
+  end
+  let y: Int64 = ((d0 * 10i64 + d1) * 10i64 + d2) * 10i64 + d3
+  let mo: Int64 = m0 * 10i64 + m1
+  let d: Int64 = day0 * 10i64 + day1
+  let hh: Int64 = h0 * 10i64 + h1
+  let mm: Int64 = min0 * 10i64 + min1
+  let ss: Int64 = s0 * 10i64 + s1
+  if y < 1i64 || y > 9999i64 || mo < 1i64 || mo > 12i64 then
+    return None<DateParts>
+  end
+  let md: Int64 = days_in_month(y, mo)
+  if d < 1i64 || d > md || hh > 23i64 || mm > 59i64 || ss > 59i64 then
+    return None<DateParts>
+  end
+  Some(DateParts { year: y, month: mo, day: d, hour: hh, minute: mm, second: ss })
+end
+
+pure fn date_ge(a: DateParts, b: DateParts) -> Bool
+  if a.year != b.year then
+    return a.year > b.year
+  end
+  if a.month != b.month then
+    return a.month > b.month
+  end
+  if a.day != b.day then
+    return a.day > b.day
+  end
+  if a.hour != b.hour then
+    return a.hour > b.hour
+  end
+  if a.minute != b.minute then
+    return a.minute > b.minute
+  end
+  a.second >= b.second
+end
+
+export pure fn trigger_valid(t: TriggerSpec) -> Bool
+  if t.kind.eq("source") || t.kind.eq("reply") then
+    return valid_label(t.ref)
+  end
+  if t.kind.eq("date") then
+    return parse_utc_date(t.ref).is_some()
+  end
+  false
+end
+
+export pure fn trigger_match(t: TriggerSpec, event: TriggerSpec, at: DateParts) -> Bool
+  if t.kind.eq("source") || t.kind.eq("reply") then
+    return trigger_valid(t) && t.kind.eq(event.kind) && t.ref.eq(event.ref)
+  end
+  if t.kind.eq("date") then
+    if !event.kind.eq("") || !event.ref.eq("") then
+      return false
+    end
+    return match parse_utc_date(t.ref)
+      Some(due) -> date_ge(at, due)
+      None -> false
+    end
+  end
+  false
+end
+
+export pure fn plan_next(req: NextReq) -> Result<NextPlan, Utf8<0, 32>>
+  if !req.agenda_nonnil || !valid_text(req.namespace_text) || !req.consumed_nonnil || !req.items_nonnil || !is_hex64(req.owner) || !is_hex64(req.packet) then
+    return Err("ErrInvalid")
+  end
+  if !req.agenda_owner.eq("") && !req.agenda_owner.eq(req.owner) then
+    return Err("ErrInvalid")
+  end
+  if req.has_pending then
+    return Err("ErrPending")
+  end
+  if req.id_empty then
+    if !req.sig_event.kind.eq("") || !req.sig_event.ref.eq("") || !req.sig_revision.eq(req.packet) then
+      return Err("ErrInvalid")
+    end
+    return Ok(NextPlan {
+      trigger: TriggerSpec { kind: "discovery", ref: "" },
+      revision: req.sig_revision
+    })
+  end
+  if !req.item_exists then
+    return Err("ErrInvalid")
+  end
+  if !req.item_state.eq("waiting") || !trigger_match(req.item_when, req.sig_event, req.at) then
+    return Err("ErrQuiet")
+  end
+  if req.item_when.kind.eq("date") then
+    if !req.sig_revision.eq("") then
+      return Err("ErrInvalid")
+    end
+  else
+    if !is_hex64(req.sig_revision) then
+      return Err("ErrInvalid")
+    end
+  end
+  Ok(NextPlan {
+    trigger: req.item_when,
+    revision: req.sig_revision
+  })
+end
+
+export pure fn check_next_consumed(consumed: Bool) -> Result<Unit, Utf8<0, 32>>
+  if consumed then
+    return Err("ErrQuiet")
+  end
+  Ok(())
+end
+
+export pure fn check_reserve_equal(
+  want_id: Utf8<0, 64>, want_inq: Utf8<0, 64>, want_ev_kind: Utf8<0, 32>, want_ev_ref: Utf8<0, 128>, want_rev: Utf8<0, 64>, want_pkt: Utf8<0, 64>,
+  got_id: Utf8<0, 64>, got_inq: Utf8<0, 64>, got_ev_kind: Utf8<0, 32>, got_ev_ref: Utf8<0, 128>, got_rev: Utf8<0, 64>, got_pkt: Utf8<0, 64>
+) -> Result<Unit, Utf8<0, 32>>
+  if !want_id.eq(got_id) || !want_inq.eq(got_inq) || !want_ev_kind.eq(got_ev_kind) || !want_ev_ref.eq(got_ev_ref) || !want_rev.eq(got_rev) || !want_pkt.eq(got_pkt) then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn plan_decide(req: DecideReq) -> Result<DecideOut, Utf8<0, 32>>
+  if !req.has_pending || !req.attempt_matches || !valid_text(req.reason) then
+    return Err("ErrInvalid")
+  end
+  if req.action.eq("abandon") || (req.p_inquiry_empty && req.action.eq("pass")) then
+    if req.has_question || req.has_until || !req.draft.eq("") then
+      return Err("ErrInvalid")
+    end
+    return Ok(DecideOut {
+      clear_only: true, upsert_item: false, use_pending_id: false,
+      next_state: "", next_when: TriggerSpec { kind: "", ref: "" },
+      next_draft: "", next_reason: "", replace_question: false
+    })
+  end
+  if req.p_inquiry_empty || req.action.eq("revise") then
+    let want_action: Utf8<0, 32> = if req.p_inquiry_empty then "open" else "revise" end
+    if !req.action.eq(want_action) || !req.has_question || !valid_text(req.q_ask) || !valid_text(req.q_stakes) || !valid_text(req.q_stop) || !trigger_valid(req.q_when) || !req.draft.eq("") || req.has_until then
+      return Err("ErrInvalid")
+    end
+    if req.q_when.kind.eq("date") && trigger_match(req.q_when, TriggerSpec { kind: "", ref: "" }, req.at) then
+      return Err("ErrInvalid")
+    end
+    return Ok(DecideOut {
+      clear_only: false, upsert_item: true, use_pending_id: req.p_inquiry_empty,
+      next_state: "waiting", next_when: req.q_when,
+      next_draft: "", next_reason: req.reason, replace_question: true
+    })
+  end
+  if req.has_question || (!req.action.eq("draft") && !req.draft.eq("")) || (!req.action.eq("wait") && req.has_until) then
+    return Err("ErrInvalid")
+  end
+  let mut ns: Utf8<0, 32> = req.cur_state
+  let mut nw: TriggerSpec = req.cur_when
+  let mut nd: Utf8<0, 512> = req.cur_draft
+  if req.action.eq("draft") then
+    if !valid_text(req.draft) then
+      return Err("ErrInvalid")
+    end
+    ns = "draft"
+    nd = req.draft
+  else
+    if req.action.eq("wait") then
+      if !req.has_until || !trigger_valid(req.until) then
+        return Err("ErrInvalid")
+      end
+      nw = req.until
+    else
+      if req.action.eq("close") || req.action.eq("decline") then
+        ns = req.action
+      else
+        return Err("ErrInvalid")
+      end
+    end
+  end
+  if ns.eq("waiting") && nw.kind.eq("date") && trigger_match(nw, TriggerSpec { kind: "", ref: "" }, req.at) then
+    return Err("ErrInvalid")
+  end
+  Ok(DecideOut {
+    clear_only: false, upsert_item: true, use_pending_id: false,
+    next_state: ns, next_when: nw, next_draft: nd,
+    next_reason: req.reason, replace_question: false
+  })
+end
+
+export pure fn plan_hold(has_pending: Bool, item_state: Utf8<0, 32>, task: Utf8<0, 64>, terms: Utf8<0, 64>, task_dup: Bool) -> Result<Utf8<0, 32>, Utf8<0, 32>>
+  if has_pending || !item_state.eq("draft") || !is_hex64(task) || !is_hex64(terms) || task_dup then
+    return Err("ErrInvalid")
+  end
+  Ok("prepared")
+end
+
+export pure fn plan_link(
+  has_pending: Bool,
+  item_state: Utf8<0, 32>,
+  item_task: Utf8<0, 64>,
+  item_book_head: Utf8<0, 64>,
+  task: Utf8<0, 64>,
+  head: Utf8<0, 64>,
+  status: Utf8<0, 32>
+) -> Result<Utf8<0, 32>, Utf8<0, 32>>
+  if !item_task.eq(task) || !is_hex64(head) || has_pending then
+    return Err("ErrInvalid")
+  end
+  if !item_state.eq("prepared") && !item_state.eq("linked") && !(status.eq("withdrawn") && item_state.eq("settled")) then
+    return Err("ErrInvalid")
+  end
+  if item_book_head.eq(head) then
+    return Err("ErrQuiet")
+  end
+  if status.eq("open") then
+    return Ok("linked")
+  end
+  if status.eq("accept") || status.eq("reject") || status.eq("withdrawn") then
+    return Ok("settled")
+  end
+  Err("ErrInvalid")
+end
+
+export pure fn plan_retire(has_pending: Bool, item_state: Utf8<0, 32>, reason: Utf8<0, 512>) -> Result<Utf8<0, 32>, Utf8<0, 32>>
+  if !valid_text(reason) || has_pending || (!item_state.eq("waiting") && !item_state.eq("draft") && !item_state.eq("prepared")) then
+    return Err("ErrInvalid")
+  end
+  Ok("decline")
+end
+
+export pure fn check_proposal(has_pending: Bool, item_state: Utf8<0, 32>, owner: Utf8<0, 64>, item_terms: Utf8<0, 64>, item_task: Utf8<0, 64>, priority: Int64) -> Result<Unit, Utf8<0, 32>>
+  if has_pending || !item_state.eq("prepared") || !is_hex64(owner) || !is_hex64(item_terms) || !is_hex64(item_task) || priority < 1i64 || priority > 100i64 then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_reconcile_pre(has_pending: Bool, item_state: Utf8<0, 32>, owner: Utf8<0, 64>) -> Result<Unit, Utf8<0, 32>>
+  if has_pending || (!item_state.eq("prepared") && !item_state.eq("linked")) || !is_hex64(owner) then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn reconcile_link_status(duty_status: Utf8<0, 32>) -> Utf8<0, 32>
+  if duty_status.eq("completed") then
+    return "accept"
+  end
+  if duty_status.eq("forgiven") || duty_status.eq("abandoned") then
+    return "withdrawn"
+  end
+  "open"
+end
+
+export pure fn prop_date_and_label_boundaries(idx: Int64) -> Bool
+  if idx == 0i64 then
+    return trigger_valid(TriggerSpec { kind: "date", ref: "2024-02-29T12:34:56Z" }) && trigger_valid(TriggerSpec { kind: "date", ref: "2000-02-29T00:00:00Z" })
+  end
+  if idx == 1i64 then
+    return !trigger_valid(TriggerSpec { kind: "date", ref: "2023-02-29T00:00:00Z" }) && !trigger_valid(TriggerSpec { kind: "date", ref: "1900-02-29T00:00:00Z" })
+  end
+  if idx == 2i64 then
+    return !trigger_valid(TriggerSpec { kind: "date", ref: "0000-01-01T00:00:00Z" }) && !trigger_valid(TriggerSpec { kind: "date", ref: "2026-04-31T00:00:00Z" })
+  end
+  if idx == 3i64 then
+    return valid_label("a0._-z9") && !valid_label(".a") && !valid_label("A")
+  end
+  valid_text("ok") && !valid_text("  \t\n  ")
+end
+
+export pure fn sample_initiative_lifecycle(_tick: Int64) -> Bool
+  let owner: Utf8<0, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let packet: Utf8<0, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let task: Utf8<0, 64> = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let terms: Utf8<0, 64> = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let head1: Utf8<0, 64> = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  let head2: Utf8<0, 64> = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  let at: DateParts = DateParts { year: 2026i64, month: 6i64, day: 15i64, hour: 12i64, minute: 0i64, second: 0i64 }
+  let nr: NextReq = NextReq {
+    agenda_nonnil: true, namespace_text: "nex.initiative/v1", consumed_nonnil: true, items_nonnil: true,
+    owner: owner, agenda_owner: "", has_pending: false, id_empty: true, item_exists: false,
+    item_state: "", item_when: TriggerSpec { kind: "", ref: "" },
+    sig_event: TriggerSpec { kind: "", ref: "" }, sig_revision: packet, packet: packet, at: at
+  }
+  let np: NextPlan = match plan_next(nr) Ok(p) -> p Err(_) -> do return false end end
+  if !np.trigger.kind.eq("discovery") then
+    return false
+  end
+  let trig: TriggerSpec = TriggerSpec { kind: "reply", ref: "inspection" }
+  let dr1: DecideReq = DecideReq {
+    has_pending: true, attempt_matches: true, p_inquiry_empty: true, action: "open", reason: "Investigate",
+    has_question: true, q_ask: "Ask", q_stakes: "Stakes", q_stop: "Stop", q_when: trig,
+    draft: "", has_until: false, until: TriggerSpec { kind: "", ref: "" },
+    cur_state: "", cur_when: TriggerSpec { kind: "", ref: "" }, cur_draft: "", at: at
+  }
+  let do1: DecideOut = match plan_decide(dr1) Ok(o) -> o Err(_) -> do return false end end
+  if !do1.next_state.eq("waiting") then
+    return false
+  end
+  let dr2: DecideReq = DecideReq {
+    has_pending: true, attempt_matches: true, p_inquiry_empty: false, action: "draft", reason: "Done",
+    has_question: false, q_ask: "", q_stakes: "", q_stop: "", q_when: TriggerSpec { kind: "", ref: "" },
+    draft: "Design", has_until: false, until: TriggerSpec { kind: "", ref: "" },
+    cur_state: "waiting", cur_when: trig, cur_draft: "", at: at
+  }
+  let do2: DecideOut = match plan_decide(dr2) Ok(o) -> o Err(_) -> do return false end end
+  let hs: Utf8<0, 32> = match plan_hold(false, do2.next_state, task, terms, false) Ok(s) -> s Err(_) -> do return false end end
+  let ls1: Utf8<0, 32> = match plan_link(false, hs, task, "", task, head1, "open") Ok(s) -> s Err(_) -> do return false end end
+  let ls2: Utf8<0, 32> = match plan_link(false, ls1, task, head1, task, head2, reconcile_link_status("completed")) Ok(s) -> s Err(_) -> do return false end end
+  ls2.eq("settled")
+end

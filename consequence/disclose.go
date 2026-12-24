@@ -1,6 +1,10 @@
 package consequence
 
-import "bytes"
+import (
+	"bytes"
+
+	"github.com/WillBeebe/nexum/v3/consequence/internal/consequencecore"
+)
 
 // Disclosure opens one signed final state commitment. State is the complete
 // reducer output, including any private data the reducer retained in it.
@@ -35,17 +39,23 @@ func Disclose(s Spec, steps []Step, head string, initial, key []byte, reduce Red
 // spec and head, then checks the disclosed bytes against the final commitment.
 // It needs no key. Only Replay can check the policy against the sealed inputs.
 func VerifyDisclosure(s Spec, steps []Step, head string, d Disclosure) error {
-	if len(d.State) > MaxPayload {
-		return ErrLimit
-	}
-	if len(d.State) == 0 || len(d.Salt) != saltSize {
+	preRes, err := consequencecore.TryCheckDisclosurePre(int64(len(d.State)), int64(len(d.Salt)))
+	if err != nil {
 		return ErrInvalid
+	}
+	if !preRes.Ok {
+		return mapErr(preRes.Err)
 	}
 	f, err := verify(s, steps, head)
 	if err != nil {
 		return err
 	}
-	if f.count == 0 || stateCommit(d.Salt, d.State) != f.state {
+	var commitOK bool
+	if f.count > 0 {
+		commitOK = stateCommit(d.Salt, d.State) == f.state
+	}
+	finRes, err := consequencecore.TryCheckDisclosureCommit(int64(f.count), commitOK)
+	if err != nil || !finRes.Ok {
 		return ErrInvalid
 	}
 	return nil

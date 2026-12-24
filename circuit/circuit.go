@@ -16,9 +16,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
+	"maps"
 	"time"
 
+	"github.com/WillBeebe/nexum/v3/circuit/internal/circuitcore"
 	"github.com/WillBeebe/nexum/v3/internal/message"
 )
 
@@ -27,8 +28,6 @@ type Public = message.Public
 
 func NewIdentity() (Identity, error) { return message.NewIdentity() }
 
-var numberPattern = regexp.MustCompile(`^[0-9a-z]{128}$`)
-var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var ErrInvalid = errors.New("circuit: invalid signature, packet or transition")
 
 // Fixed non-zero X25519 scalar used solely to reject low-order peer public keys
@@ -74,7 +73,9 @@ func Mint(mother Identity, number string, owner Public) (Credential, error) {
 	return c, c.Verify()
 }
 func (c Credential) Verify() error {
-	if !numberPattern.MatchString(c.Number) || c.Owner.Validate() != nil || len(c.Mother) != 32 || !ed25519.Verify(c.Mother, wire("number", c.unsigned()), c.Signature) {
+	sigOK := len(c.Mother) == 32 && ed25519.Verify(c.Mother, wire("number", c.unsigned()), c.Signature)
+	ok, err := circuitcore.TryCheckCredential(c.Number, c.Owner.Validate() == nil, int64(len(c.Mother)), sigOK)
+	if err != nil || !ok {
 		return ErrInvalid
 	}
 	return nil
@@ -95,7 +96,10 @@ func RegistrationProof(i Identity, session string) []byte {
 // bearer identifier to the other party.
 func SessionEpoch(session string) string { return digest("session-epoch", session) }
 func VerifyRegistration(c Credential, session string, proof []byte) error {
-	if c.Verify() != nil || len(session) < 16 || !ed25519.Verify(c.Owner.Signing, wire("register", session), proof) {
+	credOK := c.Verify() == nil
+	sigOK := credOK && ed25519.Verify(c.Owner.Signing, wire("register", session), proof)
+	ok, err := circuitcore.TryCheckRegistration(credOK, int64(len(session)), sigOK)
+	if err != nil || !ok {
 		return ErrInvalid
 	}
 	return nil
@@ -127,31 +131,42 @@ func (p Packet) Hash() string     { return digest("packet", p.unsigned()) }
 func (p *Packet) Sign(i Identity) {
 	p.Signature = ed25519.Sign(i.Signing, wire("packet", p.unsigned()))
 }
-func (p Packet) Verify(owner Public) error {
-	if len(p.Epoch) < 16 || len(p.Epoch) > 256 || p.Kind != "comlink.circuit" || !hashPattern.MatchString(p.Call) || !numberPattern.MatchString(p.From) || !numberPattern.MatchString(p.To) || p.From == p.To || p.Seq == 0 || p.Seq > 1<<53 || len(p.Body) > MaxText+28 || owner.Validate() != nil || !ed25519.Verify(owner.Signing, wire("packet", p.unsigned()), p.Signature) {
-		return ErrInvalid
+
+func x25519Valid(key []byte) bool {
+	if len(key) != 32 {
+		return false
 	}
-	switch p.Type {
-	case "dial", "answer":
-		if len(p.Key) != 32 || len(p.Body) != 0 {
-			return ErrInvalid
-		}
-		k, e := ecdh.X25519().NewPublicKey(p.Key)
-		if e != nil {
-			return ErrInvalid
-		}
-		if _, e = x25519LowOrderProbe.ECDH(k); e != nil {
-			return ErrInvalid
-		}
-	case "say", "agree":
-		if len(p.Key) != 0 || len(p.Body) < 28 {
-			return ErrInvalid
-		}
-	case "reject", "hangup":
-		if len(p.Key) != 0 || len(p.Body) != 0 {
-			return ErrInvalid
-		}
-	default:
+	k, err := ecdh.X25519().NewPublicKey(key)
+	if err != nil {
+		return false
+	}
+	_, err = x25519LowOrderProbe.ECDH(k)
+	return err == nil
+}
+
+func (p Packet) toCore(owner Public) circuitcore.PacketSpec {
+	ownerOK := owner.Validate() == nil
+	sigOK := ownerOK && ed25519.Verify(owner.Signing, wire("packet", p.unsigned()), p.Signature)
+	return circuitcore.PacketSpec{
+		EpochLen:   int64(len(p.Epoch)),
+		Kind:       p.Kind,
+		Call:       p.Call,
+		From:       p.From,
+		To:         p.To,
+		PktType:    p.Type,
+		Seq:        p.Seq,
+		Previous:   p.Previous,
+		KeyLen:     int64(len(p.Key)),
+		BodyLen:    int64(len(p.Body)),
+		OwnerValid: ownerOK,
+		SigOk:      sigOK,
+		X25519Ok:   x25519Valid(p.Key),
+	}
+}
+
+func (p Packet) Verify(owner Public) error {
+	ok, err := circuitcore.TryVerifyPacket(p.toCore(owner), MaxText)
+	if err != nil || !ok {
 		return ErrInvalid
 	}
 	return nil
@@ -168,144 +183,126 @@ type State struct {
 	Answer    *Packet           `json:"answer,omitempty"`
 }
 
-func Open(caller, callee Credential, p Packet) (State, error) {
-	if caller.Verify() != nil || callee.Verify() != nil || p.Verify(caller.Owner) != nil || p.Type != "dial" || p.From != caller.Number || p.To != callee.Number || p.Seq != 1 || p.Previous != "" {
-		return State{}, ErrInvalid
+func (s State) toCore() circuitcore.StateSpec {
+	var hasForeign, hasBadVal bool
+	for number, seq := range s.Sequences {
+		if number != s.Caller.Number && number != s.Callee.Number {
+			hasForeign = true
+		}
+		if seq == 0 || seq > 1<<53 {
+			hasBadVal = true
+		}
 	}
-	s := State{ID: p.Call, Caller: caller, Callee: callee, Phase: "ringing", Head: p.Hash(), Sequences: map[string]uint64{p.From: 1}, Dial: p}
-	if s.validate() != nil {
-		return State{}, ErrInvalid
+	var ansSpec circuitcore.PacketSpec
+	var ansOK, ansEpochEq bool
+	var ansHash string
+	if s.Answer != nil {
+		ansSpec = s.Answer.toCore(s.Callee.Owner)
+		ansOK = s.Answer.Verify(s.Callee.Owner) == nil
+		ansHash = s.Answer.Hash()
+		ansEpochEq = s.Answer.Epoch == s.Dial.Epoch
 	}
-	return s, nil
+	return circuitcore.StateSpec{
+		Id:                s.ID,
+		CallerOk:          s.Caller.Verify() == nil,
+		CallerNum:         s.Caller.Number,
+		CalleeOk:          s.Callee.Verify() == nil,
+		CalleeNum:         s.Callee.Number,
+		Phase:             s.Phase,
+		Head:              s.Head,
+		SeqLen:            int64(len(s.Sequences)),
+		CallerSeq:         s.Sequences[s.Caller.Number],
+		CalleeSeq:         s.Sequences[s.Callee.Number],
+		HasForeignSeq:     hasForeign,
+		HasBadSeqVal:      hasBadVal,
+		DialOk:            s.Dial.Verify(s.Caller.Owner) == nil,
+		DialHash:          s.Dial.Hash(),
+		Dial:              s.Dial.toCore(s.Caller.Owner),
+		HasAnswer:         s.Answer != nil,
+		AnswerOk:          ansOK,
+		AnswerHash:        ansHash,
+		AnswerEpochEqDial: ansEpochEq,
+		Answer:            ansSpec,
+	}
 }
+
+func (s State) validate() error {
+	ok, err := circuitcore.TryValidateState(s.toCore())
+	if err != nil || !ok {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func Open(caller, callee Credential, p Packet) (State, error) {
+	res, err := circuitcore.TryPlanOpen(
+		caller.Verify() == nil, callee.Verify() == nil,
+		caller.Number, callee.Number,
+		p.toCore(caller.Owner), p.Verify(caller.Owner) == nil, p.Hash(),
+	)
+	if err != nil || !res.Ok {
+		return State{}, ErrInvalid
+	}
+	return State{
+		ID:        res.Val.Id,
+		Caller:    caller,
+		Callee:    callee,
+		Phase:     res.Val.Phase,
+		Head:      res.Val.Head,
+		Sequences: map[string]uint64{caller.Number: res.Val.CallerSeq},
+		Dial:      p,
+	}, nil
+}
+
 func Apply(s State, p Packet) (State, error) {
-	if s.validate() != nil {
-		return s, ErrInvalid
-	}
-	owner, other := s.Caller, s.Callee
+	owner := s.Caller
 	if p.From == s.Callee.Number {
-		owner, other = s.Callee, s.Caller
+		owner = s.Callee
 	}
-	if p.Epoch != s.Dial.Epoch || p.Call != s.ID || p.From != owner.Number || p.To != other.Number || p.Verify(owner.Owner) != nil || p.Previous != s.Head || p.Seq != s.Sequences[p.From]+1 {
+	res, err := circuitcore.TryPlanApply(
+		s.toCore(), p.toCore(owner.Owner), p.Verify(owner.Owner) == nil,
+		p.Hash(), p.Epoch == s.Dial.Epoch,
+	)
+	if err != nil || !res.Ok {
 		return s, ErrInvalid
 	}
 	next := s
-	next.Sequences = map[string]uint64{}
-	for k, v := range s.Sequences {
-		next.Sequences[k] = v
+	next.Sequences = maps.Clone(s.Sequences)
+	next.Phase = res.Val.Phase
+	next.Head = res.Val.Head
+	if res.Val.SetAnswer {
+		ans := p
+		next.Answer = &ans
 	}
-	switch p.Type {
-	case "answer", "reject":
-		if s.Phase != "ringing" || p.From != s.Callee.Number {
-			return s, ErrInvalid
-		}
-		if p.Type == "answer" {
-			next.Phase = "accepted"
-			next.Answer = &p
-		} else {
-			next.Phase = "rejected"
-		}
-	case "say", "agree":
-		if s.Phase != "accepted" {
-			return s, ErrInvalid
-		}
-	case "hangup":
-		if s.Phase != "accepted" && s.Phase != "ringing" {
-			return s, ErrInvalid
-		}
-		next.Phase = "closed"
-	default:
-		return s, ErrInvalid
-	}
-	next.Sequences[p.From] = p.Seq
-	// say and agree stay out of the receipt head. JSON state is not a replay
-	// of those packets; Open and Apply remain the transition authority.
-	if p.Type != "say" && p.Type != "agree" {
-		next.Head = p.Hash()
-	}
-	if next.validate() != nil {
-		return s, ErrInvalid
+	if res.Val.UpdateCalleeSeq {
+		next.Sequences[s.Callee.Number] = res.Val.NewSeq
+	} else {
+		next.Sequences[s.Caller.Number] = res.Val.NewSeq
 	}
 	return next, nil
 }
 
-// validate checks credentials, phase, id, head and sequence-map shape.
-// Accepted carries a verified answer bound to the dial. Ringing and rejected
-// do not. Closed may be a ringing close (no answer) or an answered close.
-// Exported JSON does not prove the speech sequence.
-func (s State) validate() error {
-	if s.Caller.Verify() != nil || s.Callee.Verify() != nil || s.Caller.Number == s.Callee.Number {
-		return ErrInvalid
-	}
-	if !hashPattern.MatchString(s.ID) || s.ID != s.Dial.Call || !hashPattern.MatchString(s.Head) {
-		return ErrInvalid
-	}
-	if s.Dial.Verify(s.Caller.Owner) != nil || s.Dial.Type != "dial" || s.Dial.From != s.Caller.Number || s.Dial.To != s.Callee.Number || s.Dial.Seq != 1 || s.Dial.Previous != "" {
-		return ErrInvalid
-	}
-	if len(s.Sequences) == 0 || len(s.Sequences) > 2 || s.Sequences[s.Caller.Number] == 0 {
-		return ErrInvalid
-	}
-	for number, seq := range s.Sequences {
-		if (number != s.Caller.Number && number != s.Callee.Number) || seq == 0 || seq > 1<<53 {
-			return ErrInvalid
-		}
-	}
-	switch s.Phase {
-	case "ringing":
-		if s.Answer != nil || s.Head != s.Dial.Hash() || len(s.Sequences) != 1 || s.Sequences[s.Caller.Number] != 1 {
-			return ErrInvalid
-		}
-	case "rejected":
-		if s.Answer != nil || s.Sequences[s.Callee.Number] == 0 {
-			return ErrInvalid
-		}
-	case "accepted":
-		if s.boundAnswer() != nil || s.Head != s.Answer.Hash() || s.Sequences[s.Callee.Number] == 0 {
-			return ErrInvalid
-		}
-	case "closed":
-		if s.Answer != nil && (s.boundAnswer() != nil || s.Sequences[s.Callee.Number] == 0) {
-			return ErrInvalid
-		}
-	default:
-		return ErrInvalid
-	}
-	return nil
-}
-
-// boundAnswer requires the callee's signed answer to name this dial, its
-// endpoints and its epoch. A closed circuit may keep that answer.
-func (s State) boundAnswer() error {
-	if s.Answer == nil {
-		return ErrInvalid
-	}
-	a := *s.Answer
-	if a.Type != "answer" || a.Verify(s.Callee.Owner) != nil || a.From != s.Callee.Number || a.To != s.Caller.Number || a.Call != s.ID || a.Epoch != s.Dial.Epoch || a.Seq != 1 || a.Previous != s.Dial.Hash() {
-		return ErrInvalid
-	}
-	return nil
-}
 func Ephemeral() (*ecdh.PrivateKey, error) { return ecdh.X25519().GenerateKey(rand.Reader) }
 
 // Key derives a fresh circuit key from both signed ephemeral contributions.
 // The local role is whichever signed contribution matches private. peer must
 // be the other contribution. A nil key or a mismatched handshake is refused.
 func Key(private *ecdh.PrivateKey, peer []byte, s State) ([]byte, error) {
-	if private == nil || s.validate() != nil || s.Phase != "accepted" || s.Answer == nil {
-		return nil, ErrInvalid
+	var local []byte
+	if private != nil {
+		local = private.PublicKey().Bytes()
 	}
-	local := private.PublicKey().Bytes()
-	var counterparty []byte
-	switch {
-	case bytes.Equal(local, s.Dial.Key):
-		counterparty = s.Answer.Key
-	case bytes.Equal(local, s.Answer.Key):
-		counterparty = s.Dial.Key
-	default:
-		return nil, ErrInvalid
+	var dialKey, ansKey []byte
+	dialKey = s.Dial.Key
+	if s.Answer != nil {
+		ansKey = s.Answer.Key
 	}
-	if len(counterparty) != len(peer) || !bytes.Equal(peer, counterparty) {
+	res, err := circuitcore.TrySelectKeyRole(
+		private != nil, s.validate() == nil, s.Phase, s.Answer != nil,
+		bytes.Equal(local, dialKey), bytes.Equal(local, ansKey),
+		bytes.Equal(peer, dialKey), bytes.Equal(peer, ansKey),
+	)
+	if err != nil || !res.Ok {
 		return nil, ErrInvalid
 	}
 	pub, err := ecdh.X25519().NewPublicKey(peer)
@@ -318,6 +315,7 @@ func Key(private *ecdh.PrivateKey, peer []byte, s State) ([]byte, error) {
 	}
 	return hkdf.Key(sha256.New, shared, nil, "nex/comlink/circuit-key/v1/"+s.Head, 32)
 }
+
 func aad(p Packet) []byte { p.Body = nil; p.Signature = nil; return wire("speech", p) }
 func aead(key []byte) (cipher.AEAD, error) {
 	if len(key) != 32 {
@@ -330,7 +328,7 @@ func aead(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(b)
 }
 func Seal(key, text []byte, p *Packet, i Identity) error {
-	if (p.Type != "say" && p.Type != "agree") || len(text) > MaxText {
+	if ok, err := circuitcore.TryCheckSeal(p.Type, int64(len(text)), MaxText); err != nil || !ok {
 		return ErrInvalid
 	}
 	g, e := aead(key)
@@ -346,7 +344,7 @@ func Seal(key, text []byte, p *Packet, i Identity) error {
 	return nil
 }
 func Unseal(key []byte, p Packet, owner Public) ([]byte, error) {
-	if (p.Type != "say" && p.Type != "agree") || p.Verify(owner) != nil {
+	if ok, err := circuitcore.TryCheckUnseal(p.Type, p.Verify(owner) == nil); err != nil || !ok {
 		return nil, ErrInvalid
 	}
 	g, e := aead(key)

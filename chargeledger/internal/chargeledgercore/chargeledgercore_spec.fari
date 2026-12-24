@@ -1,0 +1,20 @@
+generator gen_charge_cases
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 2
+end
+
+property prop_chargeledger_overflow_safe
+  forall idx: Int64 from gen_charge_cases
+  invariant prop_conservation_overflow_safe(idx)
+  max_cases 16
+  shrink_max_steps 4
+end
+
+scenario chargeledger_lifecycle
+  entry sample_chargeledger_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_chargeledger_lifecycle(0) "chargeledger_lifecycle_ok"
+end

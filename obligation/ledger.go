@@ -5,11 +5,12 @@ package obligation
 
 import (
 	"errors"
-	"regexp"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/decision"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/obligation/internal/obligationcore"
 )
 
 const domain = "nex.obligation/v1"
@@ -51,8 +52,20 @@ var (
 	ErrInvalid  = errors.New("obligation: invalid spec, signature or action")
 	ErrStale    = errors.New("obligation: stale head or conflicting history")
 	ErrCapacity = errors.New("obligation: outstanding capacity charge")
-	digest      = regexp.MustCompile("^[0-9a-f]{64}$")
 )
+
+func mapOblErr(code string) error {
+	switch code {
+	case "ErrStale":
+		return ErrStale
+	case "ErrCapacity":
+		return ErrCapacity
+	case "ErrLimit":
+		return decision.ErrLimit
+	default:
+		return ErrInvalid
+	}
+}
 
 // Spec pins a fresh nonce, policy commitment and ordered membership. If
 // present, Referee is the public ID of a member who can only adjudicate
@@ -106,9 +119,14 @@ type Duty struct {
 }
 
 func (d Duty) Closed() bool {
-	return d.Status == Completed || d.Status == Forgiven || d.Status == Abandoned
+	ok, err := obligationcore.TryDutyClosed(d.Status)
+	return err == nil && ok
 }
-func (d Duty) CanWork() bool { return d.Proposal == "" && (d.Status == OpenDuty || d.Status == Broken) }
+
+func (d Duty) CanWork() bool {
+	ok, err := obligationcore.TryDutyCanWork(d.Proposal, d.Status)
+	return err == nil && ok
+}
 
 // Relationship is evidence in one direction. A repair never subtracts a
 // breach. A waiver never counts as successful performance.
@@ -119,7 +137,7 @@ type Pair struct{ Creditor, Performer string }
 
 // MarshalText makes a verified relationship index usable in JSON reports.
 func (p Pair) MarshalText() ([]byte, error) {
-	if !digest.MatchString(p.Creditor) || !digest.MatchString(p.Performer) {
+	if ok, err := obligationcore.TryPairValid(p.Creditor, p.Performer); err != nil || !ok {
 		return nil, ErrInvalid
 	}
 	return []byte(p.Creditor + ":" + p.Performer), nil
@@ -142,8 +160,9 @@ type State struct {
 // then stable duty ID. The IDs break ties independently of map iteration.
 func (s State) Work(member string) []Duty {
 	var ds []Duty
+	cost := int64(s.Costs[member])
 	for _, d := range s.Duties {
-		if d.Performer == member && d.CanWork() && (d.Status != Broken || s.Costs[member] == 0) {
+		if ok, err := obligationcore.TryDutyWorkEligible(d.Performer, member, d.Proposal, d.Status, cost); err == nil && ok {
 			ds = append(ds, d)
 		}
 	}
@@ -172,26 +191,35 @@ type replay struct {
 }
 
 func begin(s Spec) (*replay, error) {
-	if !digest.MatchString(s.Nonce) || !digest.MatchString(s.Policy) || len(s.Members) < 1 || len(s.Members) > decision.MaxAuthors {
-		return nil, ErrInvalid
-	}
 	r := &replay{
 		State:   State{Duties: make(map[string]Duty), Costs: make(map[string]int), Charges: make(map[string]Charge), Relations: make(map[Pair]Relationship)},
 		referee: s.Referee, keys: make(map[string]nex.Public), tips: make(map[string]string), spent: make(map[string]bool),
 		sources: make(map[[2]string]bool), deliveries: make(map[[2]string]bool),
 	}
 	signing := make(map[string]bool)
+	allValid, distinct := true, true
 	for _, m := range s.Members {
-		if m.Validate() != nil || signing[string(m.Signing)] {
-			return nil, ErrInvalid
+		if m.Validate() != nil {
+			allValid = false
+			break
+		}
+		if signing[string(m.Signing)] {
+			distinct = false
+			break
 		}
 		signing[string(m.Signing)] = true
 		r.keys[m.ID()] = m
 	}
-	if s.Referee != "" {
-		if _, ok := r.keys[s.Referee]; !ok || len(r.keys) < 2 {
-			return nil, ErrInvalid
-		}
+	_, refInKeys := r.keys[s.Referee]
+	res, err := obligationcore.TryCheckSpec(
+		s.Nonce, s.Policy, int64(len(s.Members)), decision.MaxAuthors,
+		allValid, distinct, s.Referee, refInKeys,
+	)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if !res.Ok {
+		return nil, mapOblErr(res.Err)
 	}
 	r.id = s.ID()
 	return r, nil
@@ -238,8 +266,12 @@ func (r *replay) add(e Entry) error {
 }
 
 func verify(s Spec, entries []Entry, head string) (*replay, error) {
-	if len(entries) > decision.MaxNodes {
-		return nil, decision.ErrLimit
+	lRes, err := obligationcore.TryCheckVerifyLen(int64(len(entries)), decision.MaxNodes, false)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if !lRes.Ok {
+		return nil, mapOblErr(lRes.Err)
 	}
 	r, err := begin(s)
 	if err != nil {
@@ -250,8 +282,16 @@ func verify(s Spec, entries []Entry, head string) (*replay, error) {
 			return nil, err
 		}
 	}
-	if r.Head != head {
-		return nil, ErrStale
+	safeHead := head
+	if len(safeHead) > 128 || !utf8.ValidString(safeHead) {
+		safeHead = "__invalid_head__"
+	}
+	hRes, err := obligationcore.TryCheckVerifyHead(r.Head, safeHead)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if !hRes.Ok {
+		return nil, mapOblErr(hRes.Err)
 	}
 	return r, nil
 }
@@ -270,8 +310,12 @@ func Verify(s Spec, entries []Entry, head string) (State, error) {
 // private openings and authority before signing. Commit with CompareAndSwap
 // or Store.Append before publishing anything.
 func Sign(s Spec, entries []Entry, head string, actor nex.Identity, a Action) (Entry, error) {
-	if len(entries) >= decision.MaxNodes {
-		return Entry{}, decision.ErrLimit
+	lRes, err := obligationcore.TryCheckVerifyLen(int64(len(entries)), decision.MaxNodes, true)
+	if err != nil {
+		return Entry{}, ErrInvalid
+	}
+	if !lRes.Ok {
+		return Entry{}, mapOblErr(lRes.Err)
 	}
 	r, err := verify(s, entries, head)
 	if err != nil {

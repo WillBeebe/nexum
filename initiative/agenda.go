@@ -3,11 +3,11 @@
 package initiative
 
 import (
-	"encoding/hex"
 	"errors"
-	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/initiative/internal/initiativecore"
 )
 
 // A Question states the decision this evidence could change.
@@ -65,47 +65,80 @@ func (ns Namespace) New() *Agenda {
 	return &Agenda{namespace: ns, Items: map[string]Item{}, consumed: map[string]bool{}}
 }
 
-func text(s string) bool { return len(s) <= 512 && strings.TrimSpace(s) != "" && utf8.ValidString(s) }
-func pin(s string) bool {
-	if len(s) != 64 || strings.ToLower(s) != s {
-		return false
+func mapInitErr(code string) error {
+	switch code {
+	case "ErrQuiet":
+		return ErrQuiet
+	case "ErrPending":
+		return ErrPending
+	default:
+		return ErrInvalid
 	}
-	_, err := hex.DecodeString(s)
-	return err == nil
+}
+
+func safeStr(s string, maxLen int, fallback string) string {
+	if len(s) > maxLen || !utf8.ValidString(s) {
+		return fallback
+	}
+	return s
+}
+
+func fromCoreTrigger(t initiativecore.TriggerSpec) Trigger {
+	return Trigger{Kind: t.Kind, Ref: t.Ref}
 }
 
 // Next is a pure eligibility check. Dates have a single occurrence.
 // Discovery is explicit, deduplicated by the operator-selected packet.
 func (a *Agenda) Next(owner, id string, s Signal, packet string, at time.Time) (Attempt, error) {
 	var empty Attempt
-	if a == nil || !text(string(a.namespace)) || a.consumed == nil || a.Items == nil || !pin(owner) || !pin(packet) || (a.owner != "" && a.owner != owner) {
+	if a == nil {
 		return empty, ErrInvalid
 	}
-	if a.Pending != nil {
-		return empty, ErrPending
-	}
-	var t Trigger
-	if id == "" {
-		if s != (Signal{Revision: packet}) {
-			return empty, ErrInvalid
-		}
-		t = Trigger{Kind: "discovery"}
-	} else {
+	var itemExists bool
+	var itemState string
+	var itemWhen initiativecore.TriggerSpec
+	if id != "" {
 		q, ok := a.Items[id]
-		if !ok {
-			return empty, ErrInvalid
-		}
-		if q.State != "waiting" || !q.When.Match(s.Event, at) {
-			return empty, ErrQuiet
-		}
-		t = q.When
-		if t.Kind == "date" && s.Revision != "" || t.Kind != "date" && !pin(s.Revision) {
-			return empty, ErrInvalid
+		itemExists = ok
+		if ok {
+			itemState = safeStr(q.State, 32, "__invalid__")
+			itemWhen = q.When.toSafeCore()
 		}
 	}
-	key := a.namespace.Opportunity(owner, id, t, s.Revision)
-	if a.consumed[key] {
-		return empty, ErrQuiet
+	sigRev := s.Revision
+	if id != "" && (len(sigRev) > 64 || !utf8.ValidString(sigRev)) {
+		sigRev = "__bad_rev__"
+	}
+	res, err := initiativecore.TryPlanNext(initiativecore.NextReq{
+		AgendaNonnil:   true,
+		NamespaceText:  string(a.namespace),
+		ConsumedNonnil: a.consumed != nil,
+		ItemsNonnil:    a.Items != nil,
+		Owner:          owner,
+		AgendaOwner:    a.owner,
+		HasPending:     a.Pending != nil,
+		IdEmpty:        id == "",
+		ItemExists:     itemExists,
+		ItemState:      itemState,
+		ItemWhen:       itemWhen,
+		SigEvent:       s.Event.toSafeCore(),
+		SigRevision:    sigRev,
+		Packet:         packet,
+		At:             toDateParts(at),
+	})
+	if err != nil {
+		return empty, ErrInvalid
+	}
+	if !res.Ok {
+		return empty, mapInitErr(res.Err)
+	}
+	key := a.namespace.Opportunity(owner, id, fromCoreTrigger(res.Val.Trigger), res.Val.Revision)
+	consRes, err := initiativecore.TryCheckNextConsumed(a.consumed[key])
+	if err != nil {
+		return empty, ErrInvalid
+	}
+	if !consRes.Ok {
+		return empty, mapInitErr(consRes.Err)
 	}
 	return Attempt{ID: key, Inquiry: id, Signal: s, Packet: packet}, nil
 }
@@ -115,7 +148,11 @@ func (a *Agenda) Reserve(owner string, r Attempt, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	if want != r {
+	res, err := initiativecore.TryCheckReserveEqual(
+		want.ID, want.Inquiry, want.Signal.Event.Kind, want.Signal.Event.Ref, want.Signal.Revision, want.Packet,
+		r.ID, r.Inquiry, r.Signal.Event.Kind, r.Signal.Event.Ref, r.Signal.Revision, r.Packet,
+	)
+	if err != nil || !res.Ok {
 		return ErrInvalid
 	}
 	a.owner = owner
@@ -129,55 +166,59 @@ func (a *Agenda) Reserve(owner string, r Attempt, at time.Time) error {
 // the same input implicitly.
 func (a *Agenda) Decide(attempt string, d Decision, at time.Time) error {
 	p := a.Pending
-	if p == nil || attempt != p.ID || !text(d.Reason) {
+	var req initiativecore.DecideReq
+	req.HasPending = p != nil
+	if p != nil {
+		req.AttemptMatches = attempt == p.ID
+		req.PInquiryEmpty = p.Inquiry == ""
+		if p.Inquiry != "" {
+			cur := a.Items[p.Inquiry]
+			req.CurState = safeStr(cur.State, 32, "__invalid__")
+			req.CurWhen = cur.When.toSafeCore()
+			req.CurDraft = safeStr(cur.Draft, 512, "")
+		}
+	}
+	req.Action = d.Action
+	req.Reason = d.Reason
+	req.Draft = d.Draft
+	req.At = toDateParts(at)
+	if d.Question != nil {
+		req.HasQuestion = true
+		req.QAsk = d.Question.Ask
+		req.QStakes = d.Question.Stakes
+		req.QStop = d.Question.Stop
+		req.QWhen = d.Question.When.toCore()
+	}
+	if d.Until != nil {
+		req.HasUntil = true
+		req.Until = d.Until.toCore()
+	}
+	res, err := initiativecore.TryPlanDecide(req)
+	if err != nil {
 		return ErrInvalid
 	}
-	if d.Action == "abandon" || p.Inquiry == "" && d.Action == "pass" {
-		if d.Question != nil || d.Until != nil || d.Draft != "" {
-			return ErrInvalid
-		}
+	if !res.Ok {
+		return mapInitErr(res.Err)
+	}
+	out := res.Val
+	if out.ClearOnly {
 		a.Pending = nil
 		return nil
 	}
 	var item Item
-	if p.Inquiry == "" || d.Action == "revise" {
-		id, action := p.Inquiry, "revise"
-		if id == "" {
-			id, action = p.ID, "open"
+	if out.ReplaceQuestion {
+		id := p.Inquiry
+		if out.UsePendingId {
+			id = p.ID
 		}
-		q := d.Question
-		if d.Action != action || q == nil || !text(q.Ask) || !text(q.Stakes) || !text(q.Stop) || !q.When.Valid() || d.Draft != "" || d.Until != nil {
-			return ErrInvalid
-		}
-		// Preserve the inquiry ID and all consumed evidence across revisions.
-		item = Item{ID: id, State: "waiting", Question: *q}
+		item = Item{ID: id, State: out.NextState, Question: *d.Question, Reason: out.NextReason}
 	} else {
 		item = a.Items[p.Inquiry]
-		if d.Question != nil || d.Action != "draft" && d.Draft != "" || d.Action != "wait" && d.Until != nil {
-			return ErrInvalid
-		}
-		switch d.Action {
-		case "draft":
-			if !text(d.Draft) {
-				return ErrInvalid
-			}
-			item.State = "draft"
-			item.Draft = d.Draft
-		case "wait":
-			if d.Until == nil || !d.Until.Valid() {
-				return ErrInvalid
-			}
-			item.When = *d.Until
-		case "close", "decline":
-			item.State = d.Action
-		default:
-			return ErrInvalid
-		}
+		item.State = out.NextState
+		item.When = fromCoreTrigger(out.NextWhen)
+		item.Draft = out.NextDraft
+		item.Reason = out.NextReason
 	}
-	if item.State == "waiting" && item.When.Kind == "date" && item.When.Match(Trigger{}, at) {
-		return ErrInvalid
-	}
-	item.Reason = d.Reason
 	a.Items[item.ID] = item
 	a.Pending = nil
 	return nil
@@ -186,39 +227,39 @@ func (a *Agenda) Decide(attempt string, d Decision, at time.Time) error {
 // Hold records release intent before the owner signs planner admission.
 func (a *Agenda) Hold(id, task, terms string) error {
 	item := a.Items[id]
-	if a.Pending != nil || item.State != "draft" || !pin(task) || !pin(terms) {
-		return ErrInvalid
-	}
+	var dup bool
 	for _, q := range a.Items {
 		if q.Task == task {
-			return ErrInvalid
+			dup = true
+			break
 		}
 	}
-	item.State, item.Task, item.Terms = "prepared", task, terms
+	res, err := initiativecore.TryPlanHold(a.Pending != nil, safeStr(item.State, 32, "__invalid__"), task, terms, dup)
+	if err != nil {
+		return ErrInvalid
+	}
+	if !res.Ok {
+		return mapInitErr(res.Err)
+	}
+	item.State, item.Task, item.Terms = res.Val, task, terms
 	a.Items[id] = item
 	return nil
 }
 
 func (a *Agenda) Link(id, task, head, status string) error {
 	item := a.Items[id]
-	if item.Task != task || !pin(head) || a.Pending != nil {
+	res, err := initiativecore.TryPlanLink(
+		a.Pending != nil, safeStr(item.State, 32, "__invalid__"),
+		safeStr(item.Task, 64, "__invalid__"), safeStr(item.BookHead, 64, "__invalid__"),
+		task, head, status,
+	)
+	if err != nil {
 		return ErrInvalid
 	}
-	if item.State != "prepared" && item.State != "linked" && !(status == "withdrawn" && item.State == "settled") {
-		return ErrInvalid
+	if !res.Ok {
+		return mapInitErr(res.Err)
 	}
-	if item.BookHead == head {
-		return ErrQuiet
-	}
-	switch status {
-	case "open":
-		item.State = "linked"
-	case "accept", "reject", "withdrawn":
-		item.State = "settled"
-	default:
-		return ErrInvalid
-	}
-	item.BookHead, item.Outcome = head, status
+	item.State, item.BookHead, item.Outcome = res.Val, head, status
 	a.Items[id] = item
 	return nil
 }
@@ -226,10 +267,14 @@ func (a *Agenda) Link(id, task, head, status string) error {
 // Retire is local. It cannot cancel a live agreement or resurrect a refusal.
 func (a *Agenda) Retire(id, reason string) error {
 	item := a.Items[id]
-	if !text(reason) || a.Pending != nil || item.State != "waiting" && item.State != "draft" && item.State != "prepared" {
+	res, err := initiativecore.TryPlanRetire(a.Pending != nil, safeStr(item.State, 32, "__invalid__"), reason)
+	if err != nil {
 		return ErrInvalid
 	}
-	item.Reason, item.State = reason, "decline"
+	if !res.Ok {
+		return mapInitErr(res.Err)
+	}
+	item.Reason, item.State = reason, res.Val
 	a.Items[id] = item
 	return nil
 }

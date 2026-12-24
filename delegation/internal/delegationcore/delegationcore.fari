@@ -1,0 +1,401 @@
+fari 5
+export application delegationcore
+
+profile
+  name "nex_delegationcore_v1"
+  max_loop_steps 65536
+  max_alloc_bytes 16777216
+  max_call_depth 32
+  allow_float64 false
+end
+
+export record SpecInput
+  principal_id: Utf8<0, 64>
+  delegate_id: Utf8<0, 64>
+  nonce: Utf8<0, 64>
+  task: Utf8<0, 64>
+  principal_valid: Bool
+  delegate_valid: Bool
+  distinct_keys: Bool
+end
+
+export record DelegationCursor
+  head: Utf8<0, 64>
+  last: Utf8<0, 32>
+  liable: Utf8<0, 64>
+  completed_by: Utf8<0, 64>
+  evidence: Utf8<0, 64>
+  ask: Utf8<0, 64>
+end
+
+export record RecordExpectation
+  ledger: Utf8<0, 64>
+  author: Utf8<0, 64>
+  scope: Utf8<0, 64>
+  previous: Utf8<0, 64>
+  has_parent: Bool
+  parent: Utf8<0, 64>
+  is_delegate: Bool
+  complete: Bool
+end
+
+export record DecisionRecordView
+  ledger: Utf8<0, 64>
+  author: Utf8<0, 64>
+  scope: Utf8<0, 64>
+  content: Utf8<0, 64>
+  previous: Utf8<0, 64>
+  parents_len: Int64
+  parent0: Utf8<0, 64>
+end
+
+export record AgreementInput
+  agreement_id: Utf8<0, 64>
+  principal_id: Utf8<0, 64>
+  partner_id: Utf8<0, 64>
+  nonce: Utf8<0, 64>
+  principal_valid: Bool
+  partner_valid: Bool
+  distinct_keys: Bool
+end
+
+export record NegotiationCursor
+  last: Utf8<0, 32>
+  head: Utf8<0, 64>
+  principal_head: Utf8<0, 64>
+  partner_head: Utf8<0, 64>
+end
+
+export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_spec(s: SpecInput) -> Bool
+  is_hex64(s.nonce) && is_hex64(s.task) && is_hex64(s.principal_id) && is_hex64(s.delegate_id) && s.principal_valid && s.delegate_valid && s.distinct_keys
+end
+
+export pure fn start_delegation(s: SpecInput, steps_len: Int64) -> Result<DelegationCursor, Utf8<0, 32>>
+  if steps_len < 0i64 || steps_len > 3i64 || !validate_spec(s) then
+    return Err("ErrInvalid")
+  end
+  Ok(DelegationCursor {
+    head: "",
+    last: "",
+    liable: s.principal_id,
+    completed_by: "",
+    evidence: "",
+    ask: ""
+  })
+end
+
+export pure fn plan_delegation_record(
+  cur: DelegationCursor,
+  principal_id: Utf8<0, 64>,
+  delegate_id: Utf8<0, 64>,
+  spec_id: Utf8<0, 64>,
+  task: Utf8<0, 64>,
+  action: Utf8<0, 32>,
+  evidence: Utf8<0, 64>
+) -> Result<RecordExpectation, Utf8<0, 32>>
+  let mut author: Utf8<0, 64> = principal_id
+  let mut is_del: Bool = false
+  let mut prev: Utf8<0, 64> = ""
+  let mut has_parent: Bool = false
+  let mut parent: Utf8<0, 64> = ""
+  let mut complete: Bool = false
+  if cur.last.eq("") && action.eq("direct") then
+    complete = true
+  else
+    if cur.last.eq("") && action.eq("ask") then
+      complete = false
+    else
+      if cur.last.eq("ask") && (action.eq("deliver") || action.eq("decline")) then
+        author = delegate_id
+        is_del = true
+        has_parent = true
+        parent = cur.head
+        complete = action.eq("deliver")
+      else
+        if (cur.last.eq("ask") || cur.last.eq("decline")) && action.eq("fulfill") then
+          prev = cur.ask
+          if cur.last.eq("decline") then
+            has_parent = true
+            parent = cur.head
+          end
+          complete = true
+        else
+          return Err("ErrInvalid")
+        end
+      end
+    end
+  end
+  if complete && !is_hex64(evidence) then
+    return Err("ErrInvalid")
+  end
+  if !complete && !evidence.eq("") then
+    return Err("ErrInvalid")
+  end
+  Ok(RecordExpectation {
+    ledger: spec_id,
+    author: author,
+    scope: task,
+    previous: prev,
+    has_parent: has_parent,
+    parent: parent,
+    is_delegate: is_del,
+    complete: complete
+  })
+end
+
+export pure fn record_matches_expectation(got: DecisionRecordView, exp: RecordExpectation, want_content: Utf8<0, 64>) -> Bool
+  let parents_ok: Bool = if exp.has_parent then
+    got.parents_len == 1i64 && got.parent0.eq(exp.parent)
+  else
+    got.parents_len == 0i64
+  end
+  got.ledger.eq(exp.ledger) && got.author.eq(exp.author) && got.scope.eq(exp.scope) && got.content.eq(want_content) && got.previous.eq(exp.previous) && parents_ok
+end
+
+export pure fn apply_delegation_step(
+  cur: DelegationCursor,
+  exp: RecordExpectation,
+  got: DecisionRecordView,
+  want_content: Utf8<0, 64>,
+  sig_ok: Bool,
+  step_id: Utf8<0, 64>,
+  action: Utf8<0, 32>,
+  evidence: Utf8<0, 64>
+) -> Result<DelegationCursor, Utf8<0, 32>>
+  if !sig_ok || !record_matches_expectation(got, exp, want_content) || !is_hex64(step_id) then
+    return Err("ErrInvalid")
+  end
+  let next_ask: Utf8<0, 64> = if action.eq("ask") then step_id else cur.ask end
+  let completed: Bool = !evidence.eq("")
+  Ok(DelegationCursor {
+    head: step_id,
+    last: action,
+    liable: if completed then "" else cur.liable end,
+    completed_by: if completed then got.author else cur.completed_by end,
+    evidence: if completed then evidence else cur.evidence end,
+    ask: next_ask
+  })
+end
+
+export pure fn finalize_delegation(cur: DelegationCursor, head: Utf8<0, 64>) -> Result<DelegationCursor, Utf8<0, 32>>
+  if !head.eq(cur.head) then
+    return Err("ErrStale")
+  end
+  Ok(cur)
+end
+
+export pure fn check_receive_duplicate(
+  old_actions: Seq<Utf8<0, 32>, 0, 4>,
+  old_evidences: Seq<Utf8<0, 64>, 0, 4>,
+  old_sig_eqs: Seq<Bool, 0, 4>,
+  old_rec_eqs: Seq<Bool, 0, 4>,
+  inc_action: Utf8<0, 32>,
+  inc_evidence: Utf8<0, 64>
+) -> Result<Bool, Utf8<0, 32>>
+  let n: UInt64 = old_actions.len()
+  if n != old_evidences.len() || n != old_sig_eqs.len() || n != old_rec_eqs.len() || n > 3u64 then
+    return Err("ErrInvalid")
+  end
+  repeat max_iters 6 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= n then
+      break Ok(false)
+    end
+    let oa: Utf8<0, 32> = old_actions.get(idx).unwrap_or("")
+    if inc_action.eq(oa) then
+      let oe: Utf8<0, 64> = old_evidences.get(idx).unwrap_or("")
+      let se: Bool = old_sig_eqs.get(idx).unwrap_or(false)
+      let re: Bool = old_rec_eqs.get(idx).unwrap_or(false)
+      if !inc_evidence.eq(oe) || !se || !re then
+        break Err("ErrInvalid")
+      end
+      break Ok(true)
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn validate_agreement(a: AgreementInput) -> Bool
+  is_hex64(a.nonce) && is_hex64(a.agreement_id) && is_hex64(a.principal_id) && is_hex64(a.partner_id) && a.principal_valid && a.partner_valid && a.distinct_keys
+end
+
+export pure fn start_negotiation(a: AgreementInput, moves_len: Int64) -> Result<NegotiationCursor, Utf8<0, 32>>
+  if moves_len < 0i64 || moves_len > 6i64 || !validate_agreement(a) then
+    return Err("ErrInvalid")
+  end
+  Ok(NegotiationCursor {
+    last: "",
+    head: "",
+    principal_head: "",
+    partner_head: ""
+  })
+end
+
+export pure fn plan_move_record(
+  neg: NegotiationCursor,
+  a: AgreementInput,
+  action: Utf8<0, 32>,
+  body: Utf8<0, 64>
+) -> Result<RecordExpectation, Utf8<0, 32>>
+  if !is_hex64(body) then
+    return Err("ErrInvalid")
+  end
+  let mut is_partner: Bool = false
+  let mut prev: Utf8<0, 64> = neg.principal_head
+  let mut legal: Bool = false
+  if neg.last.eq("") && action.eq("invite") then
+    legal = true
+  else
+    if neg.last.eq("invite") && action.eq("close") then
+      legal = true
+    else
+      if (neg.last.eq("invite") && (action.eq("accept") || action.eq("counter") || action.eq("decline"))) || (neg.last.eq("accept") && (action.eq("deliver") || action.eq("withdraw"))) then
+        is_partner = true
+        prev = neg.partner_head
+        legal = true
+      else
+        if neg.last.eq("counter") && (action.eq("accept") || action.eq("decline")) then
+          legal = true
+        else
+          if neg.last.eq("deliver") && (action.eq("confirm") || action.eq("dispute")) then
+            legal = true
+          else
+            if (neg.last.eq("decline") || neg.last.eq("withdraw") || neg.last.eq("dispute")) && (action.eq("solo") || action.eq("close")) then
+              legal = true
+            end
+          end
+        end
+      end
+    end
+  end
+  if !legal then
+    return Err("ErrInvalid")
+  end
+  let has_parent: Bool = !neg.head.eq(prev)
+  let parent: Utf8<0, 64> = if has_parent then neg.head else "" end
+  let author: Utf8<0, 64> = if is_partner then a.partner_id else a.principal_id end
+  Ok(RecordExpectation {
+    ledger: a.agreement_id,
+    author: author,
+    scope: a.nonce,
+    previous: prev,
+    has_parent: has_parent,
+    parent: parent,
+    is_delegate: is_partner,
+    complete: false
+  })
+end
+
+export pure fn apply_move_step(
+  neg: NegotiationCursor,
+  a: AgreementInput,
+  exp: RecordExpectation,
+  got: DecisionRecordView,
+  want_content: Utf8<0, 64>,
+  sig_ok: Bool,
+  move_id: Utf8<0, 64>,
+  action: Utf8<0, 32>
+) -> Result<NegotiationCursor, Utf8<0, 32>>
+  if !sig_ok || !record_matches_expectation(got, exp, want_content) || !is_hex64(move_id) then
+    return Err("ErrInvalid")
+  end
+  let is_principal: Bool = exp.author.eq(a.principal_id)
+  Ok(NegotiationCursor {
+    last: action,
+    head: move_id,
+    principal_head: if is_principal then move_id else neg.principal_head end,
+    partner_head: if is_principal then neg.partner_head else move_id end
+  })
+end
+
+export pure fn finalize_negotiation(neg: NegotiationCursor, head: Utf8<0, 64>) -> Result<Unit, Utf8<0, 32>>
+  if !neg.head.eq(head) then
+    return Err("ErrStale")
+  end
+  Ok(())
+end
+
+export pure fn prop_hex64_boundaries(idx: Int64) -> Bool
+  let good: Utf8<0, 64> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  if idx == 0i64 then
+    return is_hex64(good)
+  end
+  if idx == 1i64 then
+    return !is_hex64("")
+  end
+  if idx == 2i64 then
+    return !is_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")
+  end
+  if idx == 3i64 then
+    return !is_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF")
+  end
+  !is_hex64("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+end
+
+export pure fn sample_delegation_and_agreement_lifecycle(_tick: Int64) -> Bool
+  let p_id: Utf8<0, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let d_id: Utf8<0, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let nonce: Utf8<0, 64> = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let task: Utf8<0, 64> = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let spec_id: Utf8<0, 64> = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  let ev: Utf8<0, 64> = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  let h1: Utf8<0, 64> = "1111111111111111111111111111111111111111111111111111111111111111"
+  let h2: Utf8<0, 64> = "2222222222222222222222222222222222222222222222222222222222222222"
+  let h3: Utf8<0, 64> = "3333333333333333333333333333333333333333333333333333333333333333"
+  let h4: Utf8<0, 64> = "4444444444444444444444444444444444444444444444444444444444444444"
+  let h5: Utf8<0, 64> = "5555555555555555555555555555555555555555555555555555555555555555"
+  let h6: Utf8<0, 64> = "6666666666666666666666666666666666666666666666666666666666666666"
+  let si: SpecInput = SpecInput { principal_id: p_id, delegate_id: d_id, nonce: nonce, task: task, principal_valid: true, delegate_valid: true, distinct_keys: true }
+  let c0: DelegationCursor = match start_delegation(si, 3i64) Ok(c) -> c Err(_) -> do return false end end
+  let e1: RecordExpectation = match plan_delegation_record(c0, p_id, d_id, spec_id, task, "ask", "") Ok(e) -> e Err(_) -> do return false end end
+  let v1: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: task, content: h1, previous: "", parents_len: 0i64, parent0: "" }
+  let c1: DelegationCursor = match apply_delegation_step(c0, e1, v1, h1, true, h1, "ask", "") Ok(c) -> c Err(_) -> do return false end end
+  let e2: RecordExpectation = match plan_delegation_record(c1, p_id, d_id, spec_id, task, "decline", "") Ok(e) -> e Err(_) -> do return false end end
+  let v2: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: d_id, scope: task, content: h2, previous: "", parents_len: 1i64, parent0: h1 }
+  let c2: DelegationCursor = match apply_delegation_step(c1, e2, v2, h2, true, h2, "decline", "") Ok(c) -> c Err(_) -> do return false end end
+  let e3: RecordExpectation = match plan_delegation_record(c2, p_id, d_id, spec_id, task, "fulfill", ev) Ok(e) -> e Err(_) -> do return false end end
+  let v3: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: task, content: h3, previous: h1, parents_len: 1i64, parent0: h2 }
+  let c3: DelegationCursor = match apply_delegation_step(c2, e3, v3, h3, true, h3, "fulfill", ev) Ok(c) -> c Err(_) -> do return false end end
+  let del_ok: Bool = match finalize_delegation(c3, h3) Ok(cf) -> cf.completed_by.eq(p_id) && cf.liable.eq("") && cf.evidence.eq(ev) Err(_) -> false end
+  let ai: AgreementInput = AgreementInput { agreement_id: spec_id, principal_id: p_id, partner_id: d_id, nonce: nonce, principal_valid: true, partner_valid: true, distinct_keys: true }
+  let n0: NegotiationCursor = match start_negotiation(ai, 6i64) Ok(n) -> n Err(_) -> do return false end end
+  let m1: RecordExpectation = match plan_move_record(n0, ai, "invite", ev) Ok(m) -> m Err(_) -> do return false end end
+  let mv1: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: nonce, content: h1, previous: "", parents_len: 0i64, parent0: "" }
+  let n1: NegotiationCursor = match apply_move_step(n0, ai, m1, mv1, h1, true, h1, "invite") Ok(n) -> n Err(_) -> do return false end end
+  let m2: RecordExpectation = match plan_move_record(n1, ai, "counter", ev) Ok(m) -> m Err(_) -> do return false end end
+  let mv2: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: d_id, scope: nonce, content: h2, previous: "", parents_len: 1i64, parent0: h1 }
+  let n2: NegotiationCursor = match apply_move_step(n1, ai, m2, mv2, h2, true, h2, "counter") Ok(n) -> n Err(_) -> do return false end end
+  let m3: RecordExpectation = match plan_move_record(n2, ai, "accept", ev) Ok(m) -> m Err(_) -> do return false end end
+  let mv3: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: nonce, content: h3, previous: h1, parents_len: 1i64, parent0: h2 }
+  let n3: NegotiationCursor = match apply_move_step(n2, ai, m3, mv3, h3, true, h3, "accept") Ok(n) -> n Err(_) -> do return false end end
+  let m4: RecordExpectation = match plan_move_record(n3, ai, "deliver", ev) Ok(m) -> m Err(_) -> do return false end end
+  let mv4: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: d_id, scope: nonce, content: h4, previous: h2, parents_len: 1i64, parent0: h3 }
+  let n4: NegotiationCursor = match apply_move_step(n3, ai, m4, mv4, h4, true, h4, "deliver") Ok(n) -> n Err(_) -> do return false end end
+  let m5: RecordExpectation = match plan_move_record(n4, ai, "dispute", ev) Ok(m) -> m Err(_) -> do return false end end
+  let mv5: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: nonce, content: h5, previous: h3, parents_len: 1i64, parent0: h4 }
+  let n5: NegotiationCursor = match apply_move_step(n4, ai, m5, mv5, h5, true, h5, "dispute") Ok(n) -> n Err(_) -> do return false end end
+  let m6: RecordExpectation = match plan_move_record(n5, ai, "solo", ev) Ok(m) -> m Err(_) -> do return false end end
+  let mv6: DecisionRecordView = DecisionRecordView { ledger: spec_id, author: p_id, scope: nonce, content: h6, previous: h5, parents_len: 0i64, parent0: "" }
+  let n6: NegotiationCursor = match apply_move_step(n5, ai, m6, mv6, h6, true, h6, "solo") Ok(n) -> n Err(_) -> do return false end end
+  let agr_ok: Bool = match finalize_negotiation(n6, h6) Ok(_) -> true Err(_) -> false end
+  del_ok && agr_ok
+end

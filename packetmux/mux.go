@@ -7,11 +7,13 @@ package packetmux
 import (
 	"bytes"
 	"errors"
-	"github.com/WillBeebe/nexum/v3/nex"
 	"maps"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/packetmux/internal/packetmuxcore"
 )
 
 const MaxStreams = 64
@@ -20,6 +22,13 @@ const MaxPackets = 16384
 
 var ErrInvalid = errors.New("packetmux: invalid or unexpected stream")
 var ErrIncomplete = errors.New("packetmux: transfer incomplete")
+
+func mapMuxErr(code string) error {
+	if code == "ErrIncomplete" {
+		return ErrIncomplete
+	}
+	return ErrInvalid
+}
 
 type Stream struct {
 	Kind nex.PacketKind
@@ -37,22 +46,20 @@ func (d Directory) ID() string {
 // Pack signs each input on its own stream and emits packets in round-robin
 // order. Stream IDs must be unique within one transfer.
 func Pack(key nex.Identity, streams map[string]Stream, chunk int, at time.Time) (Directory, []nex.SignedPacket, error) {
-	if len(streams) < 1 || len(streams) > MaxStreams || chunk <= 0 || chunk > nex.MaxPacketPayloadBytes {
+	preRes, err := packetmuxcore.TryCheckPackPre(int64(len(streams)), MaxStreams, int64(chunk), nex.MaxPacketPayloadBytes)
+	if err != nil || !preRes.Ok {
 		return nil, nil, ErrInvalid
 	}
 	var manifests Directory
 	var pending [][]nex.SignedPacket
-	total, count := 0, 0
+	var total, count int64
 	for _, name := range slices.Sorted(maps.Keys(streams)) {
 		item := streams[name]
-		if len(item.Body) == 0 || len(item.Body) > MaxBytes-total {
+		sRes, err := packetmuxcore.TryStepPackStream(int64(len(item.Body)), total, count, int64(chunk), MaxBytes, MaxPackets)
+		if err != nil || !sRes.Ok {
 			return nil, nil, ErrInvalid
 		}
-		total += len(item.Body)
-		count += (len(item.Body)-1)/chunk + 1
-		if count > MaxPackets {
-			return nil, nil, ErrInvalid
-		}
+		total, count = sRes.Val.F0, sRes.Val.F1
 		b, err := nex.BuildPacketStream(key, name, item.Kind, item.Body, chunk, at)
 		if err != nil {
 			return nil, nil, err
@@ -64,8 +71,8 @@ func Pack(key nex.Identity, streams map[string]Stream, chunk int, at time.Time) 
 		manifests = append(manifests, m)
 		pending = append(pending, b.Packets())
 	}
-	packets := make([]nex.SignedPacket, 0, count)
-	for index := 0; len(packets) < count; index++ {
+	packets := make([]nex.SignedPacket, 0, int(count))
+	for index := 0; len(packets) < int(count); index++ {
 		for _, stream := range pending {
 			if index < len(stream) {
 				packets = append(packets, stream[index])
@@ -81,18 +88,23 @@ type Receiver struct {
 }
 
 func New(author nex.Public, expected string, d Directory) (*Receiver, error) {
-	if len(d) == 0 || len(d) > MaxStreams || author.Validate() != nil {
-		return nil, ErrInvalid
-	}
-	var bytes, packets uint64
+	entries := make([]packetmuxcore.ManifestEntry, len(d))
 	for i, m := range d {
-		if m.TotalBytes == 0 || m.TotalBytes > MaxBytes-bytes || m.TotalPackets == 0 || m.TotalPackets > MaxPackets-packets || len(m.StreamID) > 128 || m.Summary != "" || len(m.Signature) != 64 || len(m.MerkleRoot) > 64 || len(m.AuthorID) > 64 || !m.Kind.Valid() || i > 0 && m.StreamID <= d[i-1].StreamID {
-			return nil, ErrInvalid
+		entries[i] = packetmuxcore.ManifestEntry{
+			StreamId:     m.StreamID,
+			TotalBytes:   m.TotalBytes,
+			TotalPackets: m.TotalPackets,
+			SummaryEmpty: m.Summary == "",
+			SigLen:       int64(len(m.Signature)),
+			MerkleLen:    int64(len(m.MerkleRoot)),
+			AuthorIdLen:  int64(len(m.AuthorID)),
+			KindValid:    m.Kind.Valid(),
 		}
-		bytes += m.TotalBytes
-		packets += m.TotalPackets
 	}
-	if d.ID() != expected {
+	vRes, err := packetmuxcore.TryValidateDirectory(
+		author.Validate() == nil, entries, d.ID() == expected, MaxStreams, MaxBytes, MaxPackets,
+	)
+	if err != nil || !vRes.Ok {
 		return nil, ErrInvalid
 	}
 	r := &Receiver{streams: make(map[string]*nex.PacketStreamVerifier, len(d))}
@@ -131,13 +143,19 @@ func (r *Receiver) Missing() map[string][]nex.PacketSeqRange {
 func (r *Receiver) ReadAll() (map[string][]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.streams) == 0 {
-		return nil, ErrInvalid
-	}
+	allComplete := true
 	for _, v := range r.streams {
 		if !v.Complete() {
-			return nil, ErrIncomplete
+			allComplete = false
+			break
 		}
+	}
+	rRes, err := packetmuxcore.TryCheckReadAllReady(int64(len(r.streams)), allComplete)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if !rRes.Ok {
+		return nil, mapMuxErr(rRes.Err)
 	}
 	out := make(map[string][]byte, len(r.streams))
 	for k, v := range r.streams {

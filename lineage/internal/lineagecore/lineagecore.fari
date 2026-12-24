@@ -1,0 +1,226 @@
+fari 5
+export application lineagecore
+
+profile
+  name "nex_lineagecore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 false
+end
+
+export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn valid_summary(s: Utf8<0, 4096>) -> Bool
+  s.byte_len() <= 4096u64
+end
+
+export pure fn check_origin_verify(nonce: Utf8<0, 64>, id: Utf8<0, 64>, pin: Utf8<0, 128>, sig_ok: Bool) -> Result<Unit, Utf8<0, 32>>
+  if !is_hex64(nonce) || !id.eq(pin) || !sig_ok then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_record_inputs(origin_ok: Bool, body_len: Int64, summary: Utf8<0, 4096>) -> Result<Unit, Utf8<0, 32>>
+  if !origin_ok || body_len <= 0i64 || body_len > 1048576i64 || !valid_summary(summary) then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_restore_pre(origin_ok: Bool, events_len: Int64, max_nodes: Int64) -> Result<Unit, Utf8<0, 32>>
+  if !origin_ok || events_len < 0i64 || events_len > max_nodes then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn step_restore(
+  rec_prev: Utf8<0, 64>,
+  expected_prev: Utf8<0, 64>,
+  salt: Utf8<0, 64>,
+  body_len: Int64,
+  summary: Utf8<0, 4096>,
+  content_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !rec_prev.eq(expected_prev) || !is_hex64(salt) || body_len <= 0i64 || body_len > 1048576i64 || !valid_summary(summary) || !content_matches then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_restore_head(prev: Utf8<0, 64>, head: Utf8<0, 128>) -> Result<Unit, Utf8<0, 32>>
+  if !prev.eq(head) then
+    return Err("ErrStale")
+  end
+  Ok(())
+end
+
+export pure fn check_publish_pre(has_private: Bool, audience: Utf8<0, 4096>, summary: Utf8<0, 4096>, origin_ok: Bool) -> Result<Unit, Utf8<0, 32>>
+  if !has_private || !valid_summary(audience) || audience.eq("") || summary.eq("") || !valid_summary(summary) || !origin_ok then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_publish_node(node_found: Bool, ledger_matches: Bool, author_matches: Bool, salt: Utf8<0, 64>, content_matches: Bool) -> Result<Unit, Utf8<0, 32>>
+  if !node_found || !ledger_matches || !author_matches || !is_hex64(salt) || !content_matches then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_verify_shared_pre(origin_ok: Bool, audience: Utf8<0, 4096>, proofs_len: Int64, max_nodes: Int64) -> Result<Unit, Utf8<0, 32>>
+  if !origin_ok || audience.eq("") || !valid_summary(audience) || proofs_len < 0i64 || proofs_len > max_nodes then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn step_verify_shared(
+  d_audience: Utf8<0, 4096>,
+  audience: Utf8<0, 4096>,
+  d_summary: Utf8<0, 4096>,
+  d_hidden: Utf8<0, 64>,
+  src_author: Utf8<0, 64>,
+  origin_author: Utf8<0, 64>,
+  src_ledger: Utf8<0, 64>,
+  origin_private: Utf8<0, 64>,
+  content_matches: Bool,
+  pub_content: Utf8<0, 64>,
+  d_binding: Utf8<0, 64>,
+  pub_prev: Utf8<0, 64>,
+  expected_prev: Utf8<0, 64>,
+  pub_scope: Utf8<0, 64>,
+  expected_scope: Utf8<0, 64>,
+  src_sig_ok: Bool,
+  seen_prev: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !d_audience.eq(audience) || d_summary.eq("") || !valid_summary(d_summary) || !is_hex64(d_hidden) then
+    return Err("ErrInvalid")
+  end
+  if !src_author.eq(origin_author) || !src_ledger.eq(origin_private) || !content_matches || !pub_content.eq(d_binding) || !pub_prev.eq(expected_prev) || !pub_scope.eq(expected_scope) then
+    return Err("ErrInvalid")
+  end
+  if !src_sig_ok || seen_prev then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_pack_shared_pre(key_ok: Bool, approved_len: Int64, origin_pub_ok: Bool, author_eq_origin: Bool) -> Result<Unit, Utf8<0, 32>>
+  if !key_ok || approved_len <= 0i64 || !origin_pub_ok || !author_eq_origin then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_pack_decisions_append(item_len: Int64, max_bytes: Int64, origin_len: Int64, buf_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if item_len < 0i64 || item_len > (max_bytes - origin_len - buf_len - 1i64) then
+    return Err("ErrMuxInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_packet_book_header(
+  head_nonempty: Bool,
+  dir_len: Int64,
+  packets_len: Int64,
+  max_packets: Int64,
+  d0_stream: Utf8<0, 128>,
+  d1_stream: Utf8<0, 128>,
+  d0_kind_audit: Bool,
+  d1_kind_audit: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !head_nonempty || dir_len != 2i64 || packets_len < 0i64 || packets_len > max_packets then
+    return Err("ErrInvalid")
+  end
+  if !d0_stream.eq("decisions") || !d1_stream.eq("origin") || !d0_kind_audit || !d1_kind_audit then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_disclosure_array_pre(raw_len: Int64, first_byte: UInt8, last_byte: UInt8) -> Result<Unit, Utf8<0, 32>>
+  if raw_len < 3i64 || first_byte != 91u8 || last_byte != 93u8 then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_disclosure_item(proofs_len: Int64, max_nodes: Int64, item_len: Int64, has_prefix: Bool, canonical_ok: Bool) -> Result<Unit, Utf8<0, 32>>
+  if proofs_len < 0i64 || proofs_len >= max_nodes then
+    return Err("ErrInvalid")
+  end
+  if item_len <= 0i64 || item_len > 131072i64 || !has_prefix || !canonical_ok then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_disclosure_sep(offset: Int64, raw_len: Int64, sep_byte: UInt8) -> Result<Int64, Utf8<0, 32>>
+  if offset == (raw_len - 1i64) then
+    return Ok(1i64)
+  end
+  if offset >= raw_len || sep_byte != 44u8 then
+    return Err("ErrInvalid")
+  end
+  Ok(0i64)
+end
+
+export pure fn check_origin_payload(origin_len: Int64, canonical_ok: Bool, auth_eq: Bool) -> Result<Unit, Utf8<0, 32>>
+  if origin_len < 0i64 || origin_len > 1024i64 || !canonical_ok || !auth_eq then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn prop_lineage_boundaries(idx: Int64) -> Bool
+  let h1: Utf8<0, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  if idx == 0i64 then
+    let ok1: Bool = match check_record_inputs(true, 1048576i64, "ok") Ok(_) -> true Err(_) -> false end
+    let bad_zero: Bool = match check_record_inputs(true, 0i64, "ok") Ok(_) -> false Err(_) -> true end
+    let bad_big: Bool = match check_record_inputs(true, 1048577i64, "ok") Ok(_) -> false Err(_) -> true end
+    return ok1 && bad_zero && bad_big
+  end
+  if idx == 1i64 then
+    let ok_s: Bool = match check_disclosure_sep(9i64, 10i64, 0u8) Ok(v) -> v == 1i64 Err(_) -> false end
+    let ok_c: Bool = match check_disclosure_sep(5i64, 10i64, 44u8) Ok(v) -> v == 0i64 Err(_) -> false end
+    let bad_s: Bool = match check_disclosure_sep(5i64, 10i64, 32u8) Ok(_) -> false Err(_) -> true end
+    return ok_s && ok_c && bad_s
+  end
+  let ok_v: Bool = match check_origin_verify(h1, h1, h1, true) Ok(_) -> true Err(_) -> false end
+  let bad_v: Bool = match check_origin_verify(h1, h1, "wrong", true) Ok(_) -> false Err(_) -> true end
+  ok_v && bad_v
+end
+
+export pure fn sample_lineage_lifecycle(_tick: Int64) -> Bool
+  let h1: Utf8<0, 64> = "1111111111111111111111111111111111111111111111111111111111111111"
+  let h2: Utf8<0, 64> = "2222222222222222222222222222222222222222222222222222222222222222"
+  let h3: Utf8<0, 64> = "3333333333333333333333333333333333333333333333333333333333333333"
+  match check_origin_verify(h1, h2, h2, true) Ok(_) -> () Err(_) -> do return false end end
+  match check_record_inputs(true, 128i64, "summary") Ok(_) -> () Err(_) -> do return false end end
+  match step_restore("", "", h1, 128i64, "summary", true) Ok(_) -> () Err(_) -> do return false end end
+  match check_restore_head(h3, h3) Ok(_) -> () Err(_) -> do return false end end
+  match check_publish_pre(true, "catalog", "summary", true) Ok(_) -> () Err(_) -> do return false end end
+  match step_verify_shared("catalog", "catalog", "summary", h1, h2, h2, h3, h3, true, h1, h1, "", "", h2, h2, true, false) Ok(_) -> () Err(_) -> do return false end end
+  match check_packet_book_header(true, 2i64, 4i64, 16384i64, "decisions", "origin", true, true) Ok(_) -> true Err(_) -> false end
+end

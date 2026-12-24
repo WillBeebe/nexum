@@ -1,0 +1,20 @@
+generator gen_circuit_cases
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 2
+end
+
+property prop_circuit_exact_boundaries
+  forall idx: Int64 from gen_circuit_cases
+  invariant prop_circuit_boundaries(idx)
+  max_cases 16
+  shrink_max_steps 4
+end
+
+scenario circuit_lifecycle
+  entry sample_circuit_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_circuit_lifecycle(0) "circuit_lifecycle_ok"
+end

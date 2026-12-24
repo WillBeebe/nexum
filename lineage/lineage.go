@@ -8,18 +8,26 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"time"
+	"unicode/utf8"
+
 	"github.com/WillBeebe/nexum/v3/decision"
 	"github.com/WillBeebe/nexum/v3/identity"
+	"github.com/WillBeebe/nexum/v3/lineage/internal/lineagecore"
 	"github.com/WillBeebe/nexum/v3/nex"
-	"regexp"
-	"time"
 )
 
 const Namespace = "nex.lineage/v1"
 
 var ErrInvalid = errors.New("lineage: invalid identity, disclosure or memory")
 var ErrStale = errors.New("lineage: expected frontier differs")
-var hex64 = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func mapLinErr(code string) error {
+	if code == "ErrStale" {
+		return ErrStale
+	}
+	return ErrInvalid
+}
 
 // Origin is an immutable registration. A new random nonce separates even
 // identical charters with the same signing authority.
@@ -45,7 +53,9 @@ func (o Origin) Reference() identity.Reference {
 	return identity.Reference{Namespace: Namespace, Authority: o.Authority.ID(), ID: o.ID()}
 }
 func (o Origin) Verify(pin string) error {
-	if !hex64.MatchString(o.Nonce) || o.ID() != pin || nex.Verify(o.Authority, Namespace, o.unsigned(), o.Signature) != nil {
+	sigOK := nex.Verify(o.Authority, Namespace, o.unsigned(), o.Signature) == nil
+	res, err := lineagecore.TryCheckOriginVerify(o.Nonce, o.ID(), pin, sigOK)
+	if err != nil || !res.Ok {
 		return ErrInvalid
 	}
 	return nil
@@ -84,11 +94,11 @@ func content(hidden, summary string) string {
 	return nex.Hash([]string{Namespace + "/content", hidden, summary})
 }
 func (o Origin) Record(key nex.Identity, previous, scope string, parents []string, body []byte, summary string) (Event, error) {
-	if o.Verify(o.ID()) != nil || len(body) == 0 || len(body) > 1<<20 || !validSummary(summary) {
+	res, err := lineagecore.TryCheckRecordInputs(o.Verify(o.ID()) == nil, int64(len(body)), summary)
+	if err != nil || !res.Ok {
 		return Event{}, ErrInvalid
 	}
 	e := Event{Salt: nonce(), Body: append([]byte(nil), body...), Summary: summary}
-	var err error
 	e.Node, err = decision.Sign(key, decision.Record{Ledger: o.Private(), Author: o.Authority.ID(), Scope: scope, Content: content(e.hidden(), e.Summary), Previous: previous, Parents: parents})
 	if err != nil {
 		return Event{}, err
@@ -100,20 +110,33 @@ func (o Origin) Record(key nex.Identity, previous, scope string, parents []strin
 // The empty head authorizes only an empty log. Return a graph only after all
 // openings, parent links, author signatures and the frontier have checked out.
 func (o Origin) Restore(pin, head string, events []Event) (*decision.Graph, error) {
-	if o.Verify(pin) != nil || len(events) > decision.MaxNodes {
+	preRes, err := lineagecore.TryCheckRestorePre(o.Verify(pin) == nil, int64(len(events)), decision.MaxNodes)
+	if err != nil || !preRes.Ok {
 		return nil, ErrInvalid
 	}
 	nodes := make([]decision.Node, 0, len(events))
 	prev := ""
 	for _, e := range events {
-		if e.Node.Record.Previous != prev || !hex64.MatchString(e.Salt) || len(e.Body) == 0 || len(e.Body) > 1<<20 || !validSummary(e.Summary) || content(e.hidden(), e.Summary) != e.Node.Record.Content {
+		stepRes, err := lineagecore.TryStepRestore(
+			e.Node.Record.Previous, prev, e.Salt, int64(len(e.Body)), e.Summary,
+			content(e.hidden(), e.Summary) == e.Node.Record.Content,
+		)
+		if err != nil || !stepRes.Ok {
 			return nil, ErrInvalid
 		}
 		nodes = append(nodes, e.Node)
 		prev = e.Node.ID()
 	}
-	if prev != head {
-		return nil, ErrStale
+	safeHead := head
+	if len(safeHead) > 128 || !utf8.ValidString(safeHead) {
+		safeHead = "__invalid_head__"
+	}
+	hRes, err := lineagecore.TryCheckRestoreHead(prev, safeHead)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if !hRes.Ok {
+		return nil, mapLinErr(hRes.Err)
 	}
 	g, err := decision.New(o.Private(), []nex.Public{o.Authority})
 	if err != nil {

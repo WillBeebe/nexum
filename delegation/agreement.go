@@ -4,6 +4,7 @@ import (
 	"bytes"
 
 	"github.com/WillBeebe/nexum/v3/decision"
+	"github.com/WillBeebe/nexum/v3/delegation/internal/delegationcore"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -34,6 +35,18 @@ func (a Agreement) ID() string {
 	return nex.Hash([]string{agreementDomain, a.Principal.ID(), a.Partner.ID(), a.Nonce})
 }
 
+func (a Agreement) toCore() delegationcore.AgreementInput {
+	return delegationcore.AgreementInput{
+		AgreementId:    a.ID(),
+		PrincipalId:    a.Principal.ID(),
+		PartnerId:      a.Partner.ID(),
+		Nonce:          a.Nonce,
+		PrincipalValid: a.Principal.Validate() == nil,
+		PartnerValid:   a.Partner.Validate() == nil,
+		DistinctKeys:   !bytes.Equal(a.Principal.Signing, a.Partner.Signing),
+	}
+}
+
 // Move binds an action to the lowercase SHA-256 digest of its message.
 // Callers check the message against Body before interpreting its contents.
 type Move struct {
@@ -44,73 +57,68 @@ type Move struct {
 // ID returns the signed decision ID, suitable for pinning independently.
 func (m Move) ID() string { return m.Node.ID() }
 
-// The longest path is invite, counter, accept, deliver, dispute, solo.
-const maxMoves = 6
-
 type negotiation struct {
-	last, head         string
-	principal, partner string // most recent move by each signer
+	core delegationcore.NegotiationCursor
 }
 
-// Set Previous to the signer's own latest move. If the peer spoke last,
-// cite their response as an additional parent to bind the exact prefix.
-func (n negotiation) record(a Agreement, action, body string) (decision.Record, nex.Public, error) {
-	var r decision.Record
-	if !digest.MatchString(body) {
-		return r, nex.Public{}, ErrInvalid
+func (n negotiation) record(a Agreement, ai delegationcore.AgreementInput, action, body string) (decision.Record, delegationcore.RecordExpectation, nex.Public, error) {
+	res, err := delegationcore.TryPlanMoveRecord(n.core, ai, action, body)
+	if err != nil {
+		return decision.Record{}, delegationcore.RecordExpectation{}, nex.Public{}, ErrInvalid
+	}
+	if !res.Ok {
+		return decision.Record{}, delegationcore.RecordExpectation{}, nex.Public{}, mapErr(res.Err)
 	}
 	author := a.Principal
-	r.Previous = n.principal
-	switch {
-	case n.last == "" && action == Invite:
-	case n.last == Invite && action == Close:
-	case n.last == Invite && (action == Accept || action == Counter || action == Decline),
-		n.last == Accept && (action == Deliver || action == Withdraw):
+	if res.Val.IsDelegate {
 		author = a.Partner
-		r.Previous = n.partner
-	case n.last == Counter && (action == Accept || action == Decline):
-	case n.last == Deliver && (action == Confirm || action == Dispute):
-	case (n.last == Decline || n.last == Withdraw || n.last == Dispute) && (action == Solo || action == Close):
-	default:
-		return decision.Record{}, nex.Public{}, ErrInvalid
 	}
-	if n.head != r.Previous {
-		r.Parents = []string{n.head}
-	}
-	r.Ledger, r.Author, r.Scope = a.ID(), author.ID(), a.Nonce
-	r.Content = nex.Hash([]string{agreementDomain + "/move", action, body})
-	return r, author, nil
+	content := nex.Hash([]string{agreementDomain + "/move", action, body})
+	return buildRecord(res.Val, content), res.Val, author, nil
 }
 
-func replayMoves(a Agreement, moves []Move, head string) (negotiation, error) {
-	var n negotiation
-	if len(moves) > maxMoves || !digest.MatchString(a.Nonce) || a.Principal.Validate() != nil ||
-		a.Partner.Validate() != nil || bytes.Equal(a.Principal.Signing, a.Partner.Signing) {
-		return n, ErrInvalid
+func replayMoves(a Agreement, moves []Move, head string) (negotiation, delegationcore.AgreementInput, error) {
+	ai := a.toCore()
+	startRes, err := delegationcore.TryStartNegotiation(ai, int64(len(moves)))
+	if err != nil {
+		return negotiation{}, ai, ErrInvalid
 	}
+	if !startRes.Ok {
+		return negotiation{}, ai, mapErr(startRes.Err)
+	}
+	n := negotiation{core: startRes.Val}
 	for _, m := range moves {
-		want, author, err := n.record(a, m.Action, m.Body)
-		if err != nil || !matches(m.Node.Record, want) || m.Node.Verify(author) != nil {
-			return negotiation{}, ErrInvalid
+		want, exp, author, err := n.record(a, ai, m.Action, m.Body)
+		if err != nil {
+			return negotiation{}, ai, err
 		}
-		n.last, n.head = m.Action, m.ID()
-		if want.Author == a.Principal.ID() {
-			n.principal = n.head
-		} else {
-			n.partner = n.head
+		sigOK := m.Node.Verify(author) == nil
+		stepRes, err := delegationcore.TryApplyMoveStep(
+			n.core, ai, exp, recordView(m.Node.Record), want.Content, sigOK, m.ID(), m.Action,
+		)
+		if err != nil {
+			return negotiation{}, ai, ErrInvalid
 		}
+		if !stepRes.Ok {
+			return negotiation{}, ai, mapErr(stepRes.Err)
+		}
+		n.core = stepRes.Val
 	}
-	if n.head != head {
-		return negotiation{}, ErrStale
+	finRes, err := delegationcore.TryFinalizeNegotiation(n.core, head)
+	if err != nil {
+		return negotiation{}, ai, ErrInvalid
 	}
-	return n, nil
+	if !finRes.Ok {
+		return negotiation{}, ai, mapErr(finRes.Err)
+	}
+	return n, ai, nil
 }
 
 // VerifyMoves checks an ordered negotiation against the pinned agreement and
 // head. Only an empty history has an empty head. A valid prefix can still
 // require work. Only a Confirm records that the principal approved delivery.
 func VerifyMoves(a Agreement, moves []Move, head string) error {
-	_, err := replayMoves(a, moves, head)
+	_, _, err := replayMoves(a, moves, head)
 	return err
 }
 
@@ -119,11 +127,11 @@ func VerifyMoves(a Agreement, moves []Move, head string) error {
 // the principal accepts. After acceptance only the partner can deliver or
 // withdraw. A dispute leaves the principal to complete or close the work.
 func SignMove(a Agreement, moves []Move, head string, actor nex.Identity, action, body string) (Move, error) {
-	n, err := replayMoves(a, moves, head)
+	n, ai, err := replayMoves(a, moves, head)
 	if err != nil {
 		return Move{}, err
 	}
-	r, _, err := n.record(a, action, body)
+	r, _, _, err := n.record(a, ai, action, body)
 	if err != nil {
 		return Move{}, err
 	}

@@ -5,10 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/bits"
 	"sort"
 	"sync"
 
+	"github.com/WillBeebe/nexum/v3/chargeledger/internal/chargeledgercore"
 	"github.com/WillBeebe/nexum/v3/internal/nexum"
 )
 
@@ -27,6 +27,7 @@ const (
 const (
 	scopeReceiptDomain = "nexum/charge/scope-receipt/v1"
 	scopeStateDomain   = "nexum/charge/scope-state/v1"
+	grantChunkSize     = 256
 )
 
 var (
@@ -36,6 +37,31 @@ var (
 	ErrReservationNotFnd = errors.New("charge: reservation not found")
 	ErrConservation      = errors.New("charge: budget conservation violated")
 )
+
+func mapChargeErr(code string) error {
+	switch code {
+	case "ErrScopeUnknown":
+		return ErrScopeUnknown
+	case "ErrScopeInvalid":
+		return ErrScopeInvalid
+	case "ErrReservationExists":
+		return ErrReservationExists
+	case "ErrReservationNotFnd":
+		return ErrReservationNotFnd
+	case "ErrBudgetCapacity":
+		return ErrBudgetCapacity
+	case "ErrChargeAmount":
+		return ErrChargeAmount
+	case "ErrChargeSignature":
+		return ErrChargeSignature
+	case "ErrConservation", "ErrConservationReserved", "ErrConservationAcct", "ErrConservationSupply", "ErrConservationChild":
+		return ErrConservation
+	case "ErrHistorySeq", "ErrHistoryChain", "ErrHistoryHead":
+		return ErrHistory
+	default:
+		return ErrScopeInvalid
+	}
+}
 
 // ScopeAccount tracks deterministic available, reserved, and spent budget for
 // a single named scope (root swarm, child swarm, or worker budget envelope).
@@ -47,20 +73,28 @@ type ScopeAccount struct {
 	Revision  uint64 `json:"revision"`
 }
 
+func (a ScopeAccount) toCore() chargeledgercore.AccountState {
+	return chargeledgercore.AccountState{
+		Available: a.Available, Reserved: a.Reserved, Spent: a.Spent, Revision: a.Revision,
+	}
+}
+
+func applyCoreAccount(scope string, c chargeledgercore.AccountState) ScopeAccount {
+	return ScopeAccount{
+		Scope: scope, Available: c.Available, Reserved: c.Reserved, Spent: c.Spent, Revision: c.Revision,
+	}
+}
+
 // Total returns Available + Reserved + Spent with overflow checking.
 func (a ScopeAccount) Total() (uint64, error) {
-	if a.Available > MaxChargeAmount || a.Reserved > MaxChargeAmount || a.Spent > MaxChargeAmount {
+	res, err := chargeledgercore.TryScopeAccountTotal(a.toCore(), MaxChargeAmount)
+	if err != nil {
 		return 0, ErrChargeAmount
 	}
-	s1, c1 := bits.Add64(a.Available, a.Reserved, 0)
-	if c1 != 0 || s1 > MaxChargeAmount {
-		return 0, ErrChargeAmount
+	if !res.Ok {
+		return 0, mapChargeErr(res.Err)
 	}
-	s2, c2 := bits.Add64(s1, a.Spent, 0)
-	if c2 != 0 || s2 > MaxChargeAmount {
-		return 0, ErrChargeAmount
-	}
-	return s2, nil
+	return res.Val, nil
 }
 
 // ScopeReservation represents an active, unsettled reservation on one scope.
@@ -151,22 +185,38 @@ func VerifySignedScopeReceipt(sr SignedScopeReceipt, pub ed25519.PublicKey) erro
 // VerifyBudgetGrantConservation verifies that all grants are bounded and that
 // sum(grants) <= rootMax without overflow.
 func VerifyBudgetGrantConservation(rootMax uint64, grants []BudgetGrant) error {
-	if rootMax > MaxChargeAmount {
+	var sum uint64
+	if len(grants) == 0 {
+		res, err := chargeledgercore.TryVerifyGrantChunk(0, rootMax, MaxChargeAmount, nil)
+		if err != nil {
+			return ErrChargeAmount
+		}
+		if !res.Ok {
+			return mapChargeErr(res.Err)
+		}
+		sum = res.Val
+	}
+	for off := 0; off < len(grants); off += grantChunkSize {
+		end := min(off+grantChunkSize, len(grants))
+		chunk := make([]uint64, end-off)
+		for i, g := range grants[off:end] {
+			chunk[i] = g.Amount
+		}
+		res, err := chargeledgercore.TryVerifyGrantChunk(sum, rootMax, MaxChargeAmount, chunk)
+		if err != nil {
+			return ErrChargeAmount
+		}
+		if !res.Ok {
+			return mapChargeErr(res.Err)
+		}
+		sum = res.Val
+	}
+	finRes, err := chargeledgercore.TryVerifyGrantFinalize(sum, rootMax)
+	if err != nil {
 		return ErrChargeAmount
 	}
-	var sum uint64
-	for _, g := range grants {
-		if g.Amount > MaxChargeAmount {
-			return ErrChargeAmount
-		}
-		next, carry := bits.Add64(sum, g.Amount, 0)
-		if carry != 0 || next > MaxChargeAmount {
-			return ErrChargeAmount
-		}
-		sum = next
-	}
-	if sum > rootMax {
-		return fmt.Errorf("%w: child grants %d exceed root max %d", ErrConservation, sum, rootMax)
+	if !finRes.Ok {
+		return fmt.Errorf("%w: child grants %d exceed root max %d", mapChargeErr(finRes.Err), sum, rootMax)
 	}
 	return nil
 }
@@ -204,11 +254,12 @@ type ScopeLedger struct {
 // NewScopeLedger constructs a deterministic scope-budget ledger rooted at
 // rootScope with exact total supply maxTokens (1..MaxChargeAmount).
 func NewScopeLedger(rootScope string, maxTokens uint64, networkID, resourceID Hash) (*ScopeLedger, error) {
-	if rootScope == "" {
+	res, err := chargeledgercore.TryCheckNewLedger(rootScope != "", maxTokens, MaxChargeAmount)
+	if err != nil {
 		return nil, ErrScopeInvalid
 	}
-	if maxTokens == 0 || maxTokens > MaxChargeAmount {
-		return nil, ErrChargeAmount
+	if !res.Ok {
+		return nil, mapChargeErr(res.Err)
 	}
 	return &ScopeLedger{
 		rootScope:  rootScope,
@@ -222,11 +273,8 @@ func NewScopeLedger(rootScope string, maxTokens uint64, networkID, resourceID Ha
 	}, nil
 }
 
-func validateOptionalSigner(key ed25519.PrivateKey) error {
-	if key != nil && len(key) != ed25519.PrivateKeySize {
-		return ErrChargeSignature
-	}
-	return nil
+func validSigner(key ed25519.PrivateKey) bool {
+	return key == nil || len(key) == ed25519.PrivateKeySize
 }
 
 func (l *ScopeLedger) stateRootLocked() Hash {
@@ -281,31 +329,21 @@ func (l *ScopeLedger) finalizeReceiptLocked(r ScopeReceipt, signer ed25519.Priva
 
 // Reserve locks amount from scope's Available balance under reservationID.
 func (l *ScopeLedger) Reserve(scope, reservationID string, amount uint64, signer ed25519.PrivateKey) (SignedScopeReceipt, error) {
-	if scope == "" || reservationID == "" {
-		return SignedScopeReceipt{}, ErrScopeInvalid
-	}
-	if amount == 0 || amount > MaxChargeAmount {
-		return SignedScopeReceipt{}, ErrChargeAmount
-	}
-	if err := validateOptionalSigner(signer); err != nil {
-		return SignedScopeReceipt{}, err
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, exists := l.reservations[reservationID]; exists {
-		return SignedScopeReceipt{}, ErrReservationExists
+	_, resExists := l.reservations[reservationID]
+	acct, scopeFound := l.scopes[scope]
+	res, err := chargeledgercore.TryPlanReserve(
+		scope != "", reservationID != "", amount, validSigner(signer),
+		resExists, scopeFound, acct.toCore(), MaxChargeAmount,
+	)
+	if err != nil {
+		return SignedScopeReceipt{}, ErrScopeInvalid
 	}
-	acct, ok := l.scopes[scope]
-	if !ok {
-		return SignedScopeReceipt{}, ErrScopeUnknown
+	if !res.Ok {
+		return SignedScopeReceipt{}, mapChargeErr(res.Err)
 	}
-	if acct.Available < amount {
-		return SignedScopeReceipt{}, ErrBudgetCapacity
-	}
-	acct.Available -= amount
-	acct.Reserved += amount
-	acct.Revision++
-	l.scopes[scope] = acct
+	l.scopes[scope] = applyCoreAccount(scope, res.Val)
 	l.reservations[reservationID] = ScopeReservation{ID: reservationID, Scope: scope, Amount: amount}
 
 	return l.finalizeReceiptLocked(ScopeReceipt{
@@ -319,77 +357,59 @@ func (l *ScopeLedger) Reserve(scope, reservationID string, amount uint64, signer
 // Commit settles an active reservation: consumed <= reserved is charged to Spent,
 // and reserved - consumed is returned immediately to the scope's Available balance.
 func (l *ScopeLedger) Commit(reservationID string, consumed uint64, signer ed25519.PrivateKey) (SignedScopeReceipt, error) {
-	if reservationID == "" {
-		return SignedScopeReceipt{}, ErrScopeInvalid
-	}
-	if consumed > MaxChargeAmount {
-		return SignedScopeReceipt{}, ErrChargeAmount
-	}
-	if err := validateOptionalSigner(signer); err != nil {
-		return SignedScopeReceipt{}, err
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	res, ok := l.reservations[reservationID]
-	if !ok {
-		return SignedScopeReceipt{}, ErrReservationNotFnd
+	r, resFound := l.reservations[reservationID]
+	acct, acctFound := l.scopes[r.Scope]
+	res, err := chargeledgercore.TryPlanCommit(
+		reservationID != "", consumed, validSigner(signer),
+		resFound, r.Amount, acctFound, acct.toCore(), MaxChargeAmount,
+	)
+	if err != nil {
+		return SignedScopeReceipt{}, ErrScopeInvalid
 	}
-	if consumed > res.Amount {
-		return SignedScopeReceipt{}, ErrChargeAmount
+	if !res.Ok {
+		return SignedScopeReceipt{}, mapChargeErr(res.Err)
 	}
-	released := res.Amount - consumed
-	acct, ok := l.scopes[res.Scope]
-	if !ok || acct.Reserved < res.Amount {
-		return SignedScopeReceipt{}, ErrConservation
-	}
-	acct.Reserved -= res.Amount
-	acct.Spent += consumed
-	acct.Available += released
-	acct.Revision++
-	l.scopes[res.Scope] = acct
+	l.scopes[r.Scope] = applyCoreAccount(r.Scope, res.Val.Acct)
 	delete(l.reservations, reservationID)
 
 	return l.finalizeReceiptLocked(ScopeReceipt{
 		Action:    ScopeCommit,
-		FromScope: res.Scope,
+		FromScope: r.Scope,
 		RefID:     reservationID,
-		Amount:    res.Amount,
+		Amount:    r.Amount,
 		Consumed:  consumed,
-		Released:  released,
+		Released:  res.Val.Released,
 	}, signer)
 }
 
 // Release cancels an active reservation, returning 100% of its reserved amount to
 // the scope's Available balance.
 func (l *ScopeLedger) Release(reservationID string, signer ed25519.PrivateKey) (SignedScopeReceipt, error) {
-	if reservationID == "" {
-		return SignedScopeReceipt{}, ErrScopeInvalid
-	}
-	if err := validateOptionalSigner(signer); err != nil {
-		return SignedScopeReceipt{}, err
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	res, ok := l.reservations[reservationID]
-	if !ok {
-		return SignedScopeReceipt{}, ErrReservationNotFnd
+	r, resFound := l.reservations[reservationID]
+	acct, acctFound := l.scopes[r.Scope]
+	res, err := chargeledgercore.TryPlanRelease(
+		reservationID != "", validSigner(signer),
+		resFound, r.Amount, acctFound, acct.toCore(), MaxChargeAmount,
+	)
+	if err != nil {
+		return SignedScopeReceipt{}, ErrScopeInvalid
 	}
-	acct, ok := l.scopes[res.Scope]
-	if !ok || acct.Reserved < res.Amount {
-		return SignedScopeReceipt{}, ErrConservation
+	if !res.Ok {
+		return SignedScopeReceipt{}, mapChargeErr(res.Err)
 	}
-	acct.Reserved -= res.Amount
-	acct.Available += res.Amount
-	acct.Revision++
-	l.scopes[res.Scope] = acct
+	l.scopes[r.Scope] = applyCoreAccount(r.Scope, res.Val)
 	delete(l.reservations, reservationID)
 
 	return l.finalizeReceiptLocked(ScopeReceipt{
 		Action:    ScopeRelease,
-		FromScope: res.Scope,
+		FromScope: r.Scope,
 		RefID:     reservationID,
-		Amount:    res.Amount,
-		Released:  res.Amount,
+		Amount:    r.Amount,
+		Released:  r.Amount,
 	}, signer)
 }
 
@@ -408,33 +428,30 @@ func (l *ScopeLedger) Reclaim(fromScope, toScope string, amount uint64, signer e
 // ReclaimAll reclaims all remaining Available budget from fromScope back to toScope.
 // Returns ErrBudgetCapacity if fromScope has zero available budget.
 func (l *ScopeLedger) ReclaimAll(fromScope, toScope string, signer ed25519.PrivateKey) (SignedScopeReceipt, error) {
-	if fromScope == "" || toScope == "" || fromScope == toScope {
+	preRes, err := chargeledgercore.TryPlanMovePre(
+		fromScope != "", toScope != "", fromScope == toScope, 0, false, validSigner(signer), MaxChargeAmount,
+	)
+	if err != nil {
 		return SignedScopeReceipt{}, ErrScopeInvalid
 	}
-	if err := validateOptionalSigner(signer); err != nil {
-		return SignedScopeReceipt{}, err
+	if !preRes.Ok {
+		return SignedScopeReceipt{}, mapChargeErr(preRes.Err)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	src, ok := l.scopes[fromScope]
-	if !ok {
-		return SignedScopeReceipt{}, ErrScopeUnknown
-	}
-	if src.Available == 0 {
-		return SignedScopeReceipt{}, ErrBudgetCapacity
-	}
+	src := l.scopes[fromScope]
 	return l.moveLocked(ScopeReclaim, fromScope, toScope, src.Available, signer)
 }
 
 func (l *ScopeLedger) move(action ScopeAction, fromScope, toScope string, amount uint64, signer ed25519.PrivateKey) (SignedScopeReceipt, error) {
-	if fromScope == "" || toScope == "" || fromScope == toScope {
+	preRes, err := chargeledgercore.TryPlanMovePre(
+		fromScope != "", toScope != "", fromScope == toScope, amount, true, validSigner(signer), MaxChargeAmount,
+	)
+	if err != nil {
 		return SignedScopeReceipt{}, ErrScopeInvalid
 	}
-	if amount == 0 || amount > MaxChargeAmount {
-		return SignedScopeReceipt{}, ErrChargeAmount
-	}
-	if err := validateOptionalSigner(signer); err != nil {
-		return SignedScopeReceipt{}, err
+	if !preRes.Ok {
+		return SignedScopeReceipt{}, mapChargeErr(preRes.Err)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -442,29 +459,19 @@ func (l *ScopeLedger) move(action ScopeAction, fromScope, toScope string, amount
 }
 
 func (l *ScopeLedger) moveLocked(action ScopeAction, fromScope, toScope string, amount uint64, signer ed25519.PrivateKey) (SignedScopeReceipt, error) {
-	src, ok := l.scopes[fromScope]
-	if !ok {
-		return SignedScopeReceipt{}, ErrScopeUnknown
+	src, srcFound := l.scopes[fromScope]
+	dst, dstFound := l.scopes[toScope]
+	res, err := chargeledgercore.TryPlanMoveLocked(
+		action == ScopeReclaim, srcFound, src.toCore(), dstFound, dst.toCore(), amount, MaxChargeAmount,
+	)
+	if err != nil {
+		return SignedScopeReceipt{}, ErrScopeInvalid
 	}
-	if src.Available < amount {
-		return SignedScopeReceipt{}, ErrBudgetCapacity
+	if !res.Ok {
+		return SignedScopeReceipt{}, mapChargeErr(res.Err)
 	}
-	dst, ok := l.scopes[toScope]
-	if !ok {
-		if action == ScopeReclaim {
-			return SignedScopeReceipt{}, ErrScopeUnknown
-		}
-		dst = ScopeAccount{Scope: toScope}
-	}
-	if dst.Available > MaxChargeAmount-amount {
-		return SignedScopeReceipt{}, ErrChargeAmount
-	}
-	src.Available -= amount
-	src.Revision++
-	dst.Available += amount
-	dst.Revision++
-	l.scopes[fromScope] = src
-	l.scopes[toScope] = dst
+	l.scopes[fromScope] = applyCoreAccount(fromScope, res.Val.Src)
+	l.scopes[toScope] = applyCoreAccount(toScope, res.Val.Dst)
 
 	return l.finalizeReceiptLocked(ScopeReceipt{
 		Action:    action,
@@ -510,47 +517,40 @@ func (l *ScopeLedger) VerifyConservation() error {
 	defer l.mu.Unlock()
 	resByScope := make(map[string]uint64, len(l.scopes))
 	for _, r := range l.reservations {
-		if r.Amount == 0 || r.Amount > MaxChargeAmount {
+		_, ok := l.scopes[r.Scope]
+		res, err := chargeledgercore.TryConservationAddRes(resByScope[r.Scope], r.Amount, ok, MaxChargeAmount)
+		if err != nil {
 			return ErrConservation
 		}
-		if _, ok := l.scopes[r.Scope]; !ok {
-			return ErrConservation
+		if !res.Ok {
+			return mapChargeErr(res.Err)
 		}
-		next, carry := bits.Add64(resByScope[r.Scope], r.Amount, 0)
-		if carry != 0 || next > MaxChargeAmount {
-			return ErrConservation
-		}
-		resByScope[r.Scope] = next
+		resByScope[r.Scope] = res.Val
 	}
 	var total, childTotal uint64
 	for name, a := range l.scopes {
-		if name != a.Scope {
-			return ErrConservation
-		}
-		if a.Reserved != resByScope[name] {
-			return fmt.Errorf("%w: scope %q reserved %d != active reservations %d", ErrConservation, name, a.Reserved, resByScope[name])
-		}
-		acctTotal, err := a.Total()
+		res, err := chargeledgercore.TryConservationCheckAcct(
+			a.toCore(), name == a.Scope, resByScope[name], name == l.rootScope, total, childTotal, MaxChargeAmount,
+		)
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrConservation, err)
-		}
-		next, carry := bits.Add64(total, acctTotal, 0)
-		if carry != 0 || next > MaxChargeAmount {
 			return ErrConservation
 		}
-		total = next
-		if name != l.rootScope {
-			cNext, cCarry := bits.Add64(childTotal, acctTotal, 0)
-			if cCarry != 0 || cNext > MaxChargeAmount {
-				return ErrConservation
+		if !res.Ok {
+			if res.Err == "ErrConservationReserved" {
+				return fmt.Errorf("%w: scope %q reserved %d != active reservations %d", ErrConservation, name, a.Reserved, resByScope[name])
 			}
-			childTotal = cNext
+			return mapChargeErr(res.Err)
 		}
+		total, childTotal = res.Val.F0, res.Val.F1
 	}
-	if total != l.rootMax {
-		return fmt.Errorf("%w: total supply %d != root max %d", ErrConservation, total, l.rootMax)
+	finRes, err := chargeledgercore.TryConservationFinalize(total, childTotal, l.rootMax)
+	if err != nil {
+		return ErrConservation
 	}
-	if childTotal > l.rootMax {
+	if !finRes.Ok {
+		if finRes.Err == "ErrConservationSupply" {
+			return fmt.Errorf("%w: total supply %d != root max %d", ErrConservation, total, l.rootMax)
+		}
 		return fmt.Errorf("%w: child grants %d > root max %d", ErrConservation, childTotal, l.rootMax)
 	}
 	return nil
@@ -564,29 +564,34 @@ func (l *ScopeLedger) VerifyReceiptChain(pub ed25519.PublicKey) error {
 	defer l.mu.Unlock()
 	var prev Hash
 	for i, sr := range l.receipts {
-		wantSeq := uint64(i + 1)
-		if sr.Receipt.Seq != wantSeq {
-			return fmt.Errorf("%w: receipt seq %d want %d", ErrHistory, sr.Receipt.Seq, wantSeq)
-		}
-		if sr.Receipt.PrevHash != prev {
-			return fmt.Errorf("%w: broken receipt chain at seq %d", ErrHistory, wantSeq)
-		}
+		sigOK := true
 		if pub != nil {
-			if err := VerifySignedScopeReceipt(sr, pub); err != nil {
-				return err
-			}
+			sigOK = VerifySignedScopeReceipt(sr, pub) == nil
 		} else if len(sr.Signature) > 0 {
 			pk, err := hex.DecodeString(string(sr.Signer))
-			if err != nil || len(pk) != ed25519.PublicKeySize {
-				return ErrChargeSignature
-			}
-			if err := VerifySignedScopeReceipt(sr, ed25519.PublicKey(pk)); err != nil {
-				return err
+			sigOK = err == nil && len(pk) == ed25519.PublicKeySize && VerifySignedScopeReceipt(sr, ed25519.PublicKey(pk)) == nil
+		}
+		res, err := chargeledgercore.TryCheckReceiptStep(uint64(i), sr.Receipt.Seq, sr.Receipt.PrevHash == prev, sigOK)
+		if err != nil {
+			return ErrHistory
+		}
+		if !res.Ok {
+			switch res.Err {
+			case "ErrHistorySeq":
+				return fmt.Errorf("%w: receipt seq %d want %d", ErrHistory, sr.Receipt.Seq, uint64(i+1))
+			case "ErrHistoryChain":
+				return fmt.Errorf("%w: broken receipt chain at seq %d", ErrHistory, uint64(i+1))
+			default:
+				return mapChargeErr(res.Err)
 			}
 		}
 		prev = sr.Receipt.Hash()
 	}
-	if prev != l.receiptHead {
+	headRes, err := chargeledgercore.TryCheckReceiptHead(prev == l.receiptHead)
+	if err != nil {
+		return ErrHistory
+	}
+	if !headRes.Ok {
 		return fmt.Errorf("%w: receipt head mismatch", ErrHistory)
 	}
 	return nil

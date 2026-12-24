@@ -1,0 +1,404 @@
+fari 5
+export application circuitcore
+
+profile
+  name "nex_circuitcore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 false
+end
+
+export record PacketSpec
+  epoch_len: Int64
+  kind: Utf8<0, 32>
+  call: Utf8<0, 64>
+  from: Utf8<0, 128>
+  to: Utf8<0, 128>
+  pkt_type: Utf8<0, 16>
+  seq: UInt64
+  previous: Utf8<0, 64>
+  key_len: Int64
+  body_len: Int64
+  owner_valid: Bool
+  sig_ok: Bool
+  x25519_ok: Bool
+end
+
+export record StateSpec
+  id: Utf8<0, 64>
+  caller_ok: Bool
+  caller_num: Utf8<0, 128>
+  callee_ok: Bool
+  callee_num: Utf8<0, 128>
+  phase: Utf8<0, 16>
+  head: Utf8<0, 64>
+  seq_len: Int64
+  caller_seq: UInt64
+  callee_seq: UInt64
+  has_foreign_seq: Bool
+  has_bad_seq_val: Bool
+  dial_ok: Bool
+  dial_hash: Utf8<0, 64>
+  dial: PacketSpec
+  has_answer: Bool
+  answer_ok: Bool
+  answer_hash: Utf8<0, 64>
+  answer_epoch_eq_dial: Bool
+  answer: PacketSpec
+end
+
+export record OpenOut
+  id: Utf8<0, 64>
+  phase: Utf8<0, 16>
+  head: Utf8<0, 64>
+  caller_seq: UInt64
+end
+
+export record ApplyOut
+  phase: Utf8<0, 16>
+  head: Utf8<0, 64>
+  set_answer: Bool
+  update_callee_seq: Bool
+  new_seq: UInt64
+end
+
+export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn is_number128(s: Utf8<0, 128>) -> Bool
+  if s.byte_len() != 128u64 || s.scalar_len() != 128u64 then
+    return false
+  end
+  repeat max_iters 130 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 128u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_a: Bool = r >= 0x61u32 && r <= 0x7Au32
+    if !is_d && !is_a then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn check_credential(number: Utf8<0, 128>, owner_valid: Bool, mother_len: Int64, sig_ok: Bool) -> Bool
+  is_number128(number) && owner_valid && mother_len == 32i64 && sig_ok
+end
+
+export pure fn check_registration(cred_ok: Bool, session_len: Int64, sig_ok: Bool) -> Bool
+  cred_ok && session_len >= 16i64 && sig_ok
+end
+
+export pure fn verify_packet(p: PacketSpec, max_text: Int64) -> Bool
+  let max_seq: UInt64 = 9007199254740992u64
+  if p.epoch_len < 16i64 || p.epoch_len > 256i64 || !p.kind.eq("comlink.circuit") then
+    return false
+  end
+  if !is_hex64(p.call) || !is_number128(p.from) || !is_number128(p.to) || p.from.eq(p.to) then
+    return false
+  end
+  if p.seq == 0u64 || p.seq > max_seq || p.body_len < 0i64 || p.body_len > (max_text + 28i64) then
+    return false
+  end
+  if !p.owner_valid || !p.sig_ok then
+    return false
+  end
+  if p.pkt_type.eq("dial") || p.pkt_type.eq("answer") then
+    return p.key_len == 32i64 && p.body_len == 0i64 && p.x25519_ok
+  end
+  if p.pkt_type.eq("say") || p.pkt_type.eq("agree") then
+    return p.key_len == 0i64 && p.body_len >= 28i64
+  end
+  if p.pkt_type.eq("reject") || p.pkt_type.eq("hangup") then
+    return p.key_len == 0i64 && p.body_len == 0i64
+  end
+  false
+end
+
+export pure fn bound_answer_valid(s: StateSpec) -> Bool
+  if !s.has_answer then
+    return false
+  end
+  s.answer.pkt_type.eq("answer") && s.answer_ok && s.answer.from.eq(s.callee_num) && s.answer.to.eq(s.caller_num) && s.answer.call.eq(s.id) && s.answer_epoch_eq_dial && s.answer.seq == 1u64 && s.answer.previous.eq(s.dial_hash)
+end
+
+export pure fn validate_state(s: StateSpec) -> Bool
+  let max_seq: UInt64 = 9007199254740992u64
+  if !s.caller_ok || !s.callee_ok || s.caller_num.eq(s.callee_num) then
+    return false
+  end
+  if !is_hex64(s.id) || !s.id.eq(s.dial.call) || !is_hex64(s.head) then
+    return false
+  end
+  if !s.dial_ok || !s.dial.pkt_type.eq("dial") || !s.dial.from.eq(s.caller_num) || !s.dial.to.eq(s.callee_num) || s.dial.seq != 1u64 || !s.dial.previous.eq("") then
+    return false
+  end
+  if s.seq_len <= 0i64 || s.seq_len > 2i64 || s.caller_seq == 0u64 || s.caller_seq > max_seq || s.has_foreign_seq || s.has_bad_seq_val then
+    return false
+  end
+  if s.callee_seq > max_seq then
+    return false
+  end
+  if s.phase.eq("ringing") then
+    return !s.has_answer && s.head.eq(s.dial_hash) && s.seq_len == 1i64 && s.caller_seq == 1u64
+  end
+  if s.phase.eq("rejected") then
+    return !s.has_answer && s.callee_seq != 0u64
+  end
+  if s.phase.eq("accepted") then
+    return bound_answer_valid(s) && s.head.eq(s.answer_hash) && s.callee_seq != 0u64
+  end
+  if s.phase.eq("closed") then
+    if s.has_answer then
+      return bound_answer_valid(s) && s.callee_seq != 0u64
+    end
+    return true
+  end
+  false
+end
+
+export pure fn plan_open(
+  caller_ok: Bool,
+  callee_ok: Bool,
+  caller_num: Utf8<0, 128>,
+  callee_num: Utf8<0, 128>,
+  dial: PacketSpec,
+  dial_ok: Bool,
+  dial_hash: Utf8<0, 64>
+) -> Result<OpenOut, Utf8<0, 32>>
+  if !caller_ok || !callee_ok || !dial_ok || !dial.pkt_type.eq("dial") || !dial.from.eq(caller_num) || !dial.to.eq(callee_num) || dial.seq != 1u64 || !dial.previous.eq("") then
+    return Err("ErrInvalid")
+  end
+  let st: StateSpec = StateSpec {
+    id: dial.call,
+    caller_ok: caller_ok, caller_num: caller_num,
+    callee_ok: callee_ok, callee_num: callee_num,
+    phase: "ringing", head: dial_hash,
+    seq_len: 1i64, caller_seq: 1u64, callee_seq: 0u64,
+    has_foreign_seq: false, has_bad_seq_val: false,
+    dial_ok: dial_ok, dial_hash: dial_hash, dial: dial,
+    has_answer: false, answer_ok: false, answer_hash: "", answer_epoch_eq_dial: false, answer: dial
+  }
+  if !validate_state(st) then
+    return Err("ErrInvalid")
+  end
+  Ok(OpenOut { id: dial.call, phase: "ringing", head: dial_hash, caller_seq: 1u64 })
+end
+
+export pure fn plan_apply(
+  s: StateSpec,
+  p: PacketSpec,
+  p_ok: Bool,
+  p_hash: Utf8<0, 64>,
+  p_epoch_eq_dial: Bool
+) -> Result<ApplyOut, Utf8<0, 32>>
+  if !validate_state(s) then
+    return Err("ErrInvalid")
+  end
+  let is_callee: Bool = p.from.eq(s.callee_num)
+  let exp_from: Utf8<0, 128> = if is_callee then s.callee_num else s.caller_num end
+  let exp_to: Utf8<0, 128> = if is_callee then s.caller_num else s.callee_num end
+  let cur_seq: UInt64 = if is_callee then s.callee_seq else s.caller_seq end
+  if !p_epoch_eq_dial || !p.call.eq(s.id) || !p.from.eq(exp_from) || !p.to.eq(exp_to) || !p_ok || !p.previous.eq(s.head) || p.seq != (cur_seq + 1u64) then
+    return Err("ErrInvalid")
+  end
+  let mut next_phase: Utf8<0, 16> = s.phase
+  let mut next_head: Utf8<0, 64> = s.head
+  let mut set_ans: Bool = false
+  if p.pkt_type.eq("answer") || p.pkt_type.eq("reject") then
+    if !s.phase.eq("ringing") || !is_callee then
+      return Err("ErrInvalid")
+    end
+    if p.pkt_type.eq("answer") then
+      next_phase = "accepted"
+      set_ans = true
+    else
+      next_phase = "rejected"
+    end
+    next_head = p_hash
+  else
+    if p.pkt_type.eq("say") || p.pkt_type.eq("agree") then
+      if !s.phase.eq("accepted") then
+        return Err("ErrInvalid")
+      end
+    else
+      if p.pkt_type.eq("hangup") then
+        if !s.phase.eq("accepted") && !s.phase.eq("ringing") then
+          return Err("ErrInvalid")
+        end
+        next_phase = "closed"
+        next_head = p_hash
+      else
+        return Err("ErrInvalid")
+      end
+    end
+  end
+  let new_caller_seq: UInt64 = if is_callee then s.caller_seq else p.seq end
+  let new_callee_seq: UInt64 = if is_callee then p.seq else s.callee_seq end
+  let next_seq_len: Int64 = if is_callee && s.callee_seq == 0u64 then s.seq_len + 1i64 else s.seq_len end
+  let next_s: StateSpec = StateSpec {
+    id: s.id,
+    caller_ok: s.caller_ok, caller_num: s.caller_num,
+    callee_ok: s.callee_ok, callee_num: s.callee_num,
+    phase: next_phase, head: next_head,
+    seq_len: next_seq_len, caller_seq: new_caller_seq, callee_seq: new_callee_seq,
+    has_foreign_seq: s.has_foreign_seq, has_bad_seq_val: s.has_bad_seq_val,
+    dial_ok: s.dial_ok, dial_hash: s.dial_hash, dial: s.dial,
+    has_answer: if set_ans then true else s.has_answer end,
+    answer_ok: if set_ans then p_ok else s.answer_ok end,
+    answer_hash: if set_ans then p_hash else s.answer_hash end,
+    answer_epoch_eq_dial: if set_ans then p_epoch_eq_dial else s.answer_epoch_eq_dial end,
+    answer: if set_ans then p else s.answer end
+  }
+  if !validate_state(next_s) then
+    return Err("ErrInvalid")
+  end
+  Ok(ApplyOut {
+    phase: next_phase,
+    head: next_head,
+    set_answer: set_ans,
+    update_callee_seq: is_callee,
+    new_seq: p.seq
+  })
+end
+
+export pure fn select_key_role(
+  has_priv: Bool,
+  state_ok: Bool,
+  phase: Utf8<0, 16>,
+  has_answer: Bool,
+  local_eq_dial: Bool,
+  local_eq_answer: Bool,
+  peer_eq_dial: Bool,
+  peer_eq_answer: Bool
+) -> Result<Int64, Utf8<0, 32>>
+  if !has_priv || !state_ok || !phase.eq("accepted") || !has_answer then
+    return Err("ErrInvalid")
+  end
+  if local_eq_dial then
+    if !peer_eq_answer then
+      return Err("ErrInvalid")
+    end
+    return Ok(1i64)
+  end
+  if local_eq_answer then
+    if !peer_eq_dial then
+      return Err("ErrInvalid")
+    end
+    return Ok(2i64)
+  end
+  Err("ErrInvalid")
+end
+
+export pure fn check_seal(pkt_type: Utf8<0, 16>, text_len: Int64, max_text: Int64) -> Bool
+  (pkt_type.eq("say") || pkt_type.eq("agree")) && text_len >= 0i64 && text_len <= max_text
+end
+
+export pure fn check_unseal(pkt_type: Utf8<0, 16>, pkt_ok: Bool) -> Bool
+  (pkt_type.eq("say") || pkt_type.eq("agree")) && pkt_ok
+end
+
+export pure fn prop_circuit_boundaries(idx: Int64) -> Bool
+  let c1: Utf8<0, 128> = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a"
+  let c_bad_upper: Utf8<0, 128> = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000A"
+  let c_short: Utf8<0, 128> = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  if idx == 0i64 then
+    return is_number128(c1) && !is_number128(c_bad_upper) && !is_number128(c_short)
+  end
+  if idx == 1i64 then
+    return check_seal("say", 65536i64, 65536i64) && !check_seal("say", 65537i64, 65536i64)
+  end
+  let d: PacketSpec = PacketSpec {
+    epoch_len: 16i64, kind: "comlink.circuit",
+    call: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    from: c1, to: "1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b",
+    pkt_type: "dial", seq: 1u64, previous: "", key_len: 32i64, body_len: 0i64, owner_valid: true, sig_ok: true, x25519_ok: true
+  }
+  let bad_seq: PacketSpec = PacketSpec {
+    epoch_len: 16i64, kind: "comlink.circuit",
+    call: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    from: c1, to: "1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b",
+    pkt_type: "dial", seq: 9007199254740993u64, previous: "", key_len: 32i64, body_len: 0i64, owner_valid: true, sig_ok: true, x25519_ok: true
+  }
+  verify_packet(d, 65536i64) && !verify_packet(bad_seq, 65536i64)
+end
+
+export pure fn sample_circuit_lifecycle(_tick: Int64) -> Bool
+  let ca: Utf8<0, 128> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let cb: Utf8<0, 128> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let call_id: Utf8<0, 64> = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let dial_h: Utf8<0, 64> = "1111111111111111111111111111111111111111111111111111111111111111"
+  let ans_h: Utf8<0, 64> = "2222222222222222222222222222222222222222222222222222222222222222"
+  let say_h: Utf8<0, 64> = "3333333333333333333333333333333333333333333333333333333333333333"
+  let hang_h: Utf8<0, 64> = "4444444444444444444444444444444444444444444444444444444444444444"
+  let dial: PacketSpec = PacketSpec {
+    epoch_len: 32i64, kind: "comlink.circuit", call: call_id, from: ca, to: cb,
+    pkt_type: "dial", seq: 1u64, previous: "", key_len: 32i64, body_len: 0i64,
+    owner_valid: true, sig_ok: true, x25519_ok: true
+  }
+  let dial_ok: Bool = verify_packet(dial, 65536i64)
+  let open_out: OpenOut = match plan_open(true, true, ca, cb, dial, dial_ok, dial_h) Ok(o) -> o Err(_) -> do return false end end
+  let s0: StateSpec = StateSpec {
+    id: open_out.id, caller_ok: true, caller_num: ca, callee_ok: true, callee_num: cb,
+    phase: open_out.phase, head: open_out.head, seq_len: 1i64, caller_seq: 1u64, callee_seq: 0u64,
+    has_foreign_seq: false, has_bad_seq_val: false,
+    dial_ok: dial_ok, dial_hash: dial_h, dial: dial,
+    has_answer: false, answer_ok: false, answer_hash: "", answer_epoch_eq_dial: false, answer: dial
+  }
+  let ans: PacketSpec = PacketSpec {
+    epoch_len: 32i64, kind: "comlink.circuit", call: call_id, from: cb, to: ca,
+    pkt_type: "answer", seq: 1u64, previous: dial_h, key_len: 32i64, body_len: 0i64,
+    owner_valid: true, sig_ok: true, x25519_ok: true
+  }
+  let a1: ApplyOut = match plan_apply(s0, ans, verify_packet(ans, 65536i64), ans_h, true) Ok(a) -> a Err(_) -> do return false end end
+  let s1: StateSpec = StateSpec {
+    id: s0.id, caller_ok: true, caller_num: ca, callee_ok: true, callee_num: cb,
+    phase: a1.phase, head: a1.head, seq_len: 2i64, caller_seq: 1u64, callee_seq: a1.new_seq,
+    has_foreign_seq: false, has_bad_seq_val: false,
+    dial_ok: dial_ok, dial_hash: dial_h, dial: dial,
+    has_answer: true, answer_ok: true, answer_hash: ans_h, answer_epoch_eq_dial: true, answer: ans
+  }
+  let say_p: PacketSpec = PacketSpec {
+    epoch_len: 32i64, kind: "comlink.circuit", call: call_id, from: ca, to: cb,
+    pkt_type: "say", seq: 2u64, previous: ans_h, key_len: 0i64, body_len: 40i64,
+    owner_valid: true, sig_ok: true, x25519_ok: false
+  }
+  let a2: ApplyOut = match plan_apply(s1, say_p, verify_packet(say_p, 65536i64), say_h, true) Ok(a) -> a Err(_) -> do return false end end
+  if !a2.head.eq(ans_h) then
+    return false
+  end
+  let s2: StateSpec = StateSpec {
+    id: s1.id, caller_ok: true, caller_num: ca, callee_ok: true, callee_num: cb,
+    phase: a2.phase, head: a2.head, seq_len: 2i64, caller_seq: a2.new_seq, callee_seq: 1u64,
+    has_foreign_seq: false, has_bad_seq_val: false,
+    dial_ok: dial_ok, dial_hash: dial_h, dial: dial,
+    has_answer: true, answer_ok: true, answer_hash: ans_h, answer_epoch_eq_dial: true, answer: ans
+  }
+  let hang_p: PacketSpec = PacketSpec {
+    epoch_len: 32i64, kind: "comlink.circuit", call: call_id, from: cb, to: ca,
+    pkt_type: "hangup", seq: 2u64, previous: ans_h, key_len: 0i64, body_len: 0i64,
+    owner_valid: true, sig_ok: true, x25519_ok: false
+  }
+  let a3: ApplyOut = match plan_apply(s2, hang_p, verify_packet(hang_p, 65536i64), hang_h, true) Ok(a) -> a Err(_) -> do return false end end
+  a3.phase.eq("closed") && a3.head.eq(hang_h)
+end
