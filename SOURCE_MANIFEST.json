@@ -1,7 +1,5 @@
-[
-  {
-    "path": ".github/workflows/ci.yml",
-    "sha256": "48ece0d6c0e953f75a3db0b8533f2754d1f3c5e9ef83fadfc15955f4cf68fe89"
+Wrote 500 entries to /usr/local/google/home/wbeebe/repos/Catena/nexum/SOURCE_MANIFEST.json
+54d1f3c5e9ef83fadfc15955f4cf68fe89"
   },
   {
     "path": "AGENTS.md",
@@ -1257,7 +1255,7 @@
   },
   {
     "path": "nex/internal/govcore/govcore.go",
-    "sha256": "c5f91d177c3f7907e545e9f3697b361e75df8dcab7661092829059d1fb95b3db"
+    "sha256": "6c643910aac568cdc2202469b200ced199ed36b9211889bea1b990392e54ce61"
   },
   {
     "path": "nex/internal/govcore/govcore_spec.fari",
@@ -1289,7 +1287,7 @@
   },
   {
     "path": "nex/internal/protov3/protov3.go",
-    "sha256": "bb98a093031a075f1612052e7a8bfc642091c979f2ecfae8d7cdc3799582cf25"
+    "sha256": "4014b96c711040805c2781ad50e61825cd1c123c0a9754d1ede64471d0ec8b3a"
   },
   {
     "path": "nex/internal/protov3/protov3_spec.fari",
