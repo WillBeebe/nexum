@@ -567,8 +567,14 @@ func (s *Session) incomingOpen(env Envelope, rawPlain []byte) error {
 	existingMatches := true
 	if createExists {
 		rawSpec, _, _, _, expErr := s.store.ExportSignedBytes(env.ProtocolID)
+		if expErr != nil {
+			return expErr
+		}
 		wantRaw, encErr := nex.EncodeProtocolSpecV3Canonical(spec)
-		existingMatches = expErr == nil && encErr == nil && bytes.Equal(rawSpec, wantRaw)
+		if encErr != nil {
+			return encErr
+		}
+		existingMatches = bytes.Equal(rawSpec, wantRaw)
 		id = env.ProtocolID
 	}
 	postRes, ferr := sessioncore.TryValidateIncomingOpenV3(
@@ -607,7 +613,13 @@ func (s *Session) incomingApply(env Envelope, _ []byte) error {
 		hashMatches = adapter.CommandHash(env.Signed) == env.CommandHash
 		protoMatches = cmd.ProtocolID == env.ProtocolID
 	}
+	if err != nil || payload.Kind != adapter.KindProtocol || payload.Protocol == nil || !reqIDValid || !hashMatches || !protoMatches {
+		return adapter.ErrForeign
+	}
 	spec, _, _, stateErr := s.loadProtocolStateLocked(env.ProtocolID)
+	if stateErr != nil && !errors.Is(stateErr, nex.ErrNotFound) {
+		return stateErr
+	}
 	var selfPart, senderPart, signerOK bool
 	var signerID string
 	if stateErr == nil && payload.Protocol != nil {
@@ -957,13 +969,13 @@ func (s *Session) stage(in ApplyInput) error {
 				}
 			}
 			planRes, ferr := sessioncore.TryEvalFinalizePlan(sessioncore.FinalizePlanReq{
-				DeciderAllowed:   deciderAllowed,
-				InOutcome:        string(in.Outcome),
-				InWorkOutcome:    string(in.WorkOutcome),
-				InDisposition:    in.Disposition,
-				InGeneration:     in.Generation,
-				InArtifactsLen:   int64(len(in.Artifacts)),
-				AcceptedStageOk:  acceptedErr == nil,
+				DeciderAllowed:  deciderAllowed,
+				InOutcome:       string(in.Outcome),
+				InWorkOutcome:   string(in.WorkOutcome),
+				InDisposition:   in.Disposition,
+				InGeneration:    in.Generation,
+				InArtifactsLen:  int64(len(in.Artifacts)),
+				AcceptedStageOk: acceptedErr == nil,
 			})
 			if ferr != nil {
 				return adapter.ErrItem
