@@ -276,7 +276,10 @@ func (s *Session) ViewAccord(accordID string) (nex.AccordV3DerivedIndex, map[str
 	if err != nil {
 		return nex.AccordV3DerivedIndex{}, nil, err
 	}
-	conv, _ := s.accordConvergenceLocked(accordID)
+	conv, err := s.accordConvergenceLocked(accordID)
+	if err != nil {
+		return nex.AccordV3DerivedIndex{}, nil, err
+	}
 	return idx, conv, nil
 }
 
@@ -436,7 +439,9 @@ func (s *Session) incomingPublicAccordOpenLocked(env Envelope, rawPlain []byte) 
 		return nil, err
 	}
 	ack := AckPayload{ProtocolID: spec.AccordID, CommandHash: specDigest, ReceiptHead: specDigest, Phase: string(nex.AccordPhaseOpen)}
-	_ = s.markAccordPeerAckLocked(spec.AccordID, env.Sender.ID(), ack)
+	if err := s.markAccordPeerAckLocked(spec.AccordID, env.Sender.ID(), ack); err != nil {
+		return nil, err
+	}
 	return s.signAckEnvelopeLocked(ack)
 }
 
@@ -480,7 +485,9 @@ func (s *Session) incomingPublicAccordBallotLocked(env Envelope, rawPlain []byte
 		return nil, err
 	}
 	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: cmdHash, ReceiptHead: cmdHash, Phase: string(nex.AccordPhaseOpen)}
-	_ = s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
+	if err := s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), ack); err != nil {
+		return nil, err
+	}
 	return s.signAckEnvelopeLocked(ack)
 }
 
@@ -523,7 +530,9 @@ func (s *Session) incomingPublicAccordVetoLocked(env Envelope, rawPlain []byte) 
 		return nil, err
 	}
 	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: cmdHash, ReceiptHead: cmdHash, Phase: string(nex.AccordPhaseOpen)}
-	_ = s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
+	if err := s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), ack); err != nil {
+		return nil, err
+	}
 	return s.signAckEnvelopeLocked(ack)
 }
 
@@ -546,14 +555,18 @@ func (s *Session) incomingAccordExportLocked(env Envelope, rawPlain []byte) ([]b
 		return nil, adapter.ErrForeign
 	}
 	if env.AccordExport.Public != nil {
-		_ = s.savePublicAccordBundleLocked(*env.AccordExport.Public)
+		if err := s.savePublicAccordBundleLocked(*env.AccordExport.Public); err != nil {
+			return nil, err
+		}
 		delete(s.publicLive, accordID)
 	}
 	if err := s.recordAccordStepLocked(accordID, participants, "__accord_export__", idx.Head, rawPlain, idx.Head, string(idx.Phase)); err != nil {
 		return nil, err
 	}
 	ack := AckPayload{ProtocolID: accordID, CommandHash: idx.Head, ReceiptHead: idx.Head, Phase: string(idx.Phase)}
-	_ = s.markAccordPeerAckLocked(accordID, env.Sender.ID(), ack)
+	if err := s.markAccordPeerAckLocked(accordID, env.Sender.ID(), ack); err != nil {
+		return nil, err
+	}
 	return s.signAckEnvelopeLocked(ack)
 }
 
@@ -780,7 +793,7 @@ func (s *Session) recordAccordStepLocked(accordID string, participants []nex.Pub
 }
 
 func (s *Session) markAccordPeerAckLocked(accordID, peerID string, ack AckPayload) error {
-	if peerID == s.self.ID() {
+	if peerID == s.self.ID() || s.handoffs == nil {
 		return nil
 	}
 	ps, err := s.loadAccordSyncLocked(accordID)
@@ -790,7 +803,11 @@ func (s *Session) markAccordPeerAckLocked(accordID, peerID string, ack AckPayloa
 	var curHead, curPhase string
 	var hasFinalized bool
 	if s.accords != nil {
-		if idx, verr := s.accords.View(accordID); verr == nil {
+		idx, verr := s.accords.View(accordID)
+		if verr != nil && !errors.Is(verr, nex.ErrNotFound) {
+			return verr
+		}
+		if verr == nil {
 			curHead = idx.Head
 			curPhase = string(idx.Phase)
 			hasFinalized = true
@@ -810,6 +827,9 @@ func (s *Session) markAccordPeerAckLocked(accordID, peerID string, ack AckPayloa
 func (s *Session) accordConvergenceLocked(accordID string) (map[string]PeerSyncSummary, error) {
 	ps, err := s.loadAccordSyncLocked(accordID)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return summarizeConvergenceCore(s.self.ID(), ps.Participants, ps.Steps, ps.Acked)

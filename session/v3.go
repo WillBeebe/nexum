@@ -419,15 +419,28 @@ func (s *Session) markV3PeerAckLocked(id, peerID string, ack AckPayload) (bool, 
 	if err != nil {
 		return true, err
 	}
+	return true, s.markV3PeerAckLoadedLocked(ps, id, peerID, ack)
+}
+
+func (s *Session) markV3PeerAckLoadedLocked(ps v3PeerSync, id, peerID string, ack AckPayload) error {
 	changed, err := markPeerAckCore(
 		"v3", s.self.ID(), id, peerID,
 		ps.Participants, ps.Steps, ps.Acked, ack,
 		"", "", "", false,
 	)
 	if err != nil || !changed {
-		return true, err
+		return err
 	}
-	return true, s.saveV3SyncLocked(ps)
+	return s.saveV3SyncLocked(ps)
+}
+
+func hasSyncStep(steps []peerEnvelopeStep, cmdHash string) bool {
+	for _, st := range steps {
+		if st.CommandHash == cmdHash {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Session) v3ConvergenceLocked(id string) (map[string]PeerSyncSummary, error) {
@@ -1195,7 +1208,11 @@ func (s *Session) VerifyAndStoreCausalSoD(proofID string, bundle nex.CausalSoDPr
 		if _, uerr := validateV3RecordUpsertCore(true, existing.Digest, digest); uerr != nil {
 			return VerifiedCausalSoDRecord{}, nil, uerr
 		}
-		existing.Peers, _ = s.v3ConvergenceLocked(proofID)
+		peers, err := s.v3ConvergenceLocked(proofID)
+		if err != nil {
+			return VerifiedCausalSoDRecord{}, nil, err
+		}
+		existing.Peers = peers
 		raw, err := encode(Envelope{
 			Kind:        kindCausalSoD,
 			ProtocolID:  proofID,
@@ -1225,7 +1242,10 @@ func (s *Session) VerifyAndStoreCausalSoD(proofID string, bundle nex.CausalSoDPr
 			return VerifiedCausalSoDRecord{}, nil, err
 		}
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(proofID)
+	rec.Peers, err = s.v3ConvergenceLocked(proofID)
+	if err != nil {
+		return VerifiedCausalSoDRecord{}, nil, err
+	}
 	return rec, raw, nil
 }
 
@@ -1237,7 +1257,10 @@ func (s *Session) GetCausalSoD(proofID string) (VerifiedCausalSoDRecord, error) 
 	if err != nil {
 		return VerifiedCausalSoDRecord{}, err
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(proofID)
+	rec.Peers, err = s.v3ConvergenceLocked(proofID)
+	if err != nil {
+		return VerifiedCausalSoDRecord{}, err
+	}
 	return rec, nil
 }
 
@@ -1260,7 +1283,11 @@ func (s *Session) VerifyAndStoreStreamingReport(workerPub nex.Public, report nex
 		if _, uerr := validateV3RecordUpsertCore(true, existing.SealedRootDigest, cmdHash); uerr != nil {
 			return VerifiedStreamingReportRecord{}, nil, uerr
 		}
-		existing.Peers, _ = s.v3ConvergenceLocked(report.TaskID)
+		peers, err := s.v3ConvergenceLocked(report.TaskID)
+		if err != nil {
+			return VerifiedStreamingReportRecord{}, nil, err
+		}
+		existing.Peers = peers
 		raw, err := encode(Envelope{
 			Kind:            kindStreamingReport,
 			ProtocolID:      report.TaskID,
@@ -1292,7 +1319,10 @@ func (s *Session) VerifyAndStoreStreamingReport(workerPub nex.Public, report nex
 			return VerifiedStreamingReportRecord{}, nil, err
 		}
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(report.TaskID)
+	rec.Peers, err = s.v3ConvergenceLocked(report.TaskID)
+	if err != nil {
+		return VerifiedStreamingReportRecord{}, nil, err
+	}
 	return rec, raw, nil
 }
 
@@ -1304,7 +1334,10 @@ func (s *Session) GetStreamingReport(taskID string) (VerifiedStreamingReportReco
 	if err != nil {
 		return VerifiedStreamingReportRecord{}, err
 	}
-	rec.Peers, _ = s.v3ConvergenceLocked(taskID)
+	rec.Peers, err = s.v3ConvergenceLocked(taskID)
+	if err != nil {
+		return VerifiedStreamingReportRecord{}, err
+	}
 	return rec, nil
 }
 
@@ -1335,7 +1368,15 @@ func (s *Session) incomingV3Locked(env Envelope, rawPlain []byte) ([]byte, error
 
 func (s *Session) ackAndSignV3Locked(id, senderID, cmdHash, receiptHead, phase string) ([]byte, error) {
 	ack := AckPayload{ProtocolID: id, CommandHash: cmdHash, ReceiptHead: receiptHead, Phase: phase}
-	_, _ = s.markV3PeerAckLocked(id, senderID, ack)
+	ps, err := s.loadV3SyncLocked(id)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil && (len(ps.Steps) > maxSyncStepsCap || len(ps.Participants) > maxSyncParticipantsCap || hasSyncStep(ps.Steps, cmdHash)) {
+		if merr := s.markV3PeerAckLoadedLocked(ps, id, senderID, ack); merr != nil {
+			return nil, merr
+		}
+	}
 	return s.signAckEnvelopeLocked(ack)
 }
 

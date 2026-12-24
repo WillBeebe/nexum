@@ -349,7 +349,7 @@ export record TermsDefaultsReq
   has_terms: Bool
   protocol_id: Utf8<0, 512>
   stage_id: Utf8<0, 256>
-  stage_name: Utf8<0, 512>
+  stage_name: Utf8<0, 4096>
   has_block_on_critical: Bool
   block_on_critical: Bool
   max_allowed_major: Int64
@@ -365,7 +365,7 @@ end
 export record TermsDefaultsOut
   protocol_id: Utf8<0, 512>
   stage_id: Utf8<0, 256>
-  stage_name: Utf8<0, 512>
+  stage_name: Utf8<0, 4096>
   block_on_critical: Bool
   max_allowed_major: Int64
   min_average_score: Float64
@@ -380,7 +380,7 @@ end
 export pure fn eval_terms_defaults(req: TermsDefaultsReq) -> TermsDefaultsOut
   let pid: Utf8<0, 512> = if req.has_terms && !req.protocol_id.eq("") then req.protocol_id else req.default_protocol_id end
   let sid: Utf8<0, 256> = if req.has_terms && !req.stage_id.eq("") then req.stage_id else "execute" end
-  let sname: Utf8<0, 512> = if req.has_terms && !req.stage_name.eq("") then req.stage_name else "Execute work" end
+  let sname: Utf8<0, 4096> = if req.has_terms && !req.stage_name.eq("") then req.stage_name else "Execute work" end
   let block_crit: Bool = if req.has_terms && req.has_block_on_critical then req.block_on_critical else true end
   let max_major: Int64 = if req.has_terms then req.max_allowed_major else 0i64 end
   let min_score: Float64 = if req.has_terms && req.min_average_score != 0.0 then req.min_average_score else 0.50 end
