@@ -1,0 +1,48 @@
+generator gen_ts
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 1000
+end
+
+generator gen_kind
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 2
+end
+
+generator gen_w
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 8
+end
+
+property prop_bounded_text_rules
+  forall len_kind: Int64 from gen_kind
+  invariant prop_bounded_text_rejects_empty_and_ctrl(len_kind)
+  max_cases 16
+  shrink_max_steps 4
+end
+
+property prop_v3_timestamp_monotonic_prop
+  forall ts: Int64 from gen_ts
+  invariant prop_v3_timestamp_monotonic(ts)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+property prop_terms_quorum_defaults_prop
+  forall w: Int64 from gen_w
+  invariant prop_terms_quorum_defaults(w)
+  max_cases 16
+  shrink_max_steps 4
+end
+
+scenario sessioncore_lifecycle
+  entry sample_sessioncore_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_sessioncore_lifecycle(0) "v3_envelope_ack_nxor"
+end

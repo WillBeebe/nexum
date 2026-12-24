@@ -1,9 +1,8 @@
 package session
 
 import (
-	"slices"
-
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/session/internal/sessioncore"
 )
 
 const defaultStageID = "execute"
@@ -42,51 +41,33 @@ func defaultProtocolIDV3(initiator, worker nex.Public, nonce string) string {
 	})
 }
 
-func applyTermsDefaults(initiator, worker nex.Public, nonce string, t *Terms) (Terms, bool) {
-	blockCrit := true
-	out := Terms{
-		ProtocolID:       defaultProtocolIDV3(initiator, worker, nonce),
-		StageID:          defaultStageID,
-		StageName:        "Execute work",
-		MaxAllowedMajor:  0,
-		MinAverageScore:  0.50,
-		SuccessArtifacts: []string{"answer"},
-		FailureArtifacts: []string{"failure"},
+func evalTermsStagePolicy(initiator, worker nex.Public, witnesses []nex.Public, nonce string, t *Terms) (sessioncore.TermsDefaultsOut, error) {
+	req := sessioncore.TermsDefaultsReq{
+		DefaultProtocolId: defaultProtocolIDV3(initiator, worker, nonce),
+		HasTerms:          t != nil,
+		WitnessCount:      int64(len(witnesses)),
 	}
-	if t == nil {
-		return out, blockCrit
+	if t != nil {
+		req.ProtocolId = t.ProtocolID
+		req.StageId = t.StageID
+		req.StageName = t.StageName
+		req.HasBlockOnCritical = t.BlockOnCritical != nil
+		if t.BlockOnCritical != nil {
+			req.BlockOnCritical = *t.BlockOnCritical
+		}
+		req.MaxAllowedMajor = int64(t.MaxAllowedMajor)
+		req.MinAverageScore = t.MinAverageScore
+		req.HasSuccessArtifacts = len(t.SuccessArtifacts) > 0
+		req.HasFailureArtifacts = len(t.FailureArtifacts) > 0
+		req.RequiredWitnessesM = int64(t.RequiredWitnessesM)
+		req.RequiredFamilies = int64(t.RequiredFamilies)
+		req.RequireStrictCrossFamily = t.RequireStrictCrossFamily
 	}
-	if t.ProtocolID != "" {
-		out.ProtocolID = t.ProtocolID
+	td, err := sessioncore.TryEvalTermsDefaults(req)
+	if err != nil {
+		return sessioncore.TermsDefaultsOut{}, nex.ErrProtocolV3Spec
 	}
-	if t.StageID != "" {
-		out.StageID = t.StageID
-	}
-	if t.StageName != "" {
-		out.StageName = t.StageName
-	}
-	out.TaskID = t.TaskID
-	out.Generation = t.Generation
-	out.SpecificationHash = t.SpecificationHash
-	out.AcceptanceHash = t.AcceptanceHash
-	out.FailurePolicyHash = t.FailurePolicyHash
-	out.RequiredWitnessesM = t.RequiredWitnessesM
-	out.RequiredFamilies = t.RequiredFamilies
-	out.RequireStrictCrossFamily = t.RequireStrictCrossFamily
-	if t.BlockOnCritical != nil {
-		blockCrit = *t.BlockOnCritical
-	}
-	out.MaxAllowedMajor = t.MaxAllowedMajor
-	if t.MinAverageScore != 0 {
-		out.MinAverageScore = t.MinAverageScore
-	}
-	if len(t.SuccessArtifacts) > 0 {
-		out.SuccessArtifacts = slices.Clone(t.SuccessArtifacts)
-	}
-	if len(t.FailureArtifacts) > 0 {
-		out.FailureArtifacts = slices.Clone(t.FailureArtifacts)
-	}
-	return out, blockCrit
+	return td, nil
 }
 
 // TwoParty builds a native V3 two-party ProtocolSpecV3 where initiator is the
@@ -114,67 +95,71 @@ func ThreePartyWithTerms(initiator, worker, witness nex.Public, purpose, nonce s
 // MultiPartyWithTerms builds a native V3 2-to-10-party ProtocolSpecV3 with
 // 0..8 distinct independent witnesses and explicit review policy / quorum bounds.
 func MultiPartyWithTerms(initiator, worker nex.Public, witnesses []nex.Public, purpose, nonce string, terms *Terms) (nex.ProtocolSpecV3, error) {
-	if len(witnesses) > 8 || nonce == "" {
+	if len(witnesses) > 8 {
 		return nex.ProtocolSpecV3{}, nex.ErrProtocolV3Spec
 	}
-	if initiator.Validate() != nil || worker.Validate() != nil || initiator.ID() == worker.ID() {
+	wEntries := make([]sessioncore.ParticipantEntry, len(witnesses))
+	for i, w := range witnesses {
+		wEntries[i] = sessioncore.ParticipantEntry{
+			Id:    w.ID(),
+			Valid: w.Validate() == nil,
+		}
+	}
+	res, ferr := sessioncore.TryValidateMultipartySpecInputs(
+		int64(len(witnesses)),
+		nonce != "",
+		sessioncore.ParticipantEntry{Id: initiator.ID(), Valid: initiator.Validate() == nil},
+		sessioncore.ParticipantEntry{Id: worker.ID(), Valid: worker.Validate() == nil},
+		wEntries,
+	)
+	if ferr != nil {
 		return nex.ProtocolSpecV3{}, nex.ErrProtocolV3Spec
 	}
-	seen := map[string]bool{
-		initiator.ID(): true,
-		worker.ID():    true,
+	if !res.Ok {
+		return nex.ProtocolSpecV3{}, mapSessionErr(res.Err, nex.ErrProtocolV3Spec)
 	}
 	participants := make([]nex.Public, 0, 2+len(witnesses))
 	participants = append(participants, initiator, worker)
 	allowedWitnesses := make([]string, 0, len(witnesses))
 	for _, w := range witnesses {
-		if w.Validate() != nil || seen[w.ID()] {
-			return nex.ProtocolSpecV3{}, nex.ErrProtocolV3Spec
-		}
-		seen[w.ID()] = true
 		participants = append(participants, w)
 		allowedWitnesses = append(allowedWitnesses, w.ID())
 	}
 
-	eff, blockCrit := applyTermsDefaults(initiator, worker, nonce, terms)
+	td, err := evalTermsStagePolicy(initiator, worker, witnesses, nonce, terms)
+	if err != nil {
+		return nex.ProtocolSpecV3{}, err
+	}
 	stage := nex.StageSpec{
-		ID:              eff.StageID,
-		Name:            eff.StageName,
+		ID:              td.StageId,
+		Name:            td.StageName,
 		Kind:            nex.StageKindWork,
 		Entry:           true,
 		Terminal:        true,
 		AllowedWorkers:  []string{worker.ID()},
 		AllowedDeciders: []string{initiator.ID()},
 	}
-	if len(allowedWitnesses) > 0 {
-		reqM := eff.RequiredWitnessesM
-		if reqM == 0 {
-			reqM = len(allowedWitnesses)
-		}
-		reqFamilies := eff.RequiredFamilies
-		if reqFamilies == 0 {
-			reqFamilies = 1
-		}
+	if td.QuorumEnabled {
 		stage.AllowedWitnesses = allowedWitnesses
 		stage.Quorum = &nex.WitnessQuorum{
-			RequiredM:                reqM,
+			RequiredM:                int(td.RequiredWitnessesM),
 			TotalN:                   len(allowedWitnesses),
-			RequiredFamilies:         reqFamilies,
-			RequireStrictCrossFamily: eff.RequireStrictCrossFamily,
+			RequiredFamilies:         int(td.RequiredFamilies),
+			RequireStrictCrossFamily: td.RequireStrictCrossFamily,
 		}
 	}
 
 	spec := nex.ProtocolSpecV3{
 		Version:      nex.ProtocolVersionV3,
-		ProtocolID:   eff.ProtocolID,
+		ProtocolID:   td.ProtocolId,
 		Nonce:        nonce,
 		Purpose:      purpose,
 		Participants: participants,
 		Stages:       []nex.StageSpec{stage},
 		ReviewPolicy: nex.GradedReviewPolicy{
-			BlockOnCritical: blockCrit,
-			MaxAllowedMajor: eff.MaxAllowedMajor,
-			MinAverageScore: eff.MinAverageScore,
+			BlockOnCritical: td.BlockOnCritical,
+			MaxAllowedMajor: int(td.MaxAllowedMajor),
+			MinAverageScore: td.MinAverageScore,
 		},
 	}
 	if err := spec.Validate(); err != nil {

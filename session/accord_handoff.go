@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"slices"
 
 	"github.com/WillBeebe/nexum/v3/adapter"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/session/internal/sessioncore"
 )
 
 type accordPeerSync struct {
@@ -315,15 +315,11 @@ func (s *Session) PendingAccordEnvelopes(peerPublicID, accordID string) ([][]byt
 			}
 			return nil, err
 		}
-		if !slices.Contains(ps.Participants, peerPublicID) {
-			continue
+		pending, err := filterPendingEnvelopesCore(ps.Participants, ps.Steps, ps.Acked, peerPublicID, "")
+		if err != nil {
+			return nil, err
 		}
-		acks := ps.Acked[peerPublicID]
-		for _, st := range ps.Steps {
-			if _, ok := acks[st.CommandHash]; !ok {
-				out = append(out, bytes.Clone(st.Envelope))
-			}
-		}
+		out = append(out, pending...)
 	}
 	return out, nil
 }
@@ -354,22 +350,35 @@ func (s *Session) PrepareHandoff(h nex.TaskHandoffV3, pins nex.TaskHandoffV3Pins
 	if err != nil {
 		return nex.TaskResult{}, nil, err
 	}
-	if s.handoffs != nil {
-		hJSON, err := nex.EncodeCanonicalJSON(hCopy, nex.MaxWireBundleBytes)
-		if err != nil {
-			return nex.TaskResult{}, nil, err
-		}
-		if existingRaw, rerr := s.handoffs.Read("handoff_" + pins.ExpectedTaskID); rerr == nil {
-			if !bytes.Equal(existingRaw, hJSON) {
-				return nex.TaskResult{}, nil, adapter.ErrConflict
-			}
-		} else if !errors.Is(rerr, os.ErrNotExist) {
-			return nex.TaskResult{}, nil, rerr
-		} else if err := s.handoffs.Write("handoff_"+pins.ExpectedTaskID, hJSON); err != nil {
-			return nex.TaskResult{}, nil, err
-		}
+	if err := s.persistHandoffLocked(pins.ExpectedTaskID, hCopy); err != nil {
+		return nex.TaskResult{}, nil, err
 	}
 	return res, raw, nil
+}
+
+func (s *Session) persistHandoffLocked(taskID string, h nex.TaskHandoffV3) error {
+	if s.handoffs == nil {
+		return nil
+	}
+	hJSON, err := nex.EncodeCanonicalJSON(h, nex.MaxWireBundleBytes)
+	if err != nil {
+		return err
+	}
+	existingRaw, rerr := s.handoffs.Read("handoff_" + taskID)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return rerr
+	}
+	res, ferr := sessioncore.TryCheckHandoffBytesMatch(rerr == nil, rerr == nil && bytes.Equal(existingRaw, hJSON))
+	if ferr != nil {
+		return adapter.ErrConflict
+	}
+	if !res.Ok {
+		return mapSessionErr(res.Err, adapter.ErrConflict)
+	}
+	if res.Val {
+		return s.handoffs.Write("handoff_"+taskID, hJSON)
+	}
+	return nil
 }
 
 // GetHandoff loads a previously verified native V3 TaskHandoffV3 by taskID.
@@ -549,37 +558,43 @@ func (s *Session) incomingAccordExportLocked(env Envelope, rawPlain []byte) ([]b
 }
 
 func (s *Session) incomingHandoffLocked(env Envelope) ([]byte, error) {
-	if env.HandoffV3 == nil || env.HandoffPins == nil ||
-		env.HandoffPins.ExpectedTaskID == "" || env.HandoffPins.ExpectedResultHash == "" ||
-		env.ProtocolID != env.HandoffPins.ExpectedTaskID ||
-		env.CommandHash != env.HandoffPins.ExpectedResultHash {
-		return nil, adapter.ErrForeign
+	var expTaskID, expResultHash string
+	var selfPart, senderPart bool
+	if env.HandoffPins != nil {
+		expTaskID = env.HandoffPins.ExpectedTaskID
+		expResultHash = env.HandoffPins.ExpectedResultHash
 	}
-	if !participantV3(env.HandoffV3.Spec, s.self.ID()) || !participantV3(env.HandoffV3.Spec, env.Sender.ID()) {
+	if env.HandoffV3 != nil {
+		selfPart = participantV3(env.HandoffV3.Spec, s.self.ID())
+		senderPart = participantV3(env.HandoffV3.Spec, env.Sender.ID())
+	}
+	shapeRes, ferr := sessioncore.TryValidateIncomingHandoffShape(
+		env.HandoffV3 != nil,
+		env.HandoffPins != nil,
+		expTaskID,
+		expResultHash,
+		env.ProtocolID,
+		env.CommandHash,
+		selfPart,
+		senderPart,
+	)
+	if ferr != nil || !shapeRes.Ok {
 		return nil, adapter.ErrForeign
 	}
 	pins := *env.HandoffPins
-	if s.auth.SoDContext.RequireCausalSoD && !pins.SoDContext.RequireCausalSoD {
+	inheritSoD, ferr := sessioncore.TryEvalHandoffSodPinInherit(s.auth.SoDContext.RequireCausalSoD, pins.SoDContext.RequireCausalSoD)
+	if ferr != nil {
+		return nil, adapter.ErrForeign
+	}
+	if inheritSoD {
 		pins.SoDContext = s.auth.SoDContext
 	}
 	res, _, err := nex.VerifyTaskHandoffV3(*env.HandoffV3, pins)
 	if err != nil {
 		return nil, adapter.ErrForeign
 	}
-	if s.handoffs != nil {
-		hJSON, merr := nex.EncodeCanonicalJSON(env.HandoffV3, nex.MaxWireBundleBytes)
-		if merr != nil {
-			return nil, merr
-		}
-		if existingRaw, rerr := s.handoffs.Read("handoff_" + env.HandoffPins.ExpectedTaskID); rerr == nil {
-			if !bytes.Equal(existingRaw, hJSON) {
-				return nil, adapter.ErrConflict
-			}
-		} else if !errors.Is(rerr, os.ErrNotExist) {
-			return nil, rerr
-		} else if werr := s.handoffs.Write("handoff_"+env.HandoffPins.ExpectedTaskID, hJSON); werr != nil {
-			return nil, werr
-		}
+	if err := s.persistHandoffLocked(env.HandoffPins.ExpectedTaskID, *env.HandoffV3); err != nil {
+		return nil, err
 	}
 	ack := AckPayload{
 		ProtocolID:  env.HandoffPins.ExpectedTaskID,
@@ -679,10 +694,10 @@ func (s *Session) loadPublicAccordLiveLocked(accordID string) (*nex.PublicAccord
 	if err != nil {
 		return nil, err
 	}
-	if bundle.Outcome != nil {
-		return nil, nex.ErrPublicAccordV3Phase
-	}
-	if len(bundle.Proposals) > 0 || len(bundle.Attests) > 0 || bundle.Freeze != nil {
+	liveRes, ferr := sessioncore.TryValidatePublicAccordLiveBundle(
+		bundle.Outcome != nil, int64(len(bundle.Proposals)), int64(len(bundle.Attests)), bundle.Freeze != nil,
+	)
+	if ferr != nil || !liveRes.Ok {
 		// Proposals/Attests/Freeze cannot be losslessly reconstructed without
 		// re-signing; fail closed rather than silently dropping pre-restart state.
 		return nil, nex.ErrPublicAccordV3Phase
@@ -707,21 +722,7 @@ func (s *Session) loadPublicAccordLiveLocked(accordID string) (*nex.PublicAccord
 }
 
 func (s *Session) listTrackedAccordsLocked() ([]string, error) {
-	if s.handoffs == nil {
-		return nil, nil
-	}
-	raw, err := s.handoffs.Read("__accord_list__")
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var list []string
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, err
-	}
-	return list, nil
+	return readStringListIndex(s.handoffs, "__accord_list__")
 }
 
 func (s *Session) loadAccordSyncLocked(accordID string) (accordPeerSync, error) {
@@ -756,21 +757,7 @@ func (s *Session) saveAccordSyncLocked(ps accordPeerSync) error {
 	if err := s.handoffs.Write("accord_sync_"+ps.AccordID, raw); err != nil {
 		return err
 	}
-	list, err := s.listTrackedAccordsLocked()
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(list, ps.AccordID) {
-		list = append(list, ps.AccordID)
-		lraw, err := json.Marshal(list)
-		if err != nil {
-			return err
-		}
-		if err := s.handoffs.Write("__accord_list__", lraw); err != nil {
-			return err
-		}
-	}
-	return nil
+	return addStringListIndex(s.handoffs, "__accord_list__", ps.AccordID)
 }
 
 func (s *Session) recordAccordStepLocked(accordID string, participants []nex.Public, reqID, cmdHash string, envBytes []byte, resultHead, resultPhase string) error {
@@ -779,33 +766,16 @@ func (s *Session) recordAccordStepLocked(accordID string, participants []nex.Pub
 		return err
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		pids := make([]string, 0, len(participants))
-		for _, p := range participants {
-			pids = append(pids, p.ID())
-		}
 		ps = accordPeerSync{
 			AccordID:     accordID,
-			Participants: pids,
+			Participants: participantIDs(participants, false),
 			Acked:        make(map[string]map[string]AckPayload),
 		}
 	}
-	for i, st := range ps.Steps {
-		if st.CommandHash == cmdHash {
-			if st.ResultHead == "" && resultHead != "" {
-				ps.Steps[i].ResultHead = resultHead
-				ps.Steps[i].ResultPhase = resultPhase
-				return s.saveAccordSyncLocked(ps)
-			}
-			return nil
-		}
+	changed, err := recordSyncStepCore(&ps.Steps, reqID, cmdHash, envBytes, resultHead, resultPhase, true)
+	if err != nil || !changed {
+		return err
 	}
-	ps.Steps = append(ps.Steps, peerEnvelopeStep{
-		RequestID:   reqID,
-		CommandHash: cmdHash,
-		Envelope:    bytes.Clone(envBytes),
-		ResultHead:  resultHead,
-		ResultPhase: resultPhase,
-	})
 	return s.saveAccordSyncLocked(ps)
 }
 
@@ -813,57 +783,28 @@ func (s *Session) markAccordPeerAckLocked(accordID, peerID string, ack AckPayloa
 	if peerID == s.self.ID() {
 		return nil
 	}
-	if ack.ProtocolID != accordID || ack.CommandHash == "" || ack.ReceiptHead == "" || ack.Phase == "" {
-		return adapter.ErrForeign
-	}
 	ps, err := s.loadAccordSyncLocked(accordID)
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(ps.Participants, peerID) {
-		return adapter.ErrForeign
-	}
-	stepIdx := -1
-	for i, st := range ps.Steps {
-		if st.CommandHash == ack.CommandHash {
-			stepIdx = i
-			break
-		}
-	}
-	if stepIdx < 0 {
-		return adapter.ErrForeign
-	}
-	var finalizedIdx *nex.AccordV3DerivedIndex
+	var curHead, curPhase string
+	var hasFinalized bool
 	if s.accords != nil {
 		if idx, verr := s.accords.View(accordID); verr == nil {
-			finalizedIdx = &idx
+			curHead = idx.Head
+			curPhase = string(idx.Phase)
+			hasFinalized = true
 		}
 	}
-	if !validAccordAckHeadAndPhase(ps, finalizedIdx, stepIdx, ack.ReceiptHead, ack.Phase) {
-		return adapter.ErrForeign
-	}
-	if ps.Acked[peerID] == nil {
-		ps.Acked[peerID] = make(map[string]AckPayload)
-	}
-	for i := 0; i <= stepIdx; i++ {
-		ps.Acked[peerID][ps.Steps[i].CommandHash] = ack
+	changed, err := markPeerAckCore(
+		"accord", s.self.ID(), accordID, peerID,
+		ps.Participants, ps.Steps, ps.Acked, ack,
+		"", curHead, curPhase, hasFinalized,
+	)
+	if err != nil || !changed {
+		return err
 	}
 	return s.saveAccordSyncLocked(ps)
-}
-
-func validAccordAckHeadAndPhase(ps accordPeerSync, finalized *nex.AccordV3DerivedIndex, stepIdx int, head, phase string) bool {
-	if head == "" || phase == "" {
-		return false
-	}
-	for j := stepIdx; j < len(ps.Steps); j++ {
-		if ps.Steps[j].ResultHead != "" && ps.Steps[j].ResultHead == head && ps.Steps[j].ResultPhase == phase {
-			return true
-		}
-	}
-	if finalized != nil && head == finalized.Head && phase == string(finalized.Phase) {
-		return true
-	}
-	return false
 }
 
 func (s *Session) accordConvergenceLocked(accordID string) (map[string]PeerSyncSummary, error) {
@@ -871,29 +812,5 @@ func (s *Session) accordConvergenceLocked(accordID string) (map[string]PeerSyncS
 	if err != nil {
 		return nil, err
 	}
-	res := make(map[string]PeerSyncSummary)
-	for _, pid := range ps.Participants {
-		if pid == s.self.ID() {
-			continue
-		}
-		acks := ps.Acked[pid]
-		pending := 0
-		var lastHead, lastPhase string
-		for _, st := range ps.Steps {
-			if ack, ok := acks[st.CommandHash]; ok {
-				lastHead = ack.ReceiptHead
-				lastPhase = ack.Phase
-			} else {
-				pending++
-			}
-		}
-		res[pid] = PeerSyncSummary{
-			PeerID:         pid,
-			ConfirmedHead:  lastHead,
-			ConfirmedPhase: lastPhase,
-			PendingSteps:   pending,
-			Converged:      len(ps.Steps) > 0 && pending == 0,
-		}
-	}
-	return res, nil
+	return summarizeConvergenceCore(s.self.ID(), ps.Participants, ps.Steps, ps.Acked)
 }

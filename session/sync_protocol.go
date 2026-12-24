@@ -1,16 +1,15 @@
 package session
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/WillBeebe/nexum/v3/adapter"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/session/internal/sessioncore"
 )
 
 const nonceIndexStoreKey = "__nonce_index__"
@@ -58,30 +57,11 @@ func (s *Session) PendingPeerEnvelopes(peerPublicID string, requestFilter string
 		if err != nil {
 			return nil, err
 		}
-		if !slices.Contains(ps.Participants, peerPublicID) {
-			continue
+		pending, err := filterPendingEnvelopesCore(ps.Participants, ps.Steps, ps.Acked, peerPublicID, requestFilter)
+		if err != nil {
+			return nil, err
 		}
-		if requestFilter != "" {
-			hasReq := false
-			for _, st := range ps.Steps {
-				if st.RequestID == requestFilter {
-					hasReq = true
-					break
-				}
-			}
-			if !hasReq {
-				continue
-			}
-		}
-		peerAcks := ps.Acked[peerPublicID]
-		for _, st := range ps.Steps {
-			if _, ok := peerAcks[st.CommandHash]; !ok {
-				out = append(out, bytes.Clone(st.Envelope))
-			}
-			if requestFilter != "" && st.RequestID == requestFilter {
-				break
-			}
-		}
+		out = append(out, pending...)
 	}
 	return out, nil
 }
@@ -94,31 +74,7 @@ func (s *Session) PeerConvergence(protocolID string) (map[string]PeerSyncSummary
 	if err != nil {
 		return nil, err
 	}
-	res := make(map[string]PeerSyncSummary)
-	for _, pid := range ps.Participants {
-		if pid == s.self.ID() {
-			continue
-		}
-		acks := ps.Acked[pid]
-		pending := 0
-		var lastHead, lastPhase string
-		for _, st := range ps.Steps {
-			if ack, ok := acks[st.CommandHash]; ok {
-				lastHead = ack.ReceiptHead
-				lastPhase = ack.Phase
-			} else {
-				pending++
-			}
-		}
-		res[pid] = PeerSyncSummary{
-			PeerID:         pid,
-			ConfirmedHead:  lastHead,
-			ConfirmedPhase: lastPhase,
-			PendingSteps:   pending,
-			Converged:      len(ps.Steps) > 0 && pending == 0,
-		}
-	}
-	return res, nil
+	return summarizeConvergenceCore(s.self.ID(), ps.Participants, ps.Steps, ps.Acked)
 }
 
 func (s *Session) buildSignedAckLocked(protocolID, commandHash string) ([]byte, error) {
@@ -126,10 +82,14 @@ func (s *Session) buildSignedAckLocked(protocolID, commandHash string) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	head, err := derivedProtocolHeadErr(idx)
+	if err != nil {
+		return nil, err
+	}
 	ack := AckPayload{
 		ProtocolID:  protocolID,
 		CommandHash: commandHash,
-		ReceiptHead: derivedProtocolHead(idx),
+		ReceiptHead: head,
 		Phase:       idx.ProtocolPhase,
 	}
 	return s.signAckEnvelopeLocked(ack)
@@ -169,15 +129,24 @@ func (s *Session) incomingAckLocked(env Envelope) error {
 			if decErr := nex.DecodeStrictJSON(raw, nex.MaxWireBundleBytes, &h); decErr != nil {
 				return adapter.ErrForeign
 			}
-			if !participantV3(h.Spec, s.self.ID()) || !participantV3(h.Spec, env.Sender.ID()) {
+			var ackProto, ackCmd, ackHead, ackPhase string
+			if env.Ack != nil {
+				ackProto, ackCmd, ackHead, ackPhase = env.Ack.ProtocolID, env.Ack.CommandHash, env.Ack.ReceiptHead, env.Ack.Phase
+			}
+			res, ferr := sessioncore.TryValidateHandoffAck(
+				env.Ack != nil,
+				participantV3(h.Spec, s.self.ID()),
+				participantV3(h.Spec, env.Sender.ID()),
+				ackProto, env.ProtocolID,
+				ackCmd, nex.Hash(h.Result),
+				ackHead, h.Result.Head,
+				ackPhase, string(h.Result.Outcome),
+			)
+			if ferr != nil {
 				return adapter.ErrForeign
 			}
-			if env.Ack == nil ||
-				env.Ack.ProtocolID != env.ProtocolID ||
-				env.Ack.CommandHash != nex.Hash(h.Result) ||
-				env.Ack.ReceiptHead != h.Result.Head ||
-				env.Ack.Phase != string(h.Result.Outcome) {
-				return adapter.ErrForeign
+			if !res.Ok {
+				return mapSessionErr(res.Err, adapter.ErrForeign)
 			}
 			return nil
 		}
@@ -199,8 +168,13 @@ func (s *Session) checkAndBindNonceLocked(nonce, protocolID string) error {
 	if index == nil {
 		index = make(map[string]string)
 	}
-	if prior, exists := index[nonce]; exists && prior != protocolID {
-		return adapter.ErrConflict
+	prior, exists := index[nonce]
+	res, ferr := sessioncore.TryCheckNonceBinding(exists, prior, protocolID)
+	if ferr != nil {
+		return adapter.ErrItem
+	}
+	if !res.Ok {
+		return mapSessionErr(res.Err, adapter.ErrConflict)
 	}
 	index[nonce] = protocolID
 	encoded, err := json.Marshal(index)
@@ -211,17 +185,7 @@ func (s *Session) checkAndBindNonceLocked(nonce, protocolID string) error {
 }
 
 func (s *Session) listTrackedProtocolsLocked() ([]string, error) {
-	var list []string
-	raw, err := s.peerSync.Read("__protocol_list__")
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if err == nil {
-		if jerr := json.Unmarshal(raw, &list); jerr != nil {
-			return nil, jerr
-		}
-	}
-	return list, nil
+	return readStringListIndex(s.peerSync, "__protocol_list__")
 }
 
 func (s *Session) loadPeerSyncLocked(protocolID string) (protocolPeerSync, error) {
@@ -250,21 +214,7 @@ func (s *Session) savePeerSyncLocked(ps protocolPeerSync) error {
 	if err := s.peerSync.Write("sync_"+ps.ProtocolID, raw); err != nil {
 		return err
 	}
-	list, err := s.listTrackedProtocolsLocked()
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(list, ps.ProtocolID) {
-		list = append(list, ps.ProtocolID)
-		lraw, merr := json.Marshal(list)
-		if merr != nil {
-			return merr
-		}
-		if werr := s.peerSync.Write("__protocol_list__", lraw); werr != nil {
-			return werr
-		}
-	}
-	return nil
+	return addStringListIndex(s.peerSync, "__protocol_list__", ps.ProtocolID)
 }
 
 func (s *Session) ensureProtocolSyncLocked(protocolID string) (protocolPeerSync, error) {
@@ -439,33 +389,16 @@ func (s *Session) recordSyncStepLocked(protocolID string, participants []nex.Pub
 		return err
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		pids := make([]string, 0, len(participants))
-		for _, p := range participants {
-			pids = append(pids, p.ID())
-		}
 		ps = protocolPeerSync{
 			ProtocolID:   protocolID,
-			Participants: pids,
+			Participants: participantIDs(participants, false),
 			Acked:        make(map[string]map[string]AckPayload),
 		}
 	}
-	for i, st := range ps.Steps {
-		if st.CommandHash == cmdHash {
-			if st.ResultHead == "" && resultHead != "" {
-				ps.Steps[i].ResultHead = resultHead
-				ps.Steps[i].ResultPhase = resultPhase
-				return s.savePeerSyncLocked(ps)
-			}
-			return nil
-		}
+	changed, err := recordSyncStepCore(&ps.Steps, requestID, cmdHash, envBytes, resultHead, resultPhase, true)
+	if err != nil || !changed {
+		return err
 	}
-	ps.Steps = append(ps.Steps, peerEnvelopeStep{
-		RequestID:   requestID,
-		CommandHash: cmdHash,
-		Envelope:    bytes.Clone(envBytes),
-		ResultHead:  resultHead,
-		ResultPhase: resultPhase,
-	})
 	return s.savePeerSyncLocked(ps)
 }
 
@@ -473,58 +406,27 @@ func (s *Session) markPeerAckLocked(protocolID, peerID string, ack AckPayload) e
 	if peerID == s.self.ID() {
 		return nil
 	}
-	if ack.ProtocolID != protocolID || ack.CommandHash == "" || ack.ReceiptHead == "" || ack.Phase == "" {
-		return adapter.ErrForeign
-	}
 	ps, err := s.ensureProtocolSyncLocked(protocolID)
 	if err != nil {
 		return err
-	}
-	if !slices.Contains(ps.Participants, peerID) {
-		return adapter.ErrForeign
-	}
-	stepIdx := -1
-	for i, st := range ps.Steps {
-		if st.CommandHash == ack.CommandHash {
-			stepIdx = i
-			break
-		}
-	}
-	if stepIdx < 0 {
-		return adapter.ErrForeign
 	}
 	idx, err := s.store.View(protocolID)
 	if err != nil {
 		return err
 	}
-	if !validAckHeadAndPhase(ps, idx, stepIdx, ack.ReceiptHead, ack.Phase) {
-		return adapter.ErrForeign
+	curHead, herr := derivedProtocolHeadErr(idx)
+	if herr != nil {
+		return herr
 	}
-	if ps.Acked[peerID] == nil {
-		ps.Acked[peerID] = make(map[string]AckPayload)
-	}
-	for i := 0; i <= stepIdx; i++ {
-		ps.Acked[peerID][ps.Steps[i].CommandHash] = ack
+	changed, err := markPeerAckCore(
+		"protocol", s.self.ID(), protocolID, peerID,
+		ps.Participants, ps.Steps, ps.Acked, ack,
+		idx.SpecDigest, curHead, idx.ProtocolPhase, false,
+	)
+	if err != nil || !changed {
+		return err
 	}
 	return s.savePeerSyncLocked(ps)
-}
-
-func validAckHeadAndPhase(ps protocolPeerSync, idx nex.ProtocolV3DerivedIndex, stepIdx int, head, phase string) bool {
-	if head == "" || phase == "" {
-		return false
-	}
-	if stepIdx > 0 && head == idx.SpecDigest && phase == "open" {
-		return false
-	}
-	for j := stepIdx; j < len(ps.Steps); j++ {
-		if ps.Steps[j].ResultHead != "" && ps.Steps[j].ResultHead == head && ps.Steps[j].ResultPhase == phase {
-			return true
-		}
-	}
-	if head == derivedProtocolHead(idx) && phase == idx.ProtocolPhase {
-		return true
-	}
-	return false
 }
 
 func (s *Session) hasUnconvergedPeerLocked(protocolID, cmdHash string) (bool, error) {
