@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -562,5 +563,505 @@ func TestFariReworkFailClosedSyncErrorsAndStageNameBounds(t *testing.T) {
 	}
 	if _, _, err := carol.IncomingWithAck(exp2Env, alicePub); err == nil {
 		t.Fatal("carol IncomingWithAck(export) succeeded when savePublicAccordBundleLocked failed; expected error")
+	}
+	// Must NOT split-commit s.accords when savePublicAccordBundleLocked failed!
+	if _, verr := carol.accords.View("acc-export-fail"); !errors.Is(verr, nex.ErrNotFound) {
+		t.Fatalf("carol.accords.View after failed export save err=%v, want nex.ErrNotFound (no split-state commit)", verr)
+	}
+	// Guard CommandHash mismatch BEFORE committing s.accords / evicting s.publicLive.
+	badCmdExpEnv, err := encode(Envelope{
+		Kind:         kindAccordExport,
+		ProtocolID:   "acc-export-fail",
+		AccordExport: &exp2,
+		Sender:       alicePub,
+		CommandHash:  nex.Hash("wrong-export-head"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := carol.IncomingWithAck(badCmdExpEnv, alicePub); !errors.Is(err, adapter.ErrForeign) {
+		t.Fatalf("mismatched CommandHash export err=%v, want adapter.ErrForeign", err)
+	}
+	if _, verr := carol.accords.View("acc-export-fail"); !errors.Is(verr, nex.ErrNotFound) {
+		t.Fatalf("carol.accords.View after mismatched CommandHash err=%v, want nex.ErrNotFound", verr)
+	}
+	// Stale s.publicLive entry while s.accords is finalized MUST fail closed in loadPublicAccordLiveLocked.
+	daveID, davePub := newV3TestID(t)
+	dave, err := Open(filepath.Join(dir, "dave"), daveID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSpec3 := pubSpec
+	pubSpec3.AccordID = "acc-stale-pub"
+	pubSpec3.Nonce = "acc-stale-pub-nonce"
+	pubSpec3.Participants = []nex.Public{alicePub, davePub}
+	pubSpec3.Voters = []nex.TwoPhaseVoter{
+		{Actor: alicePub.ID(), Weight: 1},
+		{Actor: davePub.ID(), Weight: 1},
+	}
+	_, openEnv3, err := alice.OpenAccord(pubSpec3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dave.IncomingWithAck(openEnv3, alicePub); err != nil {
+		t.Fatal(err)
+	}
+	if dave.publicLive["acc-stale-pub"] == nil {
+		t.Fatal("expected open publicLive entry on dave before commit")
+	}
+	acc3, err := nex.NewPublicAccordV3(pubSpec3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3A, err := nex.SignPublicAccordV3Ballot(aliceID, pubSpec3, acc3.ProposalStateDigest(), 1, map[string]nex.BallotPosition{"opt-x": nex.BallotApprove}, nex.Hash("ra3"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3D, err := nex.SignPublicAccordV3Ballot(daveID, pubSpec3, acc3.ProposalStateDigest(), 1, map[string]nex.BallotPosition{"opt-x": nex.BallotApprove}, nex.Hash("rd3"), 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc3.CastBallot(b3A); err != nil {
+		t.Fatal(err)
+	}
+	if err := acc3.CastBallot(b3D); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc3.Resolve(aliceID, nex.Hash("done3"), 102); err != nil {
+		t.Fatal(err)
+	}
+	exp3 := nex.NewV3PublicAccordExportBundle(acc3.Bundle())
+	// Inject finalized accord directly into dave.accords leaving stale open dave.publicLive["acc-stale-pub"].
+	if _, err := dave.accords.PutVerified(exp3, dave.accordAuth.SoDContext); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dave.CastPublicBallot("acc-stale-pub", 1, map[string]nex.BallotPosition{"opt-x": nex.BallotApprove}, nex.Hash("late-pub"), 103); !errors.Is(err, nex.ErrPublicAccordV3Phase) {
+		t.Fatalf("CastPublicBallot against finalized accords + stale publicLive err=%v, want ErrPublicAccordV3Phase", err)
+	}
+	if dave.publicLive["acc-stale-pub"] != nil {
+		t.Fatal("loadPublicAccordLiveLocked did not evict stale publicLive after seeing finalized s.accords")
+	}
+}
+
+func TestFariGen3ForgedBallotProposalPartialAndAckErrorPropagation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	aliceID, alicePub := newV3TestID(t)
+	bobID, bobPub := newV3TestID(t)
+	carolID, carolPub := newV3TestID(t)
+
+	alice, err := Open(filepath.Join(dir, "alice"), aliceID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := Open(filepath.Join(dir, "bob"), bobID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := Open(filepath.Join(dir, "carol"), carolID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tallyKey := getTestSealedTallyKey(t)
+	spec := nex.TwoPhaseSealedAccordSpec{
+		AccordID:            "accord-forged-ballot-g3",
+		Nonce:               "forged-ballot-nonce-g3",
+		Purpose:             "verify signature and field validation before existing_ballots",
+		Scope:               "release/v3",
+		Participants:        []nex.Public{alicePub, bobPub, carolPub},
+		AuthorizedProposers: []string{alicePub.ID()},
+		FreezeAuthority:     alicePub.ID(),
+		TallyAuthority:      alicePub.ID(),
+		PaillierPublicKey:   tallyKey.PublicKey(),
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: bobPub.ID(), Weight: 2},
+			{Actor: carolPub.ID(), Weight: 1},
+		},
+		MinProposals: 2,
+		MaxOptions:   3,
+		BallotMode:   nex.BallotSingleChoice,
+		TieBreak:     nex.TieBreakLexicographicID,
+	}
+
+	_, openEnv, err := alice.OpenTwoPhaseAccord(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, openEnv)
+	deliverV3(t, alice, carol, openEnv)
+
+	_, p1Env, err := alice.ProposeTwoPhaseOption(spec.AccordID, makeV3Option("opt-a", "Choice A", 1), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p2Env, err := alice.ProposeTwoPhaseOption(spec.AccordID, makeV3Option("opt-b", "Choice B", 2), 110)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range [][]byte{p1Env, p2Env} {
+		deliverV3(t, alice, bob, env)
+		deliverV3(t, alice, carol, env)
+	}
+
+	// Forged proposal keeping (ProposalSeq, Option.ID, Signature) with mutated Title MUST NOT receive idempotent ACK.
+	p1EnvObj, err := decode(p1Env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedProp := *p1EnvObj.TwoPhaseProposal
+	forgedProp.Option.Title = "Backdoor Choice"
+	forgedPropHash, err := hashV3Object(nex.TwoPhaseProposalSignDomain, forgedProp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedPropRaw, err := encode(Envelope{
+		Kind:             kindTwoPhasePropose,
+		ProtocolID:       spec.AccordID,
+		TwoPhaseProposal: &forgedProp,
+		Sender:           carolPub,
+		CommandHash:      forgedPropHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bob.IncomingWithAck(forgedPropRaw, carolPub); err == nil {
+		t.Fatal("bob IncomingWithAck accepted forged proposal keeping (ProposalSeq, Option.ID, Signature)")
+	}
+
+	_, freezeEnv, err := alice.FreezeTwoPhaseProposals(spec.AccordID, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, freezeEnv)
+	deliverV3(t, alice, carol, freezeEnv)
+
+	_, bobBallotEnv, err := bob.VoteTwoPhaseSealed(spec.AccordID, map[string]nex.BallotPosition{
+		"opt-a": nex.BallotApprove,
+		"opt-b": nex.BallotDissent,
+	}, nex.Hash("bob-rationale"), 130)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, bob, alice, bobBallotEnv)
+	bobBallotObj, err := decode(bobBallotEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1 := *bobBallotObj.TwoPhaseBallot
+
+	sendBallot := func(target *Session, from nex.Public, bal nex.TwoPhaseSealedBallot) ([]byte, error) {
+		ch, herr := hashV3Object(nex.TwoPhaseBallotSignDomain, bal)
+		if herr != nil {
+			t.Fatal(herr)
+		}
+		raw, eerr := encode(Envelope{
+			Kind:           kindTwoPhaseBallot,
+			ProtocolID:     spec.AccordID,
+			TwoPhaseBallot: &bal,
+			Sender:         from,
+			CommandHash:    ch,
+		})
+		if eerr != nil {
+			t.Fatal(eerr)
+		}
+		ack, _, err := target.IncomingWithAck(raw, from)
+		return ack, err
+	}
+
+	// 1a. Mutate RationaleHash keeping (VoterID=Bob, CastAt=130, Signature=S1) -> MUST fail with ErrTwoPhaseSignature, NOT Ack!
+	bMutRat := b1
+	bMutRat.Ballot.RationaleHash = nex.Hash("forged-rationale")
+	if ack, err := sendBallot(alice, carolPub, bMutRat); !errors.Is(err, nex.ErrTwoPhaseSignature) || len(ack) != 0 {
+		t.Fatalf("forged RationaleHash ballot err=%v ackLen=%d, want ErrTwoPhaseSignature and empty ack", err, len(ack))
+	}
+
+	// 1b. Mutate proofs keeping (VoterID=Bob, CastAt=130, Signature=S1) -> MUST fail with ErrTwoPhaseSignature!
+	bMutProof := b1
+	bMutProof.Ballot.Options = append([]nex.SealedOptionBallot(nil), b1.Ballot.Options...)
+	bMutProof.Ballot.Options[0].ApproveProof = []byte{'N', 'X', 'O', 'R', 1, 0xff}
+	if ack, err := sendBallot(alice, carolPub, bMutProof); !errors.Is(err, nex.ErrTwoPhaseSignature) || len(ack) != 0 {
+		t.Fatalf("forged proof ballot err=%v ackLen=%d, want ErrTwoPhaseSignature and empty ack", err, len(ack))
+	}
+
+	// 1c. Mutate digests keeping (VoterID=Bob, CastAt=130, Signature=S1) -> MUST fail with ErrTwoPhaseFreezeMismatch!
+	bMutDigest := b1
+	bMutDigest.SpecDigest = nex.Hash("forged-spec-digest")
+	if ack, err := sendBallot(alice, carolPub, bMutDigest); !errors.Is(err, nex.ErrTwoPhaseFreezeMismatch) || len(ack) != 0 {
+		t.Fatalf("forged digest ballot err=%v ackLen=%d, want ErrTwoPhaseFreezeMismatch and empty ack", err, len(ack))
+	}
+
+	// 1d. Mutate CastAt keeping (VoterID=Bob, Signature=S1) -> MUST fail with ErrTwoPhaseSignature (cannot forge ErrTwoPhaseEquivocation)!
+	bMutCastAt := b1
+	bMutCastAt.CastAt = 131
+	if ack, err := sendBallot(alice, carolPub, bMutCastAt); !errors.Is(err, nex.ErrTwoPhaseSignature) || len(ack) != 0 {
+		t.Fatalf("forged CastAt ballot err=%v ackLen=%d, want ErrTwoPhaseSignature (no forged equivocation)", err, len(ack))
+	}
+
+	// 1e. Exact replay of valid B1 by Carol still succeeds idempotently and returns signed ACK.
+	if ack, err := sendBallot(alice, carolPub, b1); err != nil || len(ack) == 0 {
+		t.Fatalf("exact valid replay of B1 err=%v ackLen=%d, want nil and non-empty ack", err, len(ack))
+	}
+
+	// 1f. Genuinely signed second ballot from Bob still fails closed with ErrTwoPhaseEquivocation.
+	if _, _, err := bob.VoteTwoPhaseSealed(spec.AccordID, map[string]nex.BallotPosition{
+		"opt-a": nex.BallotDissent,
+		"opt-b": nex.BallotApprove,
+	}, nex.Hash("bob-equiv"), 132); !errors.Is(err, nex.ErrTwoPhaseEquivocation) {
+		t.Fatalf("genuine bob equivocation err=%v, want ErrTwoPhaseEquivocation", err)
+	}
+
+	// 2. Post-tally forged threshold partial keeping (AuthorityIndex, AuthorityActor, AggregateDigest, Signature)
+	//    MUST fail closed (never Ok("noop")) when st.Phase == TwoPhaseTallied.
+	dist, err := nex.NewThresholdKeyDistribution(3072, 2, []nex.Public{alicePub, bobPub, carolPub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dist.WipeShares()
+
+	tSpec := nex.TwoPhaseSealedAccordSpec{
+		AccordID:             "accord-forged-partial-g3",
+		Nonce:                "forged-partial-nonce-g3",
+		Purpose:              "post-tally forged partial rejection",
+		Scope:                "release/v3",
+		Participants:         []nex.Public{alicePub, bobPub, carolPub},
+		AuthorizedProposers:  []string{alicePub.ID()},
+		FreezeAuthority:      alicePub.ID(),
+		TallyAuthority:       alicePub.ID(),
+		PaillierPublicKey:    dist.PublicKey.NBytes(),
+		ThresholdPublicKey:   dist.PublicKey,
+		ThresholdAuthorities: dist.Authorities,
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: bobPub.ID(), Weight: 1},
+			{Actor: carolPub.ID(), Weight: 1},
+		},
+		MinProposals: 2,
+		MaxOptions:   2,
+		BallotMode:   nex.BallotSingleChoice,
+	}
+	_, tOpen, err := alice.OpenTwoPhaseAccord(tSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, tOpen)
+	deliverV3(t, alice, carol, tOpen)
+	_, tp1, err := alice.ProposeTwoPhaseOption(tSpec.AccordID, makeV3Option("opt-a", "A", 1), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tp2, err := alice.ProposeTwoPhaseOption(tSpec.AccordID, makeV3Option("opt-b", "B", 2), 110)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range [][]byte{tp1, tp2} {
+		deliverV3(t, alice, bob, env)
+		deliverV3(t, alice, carol, env)
+	}
+	_, tFrz, err := alice.FreezeTwoPhaseProposals(tSpec.AccordID, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, tFrz)
+	deliverV3(t, alice, carol, tFrz)
+	_, tbBob, err := bob.VoteTwoPhaseSealed(tSpec.AccordID, map[string]nex.BallotPosition{"opt-a": nex.BallotApprove}, nex.Hash("tr"), 130)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, bob, alice, tbBob)
+	deliverV3(t, bob, carol, tbBob)
+	_, tbCarol, err := carol.VoteTwoPhaseSealed(tSpec.AccordID, map[string]nex.BallotPosition{"opt-a": nex.BallotApprove}, nex.Hash("trc"), 135)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, carol, alice, tbCarol)
+	deliverV3(t, carol, bob, tbCarol)
+
+	snap, snapEnv, err := alice.PrepareTwoPhaseThresholdSnapshot(tSpec.AccordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, snapEnv)
+	deliverV3(t, alice, carol, snapEnv)
+	part0, _, part0Env, err := alice.ComputeTwoPhaseThresholdPartial(tSpec.AccordID, snap, dist, 150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, part0Env)
+	_, _, part1Env, err := bob.ComputeTwoPhaseThresholdPartial(tSpec.AccordID, snap, dist, 155)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, bob, alice, part1Env)
+	_, _, tTallyEnv, err := alice.FinalizeTwoPhaseThresholdTally(tSpec.AccordID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3(t, alice, bob, tTallyEnv)
+
+	forgedPart := part0
+	forgedOpts := make([]nex.TwoPhaseThresholdOptionPartialShare, len(part0.Options))
+	copy(forgedOpts, part0.Options)
+	forgedOpts[0].ApproveCountShare.Proof.Z = bytes.Clone(part0.Options[0].ApproveCountShare.Proof.Z)
+	forgedOpts[0].ApproveCountShare.Proof.Z[0] ^= 0xff
+	forgedPart.Options = forgedOpts
+	forgedPartHash, err := hashV3Object(nex.TwoPhaseThresholdPartialSignDomain, forgedPart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedPartRaw, err := encode(Envelope{
+		Kind:            kindTwoPhaseThresholdPartial,
+		ProtocolID:      tSpec.AccordID,
+		TwoPhaseSnap:    &snap,
+		TwoPhasePartial: &forgedPart,
+		Sender:          carolPub,
+		CommandHash:     forgedPartHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack, _, err := bob.IncomingWithAck(forgedPartRaw, carolPub); (!errors.Is(err, nex.ErrTwoPhaseSignature) && !errors.Is(err, nex.ErrThresholdPartialProof)) || len(ack) != 0 {
+		t.Fatalf("bob forged partial in tallied phase err=%v ackLen=%d, want ErrTwoPhaseSignature/ErrThresholdPartialProof and empty ack", err, len(ack))
+	}
+
+	// 3. incomingAckLocked propagates non-ErrNotFound store errors instead of mapping to ErrForeign.
+	ackErrDir := t.TempDir()
+	sA, err := Open(filepath.Join(ackErrDir, "sa"), aliceID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sB, err := Open(filepath.Join(ackErrDir, "sb"), bobID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubAckSpec := nex.PublicAccordV3Spec{
+		WireGeneration:     nex.WireGenerationV3,
+		WireSchema:         nex.WireSchemaV3,
+		WireKind:           nex.WireKindAccordPublicV3,
+		AccordID:           "pub-ack-corrupt",
+		Nonce:              "pub-ack-corrupt-n1",
+		Purpose:            "incomingAckLocked corrupt store propagation",
+		Scope:              "release/v3",
+		PolicyHash:         nex.Hash("policy-v3"),
+		Privacy:            nex.BallotPrivacyPublic,
+		Participants:       []nex.Public{alicePub, bobPub},
+		ResolveAuthorities: []string{alicePub.ID()},
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: alicePub.ID(), Weight: 1},
+			{Actor: bobPub.ID(), Weight: 1},
+		},
+		GenesisOptions: []nex.AccordOption{{
+			ID: "opt-x", Title: "X", Priority: 1,
+			Binding: nex.OptionBinding{Kind: nex.BindingDisposition, Disposition: "continue", ActionHash: nex.Hash("ax"), ParametersHash: nex.Hash("px")},
+		}},
+		MaxOptions: 2, BallotMode: nex.BallotApproval, MinParticipationCount: 2, MinApprovalCount: 2,
+	}
+	_, pubOpen, err := sA.OpenAccord(pubAckSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubAckPayload := AckPayload{
+		ProtocolID:  pubAckSpec.AccordID,
+		CommandHash: nex.Hash("cmd"),
+		ReceiptHead: nex.Hash("head"),
+		Phase:       string(nex.AccordPhaseOpen),
+	}
+	pubAckWire, err := encode(Envelope{
+		Kind:         kindAck,
+		ProtocolID:   pubAckSpec.AccordID,
+		Ack:          &pubAckPayload,
+		AckSignature: nex.Sign(bobID, ackSignDomain, pubAckPayload),
+		Sender:       bobPub,
+		CommandHash:  pubAckPayload.CommandHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sB.IncomingWithAck(pubOpen, alicePub); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt pub_accord_pub-ack-corrupt on sA -> incomingAckLocked MUST propagate store error (not ErrForeign).
+	if err := os.WriteFile(sA.handoffs.fileForKey("pub_accord_"+pubAckSpec.AccordID), []byte("COMLINKPEERSYNC0\x00corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sA.IncomingWithAck(pubAckWire, bobPub); err == nil || errors.Is(err, adapter.ErrForeign) {
+		t.Fatalf("incomingAckLocked with corrupted pub_accord_ err=%v, want non-ErrForeign store error", err)
+	}
+
+	// Corrupt .accords checkpoint on sB after finalizing -> incomingAckLocked MUST propagate store error (not ErrForeign).
+	_, balSA, err := sA.CastPublicBallot(pubAckSpec.AccordID, 1, map[string]nex.BallotPosition{"opt-x": nex.BallotApprove}, nex.Hash("rsa"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sB.IncomingWithAck(balSA, alicePub); err != nil {
+		t.Fatal(err)
+	}
+	_, balSB, err := sB.CastPublicBallot(pubAckSpec.AccordID, 1, map[string]nex.BallotPosition{"opt-x": nex.BallotApprove}, nex.Hash("rsb"), 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Resolve via fresh instance on sB's accord data to obtain export without touching sA's corrupted handoffs.
+	accFin, err := nex.NewPublicAccordV3(pubAckSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	balObjA, _ := decode(balSA)
+	balObjB, _ := decode(balSB)
+	if err := accFin.CastBallot(*balObjA.PublicAccordBallot); err != nil {
+		t.Fatal(err)
+	}
+	if err := accFin.CastBallot(*balObjB.PublicAccordBallot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := accFin.Resolve(aliceID, nex.Hash("fin"), 102); err != nil {
+		t.Fatal(err)
+	}
+	finExp := nex.NewV3PublicAccordExportBundle(accFin.Bundle())
+	idxFin, err := sB.accords.PutVerified(finExp, sB.accordAuth.SoDContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finAck := AckPayload{
+		ProtocolID:  pubAckSpec.AccordID,
+		CommandHash: idxFin.Head,
+		ReceiptHead: idxFin.Head,
+		Phase:       string(idxFin.Phase),
+	}
+	finAckWire, err := encode(Envelope{
+		Kind:         kindAck,
+		ProtocolID:   pubAckSpec.AccordID,
+		Ack:          &finAck,
+		AckSignature: nex.Sign(aliceID, ackSignDomain, finAck),
+		Sender:       alicePub,
+		CommandHash:  finAck.CommandHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accDir := filepath.Join(ackErrDir, "sb.accords")
+	accEntries, err := os.ReadDir(accDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptedAcc := false
+	for _, ent := range accEntries {
+		name := ent.Name()
+		if ent.IsDir() || strings.HasPrefix(name, ".") || strings.Contains(name, "profile") {
+			continue
+		}
+		p := filepath.Join(accDir, name)
+		raw, rerr := os.ReadFile(p)
+		if rerr == nil && len(raw) > 8 && !strings.Contains(name, "marker") {
+			raw[len(raw)-1] ^= 0xff
+			if werr := os.WriteFile(p, raw, 0600); werr != nil {
+				t.Fatal(werr)
+			}
+			corruptedAcc = true
+		}
+	}
+	if !corruptedAcc {
+		t.Fatalf("expected accord checkpoint file in %s", accDir)
+	}
+	if _, _, err := sB.IncomingWithAck(finAckWire, alicePub); err == nil || errors.Is(err, adapter.ErrForeign) {
+		t.Fatalf("incomingAckLocked with corrupted .accords err=%v, want non-ErrForeign store error", err)
 	}
 }

@@ -101,6 +101,8 @@ func (s *Session) incomingAckLocked(env Envelope) error {
 			return adapter.ErrForeign
 		}
 		return s.markPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
+	} else if !errors.Is(err, nex.ErrNotFound) {
+		return err
 	}
 	if s.accords != nil {
 		if ab, err := s.accords.ExportBundle(env.ProtocolID); err == nil {
@@ -110,6 +112,8 @@ func (s *Session) incomingAckLocked(env Envelope) error {
 				}
 				return s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
 			}
+		} else if !errors.Is(err, nex.ErrNotFound) {
+			return err
 		}
 	}
 	if pb, err := s.loadPublicAccordBundleLocked(env.ProtocolID); err == nil {
@@ -117,6 +121,8 @@ func (s *Session) incomingAckLocked(env Envelope) error {
 			return adapter.ErrForeign
 		}
 		return s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	if s.v3 != nil {
 		if handled, err := s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack); handled || err != nil {
@@ -127,7 +133,7 @@ func (s *Session) incomingAckLocked(env Envelope) error {
 		if raw, err := s.handoffs.Read("handoff_" + env.ProtocolID); err == nil {
 			var h nex.TaskHandoffV3
 			if decErr := nex.DecodeStrictJSON(raw, nex.MaxWireBundleBytes, &h); decErr != nil {
-				return adapter.ErrForeign
+				return decErr
 			}
 			var ackProto, ackCmd, ackHead, ackPhase string
 			if env.Ack != nil {
@@ -149,6 +155,8 @@ func (s *Session) incomingAckLocked(env Envelope) error {
 				return mapSessionErr(res.Err, adapter.ErrForeign)
 			}
 			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	return adapter.ErrForeign

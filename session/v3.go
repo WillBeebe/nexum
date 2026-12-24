@@ -1487,7 +1487,7 @@ func (s *Session) incomingTwoPhaseProposeLocked(env Envelope, rawPlain []byte) (
 		return nil, adapter.ErrForeign
 	}
 	for _, existing := range st.Bundle.Proposals {
-		if existing.ProposalSeq == prop.ProposalSeq && existing.Option.ID == prop.Option.ID && bytes.Equal(existing.Signature, prop.Signature) {
+		if exHash, herr := hashV3Object(nex.TwoPhaseProposalSignDomain, existing); herr == nil && exHash == cmdHash {
 			return s.ackAndSignV3Locked(env.ProtocolID, env.Sender.ID(), env.CommandHash, cmdHash, string(st.Phase))
 		}
 	}
@@ -1829,7 +1829,7 @@ func (s *Session) applyVerifiedThresholdPartialLocked(st *TwoPhaseAccordState, s
 		pAuthActor = partial.AuthorityActor
 		pAggDigest = partial.AggregateDigest
 		pSigTag = sigTag(partial.Signature)
-		if spec.ThresholdPublicKey != nil && st.Bundle.Freeze != nil && st.Phase != nex.TwoPhaseTallied {
+		if spec.ThresholdPublicKey != nil && st.Bundle.Freeze != nil {
 			verifyErr = nex.VerifyTwoPhaseThresholdPartial(spec.ThresholdPublicKey, spec.ThresholdAuthorities, snap, *partial)
 		}
 	}

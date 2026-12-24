@@ -1424,27 +1424,6 @@ export pure fn validate_v3_apply_ballot(req: V3BallotValidateReq) -> Result<Bool
   if !req.has_freeze || !req.phase.eq("sealed_voting") then
     return Err("ErrTwoPhasePhase")
   end
-  let bn: UInt64 = req.existing_ballots.len()
-  let dup_code: Int64 = repeat max_iters 260 with i: UInt64 = 0u64
-    let idx: UInt64 = i
-    if idx >= bn then
-      break 0i64
-    end
-    let ex: V3BallotMeta = req.existing_ballots.get(idx).unwrap_or(V3BallotMeta { voter_id: "", cast_at: 0i64, sig_tag: "" })
-    if ex.voter_id.eq(req.voter_id) then
-      if ex.cast_at == req.cast_at && ex.sig_tag.eq(req.sig_tag) then
-        break 1i64
-      end
-      break 2i64
-    end
-    continue(idx + 1u64)
-  end
-  if dup_code == 1i64 then
-    return Ok(true)
-  end
-  if dup_code == 2i64 then
-    return Err("ErrTwoPhaseEquivocation")
-  end
   if !req.accord_id.eq(req.spec_accord_id) || req.cast_at <= 0i64 || req.cast_at < req.freeze_ts || !is_valid_64_hex(req.rationale_hash) then
     return Err("ErrTwoPhaseBallot")
   end
@@ -1457,7 +1436,7 @@ export pure fn validate_v3_apply_ballot(req: V3BallotValidateReq) -> Result<Bool
   if !req.sig_ok then
     return Err("ErrTwoPhaseSignature")
   end
-  if req.options.len() != (req.freeze_options_count as UInt64) then
+  if req.freeze_options_count < 0i64 || req.options.len() != (req.freeze_options_count as UInt64) then
     return Err("ErrTwoPhaseFreezeMismatch")
   end
   let on: UInt64 = req.options.len()
@@ -1489,6 +1468,27 @@ export pure fn validate_v3_apply_ballot(req: V3BallotValidateReq) -> Result<Bool
   end
   if req.ballot_mode.eq("single_choice") && !req.single_choice_proof_nxor then
     return Err("ErrTwoPhaseBallot")
+  end
+  let bn: UInt64 = req.existing_ballots.len()
+  let dup_code: Int64 = repeat max_iters 260 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= bn then
+      break 0i64
+    end
+    let ex: V3BallotMeta = req.existing_ballots.get(idx).unwrap_or(V3BallotMeta { voter_id: "", cast_at: 0i64, sig_tag: "" })
+    if ex.voter_id.eq(req.voter_id) then
+      if ex.cast_at == req.cast_at && ex.sig_tag.eq(req.sig_tag) then
+        break 1i64
+      end
+      break 2i64
+    end
+    continue(idx + 1u64)
+  end
+  if dup_code == 1i64 then
+    return Ok(true)
+  end
+  if dup_code == 2i64 then
+    return Err("ErrTwoPhaseEquivocation")
   end
   Ok(false)
 end
@@ -1565,6 +1565,9 @@ export pure fn validate_v3_apply_threshold_partial(req: V3ThresholdPartialValida
   end
   if req.phase.eq("tallied") then
     if req.has_partial then
+      if !req.partial_verify_ok then
+        return Err("ErrThresholdPartialProof")
+      end
       let dup: Int64 = scan_partial_dup(req.existing_partials, req.partial_auth_index, req.partial_auth_actor, req.partial_agg_digest, req.partial_sig_tag)
       if dup == 1i64 then
         return Ok("noop")
@@ -1938,5 +1941,36 @@ export pure fn sample_sessioncore_lifecycle(_tick: Int64) -> Bool
   })
   let pub_live_err: Bool = match validate_public_accord_live_bundle(false, 1i64, 0i64, false) Ok(_) -> false Err(_) -> true end
   let ho_new: Bool = match check_handoff_bytes_match(false, false) Ok(w) -> w Err(_) -> false end
-  pfx_ok && !ack_step1_stale && ack_step1_ok && nxor_ok && vm.threshold_required == 2i64 && vm.winning_option_id.eq("opt-b") && pub_live_err && ho_new
+  let hex64: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let bal_forged_sig: Bool = match validate_v3_apply_ballot(V3BallotValidateReq {
+    has_freeze: true, phase: "sealed_voting", accord_id: "a1", spec_accord_id: "a1",
+    voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1", freeze_ts: 120i64,
+    rationale_hash: hex64, spec_digest: hex64, st_spec_digest: hex64,
+    freeze_commitment_digest: hex64, st_freeze_commitment_digest: hex64,
+    ctx_digest: hex64, expected_ctx_digest: hex64,
+    voter_allowed: true, voter_participant: true, sig_ok: false,
+    ballot_mode: "single_choice", single_choice_proof_len: 8i64, single_choice_proof_nxor: true,
+    freeze_options_count: 1i64,
+    existing_ballots: [V3BallotMeta { voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1" }],
+    options: [V3BallotOptMeta {
+      expected_id: "opt-a", got_id: "opt-a", dissent_rand_empty: true,
+      approve_proof_ok: true, dissent_proof_ok: true, exclusive_proof_ok: true
+    }]
+  }) Ok(_) -> false Err(code) -> code.eq("ErrTwoPhaseSignature") end
+  let bal_replay_ok: Bool = match validate_v3_apply_ballot(V3BallotValidateReq {
+    has_freeze: true, phase: "sealed_voting", accord_id: "a1", spec_accord_id: "a1",
+    voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1", freeze_ts: 120i64,
+    rationale_hash: hex64, spec_digest: hex64, st_spec_digest: hex64,
+    freeze_commitment_digest: hex64, st_freeze_commitment_digest: hex64,
+    ctx_digest: hex64, expected_ctx_digest: hex64,
+    voter_allowed: true, voter_participant: true, sig_ok: true,
+    ballot_mode: "single_choice", single_choice_proof_len: 8i64, single_choice_proof_nxor: true,
+    freeze_options_count: 1i64,
+    existing_ballots: [V3BallotMeta { voter_id: "bob", cast_at: 130i64, sig_tag: "x:s1" }],
+    options: [V3BallotOptMeta {
+      expected_id: "opt-a", got_id: "opt-a", dissent_rand_empty: true,
+      approve_proof_ok: true, dissent_proof_ok: true, exclusive_proof_ok: true
+    }]
+  }) Ok(idem) -> idem Err(_) -> false end
+  pfx_ok && !ack_step1_stale && ack_step1_ok && nxor_ok && vm.threshold_required == 2i64 && vm.winning_option_id.eq("opt-b") && pub_live_err && ho_new && bal_forged_sig && bal_replay_ok
 end

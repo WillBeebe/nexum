@@ -248,6 +248,7 @@ func (s *Session) putVerifiedAccordLocked(bundle nex.V3AccordExportBundle, sodCt
 	if err != nil {
 		return nex.AccordV3DerivedIndex{}, nil, err
 	}
+	delete(s.publicLive, accordID)
 	exportCopy := bundle
 	raw, err := encode(Envelope{
 		Kind:         kindAccordExport,
@@ -430,6 +431,14 @@ func (s *Session) incomingPublicAccordOpenLocked(env Envelope, rawPlain []byte) 
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		return nil, lerr
 	} else {
+		if idx, verr := s.accords.View(spec.AccordID); verr == nil {
+			if idx.SpecDigest != specDigest {
+				return nil, adapter.ErrConflict
+			}
+			return nil, nex.ErrPublicAccordV3Phase
+		} else if !errors.Is(verr, nex.ErrNotFound) {
+			return nil, verr
+		}
 		if err := s.savePublicAccordBundleLocked(acc.Bundle()); err != nil {
 			return nil, err
 		}
@@ -547,19 +556,45 @@ func (s *Session) incomingAccordExportLocked(env Envelope, rawPlain []byte) ([]b
 	if !publicSliceHasID(participants, s.self.ID()) || !publicSliceHasID(participants, env.Sender.ID()) {
 		return nil, adapter.ErrForeign
 	}
-	idx, err := s.accords.PutVerified(*env.AccordExport, s.accordAuth.SoDContext)
+	rawBytes, err := nex.EncodeV3AccordExportBundleCanonical(*env.AccordExport)
 	if err != nil {
 		return nil, err
 	}
-	if idx.Head != env.CommandHash {
+	strictBundle, err := nex.DecodeV3AccordExportBundleStrict(rawBytes)
+	if err != nil {
+		return nil, err
+	}
+	res, err := nex.VerifyV3AccordBundle(strictBundle, "", "", s.accordAuth.SoDContext)
+	if err != nil {
+		return nil, err
+	}
+	if res.AccordID != env.ProtocolID || res.Head != env.CommandHash {
 		return nil, adapter.ErrForeign
 	}
-	if env.AccordExport.Public != nil {
-		if err := s.savePublicAccordBundleLocked(*env.AccordExport.Public); err != nil {
+	if existingRaw, eerr := s.accords.ExportSignedBytes(accordID); eerr == nil {
+		if !bytes.Equal(existingRaw, rawBytes) {
+			exIdx, verr := s.accords.View(accordID)
+			if verr != nil {
+				return nil, verr
+			}
+			if exIdx.Phase != nex.AccordPhaseOpen {
+				return nil, nex.ErrOperationConflict
+			}
+		}
+	} else if !errors.Is(eerr, nex.ErrNotFound) {
+		return nil, eerr
+	}
+	if strictBundle.Public != nil {
+		if err := s.savePublicAccordBundleLocked(*strictBundle.Public); err != nil {
 			return nil, err
 		}
 		delete(s.publicLive, accordID)
 	}
+	idx, err := s.accords.PutVerified(strictBundle, s.accordAuth.SoDContext)
+	if err != nil {
+		return nil, err
+	}
+	delete(s.publicLive, accordID)
 	if err := s.recordAccordStepLocked(accordID, participants, "__accord_export__", idx.Head, rawPlain, idx.Head, string(idx.Phase)); err != nil {
 		return nil, err
 	}
@@ -688,6 +723,14 @@ func (s *Session) loadPublicAccordBundleLocked(accordID string) (nex.PublicAccor
 }
 
 func (s *Session) loadPublicAccordLiveLocked(accordID string) (*nex.PublicAccordV3, error) {
+	if s.accords != nil {
+		if _, verr := s.accords.View(accordID); verr == nil {
+			delete(s.publicLive, accordID)
+			return nil, nex.ErrPublicAccordV3Phase
+		} else if !errors.Is(verr, nex.ErrNotFound) {
+			return nil, verr
+		}
+	}
 	if live, ok := s.publicLive[accordID]; ok && live != nil {
 		if live.Bundle().Outcome != nil {
 			delete(s.publicLive, accordID)
@@ -695,13 +738,6 @@ func (s *Session) loadPublicAccordLiveLocked(accordID string) (*nex.PublicAccord
 		}
 		live.SetTrustedSoDContext(s.accordAuth.SoDContext)
 		return live, nil
-	}
-	if s.accords != nil {
-		if _, verr := s.accords.View(accordID); verr == nil {
-			return nil, nex.ErrPublicAccordV3Phase
-		} else if !errors.Is(verr, nex.ErrNotFound) {
-			return nil, verr
-		}
 	}
 	bundle, err := s.loadPublicAccordBundleLocked(accordID)
 	if err != nil {
