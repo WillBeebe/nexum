@@ -8,9 +8,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 )
 
 func (c *SQLCoordinator) initSchemaAndRow(ctx context.Context) error {
@@ -115,37 +115,36 @@ func (c *SQLCoordinator) sealToken(generation uint64, ownerID string, token []by
 }
 
 func (c *SQLCoordinator) openToken(row sqlLeaseRow) ([]byte, error) {
-	if c == nil || c.aead == nil {
-		return nil, ErrCorrupt
+	var nonceLen, overhead int64
+	var hdrMatch bool
+	if c != nil && c.aead != nil {
+		nonceLen = int64(c.aead.NonceSize())
+		overhead = int64(c.aead.Overhead())
+		if len(row.sealedToken) >= len(vaultHeader) {
+			hdrMatch = string(row.sealedToken[:len(vaultHeader)]) == vaultHeader
+		}
 	}
-	n := c.aead.NonceSize()
-	if len(row.sealedToken) < len(vaultHeader)+n+c.aead.Overhead() {
-		return nil, ErrCorrupt
+	if err := w5(ErrCorrupt).unit(adapterw5.TrySqlSealedTokenPrecheck(
+		c == nil || c.aead == nil, int64(len(row.sealedToken)),
+		int64(len(vaultHeader)), nonceLen, overhead, hdrMatch,
+	)); err != nil {
+		return nil, err
 	}
-	if string(row.sealedToken[:len(vaultHeader)]) != vaultHeader {
-		return nil, ErrVersion
-	}
+	n := int(nonceLen)
 	nonce := row.sealedToken[len(vaultHeader) : len(vaultHeader)+n]
 	ct := row.sealedToken[len(vaultHeader)+n:]
 	plain, err := c.aead.Open(nil, nonce, ct, c.tokenAAD(row.generation, row.ownerID))
 	if err != nil {
 		return nil, ErrCorrupt
 	}
-	if row.generation == 0 {
-		if len(plain) != 0 || len(row.tokenSHA256) != 0 {
-			clear(plain)
-			return nil, ErrCorrupt
-		}
-		return plain, nil
+	var hashMatch bool
+	if row.generation != 0 && len(plain) == 32 && len(row.tokenSHA256) == 32 {
+		sum := sha256.Sum256(plain)
+		hashMatch = subtle.ConstantTimeCompare(sum[:], row.tokenSHA256) == 1
 	}
-	if len(plain) != 32 || len(row.tokenSHA256) != 32 {
+	if err := w5(ErrCorrupt).unit(adapterw5.TrySqlOpenedTokenCheck(row.generation, int64(len(plain)), int64(len(row.tokenSHA256)), hashMatch)); err != nil {
 		clear(plain)
-		return nil, ErrCorrupt
-	}
-	sum := sha256.Sum256(plain)
-	if subtle.ConstantTimeCompare(sum[:], row.tokenSHA256) != 1 {
-		clear(plain)
-		return nil, ErrCorrupt
+		return nil, err
 	}
 	return plain, nil
 }
@@ -221,11 +220,13 @@ func (c *SQLCoordinator) scanRow(s sqlRowScanner) (sqlLeaseRow, error) {
 		row.checkpointSet = cpSetInt != 0
 		row.fenceProof = proofInt != 0
 	}
-	if gen < 0 || cpGen < 0 {
-		return sqlLeaseRow{}, ErrCorrupt
+	bRes, fErr := adapterw5.TrySqlRowScanValidate(gen, cpGen)
+	bounds, err := unwrapW5(bRes, fErr, ErrCorrupt)
+	if err != nil {
+		return sqlLeaseRow{}, err
 	}
-	row.generation = uint64(gen)
-	row.checkpointGen = uint64(cpGen)
+	row.generation = bounds.F0
+	row.checkpointGen = bounds.F1
 	return row, nil
 }
 
@@ -249,10 +250,20 @@ func (c *SQLCoordinator) selectRowDB(ctx context.Context) (sqlLeaseRow, error) {
 	return c.scanRow(c.db.QueryRowContext(ctx, cols+`?`, c.scope))
 }
 
+func checkSQLRowsAffected(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	return w5(ErrFenced).unit(adapterw5.TrySqlRowAffectedCheck(n))
+}
+
 func (c *SQLCoordinator) writeRowTx(ctx context.Context, tx *sql.Tx, row sqlLeaseRow) error {
 	row.version = Version
-	if row.generation > uint64(math.MaxInt64) || row.checkpointGen > uint64(math.MaxInt64) {
-		return ErrGenerationOverflow
+	bRes, fErr := adapterw5.TrySqlRowWriteBounds(row.generation, row.checkpointGen)
+	bounds, err := unwrapW5(bRes, fErr, ErrGenerationOverflow)
+	if err != nil {
+		return err
 	}
 	if err := c.validateRow(row); err != nil {
 		return err
@@ -265,13 +276,13 @@ func (c *SQLCoordinator) writeRowTx(ctx context.Context, tx *sql.Tx, row sqlLeas
 			 WHERE scope = $12`,
 			row.version,
 			row.state,
-			int64(row.generation),
+			bounds.F0,
 			row.ownerID,
 			row.tokenSHA256,
 			row.sealedToken,
 			row.admission,
 			row.checkpointSet,
-			int64(row.checkpointGen),
+			bounds.F1,
 			row.checkpointHead,
 			row.fenceProof,
 			c.scope,
@@ -279,14 +290,7 @@ func (c *SQLCoordinator) writeRowTx(ctx context.Context, tx *sql.Tx, row sqlLeas
 		if err != nil {
 			return err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return ErrFenced
-		}
-		return nil
+		return checkSQLRowsAffected(res)
 	}
 	cpInt := 0
 	if row.checkpointSet {
@@ -303,13 +307,13 @@ func (c *SQLCoordinator) writeRowTx(ctx context.Context, tx *sql.Tx, row sqlLeas
 		 WHERE scope = ?`,
 		row.version,
 		row.state,
-		int64(row.generation),
+		bounds.F0,
 		row.ownerID,
 		row.tokenSHA256,
 		row.sealedToken,
 		row.admission,
 		cpInt,
-		int64(row.checkpointGen),
+		bounds.F1,
 		row.checkpointHead,
 		proofInt,
 		c.scope,
@@ -317,14 +321,7 @@ func (c *SQLCoordinator) writeRowTx(ctx context.Context, tx *sql.Tx, row sqlLeas
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return ErrFenced
-	}
-	return nil
+	return checkSQLRowsAffected(res)
 }
 
 func (c *SQLCoordinator) withWriteTx(ctx context.Context, missingErr error, fn func(tx *sql.Tx, row sqlLeaseRow) error) error {
@@ -369,10 +366,11 @@ func (c *SQLCoordinator) withWriteTx(ctx context.Context, missingErr error, fn f
 }
 
 func (c *SQLCoordinator) mintRow(prevGen uint64, owner string) (sqlLeaseRow, Fence, error) {
-	if prevGen >= uint64(math.MaxInt64) {
-		return sqlLeaseRow{}, Fence{}, ErrGenerationOverflow
+	gRes, fErr := adapterw5.TrySqlMintNextGen(prevGen)
+	nextGen, err := unwrapW5(gRes, fErr, ErrGenerationOverflow)
+	if err != nil {
+		return sqlLeaseRow{}, Fence{}, err
 	}
-	nextGen := prevGen + 1
 	token := make([]byte, 32)
 	if _, err := rand.Read(token); err != nil {
 		return sqlLeaseRow{}, Fence{}, err

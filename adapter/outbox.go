@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -63,8 +64,16 @@ type tenantOutboxCounts struct {
 	total   int
 }
 
+func (m boxFileMeta) toF5() adapterw5.BoxMeta {
+	return adapterw5.BoxMeta{
+		Valid: m.valid, Dev: m.dev, Ino: m.ino,
+		ModSec: m.modSec, ModNsec: m.modNsec, Size: m.size,
+	}
+}
+
 func sameBoxMeta(a, b boxFileMeta) bool {
-	return a.valid && a == b
+	ok, err := adapterw5.TryOutboxSameBoxMeta(a.toF5(), b.toF5())
+	return err == nil && ok
 }
 
 // Outbox retains exact signed commands until a verified result is recorded.
@@ -148,14 +157,15 @@ func (o *Outbox) deleteIndexLocked(id string) {
 	delete(o.index, id)
 	o.totalBoxes--
 	if c, has := o.tenantCounts[old.tenant]; has {
-		c.total--
-		if !terminalOutbox(old.status) {
-			c.pending--
+		res, err := adapterw5.TryOutboxIndexDeleteDelta(int64(c.pending), int64(c.total), boundOrSentinel(old.status, 32, ""))
+		if err != nil {
+			o.countsInitialized = false
+			return
 		}
-		if c.total <= 0 {
+		if res.F2 {
 			delete(o.tenantCounts, old.tenant)
 		} else {
-			o.tenantCounts[old.tenant] = c
+			o.tenantCounts[old.tenant] = tenantOutboxCounts{pending: int(res.F0), total: int(res.F1)}
 		}
 	}
 }
@@ -167,27 +177,16 @@ func (o *Outbox) setIndexLocked(id string, meta boxFileMeta, rec itemRecord) {
 	if o.tenantCounts == nil {
 		o.tenantCounts = make(map[string]tenantOutboxCounts)
 	}
-	if old, ok := o.index[id]; ok {
-		if old.tenant == rec.Item.Tenant {
-			oldTerm := terminalOutbox(old.status)
-			newTerm := terminalOutbox(rec.Status)
-			if oldTerm != newTerm {
-				c := o.tenantCounts[old.tenant]
-				if oldTerm {
-					c.pending++
-				} else {
-					c.pending--
-				}
-				o.tenantCounts[old.tenant] = c
-			}
-			o.index[id] = cachedBoxMeta{
-				meta:    meta,
-				tenant:  rec.Item.Tenant,
-				status:  rec.Status,
-				nextTry: rec.NextTry,
-			}
-			return
-		}
+	old, hadOld := o.index[id]
+	plan, err := adapterw5.TryOutboxIndexSetPlan(
+		hadOld, hadOld && old.tenant == rec.Item.Tenant,
+		boundOrSentinel(old.status, 32, ""), boundOrSentinel(rec.Status, 32, ""),
+	)
+	if err != nil {
+		o.countsInitialized = false
+		return
+	}
+	if plan.DeleteOldFirst {
 		o.deleteIndexLocked(id)
 	}
 	o.index[id] = cachedBoxMeta{
@@ -196,12 +195,12 @@ func (o *Outbox) setIndexLocked(id string, meta boxFileMeta, rec itemRecord) {
 		status:  rec.Status,
 		nextTry: rec.NextTry,
 	}
-	o.totalBoxes++
-	c := o.tenantCounts[rec.Item.Tenant]
-	c.total++
-	if !terminalOutbox(rec.Status) {
-		c.pending++
+	if !plan.UpdateExistingSameTenant {
+		o.totalBoxes += int(plan.TotalDelta)
 	}
+	c := o.tenantCounts[rec.Item.Tenant]
+	c.total += int(plan.TotalDelta)
+	c.pending += int(plan.PendingDelta)
 	o.tenantCounts[rec.Item.Tenant] = c
 }
 
@@ -249,29 +248,44 @@ func (o *Outbox) readBoxLocked(id string) (itemRecord, boxFileMeta, error) {
 	return stored, meta, nil
 }
 
+func (o *Outbox) coherenceSnapLocked() adapterw5.CoherenceSnap {
+	return adapterw5.CoherenceSnap{
+		CountsInitialized: o.countsInitialized,
+		LastEpoch:         o.lastEpoch,
+		LastLockValid:     o.lastLockState.valid,
+		LastLockNonce:     o.lastLockState.nonce,
+		LastLockGen:       o.lastLockState.gen,
+		LastDirMeta:       o.lastDirMeta.toF5(),
+	}
+}
+
+func (o *Outbox) capturePreWriteLocked() (bool, uint64, lockState) {
+	if !o.countsInitialized {
+		return false, 0, lockState{}
+	}
+	var preEpoch uint64
+	if o.vault.dirEpoch != nil {
+		preEpoch = o.vault.dirEpoch.Load()
+	}
+	preLock, lockErr := o.vault.readLockStateLocked()
+	preDirMeta, dirErr := o.vault.dirMeta()
+	if lockErr != nil || dirErr != nil {
+		return false, 0, lockState{}
+	}
+	hit, fErr := adapterw5.TryOutboxCoherenceHit(
+		o.coherenceSnapLocked(), preEpoch, preLock.valid, preLock.nonce, preLock.gen, preDirMeta.toF5(),
+	)
+	if fErr != nil || !hit {
+		return false, 0, lockState{}
+	}
+	return true, preEpoch, preLock
+}
+
 func (o *Outbox) writeBoxLocked(id string, rec itemRecord) error {
 	// Capture pre-write coherence state BEFORE writing so calls that skip
 	// ensureSyncedLocked (Reconcile, RecordVerified) never absorb foreign writes
 	// from sibling in-process handles or sibling OS processes.
-	wasSynced := o.countsInitialized
-	var preEpoch uint64
-	var preLock lockState
-	var preDirMeta boxFileMeta
-	if wasSynced {
-		if o.vault.dirEpoch != nil {
-			preEpoch = o.vault.dirEpoch.Load()
-		}
-		var err error
-		preLock, err = o.vault.readLockStateLocked()
-		if err != nil || !preLock.valid || preLock != o.lastLockState || preEpoch != o.lastEpoch {
-			wasSynced = false
-		} else {
-			preDirMeta, err = o.vault.dirMeta()
-			if err != nil || !sameBoxMeta(preDirMeta, o.lastDirMeta) {
-				wasSynced = false
-			}
-		}
-	}
+	wasSynced, preEpoch, preLock := o.capturePreWriteLocked()
 
 	meta, err := o.vault.writeWithMeta(id, rec)
 	if err != nil {
@@ -282,28 +296,23 @@ func (o *Outbox) writeBoxLocked(id string, rec itemRecord) error {
 	o.boxWrites.Add(1)
 	o.setIndexLocked(id, meta, rec)
 
-	if !wasSynced {
-		o.countsInitialized = false
-		return nil
-	}
 	var postEpoch uint64
 	if o.vault.dirEpoch != nil {
 		postEpoch = o.vault.dirEpoch.Load()
 	}
 	postLock, lockErr := o.vault.readLockStateLocked()
-	if postEpoch != preEpoch+1 ||
-		lockErr != nil || !postLock.valid ||
-		postLock.nonce != preLock.nonce || postLock.gen != preLock.gen+1 {
+	dm, derr := o.vault.dirMeta()
+	keep, fErr := adapterw5.TryOutboxCoherenceAfterBoxWrite(
+		wasSynced, preEpoch, postEpoch, preLock.valid, preLock.nonce, preLock.gen,
+		lockErr == nil && postLock.valid, postLock.nonce, postLock.gen, derr == nil,
+	)
+	if fErr != nil || !keep {
 		o.countsInitialized = false
 		return nil
 	}
-	if dm, derr := o.vault.dirMeta(); derr == nil {
-		o.lastEpoch = postEpoch
-		o.lastLockState = postLock
-		o.lastDirMeta = dm
-	} else {
-		o.countsInitialized = false
-	}
+	o.lastEpoch = postEpoch
+	o.lastLockState = postLock
+	o.lastDirMeta = dm
 	return nil
 }
 
@@ -340,10 +349,10 @@ func (o *Outbox) ensureSyncedLocked() error {
 		o.countsInitialized = false
 		return err
 	}
-	if o.countsInitialized &&
-		curEpoch == o.lastEpoch &&
-		lockErr == nil && curLock.valid && curLock == o.lastLockState &&
-		sameBoxMeta(curDirMeta, o.lastDirMeta) {
+	hit, fErr := adapterw5.TryOutboxCoherenceHit(
+		o.coherenceSnapLocked(), curEpoch, lockErr == nil && curLock.valid, curLock.nonce, curLock.gen, curDirMeta.toF5(),
+	)
+	if fErr == nil && hit {
 		return nil
 	}
 	o.countsInitialized = false
@@ -374,9 +383,12 @@ func (o *Outbox) ensureSyncedLocked() error {
 	}
 	postLock, postLockErr := o.vault.readLockStateLocked()
 	postDirMeta, postDirErr := o.vault.dirMeta()
-	if postEpoch == curEpoch &&
-		postLockErr == nil && postLock.valid && postLock == scanLock &&
-		postDirErr == nil && sameBoxMeta(postDirMeta, curDirMeta) {
+	okSync, fErr := adapterw5.TryOutboxCoherenceAfterScan(
+		scanLock.valid, scanLock.nonce, scanLock.gen, curEpoch, postEpoch,
+		postLockErr == nil && postLock.valid, postLock.nonce, postLock.gen,
+		curDirMeta.toF5(), postDirMeta.toF5(),
+	)
+	if fErr == nil && postDirErr == nil && okSync {
 		o.lastEpoch = curEpoch
 		o.lastLockState = scanLock
 		o.lastDirMeta = curDirMeta
@@ -415,11 +427,12 @@ func (o *Outbox) setStopped(stopped bool) {
 func (o *Outbox) syncStoppedFromGate(stopped bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.stopUnpersisted && !stopped {
+	if next, err := adapterw5.TryOutboxSyncStoppedFromGate(o.stopped, o.stopUnpersisted, stopped); err == nil {
+		o.stopped = next.F0
+		o.stopUnpersisted = next.F1
+	} else {
 		o.stopped = true
-		return
 	}
-	o.stopped = stopped
 }
 
 // setStoppedDurable records a stop/resume that was written to the durable gate.
@@ -462,10 +475,7 @@ func (o *Outbox) StopAdmission() error {
 	})
 }
 
-// SealAdmission durably stops new Enqueue calls at the given fence generation.
-// Any process opening or copying this vault observes ErrAdmissionStopped on
-// Enqueue until ResumeAdmission succeeds at or above generation.
-func (o *Outbox) SealAdmission(generation uint64) error {
+func (o *Outbox) setAdmissionGate(isSeal bool, generation uint64) error {
 	if o == nil || o.vault == nil {
 		return ErrItem
 	}
@@ -476,49 +486,43 @@ func (o *Outbox) SealAdmission(generation uint64) error {
 		if err != nil {
 			return err
 		}
-		if generation < gate.Generation {
-			if exists {
-				o.syncStoppedFromGate(gate.Stopped)
-			}
+		o.mu.Lock()
+		curStopped, curUnpersisted := o.stopped, o.stopUnpersisted
+		o.mu.Unlock()
+		step, fErr := adapterw5.TryOutboxAdmissionSealOrResume(
+			isSeal, curStopped, curUnpersisted, gate.Stopped, gate.Generation, exists, generation,
+		)
+		if fErr != nil {
 			return ErrActivation
 		}
-		gate.Stopped = true
-		gate.Generation = generation
+		if !step.Ok {
+			o.mu.Lock()
+			o.stopped = step.NextInprocStopped
+			o.stopUnpersisted = step.NextUnpersisted
+			o.mu.Unlock()
+			return mapAdapterErr(step.ErrCode, ErrActivation)
+		}
+		gate.Stopped = step.NextGateStopped
+		gate.Generation = step.NextGateGen
 		if err := o.writeAdmissionGateLocked(gate); err != nil {
 			return err
 		}
-		o.setStoppedDurable(true)
+		o.setStoppedDurable(step.NextInprocStopped)
 		return nil
 	})
+}
+
+// SealAdmission durably stops new Enqueue calls at the given fence generation.
+// Any process opening or copying this vault observes ErrAdmissionStopped on
+// Enqueue until ResumeAdmission succeeds at or above generation.
+func (o *Outbox) SealAdmission(generation uint64) error {
+	return o.setAdmissionGate(true, generation)
 }
 
 // ResumeAdmission reopens admission at generation, refusing any generation
 // older than the durable gate generation.
 func (o *Outbox) ResumeAdmission(generation uint64) error {
-	if o == nil || o.vault == nil {
-		return ErrItem
-	}
-	o.admissionMu.Lock()
-	defer o.admissionMu.Unlock()
-	return o.withLock(func() error {
-		gate, exists, err := o.readAdmissionGateLocked()
-		if err != nil {
-			return err
-		}
-		if generation < gate.Generation {
-			if exists {
-				o.syncStoppedFromGate(gate.Stopped)
-			}
-			return ErrActivation
-		}
-		gate.Stopped = false
-		gate.Generation = generation
-		if err := o.writeAdmissionGateLocked(gate); err != nil {
-			return err
-		}
-		o.setStoppedDurable(false)
-		return nil
-	})
+	return o.setAdmissionGate(false, generation)
 }
 
 // AdmissionSealed reports whether admission is stopped and the persisted gate
@@ -552,62 +556,43 @@ func (o *Outbox) AdmissionSealed() (bool, uint64, error) {
 func (o *Outbox) readAdmissionGateLocked() (admissionGateRecord, bool, error) {
 	var gate admissionGateRecord
 	err := o.vault.readNamed(admissionGateFile, admissionGateAAD, &gate)
-	if errors.Is(err, ErrNotFound) {
-		return admissionGateRecord{Version: Version}, false, nil
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return admissionGateRecord{}, false, err
 	}
+	gRes, fErr := adapterw5.TryOutboxValidateAdmissionGate(errors.Is(err, ErrNotFound), int64(gate.Version))
+	exists, err := unwrapW5(gRes, fErr, ErrVersion)
 	if err != nil {
 		return admissionGateRecord{}, false, err
 	}
-	if gate.Version != Version {
-		return admissionGateRecord{}, false, ErrVersion
+	if !exists {
+		return admissionGateRecord{Version: Version}, false, nil
 	}
 	return gate, true, nil
 }
 
 func (o *Outbox) writeAdmissionGateLocked(gate admissionGateRecord) error {
-	wasSynced := o.countsInitialized
-	var preEpoch uint64
-	var preLock lockState
-	var preDirMeta boxFileMeta
-	if wasSynced {
-		if o.vault.dirEpoch != nil {
-			preEpoch = o.vault.dirEpoch.Load()
-		}
-		var err error
-		preLock, err = o.vault.readLockStateLocked()
-		if err != nil || !preLock.valid || preLock != o.lastLockState || preEpoch != o.lastEpoch {
-			wasSynced = false
-		} else {
-			preDirMeta, err = o.vault.dirMeta()
-			if err != nil || !sameBoxMeta(preDirMeta, o.lastDirMeta) {
-				wasSynced = false
-			}
-		}
-	}
+	wasSynced, preEpoch, preLock := o.capturePreWriteLocked()
 
 	gate.Version = Version
 	if err := o.vault.writeNamed(admissionGateFile, admissionGateAAD, gate); err != nil {
 		o.countsInitialized = false
 		return err
 	}
-	if !wasSynced {
-		o.countsInitialized = false
-		return nil
-	}
 	var postEpoch uint64
 	if o.vault.dirEpoch != nil {
 		postEpoch = o.vault.dirEpoch.Load()
 	}
 	postLock, lockErr := o.vault.readLockStateLocked()
-	if postEpoch != preEpoch || lockErr != nil || !postLock.valid || postLock != preLock {
+	dm, derr := o.vault.dirMeta()
+	keep, fErr := adapterw5.TryOutboxCoherenceAfterGateWrite(
+		wasSynced, preEpoch, postEpoch, preLock.valid, preLock.nonce, preLock.gen,
+		lockErr == nil && postLock.valid, postLock.nonce, postLock.gen, derr == nil,
+	)
+	if fErr != nil || !keep {
 		o.countsInitialized = false
 		return nil
 	}
-	if dm, derr := o.vault.dirMeta(); derr == nil {
-		o.lastDirMeta = dm
-	} else {
-		o.countsInitialized = false
-	}
+	o.lastDirMeta = dm
 	return nil
 }
 
@@ -647,16 +632,13 @@ func (o *Outbox) Enqueue(item OutboundItem) error {
 					return err
 				}
 				o.setIndexLocked(id, existingMeta, existing)
-				if existing.Item.Tenant != item.Tenant {
-					return ErrTenant
-				}
-				if !bytes.Equal(existing.Item.SignedObject, item.SignedObject) ||
-					existing.Item.AgreementID != item.AgreementID ||
-					existing.Item.Destination != item.Destination ||
-					existing.Item.Kind != item.Kind {
-					return ErrConflict
-				}
-				return nil
+				return w5(ErrConflict).unit(adapterw5.TryOutboxEnqueueExistingCheck(
+					existing.Item.Tenant == item.Tenant,
+					bytes.Equal(existing.Item.SignedObject, item.SignedObject),
+					existing.Item.AgreementID == item.AgreementID,
+					existing.Item.Destination == item.Destination,
+					existing.Item.Kind == item.Kind,
+				))
 			}
 			if err != ErrNotFound {
 				return err
@@ -701,11 +683,18 @@ func (o *Outbox) Get(tenant, operationID string) (RecordedItem, error) {
 	return rec, err
 }
 
-func (o *Outbox) Due(tenant string) ([]RecordedItem, error) {
+func (o *Outbox) scanTenantItems(tenant string, dueOnly bool, now time.Time) ([]RecordedItem, error) {
 	if err := validateID(tenant); err != nil {
 		return nil, err
 	}
-	now := o.clock()
+	match := func(entryTenant, status string, nextTry time.Time) bool {
+		if dueOnly {
+			ok, err := adapterw5.TryOutboxIsDue(entryTenant == tenant, boundOrSentinel(status, 32, ""), nextTry.IsZero(), now.Before(nextTry))
+			return err == nil && ok
+		}
+		ok, err := adapterw5.TryOutboxIsUnresolved(entryTenant == tenant, boundOrSentinel(status, 32, ""))
+		return err == nil && ok
+	}
 	var out []RecordedItem
 	err := o.withLock(func() error {
 		o.countsInitialized = false
@@ -726,10 +715,7 @@ func (o *Outbox) Due(tenant string) ([]RecordedItem, error) {
 			if err != nil {
 				return err
 			}
-			if meta.tenant != tenant || terminalOutbox(meta.status) {
-				continue
-			}
-			if !meta.nextTry.IsZero() && now.Before(meta.nextTry) {
+			if !match(meta.tenant, meta.status, meta.nextTry) {
 				continue
 			}
 			var stored itemRecord
@@ -745,10 +731,7 @@ func (o *Outbox) Due(tenant string) ([]RecordedItem, error) {
 					return err
 				}
 				o.setIndexLocked(id, readMeta, stored)
-				if stored.Item.Tenant != tenant || terminalOutbox(stored.Status) {
-					continue
-				}
-				if !stored.NextTry.IsZero() && now.Before(stored.NextTry) {
+				if !match(stored.Item.Tenant, stored.Status, stored.NextTry) {
 					continue
 				}
 			}
@@ -760,10 +743,12 @@ func (o *Outbox) Due(tenant string) ([]RecordedItem, error) {
 		}
 		postLock, postLockErr := o.vault.readLockStateLocked()
 		postDirMeta, postDirErr := o.vault.dirMeta()
-		if scanLockErr == nil && scanLock.valid &&
-			postEpoch == scanEpoch &&
-			postLockErr == nil && postLock.valid && postLock == scanLock &&
-			scanDirErr == nil && postDirErr == nil && sameBoxMeta(postDirMeta, scanDirMeta) {
+		okSync, fErr := adapterw5.TryOutboxCoherenceAfterScan(
+			scanLockErr == nil && scanLock.valid, scanLock.nonce, scanLock.gen, scanEpoch, postEpoch,
+			postLockErr == nil && postLock.valid, postLock.nonce, postLock.gen,
+			scanDirMeta.toF5(), postDirMeta.toF5(),
+		)
+		if fErr == nil && scanDirErr == nil && postDirErr == nil && okSync {
 			o.lastEpoch = scanEpoch
 			o.lastLockState = scanLock
 			o.lastDirMeta = scanDirMeta
@@ -774,70 +759,12 @@ func (o *Outbox) Due(tenant string) ([]RecordedItem, error) {
 	return out, err
 }
 
-func (o *Outbox) Unresolved(tenant string) ([]RecordedItem, error) {
-	if err := validateID(tenant); err != nil {
-		return nil, err
-	}
-	var out []RecordedItem
-	err := o.withLock(func() error {
-		o.countsInitialized = false
-		scanLock, scanLockErr := o.vault.ensureLockStateLocked()
-		var scanEpoch uint64
-		if o.vault.dirEpoch != nil {
-			scanEpoch = o.vault.dirEpoch.Load()
-		}
-		scanDirMeta, scanDirErr := o.vault.dirMeta()
+func (o *Outbox) Due(tenant string) ([]RecordedItem, error) {
+	return o.scanTenantItems(tenant, true, o.clock())
+}
 
-		ids, err := o.vault.listIDs()
-		if err != nil {
-			return err
-		}
-		o.pruneIndexLocked(ids)
-		for _, id := range ids {
-			meta, loaded, err := o.metaForIDLocked(id)
-			if err != nil {
-				return err
-			}
-			if meta.tenant != tenant || meta.status == StatusResolved {
-				continue
-			}
-			var stored itemRecord
-			if loaded != nil {
-				stored = *loaded
-			} else {
-				var readMeta boxFileMeta
-				stored, readMeta, err = o.readBoxLocked(id)
-				if err != nil {
-					return err
-				}
-				if err = validateStored(stored); err != nil {
-					return err
-				}
-				o.setIndexLocked(id, readMeta, stored)
-				if stored.Item.Tenant != tenant || stored.Status == StatusResolved {
-					continue
-				}
-			}
-			out = append(out, recorded(stored))
-		}
-		var postEpoch uint64
-		if o.vault.dirEpoch != nil {
-			postEpoch = o.vault.dirEpoch.Load()
-		}
-		postLock, postLockErr := o.vault.readLockStateLocked()
-		postDirMeta, postDirErr := o.vault.dirMeta()
-		if scanLockErr == nil && scanLock.valid &&
-			postEpoch == scanEpoch &&
-			postLockErr == nil && postLock.valid && postLock == scanLock &&
-			scanDirErr == nil && postDirErr == nil && sameBoxMeta(postDirMeta, scanDirMeta) {
-			o.lastEpoch = scanEpoch
-			o.lastLockState = scanLock
-			o.lastDirMeta = scanDirMeta
-			o.countsInitialized = true
-		}
-		return nil
-	})
-	return out, err
+func (o *Outbox) Unresolved(tenant string) ([]RecordedItem, error) {
+	return o.scanTenantItems(tenant, false, time.Time{})
 }
 
 // ReconcileDue resubmits only when backoff has elapsed. Explicit Reconcile
@@ -896,7 +823,7 @@ func (o *Outbox) reconcile(tenant, operationID string, auth Authority, enforceDu
 		got, err := auth.Apply(stored.Item)
 		stored.Attempts++
 		stored.NextTry = o.clock().Add(backoff(stored.Item.Retry, stored.Attempts))
-		rk, _ := boundUTF8(string(got.Kind), 32)
+		rk := boundOrSentinel(string(got.Kind), 32, "")
 		isConflict := err == ErrConflict || errors.Is(err, nex.ErrOperationConflict)
 		dec, fErr := adaptercore.TryOutboxReconcileOutcome(err != nil, isConflict, rk, got.Definitive, err == nil && validCandidate(stored.Item, got))
 		if fErr != nil {
@@ -950,23 +877,14 @@ func (o *Outbox) RecordVerified(tenant, operationID string, resp AuthenticatedRe
 			return err
 		}
 		o.setIndexLocked(id, info, stored)
-		if stored.Item.Tenant != tenant || resp.Tenant != tenant {
-			return ErrTenant
-		}
-		if resp.AgreementID != stored.Item.AgreementID || resp.RequestID != stored.Item.OperationID {
-			return ErrForeign
-		}
-		if resp.CommandHash != CommandHash(stored.Item.SignedObject) {
-			return ErrForeign
-		}
-		if resp.Error != "" || resp.Version != Version || resp.Kind != ResultAgreement {
-			return ErrResponse
-		}
-		if !responseMatchesKind(stored.Item.Kind, resp) {
-			return ErrResponse
-		}
-		if err := VerifyResponse(authority, resp, signature); err != nil {
-			return ErrResponse
+		if err := w5(ErrResponse).unit(adapterw5.TryOutboxRecordVerifiedPrecheck(
+			stored.Item.Tenant == tenant, resp.Tenant == tenant,
+			resp.AgreementID == stored.Item.AgreementID, resp.RequestID == stored.Item.OperationID,
+			resp.CommandHash == CommandHash(stored.Item.SignedObject), resp.Error == "",
+			int64(resp.Version), boundOrSentinel(string(resp.Kind), 32, "__invalid__"),
+			responseMatchesKind(stored.Item.Kind, resp), VerifyResponse(authority, resp, signature) == nil,
+		)); err != nil {
+			return err
 		}
 		candMatch := stored.Candidate != nil && sameTerminal(*stored.Candidate, resp)
 		origMatch := stored.Original != nil && sameTerminal(*stored.Original, resp)
@@ -1005,7 +923,8 @@ func (o *Outbox) checkBoundsLocked(tenant string) error {
 }
 
 func validKind(kind Kind) bool {
-	return kind == KindAgreement || kind == KindProtocol || kind == KindAccord
+	ok, err := adapterw5.TryOutboxValidKind(boundOrSentinel(string(kind), 32, "__invalid__"))
+	return err == nil && ok
 }
 
 const (
@@ -1059,67 +978,56 @@ func maxAccordActionSignedObjectBytes(cmd *AccordCommandV3) int {
 }
 
 func validateItem(item OutboundItem) error {
-	if item.Version != Version || !validKind(item.Kind) {
-		return ErrItem
-	}
-	if err := validateID(item.Tenant); err != nil {
+	ik := boundOrSentinel(string(item.Kind), 32, "__invalid__")
+	allIDsOK := validateID(item.Tenant) == nil && validateID(item.AgreementID) == nil &&
+		validateID(item.OperationID) == nil && validateID(item.Destination) == nil
+	if err := w5(ErrItem).unit(adapterw5.TryOutboxValidateItemHeader(
+		int64(item.Version), ik, allIDsOK, int64(len(item.SignedObject)), int64(maxSignedObjectBytes(item.Kind)),
+	)); err != nil {
 		return err
-	}
-	if err := validateID(item.AgreementID); err != nil {
-		return err
-	}
-	if err := validateID(item.OperationID); err != nil {
-		return err
-	}
-	if err := validateID(item.Destination); err != nil {
-		return err
-	}
-	if len(item.SignedObject) == 0 || len(item.SignedObject) > maxSignedObjectBytes(item.Kind) {
-		return ErrItem
 	}
 	payload, err := DecodePayload(item.SignedObject)
 	if err != nil {
 		return err
 	}
-	if payload.Kind != item.Kind {
-		return ErrItem
-	}
+	var hasBody, opEq, agEq bool
+	var maxAction int64
 	switch item.Kind {
 	case KindAgreement:
-		if payload.Operation == nil || payload.Operation.ID != item.OperationID || payload.Operation.Command.Terms != item.AgreementID {
-			return ErrItem
+		if payload.Operation != nil {
+			hasBody = true
+			opEq = payload.Operation.ID == item.OperationID
+			agEq = payload.Operation.Command.Terms == item.AgreementID
 		}
 	case KindProtocol:
-		if payload.Protocol == nil || payload.Protocol.RequestID != item.OperationID || payload.Protocol.ProtocolID != item.AgreementID {
-			return ErrItem
-		}
-		if len(item.SignedObject) > maxProtocolActionSignedObjectBytes(payload.Protocol) {
-			return ErrItem
+		if payload.Protocol != nil {
+			hasBody = true
+			opEq = payload.Protocol.RequestID == item.OperationID
+			agEq = payload.Protocol.ProtocolID == item.AgreementID
+			maxAction = int64(maxProtocolActionSignedObjectBytes(payload.Protocol))
 		}
 	case KindAccord:
-		if payload.Accord == nil || payload.Accord.RequestID != item.OperationID || payload.Accord.AccordID != item.AgreementID {
-			return ErrItem
+		if payload.Accord != nil {
+			hasBody = true
+			opEq = payload.Accord.RequestID == item.OperationID
+			agEq = payload.Accord.AccordID == item.AgreementID
+			maxAction = int64(maxAccordActionSignedObjectBytes(payload.Accord))
 		}
-		if len(item.SignedObject) > maxAccordActionSignedObjectBytes(payload.Accord) {
-			return ErrItem
-		}
-	default:
-		return ErrItem
 	}
-	return nil
+	return w5(ErrItem).unit(adapterw5.TryOutboxValidateItemBinding(
+		ik, boundOrSentinel(string(payload.Kind), 32, "__invalid__"),
+		hasBody, opEq, agEq, int64(len(item.SignedObject)), maxAction,
+	))
 }
 
 func validCandidate(item OutboundItem, resp AuthenticatedResponse) bool {
-	if resp.Version != Version || resp.Kind != ResultAgreement || resp.Error != "" {
-		return false
-	}
-	if resp.Tenant != item.Tenant || resp.AgreementID != item.AgreementID || resp.RequestID != item.OperationID {
-		return false
-	}
-	if resp.CommandHash != CommandHash(item.SignedObject) {
-		return false
-	}
-	return responseMatchesKind(item.Kind, resp)
+	ok, err := adapterw5.TryOutboxValidCandidate(
+		int64(resp.Version), boundOrSentinel(string(resp.Kind), 32, "__invalid__"),
+		resp.Error == "", resp.Tenant == item.Tenant, resp.AgreementID == item.AgreementID,
+		resp.RequestID == item.OperationID, resp.CommandHash == CommandHash(item.SignedObject),
+		responseMatchesKind(item.Kind, resp),
+	)
+	return err == nil && ok
 }
 
 func terminalOutbox(status string) bool {
@@ -1175,13 +1083,16 @@ func responseMatchesKind(kind Kind, resp AuthenticatedResponse) bool {
 }
 
 func sameTerminal(a, b AuthenticatedResponse) bool {
-	if a.Version != b.Version || a.Tenant != b.Tenant || a.AgreementID != b.AgreementID ||
-		a.RequestID != b.RequestID || a.CommandHash != b.CommandHash || a.Kind != b.Kind ||
-		a.ReceiptHead != b.ReceiptHead || a.Phase != b.Phase || a.WorkOutcome != b.WorkOutcome ||
-		a.Error != b.Error || a.Definitive != b.Definitive || (a.Result == nil) != (b.Result == nil) {
-		return false
-	}
-	return a.Result == nil || *a.Result == *b.Result
+	strEq := a.Tenant == b.Tenant && a.AgreementID == b.AgreementID && a.RequestID == b.RequestID &&
+		a.CommandHash == b.CommandHash && a.ReceiptHead == b.ReceiptHead && a.Phase == b.Phase &&
+		a.WorkOutcome == b.WorkOutcome && a.Error == b.Error
+	resEq := a.Result == nil || b.Result == nil || *a.Result == *b.Result
+	ok, err := adapterw5.TryOutboxSameTerminal(
+		int64(a.Version), int64(b.Version), strEq,
+		boundOrSentinel(string(a.Kind), 32, "__invalid__"), boundOrSentinel(string(b.Kind), 32, "__invalid__"),
+		a.Definitive, b.Definitive, a.Result != nil, b.Result != nil, resEq,
+	)
+	return err == nil && ok
 }
 
 func recorded(s itemRecord) RecordedItem {
@@ -1189,7 +1100,7 @@ func recorded(s itemRecord) RecordedItem {
 }
 
 func statusFor(got AuthenticatedResponse, err error) string {
-	rk, _ := boundUTF8(string(got.Kind), 32)
+	rk := boundOrSentinel(string(got.Kind), 32, "")
 	isConflict := err == ErrConflict || errors.Is(err, nex.ErrOperationConflict)
 	st, fErr := adaptercore.TryOutboxStatusFor(rk, got.Definitive, isConflict)
 	if fErr != nil {

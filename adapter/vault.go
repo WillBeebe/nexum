@@ -20,6 +20,7 @@ import (
 	"weak"
 
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 )
 
 const vaultHeader = "NEXADAPT1"
@@ -105,8 +106,8 @@ type vault struct {
 }
 
 func openVault(dir string, key []byte) (*vault, error) {
-	if len(key) != 32 {
-		return nil, ErrStorageKey
+	if err := w5(ErrStorageKey).unit(adapterw5.TryVaultCheckKeyLen(int64(len(key)))); err != nil {
+		return nil, err
 	}
 	absolute, err := filepath.Abs(dir)
 	if err != nil {
@@ -120,8 +121,8 @@ func openVault(dir string, key []byte) (*vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
-		return nil, ErrStorageDir
+	if err = requirePrivateDir(info); err != nil {
+		return nil, err
 	}
 	if err = syncDir(filepath.Dir(absolute)); err != nil {
 		return nil, err
@@ -228,8 +229,11 @@ func (v *vault) writeNamed(filename, aad string, record any) error {
 }
 
 func (v *vault) writeNamedWithMeta(filename, aad string, record any) (boxFileMeta, error) {
-	if err := validateVaultFilename(filename); err != nil || aad == "" {
+	if err := validateVaultFilename(filename); err != nil {
 		return boxFileMeta{}, ErrItem
+	}
+	if err := w5(ErrItem).unit(adapterw5.TryVaultCheckWriteEnvelope(aad != "", 0, maxRecord)); err != nil {
+		return boxFileMeta{}, err
 	}
 	plain, err := json.Marshal(record)
 	if err != nil {
@@ -242,8 +246,8 @@ func (v *vault) writeNamedWithMeta(filename, aad string, record any) (boxFileMet
 	}
 	data := append([]byte(vaultHeader), nonce...)
 	data = v.aead.Seal(data, nonce, plain, []byte(aad))
-	if len(data) > maxRecord {
-		return boxFileMeta{}, errors.New("adapter: record too large")
+	if err := w5(errRecordTooLarge).unit(adapterw5.TryVaultCheckWriteEnvelope(true, int64(len(data)), maxRecord)); err != nil {
+		return boxFileMeta{}, err
 	}
 	f, err := os.CreateTemp(v.dir, ".pending-")
 	if err != nil {
@@ -317,8 +321,11 @@ func (v *vault) readNamedBytes(filename, aad string) ([]byte, error) {
 }
 
 func (v *vault) readNamedBytesWithMeta(filename, aad string) ([]byte, boxFileMeta, error) {
-	if err := validateVaultFilename(filename); err != nil || aad == "" {
+	if err := validateVaultFilename(filename); err != nil {
 		return nil, boxFileMeta{}, ErrItem
+	}
+	if err := w5(ErrItem).unit(adapterw5.TryVaultCheckWriteEnvelope(aad != "", 0, maxRecord)); err != nil {
+		return nil, boxFileMeta{}, err
 	}
 	f, err := os.Open(v.namedPath(filename))
 	if errors.Is(err, os.ErrNotExist) {
@@ -337,11 +344,9 @@ func (v *vault) readNamedBytesWithMeta(filename, aad string) ([]byte, boxFileMet
 		return nil, boxFileMeta{}, err
 	}
 	n := v.aead.NonceSize()
-	if len(data) > maxRecord || len(data) < len(vaultHeader)+n+v.aead.Overhead() {
-		return nil, boxFileMeta{}, ErrCorrupt
-	}
-	if string(data[:len(vaultHeader)]) != vaultHeader {
-		return nil, boxFileMeta{}, ErrVersion
+	hdrMatch := len(data) >= len(vaultHeader) && string(data[:len(vaultHeader)]) == vaultHeader
+	if err := w5(ErrCorrupt).unit(adapterw5.TryVaultCheckReadEnvelope(int64(len(data)), maxRecord, int64(len(vaultHeader)), int64(n), int64(v.aead.Overhead()), hdrMatch)); err != nil {
+		return nil, boxFileMeta{}, err
 	}
 	plain, err := v.aead.Open(nil, data[len(vaultHeader):len(vaultHeader)+n], data[len(vaultHeader)+n:], []byte(aad))
 	if err != nil {
@@ -402,8 +407,8 @@ func CopyPrivateDir(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if srcAbs == dstAbs {
-		return ErrStorageDir
+	if err := w5(ErrStorageDir).unit(adapterw5.TryVaultCheckCopyPaths(srcAbs == dstAbs, false, false, false, false, false)); err != nil {
+		return err
 	}
 	srcInfo, err := os.Lstat(srcAbs)
 	if err != nil {
@@ -422,30 +427,40 @@ func CopyPrivateDir(src, dst string) error {
 		if err = requirePrivateDir(dstInfo); err != nil {
 			return err
 		}
-		if os.SameFile(srcInfo, dstInfo) {
-			return ErrStorageDir
-		}
 		dstReal, rerr := filepath.EvalSymlinks(dstAbs)
 		if rerr != nil {
 			return rerr
 		}
-		if dstReal == srcReal || isSubpath(srcReal, dstReal) || isSubpath(dstReal, srcReal) {
-			return ErrStorageDir
+		sub1, serr := isSubpath(srcReal, dstReal)
+		if serr != nil {
+			return serr
+		}
+		sub2, serr := isSubpath(dstReal, srcReal)
+		if serr != nil {
+			return serr
 		}
 		dstEntries, rerr := os.ReadDir(dstAbs)
 		if rerr != nil {
 			return rerr
 		}
-		if len(dstEntries) != 0 {
-			return ErrStorageDir
+		if err := w5(ErrStorageDir).unit(adapterw5.TryVaultCheckCopyPaths(false, os.SameFile(srcInfo, dstInfo), dstReal == srcReal, sub1, sub2, len(dstEntries) != 0)); err != nil {
+			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	} else {
 		if dstParentReal, rerr := filepath.EvalSymlinks(filepath.Dir(dstAbs)); rerr == nil {
 			candDstReal := filepath.Join(dstParentReal, filepath.Base(dstAbs))
-			if candDstReal == srcReal || isSubpath(srcReal, candDstReal) || isSubpath(candDstReal, srcReal) {
-				return ErrStorageDir
+			sub1, serr := isSubpath(srcReal, candDstReal)
+			if serr != nil {
+				return serr
+			}
+			sub2, serr := isSubpath(candDstReal, srcReal)
+			if serr != nil {
+				return serr
+			}
+			if err := w5(ErrStorageDir).unit(adapterw5.TryVaultCheckCopyPaths(false, false, candDstReal == srcReal, sub1, sub2, false)); err != nil {
+				return err
 			}
 		}
 	}
@@ -455,18 +470,18 @@ func CopyPrivateDir(src, dst string) error {
 	}
 	var toCopy []string
 	for _, e := range entries {
-		name := e.Name()
-		if e.Type()&os.ModeSymlink != 0 {
+		name, ok := boundUTF8(e.Name(), 512)
+		if !ok {
 			return ErrStorageDir
 		}
-		if strings.HasSuffix(name, ".lock") {
-			continue
+		cRes, fErr := adapterw5.TryVaultClassifyCopyEntry(name, e.Type()&os.ModeSymlink != 0, e.IsDir(), e.Type().IsRegular())
+		act, err := unwrapW5(cRes, fErr, ErrStorageDir)
+		if err != nil {
+			return err
 		}
-		// A subdirectory or a temp file means this tree is not a finished flat copy.
-		if strings.HasPrefix(name, ".pending-") || e.IsDir() || !e.Type().IsRegular() {
-			return ErrStorageDir
+		if act == "copy" {
+			toCopy = append(toCopy, name)
 		}
-		toCopy = append(toCopy, name)
 	}
 	if dstInfo == nil {
 		if err = os.Mkdir(dstAbs, 0700); err != nil {
@@ -519,19 +534,24 @@ func CopyPrivateDir(src, dst string) error {
 	return nil
 }
 
-func isSubpath(parent, child string) bool {
+func isSubpath(parent, child string) (bool, error) {
 	rel, err := filepath.Rel(parent, child)
-	if err != nil || rel == "." {
-		return false
+	if err != nil {
+		return false, nil
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	rStr, ok1 := boundUTF8(rel, 8192)
+	sStr, ok2 := boundUTF8(string(filepath.Separator), 8)
+	if !ok1 || !ok2 {
+		return false, ErrStorageDir
+	}
+	sRes, fErr := adapterw5.TryVaultIsSubpath(rStr, sStr)
+	return unwrapW5(sRes, fErr, ErrStorageDir)
 }
 
 func requirePrivateDir(info os.FileInfo) error {
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return ErrStorageDir
-	}
-	return nil
+	return w5(ErrStorageDir).unit(adapterw5.TryVaultRequirePrivateDir(
+		info.Mode()&os.ModeSymlink != 0, info.IsDir(), info.Mode().Perm()&0077 != 0,
+	))
 }
 
 func writePrivateFile(dir, name string, in []byte) error {
@@ -572,32 +592,37 @@ func verifyPrivateCopy(dst string, want map[string][32]byte) error {
 	}
 	seen := map[string]bool{}
 	for _, e := range entries {
-		name := e.Name()
-		if strings.HasSuffix(name, ".lock") {
-			continue
-		}
-		if strings.HasPrefix(name, ".pending-") || e.Type()&os.ModeSymlink != 0 || !e.Type().IsRegular() {
-			return ErrStorageDir
-		}
-		sum, ok := want[name]
+		name, ok := boundUTF8(e.Name(), 512)
 		if !ok {
 			return ErrStorageDir
 		}
-		in, err := os.ReadFile(filepath.Join(dst, name))
+		if strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		sum, inWant := want[name]
+		var hashMatch, permBad bool
+		if inWant && e.Type()&os.ModeSymlink == 0 && e.Type().IsRegular() {
+			in, err := os.ReadFile(filepath.Join(dst, name))
+			if err != nil {
+				return err
+			}
+			hashMatch = sha256.Sum256(in) == sum
+			info, err := os.Lstat(filepath.Join(dst, name))
+			if err != nil {
+				return err
+			}
+			permBad = info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0
+		}
+		vRes, fErr := adapterw5.TryVaultClassifyVerifyEntry(
+			name, e.Type()&os.ModeSymlink != 0, e.Type().IsRegular(), permBad, inWant, hashMatch,
+		)
+		act, err := unwrapW5(vRes, fErr, ErrStorageDir)
 		if err != nil {
 			return err
 		}
-		if sha256.Sum256(in) != sum {
-			return ErrStorageDir
+		if act == "seen" {
+			seen[name] = true
 		}
-		info, err := os.Lstat(filepath.Join(dst, name))
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
-			return ErrStorageDir
-		}
-		seen[name] = true
 	}
 	if len(seen) != len(want) {
 		return ErrStorageDir
@@ -659,24 +684,27 @@ func directoryLockCount() int {
 
 func (v *vault) readLockStateLocked() (lockState, error) {
 	if v.activeLock == nil {
-		return lockState{}, nil
+		dec, fErr := adapterw5.TryVaultDecodeLockState(true, 0, lockStateSize, 0, lockStateMagicU64, 0, 0)
+		if fErr != nil {
+			return lockState{}, nil
+		}
+		return lockState{nonce: dec.F1, gen: dec.F2, valid: dec.F0}, nil
 	}
 	n, err := v.activeLock.ReadAt(v.lockBuf[:], 0)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return lockState{}, err
 	}
-	if n < lockStateSize {
+	var magic, nonce, gen uint64
+	if n >= lockStateSize {
+		magic = binary.BigEndian.Uint64(v.lockBuf[:8])
+		nonce = binary.BigEndian.Uint64(v.lockBuf[8:16])
+		gen = binary.BigEndian.Uint64(v.lockBuf[16:24])
+	}
+	dec, fErr := adapterw5.TryVaultDecodeLockState(false, int64(n), lockStateSize, magic, lockStateMagicU64, nonce, gen)
+	if fErr != nil {
 		return lockState{}, nil
 	}
-	if binary.BigEndian.Uint64(v.lockBuf[:8]) != lockStateMagicU64 {
-		return lockState{}, nil
-	}
-	nonce := binary.BigEndian.Uint64(v.lockBuf[8:16])
-	gen := binary.BigEndian.Uint64(v.lockBuf[16:24])
-	if gen == 0 {
-		return lockState{}, nil
-	}
-	return lockState{nonce: nonce, gen: gen, valid: true}, nil
+	return lockState{nonce: dec.F1, gen: dec.F2, valid: dec.F0}, nil
 }
 
 func (v *vault) writeLockStateLocked(st lockState) error {
@@ -733,13 +761,12 @@ func (v *vault) bumpLockStateLocked() (lockState, error) {
 	if err != nil {
 		return lockState{}, err
 	}
-	if !st.valid {
+	bump, fErr := adapterw5.TryVaultBumpLockState(st.valid, st.nonce, st.gen)
+	if fErr != nil || bump.F0 {
 		return v.newLockStateLocked()
 	}
-	st.gen++
-	if st.gen == 0 {
-		return v.newLockStateLocked()
-	}
+	st.nonce = bump.F1
+	st.gen = bump.F2
 	if err := v.writeLockStateLocked(st); err != nil {
 		return lockState{}, err
 	}

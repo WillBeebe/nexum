@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 )
 
 var ErrGenerationOverflow = errors.New("adapter: fence generation overflow")
@@ -69,11 +70,12 @@ type Coordinator struct {
 
 func (c *Coordinator) leaseStateLocked() adaptercore.LeaseState {
 	st := c.lease
-	if st.State == "" {
+	if norm, err := adapterw5.TryCoordNormalizeLeaseState(boundOrSentinel(st.State, 32, ""), boundOrSentinel(st.Admission, 32, "")); err == nil {
+		st.State = norm.F0
+		st.Admission = norm.F1
+	} else {
 		st.State = coordStateUnissued
-	}
-	if st.Admission == "" {
-		st.Admission = coordAdmissionOpen
+		st.Admission = coordAdmissionStopped
 	}
 	st.Generation = c.generation
 	st.CheckpointSet = c.checkpoint.Set
@@ -285,15 +287,18 @@ func (c *Coordinator) projectLocked(o *Owner) {
 	}
 	o.stateMu.Lock()
 	defer o.stateMu.Unlock()
-	if o.isRetired() {
+	st := c.leaseStateLocked()
+	proj, err := adapterw5.TryFenceProjectOwner(
+		o.isRetired(), st.State, st.Admission, st.Generation,
+		o.ID == st.OwnerId, o.Fence.Generation, subtle.ConstantTimeCompare(o.Fence.Token, c.token) == 1,
+	)
+	if err != nil {
 		o.Active = false
 		o.Admission = false
 		return
 	}
-	st := c.leaseStateLocked()
-	match := st.State == coordStateActive && st.Generation > 0 && o.ID == st.OwnerId && o.Fence.Generation == st.Generation && subtle.ConstantTimeCompare(o.Fence.Token, c.token) == 1
-	o.Active = match
-	o.Admission = match && st.Admission == coordAdmissionOpen
+	o.Active = proj.F0
+	o.Admission = proj.F1
 }
 
 func (c *Coordinator) ReadyForHandoff() error {
@@ -318,18 +323,23 @@ func isNilCoordinator(coord FenceCoordinator) bool {
 }
 
 func HandoffCoordinatorDir(coord FenceCoordinator, src, dst string) error {
-	if isNilCoordinator(coord) {
-		return ErrActivation
+	coordNil := isNilCoordinator(coord)
+	var hasHR, readyOK, histOK bool
+	var adm string
+	if !coordNil {
+		var hr HandoffReady
+		hr, hasHR = coord.(HandoffReady)
+		if hasHR {
+			readyOK = hr.ReadyForHandoff() == nil
+		}
+		if readyOK {
+			_, herr := coord.Historical()
+			histOK = herr == nil
+			adm = boundOrSentinel(coord.Admission(), 32, "")
+		}
 	}
-	hr, ok := coord.(HandoffReady)
-	if !ok {
-		return ErrActivation
-	}
-	if err := hr.ReadyForHandoff(); err != nil {
+	if err := w5(ErrActivation).unit(adapterw5.TryFenceHandoffCheck(coordNil, hasHR, readyOK, histOK, adm)); err != nil {
 		return err
-	}
-	if _, err := coord.Historical(); err != nil || coord.Admission() != coordAdmissionStopped {
-		return ErrActivation
 	}
 	return CopyPrivateDir(src, dst)
 }
@@ -361,16 +371,19 @@ func (o *Owner) Submit(env RoutingEnvelope, fence Fence) (AuthenticatedResponse,
 		Version: Version, Tenant: env.Item.Tenant, AgreementID: env.Item.AgreementID,
 		RequestID: env.Item.OperationID, CommandHash: CommandHash(env.Item.SignedObject), Kind: ResultRefused,
 	}
-	if o == nil || isNilCoordinator(o.coord) || o.Inner == nil {
-		base.Error = ErrFenced.Error()
-		return base, ErrFenced
+	if err := w5(ErrFenced).unit(adapterw5.TryFenceOwnerSubmitCheck(o == nil, o == nil || isNilCoordinator(o.coord), o == nil || o.Inner == nil, false, true, true, 1, 1, true)); err != nil {
+		base.Error = err.Error()
+		return base, err
 	}
 	var resp AuthenticatedResponse
 	var applyErr error
 	var ran bool
 	err := o.coord.Authorize(fence, func() error {
-		if o.isRetired() || o.ID == "" || o.ID != fence.Owner || env.Generation == 0 || env.Generation != fence.Generation || !FencesEqual(o.Fence, fence) {
-			return ErrFenced
+		if err := w5(ErrFenced).unit(adapterw5.TryFenceOwnerSubmitCheck(
+			false, false, false, o.isRetired(), o.ID != "", o.ID == fence.Owner,
+			env.Generation, fence.Generation, FencesEqual(o.Fence, fence),
+		)); err != nil {
+			return err
 		}
 		ran = true
 		resp, applyErr = o.Inner.Apply(env.Item)
@@ -415,10 +428,16 @@ func BindCoordinatorOwner(coord FenceCoordinator, id string, fence Fence, inner 
 		return o
 	}
 	cur, err := coord.Current()
-	match := err == nil && cur.Generation > 0 && id == cur.Owner && FencesEqual(o.Fence, cur)
+	adm := ""
+	if err == nil {
+		adm = boundOrSentinel(coord.Admission(), 32, "")
+	}
+	proj, fErr := adapterw5.TryFenceBindOwnerProjection(err == nil, cur.Generation, id == cur.Owner, FencesEqual(o.Fence, cur), adm)
 	o.stateMu.Lock()
-	o.Active = match
-	o.Admission = match && coord.Admission() == coordAdmissionOpen
+	if fErr == nil {
+		o.Active = proj.F0
+		o.Admission = proj.F1
+	}
 	o.stateMu.Unlock()
 	return o
 }
@@ -431,11 +450,8 @@ func BindOwner(coord *Coordinator, id string, fence Fence, inner Authority) *Own
 }
 
 func ActivateCoordinatorReplacement(coord FenceCoordinator, src *Owner, newID, observedHead string, inner Authority) (*Owner, error) {
-	if isNilCoordinator(coord) {
-		return nil, ErrActivation
-	}
-	if ownerStillActive(src) {
-		return nil, ErrConcurrentOwner
+	if err := w5(ErrActivation).unit(adapterw5.TryFenceActivateReplacementPrecheck(isNilCoordinator(coord), ownerStillActive(src))); err != nil {
+		return nil, err
 	}
 	fence, err := coord.Activate(newID, observedHead)
 	if err != nil {
@@ -461,7 +477,8 @@ func ownerStillActive(o *Owner) bool {
 	}
 	o.stateMu.Lock()
 	defer o.stateMu.Unlock()
-	return o.Active && !o.retired.Load()
+	active, err := adapterw5.TryFenceOwnerIsActive(false, o.Active, o.retired.Load())
+	return err == nil && active
 }
 
 func cloneFence(f Fence) Fence {
@@ -470,5 +487,6 @@ func cloneFence(f Fence) Fence {
 }
 
 func FencesEqual(a, b Fence) bool {
-	return a.Generation == b.Generation && a.Owner == b.Owner && subtle.ConstantTimeCompare(a.Token, b.Token) == 1 && bytes.Equal(a.Token, b.Token)
+	ok, err := adapterw5.TryFenceEqual(a.Generation, b.Generation, a.Owner == b.Owner, subtle.ConstantTimeCompare(a.Token, b.Token) == 1, bytes.Equal(a.Token, b.Token))
+	return err == nil && ok
 }

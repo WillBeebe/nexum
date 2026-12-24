@@ -1,0 +1,1297 @@
+fari 5
+export application adapterw5
+
+profile
+  name "nex_adapterw5"
+  max_loop_steps 262144
+  max_alloc_bytes 67108864
+  max_call_depth 64
+  allow_float64 false
+end
+
+# ---------------------------------------------------------------------------
+# 1. Authority preparation, classification, Protocol/Accord gating
+# ---------------------------------------------------------------------------
+
+export record AuthorityPrepOut
+  ok: Bool
+  err_code: Utf8<0, 32>
+  definitive: Bool
+end
+
+export record AuthorityClassifyIn
+  authority_kind: Utf8<0, 32>
+  drop_next: Bool
+  missing_transcript_on_finalize: Bool
+  has_err: Bool
+  is_commit_uncertain: Bool
+  is_operation_conflict: Bool
+  is_nondef_common: Bool
+  is_accord_nondef_phase: Bool
+  is_wire_or_store: Bool
+  is_base_definitive: Bool
+  is_protocol_definitive: Bool
+  is_accord_definitive: Bool
+  err_msg: Utf8<0, 128>
+end
+
+export record AuthorityClassifyOut
+  resp_kind: Utf8<0, 32>
+  definitive: Bool
+  err_code: Utf8<0, 32>
+  set_error_text: Bool
+  set_head_fields: Bool
+end
+
+export record ProtoCreateStepOut
+  set_open: Bool
+  override_err: Utf8<0, 32>
+end
+
+export record ProtoTranscriptStepOut
+  head_mode: Utf8<0, 16>
+  override_err: Utf8<0, 32>
+end
+
+export record AccordGateOut
+  proceed: Bool
+  action: Utf8<0, 32>
+  err_code: Utf8<0, 64>
+end
+
+export pure fn authority_prepare_header(
+  self_nil: Bool,
+  tenant_matches: Bool,
+  item_kind: Utf8<0, 32>,
+  want_kind: Utf8<0, 32>
+) -> AuthorityPrepOut
+  if self_nil then
+    return AuthorityPrepOut { ok: false, err_code: "ErrItem", definitive: false }
+  end
+  if !tenant_matches then
+    return AuthorityPrepOut { ok: false, err_code: "ErrTenant", definitive: false }
+  end
+  if !item_kind.eq(want_kind) then
+    return AuthorityPrepOut { ok: false, err_code: "ErrItem", definitive: true }
+  end
+  AuthorityPrepOut { ok: true, err_code: "", definitive: false }
+end
+
+export pure fn authority_prepare_body(
+  decode_ok: Bool,
+  payload_kind: Utf8<0, 32>,
+  want_kind: Utf8<0, 32>,
+  has_body: Bool,
+  body_ag_matches: Bool,
+  body_req_matches: Bool
+) -> AuthorityPrepOut
+  if !decode_ok || !payload_kind.eq(want_kind) || !has_body then
+    return AuthorityPrepOut { ok: false, err_code: "ErrItem", definitive: true }
+  end
+  if !body_ag_matches || !body_req_matches then
+    return AuthorityPrepOut { ok: false, err_code: "ErrForeign", definitive: true }
+  end
+  AuthorityPrepOut { ok: true, err_code: "", definitive: false }
+end
+
+pure fn is_definitive_store_msg(err_msg: Utf8<0, 128>) -> Bool
+  err_msg.eq("stale or foreign command") || err_msg.eq("nex: foreign operation") || err_msg.eq("invalid signature")
+end
+
+pure fn is_definitive_err(inp: AuthorityClassifyIn) -> Bool
+  if !inp.has_err || inp.is_commit_uncertain then
+    return false
+  end
+  let base_def: Bool = inp.is_base_definitive || is_definitive_store_msg(inp.err_msg)
+  if inp.authority_kind.eq("protocol") then
+    if inp.is_nondef_common then
+      return false
+    end
+    return inp.is_protocol_definitive || inp.is_wire_or_store || base_def
+  end
+  if inp.authority_kind.eq("accord") then
+    if inp.is_accord_nondef_phase || inp.is_nondef_common then
+      return false
+    end
+    return inp.is_accord_definitive || inp.is_wire_or_store || base_def
+  end
+  base_def
+end
+
+export pure fn authority_classify_response(inp: AuthorityClassifyIn) -> AuthorityClassifyOut
+  if inp.drop_next then
+    return AuthorityClassifyOut {
+      resp_kind: "uncertain",
+      definitive: false,
+      err_code: "ErrLostResponse",
+      set_error_text: false,
+      set_head_fields: false
+    }
+  end
+  if inp.missing_transcript_on_finalize && inp.has_err then
+    return AuthorityClassifyOut {
+      resp_kind: "refused",
+      definitive: false,
+      err_code: "",
+      set_error_text: true,
+      set_head_fields: false
+    }
+  end
+  if !inp.has_err then
+    return AuthorityClassifyOut {
+      resp_kind: "agreement_result",
+      definitive: false,
+      err_code: "",
+      set_error_text: false,
+      set_head_fields: true
+    }
+  end
+  if inp.is_commit_uncertain then
+    return AuthorityClassifyOut {
+      resp_kind: "uncertain",
+      definitive: false,
+      err_code: "",
+      set_error_text: true,
+      set_head_fields: false
+    }
+  end
+  if inp.is_operation_conflict then
+    return AuthorityClassifyOut {
+      resp_kind: "conflict",
+      definitive: false,
+      err_code: "",
+      set_error_text: true,
+      set_head_fields: false
+    }
+  end
+  AuthorityClassifyOut {
+    resp_kind: "refused",
+    definitive: is_definitive_err(inp),
+    err_code: "",
+    set_error_text: true,
+    set_head_fields: false
+  }
+end
+
+export pure fn authority_select_protocol_head(has_terminal_head: Bool, has_transcript_digest: Bool) -> Utf8<0, 16>
+  if has_terminal_head then
+    return "terminal"
+  end
+  if has_transcript_digest then
+    return "transcript"
+  end
+  "spec"
+end
+
+export pure fn authority_protocol_create_step(
+  err_none: Bool,
+  err_is_exists: Bool,
+  exp_and_enc_ok: Bool,
+  bytes_equal: Bool,
+  view_ok: Bool
+) -> ProtoCreateStepOut
+  if err_none then
+    if view_ok then
+      return ProtoCreateStepOut { set_open: true, override_err: "none" }
+    end
+    return ProtoCreateStepOut { set_open: false, override_err: "view" }
+  end
+  if err_is_exists && exp_and_enc_ok then
+    if bytes_equal then
+      if view_ok then
+        return ProtoCreateStepOut { set_open: true, override_err: "clear" }
+      end
+      return ProtoCreateStepOut { set_open: false, override_err: "view" }
+    end
+    return ProtoCreateStepOut { set_open: false, override_err: "conflict" }
+  end
+  ProtoCreateStepOut { set_open: false, override_err: "none" }
+end
+
+export pure fn authority_protocol_transcript_step(
+  err_none: Bool,
+  err_is_transition: Bool,
+  exp_and_enc_ok: Bool,
+  raw_tr_nonempty: Bool,
+  tr_equal: Bool,
+  sod_equal: Bool,
+  view_ok: Bool
+) -> ProtoTranscriptStepOut
+  if err_none then
+    return ProtoTranscriptStepOut { head_mode: "idx", override_err: "none" }
+  end
+  if err_is_transition && exp_and_enc_ok && raw_tr_nonempty then
+    if tr_equal && sod_equal then
+      if view_ok then
+        return ProtoTranscriptStepOut { head_mode: "view", override_err: "clear" }
+      end
+      return ProtoTranscriptStepOut { head_mode: "none", override_err: "view" }
+    end
+    return ProtoTranscriptStepOut { head_mode: "none", override_err: "conflict" }
+  end
+  ProtoTranscriptStepOut { head_mode: "none", override_err: "none" }
+end
+
+export pure fn authority_protocol_finalize_step(
+  err_none: Bool,
+  err_is_missing_cand: Bool,
+  cur_tr_empty: Bool
+) -> (Bool, Bool)
+  if err_none then
+    return (true, false)
+  end
+  (false, err_is_missing_cand && cur_tr_empty)
+end
+
+export pure fn authority_accord_bundle_variant(
+  wire_kind: Utf8<0, 64>,
+  has_public: Bool,
+  has_sealed: Bool,
+  has_threshold: Bool
+) -> Result<Utf8<0, 32>, Utf8<0, 32>>
+  if wire_kind.eq("accord_public_v3") then
+    if !has_public then
+      return Err("ErrPublicAccordV3Spec")
+    end
+    return Ok("public")
+  end
+  if wire_kind.eq("accord_two_phase_sealed_v3") then
+    if !has_sealed then
+      return Err("ErrTwoPhaseSpec")
+    end
+    return Ok("sealed")
+  end
+  if wire_kind.eq("accord_threshold_v3") then
+    if !has_threshold then
+      return Err("ErrTwoPhaseSpec")
+    end
+    return Ok("threshold")
+  end
+  Err("ErrWireKindMismatch")
+end
+
+export pure fn authority_accord_apply_gate(
+  exp_found: Bool,
+  exp_not_found: Bool,
+  existing_spec_ok: Bool,
+  incoming_spec_ok: Bool,
+  kind_matches: Bool,
+  digest_matches: Bool,
+  participant_authed: Bool,
+  has_submitters: Bool,
+  submitter_authed: Bool,
+  not_found_authed: Bool
+) -> AccordGateOut
+  if exp_found then
+    if !existing_spec_ok then
+      return AccordGateOut { proceed: false, action: "classify_corrupt_ex", err_code: "" }
+    end
+    if !incoming_spec_ok then
+      return AccordGateOut { proceed: false, action: "classify_in", err_code: "" }
+    end
+    if !kind_matches || !digest_matches then
+      return AccordGateOut { proceed: false, action: "refuse", err_code: "ErrAccordBinding" }
+    end
+    if !participant_authed && !(has_submitters && submitter_authed) then
+      return AccordGateOut { proceed: false, action: "refuse", err_code: "ErrPublicAccordV3Signature" }
+    end
+    return AccordGateOut { proceed: true, action: "proceed", err_code: "" }
+  end
+  if exp_not_found then
+    if !not_found_authed then
+      return AccordGateOut { proceed: false, action: "refuse", err_code: "ErrPublicAccordV3Signature" }
+    end
+    return AccordGateOut { proceed: true, action: "proceed", err_code: "" }
+  end
+  AccordGateOut { proceed: false, action: "classify_exp", err_code: "" }
+end
+
+# ---------------------------------------------------------------------------
+# 2. Encode / Wire header normalization & validation
+# ---------------------------------------------------------------------------
+
+export record ProtoNormOut
+  wire_generation: Int64
+  wire_schema: Utf8<0, 64>
+  wire_kind: Utf8<0, 64>
+end
+
+export record AccordNormOut
+  bundle_wire_generation: Int64
+  bundle_wire_schema: Utf8<0, 64>
+  cmd_wire_generation: Int64
+  cmd_wire_schema: Utf8<0, 64>
+  copy_cmd_kind_from_bundle: Bool
+  variant: Utf8<0, 32>
+end
+
+pure fn validate_wire_header_v3(
+  generation: Int64,
+  schema: Utf8<0, 64>,
+  kind: Utf8<0, 64>,
+  expected_kind: Utf8<0, 64>
+) -> Result<Unit, Utf8<0, 32>>
+  if generation != 3i64 then
+    return Err("ErrWireUnsupportedGeneration")
+  end
+  if !schema.eq("nexum.wire/v3") then
+    return Err("ErrWireUnsupportedSchema")
+  end
+  if !kind.eq(expected_kind) then
+    return Err("ErrWireKindMismatch")
+  end
+  Ok(())
+end
+
+export pure fn encode_protocol_header_step(
+  normalize: Bool,
+  action: Utf8<0, 32>,
+  wire_gen: Int64,
+  wire_schema: Utf8<0, 64>,
+  wire_kind: Utf8<0, 64>
+) -> Result<ProtoNormOut, Utf8<0, 32>>
+  let want_kind: Utf8<0, 64> = if action.eq("create") then
+    "protocol_spec_v3"
+  else
+    if action.eq("transcript") then
+      "protocol_transcript_v3"
+    else
+      if action.eq("finalize") then
+        "task_terminal_binding_v3"
+      else
+        return Err("ErrWireKindMismatch")
+      end
+    end
+  end
+  let eff_gen: Int64 = if normalize && wire_gen == 0i64 then 3i64 else wire_gen end
+  let eff_schema: Utf8<0, 64> = if normalize && wire_schema.eq("") then "nexum.wire/v3" else wire_schema end
+  let eff_kind: Utf8<0, 64> = if normalize && wire_kind.eq("") then want_kind else wire_kind end
+  validate_wire_header_v3(eff_gen, eff_schema, eff_kind, want_kind)?
+  Ok(ProtoNormOut { wire_generation: eff_gen, wire_schema: eff_schema, wire_kind: eff_kind })
+end
+
+export pure fn encode_accord_bundle_variant(
+  wire_kind: Utf8<0, 64>,
+  has_public: Bool,
+  has_sealed: Bool,
+  has_threshold: Bool
+) -> Result<Utf8<0, 32>, Utf8<0, 32>>
+  let c1: Int64 = if has_public then 1i64 else 0i64 end
+  let c2: Int64 = if has_sealed then 1i64 else 0i64 end
+  let c3: Int64 = if has_threshold then 1i64 else 0i64 end
+  if (c1 + c2 + c3) != 1i64 then
+    return Err("ErrWireKindMismatch")
+  end
+  if wire_kind.eq("accord_public_v3") && has_public then
+    return Ok("public")
+  end
+  if wire_kind.eq("accord_two_phase_sealed_v3") && has_sealed then
+    return Ok("sealed")
+  end
+  if wire_kind.eq("accord_threshold_v3") && has_threshold then
+    return Ok("threshold")
+  end
+  Err("ErrWireKindMismatch")
+end
+
+export pure fn encode_accord_step(
+  normalize: Bool,
+  req_nonempty: Bool,
+  accord_id_nonempty: Bool,
+  bundle_wire_gen: Int64,
+  bundle_wire_schema: Utf8<0, 64>,
+  bundle_wire_kind: Utf8<0, 64>,
+  has_public: Bool,
+  has_sealed: Bool,
+  has_threshold: Bool,
+  cmd_wire_gen: Int64,
+  cmd_wire_schema: Utf8<0, 64>,
+  cmd_wire_kind: Utf8<0, 64>,
+  bundle_id_matches_cmd: Bool
+) -> Result<AccordNormOut, Utf8<0, 32>>
+  let eff_bgen: Int64 = if normalize && bundle_wire_gen == 0i64 then 3i64 else bundle_wire_gen end
+  let eff_bschema: Utf8<0, 64> = if normalize && bundle_wire_schema.eq("") then "nexum.wire/v3" else bundle_wire_schema end
+  let eff_cgen: Int64 = if normalize && cmd_wire_gen == 0i64 then 3i64 else cmd_wire_gen end
+  let eff_cschema: Utf8<0, 64> = if normalize && cmd_wire_schema.eq("") then "nexum.wire/v3" else cmd_wire_schema end
+  let copy_kind: Bool = normalize && cmd_wire_kind.eq("")
+  let eff_ckind: Utf8<0, 64> = if copy_kind then bundle_wire_kind else cmd_wire_kind end
+
+  if !req_nonempty || !accord_id_nonempty then
+    return Err("ErrItem")
+  end
+  validate_wire_header_v3(eff_bgen, eff_bschema, bundle_wire_kind, bundle_wire_kind)?
+  let variant: Utf8<0, 32> = encode_accord_bundle_variant(bundle_wire_kind, has_public, has_sealed, has_threshold)?
+  validate_wire_header_v3(eff_cgen, eff_cschema, eff_ckind, bundle_wire_kind)?
+  if !bundle_id_matches_cmd then
+    return Err("ErrAccordStale")
+  end
+  Ok(AccordNormOut {
+    bundle_wire_generation: eff_bgen,
+    bundle_wire_schema: eff_bschema,
+    cmd_wire_generation: eff_cgen,
+    cmd_wire_schema: eff_cschema,
+    copy_cmd_kind_from_bundle: copy_kind,
+    variant: variant
+  })
+end
+
+# ---------------------------------------------------------------------------
+# 3. Coordinator SQL Row, Durable Coordinator & Fence/Owner rules
+# ---------------------------------------------------------------------------
+
+export pure fn coord_normalize_lease_state(st: Utf8<0, 32>, adm: Utf8<0, 32>) -> (Utf8<0, 32>, Utf8<0, 32>)
+  let nst: Utf8<0, 32> = if st.eq("") then "unissued" else st end
+  let nadm: Utf8<0, 32> = if adm.eq("") then "open" else adm end
+  (nst, nadm)
+end
+
+export pure fn sql_row_scan_validate(gen: Int64, cp_gen: Int64) -> Result<(UInt64, UInt64), Utf8<0, 32>>
+  if gen < 0i64 || cp_gen < 0i64 then
+    return Err("ErrCorrupt")
+  end
+  Ok((gen as UInt64, cp_gen as UInt64))
+end
+
+export pure fn sql_row_write_bounds(gen: UInt64, cp_gen: UInt64) -> Result<(Int64, Int64), Utf8<0, 32>>
+  if gen > 9223372036854775807u64 || cp_gen > 9223372036854775807u64 then
+    return Err("ErrGenerationOverflow")
+  end
+  Ok((gen as Int64, cp_gen as Int64))
+end
+
+export pure fn sql_row_affected_check(rows: Int64) -> Result<Unit, Utf8<0, 32>>
+  if rows != 1i64 then
+    return Err("ErrFenced")
+  end
+  Ok(())
+end
+
+export pure fn sql_mint_next_gen(prev_gen: UInt64) -> Result<UInt64, Utf8<0, 32>>
+  if prev_gen >= 9223372036854775807u64 then
+    return Err("ErrGenerationOverflow")
+  end
+  Ok(prev_gen + 1u64)
+end
+
+export pure fn sql_sealed_token_precheck(
+  coord_or_aead_nil: Bool,
+  sealed_len: Int64,
+  header_len: Int64,
+  nonce_len: Int64,
+  overhead: Int64,
+  header_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if coord_or_aead_nil || header_len < 0i64 || nonce_len < 0i64 || overhead < 0i64 then
+    return Err("ErrCorrupt")
+  end
+  let min_len: Int64 = header_len + nonce_len + overhead
+  if sealed_len < min_len then
+    return Err("ErrCorrupt")
+  end
+  if !header_matches then
+    return Err("ErrVersion")
+  end
+  Ok(())
+end
+
+export pure fn sql_opened_token_check(
+  gen: UInt64,
+  plain_len: Int64,
+  sha_len: Int64,
+  hash_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if gen == 0u64 then
+    if plain_len != 0i64 || sha_len != 0i64 then
+      return Err("ErrCorrupt")
+    end
+    return Ok(())
+  end
+  if plain_len != 32i64 || sha_len != 32i64 || !hash_matches then
+    return Err("ErrCorrupt")
+  end
+  Ok(())
+end
+
+export pure fn fence_project_owner(
+  retired: Bool,
+  state: Utf8<0, 32>,
+  admission: Utf8<0, 32>,
+  lease_gen: UInt64,
+  owner_matches_lease: Bool,
+  owner_fence_gen: UInt64,
+  token_matches: Bool
+) -> (Bool, Bool)
+  if retired then
+    return (false, false)
+  end
+  let active: Bool = state.eq("active") && lease_gen > 0u64 && owner_matches_lease && owner_fence_gen == lease_gen && token_matches
+  (active, active && admission.eq("open"))
+end
+
+export pure fn fence_handoff_check(
+  coord_nil: Bool,
+  has_handoff_ready: Bool,
+  ready_ok: Bool,
+  historical_ok: Bool,
+  admission: Utf8<0, 32>
+) -> Result<Unit, Utf8<0, 32>>
+  if coord_nil || !has_handoff_ready || !ready_ok || !historical_ok || !admission.eq("stopped") then
+    return Err("ErrActivation")
+  end
+  Ok(())
+end
+
+export pure fn fence_owner_submit_check(
+  owner_nil: Bool,
+  coord_nil: Bool,
+  inner_nil: Bool,
+  retired: Bool,
+  owner_id_nonempty: Bool,
+  owner_matches_fence: Bool,
+  env_gen: UInt64,
+  fence_gen: UInt64,
+  fences_equal: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if owner_nil || coord_nil || inner_nil || retired || !owner_id_nonempty || !owner_matches_fence || env_gen == 0u64 || env_gen != fence_gen || !fences_equal then
+    return Err("ErrFenced")
+  end
+  Ok(())
+end
+
+export pure fn fence_bind_owner_projection(
+  cur_ok: Bool,
+  cur_gen: UInt64,
+  id_matches_cur: Bool,
+  fences_equal: Bool,
+  admission: Utf8<0, 32>
+) -> (Bool, Bool)
+  let active: Bool = cur_ok && cur_gen > 0u64 && id_matches_cur && fences_equal
+  (active, active && admission.eq("open"))
+end
+
+export pure fn fence_activate_replacement_precheck(
+  coord_nil: Bool,
+  owner_still_active: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if coord_nil then
+    return Err("ErrActivation")
+  end
+  if owner_still_active then
+    return Err("ErrConcurrentOwner")
+  end
+  Ok(())
+end
+
+export pure fn fence_owner_is_active(owner_nil: Bool, active: Bool, retired: Bool) -> Bool
+  !owner_nil && active && !retired
+end
+
+export pure fn fence_equal(
+  gen_a: UInt64,
+  gen_b: UInt64,
+  owner_matches: Bool,
+  token_ct_eq: Bool,
+  token_bytes_eq: Bool
+) -> Bool
+  gen_a == gen_b && owner_matches && token_ct_eq && token_bytes_eq
+end
+
+# ---------------------------------------------------------------------------
+# 4. Effect lifecycle & MemoryDestination helpers
+# ---------------------------------------------------------------------------
+
+export pure fn effect_intend_decision(
+  not_found: Bool,
+  read_has_err: Bool,
+  existing_phase: Utf8<0, 32>,
+  intent_matches: Bool,
+  digest_matches: Bool
+) -> Utf8<0, 32>
+  if not_found then
+    return "write_new"
+  end
+  if read_has_err then
+    return "passthrough_err"
+  end
+  if existing_phase.eq("quarantined") then
+    return "ErrCorrupt"
+  end
+  if !intent_matches || !digest_matches then
+    return "ErrConflict"
+  end
+  "noop"
+end
+
+export pure fn effect_apply_pre_reconcile(
+  phase: Utf8<0, 32>,
+  rec_ns_nonempty: Bool,
+  ns_matches: Bool,
+  legacy: Bool
+) -> Utf8<0, 32>
+  if phase.eq("quarantined") then
+    return "ErrCorrupt"
+  end
+  if phase.eq("confirmed") then
+    return "done"
+  end
+  if rec_ns_nonempty && !ns_matches then
+    return "ErrConflict"
+  end
+  if phase.eq("dispatching") || phase.eq("unknown") || legacy then
+    return "reconcile"
+  end
+  if phase.eq("intended") then
+    return "dispatch_direct"
+  end
+  "ErrEffectReexecute"
+end
+
+export pure fn effect_apply_dispatch_step(
+  phase: Utf8<0, 32>,
+  dispatch: Bool,
+  attempts: Int64
+) -> Result<(Bool, Int64), Utf8<0, 32>>
+  if !dispatch then
+    return Err("ErrEffectReexecute")
+  end
+  if !phase.eq("intended") && !phase.eq("dispatching") && !phase.eq("unknown") then
+    return Err("ErrCorrupt")
+  end
+  if attempts < 0i64 || attempts == 9223372036854775807i64 then
+    return Err("ErrCorrupt")
+  end
+  Ok((!phase.eq("intended"), attempts + 1i64))
+end
+
+export pure fn effect_mark_unknown_needed(
+  phase: Utf8<0, 32>,
+  confirmed: Bool,
+  has_evidence: Bool,
+  is_reconcile: Bool
+) -> Bool
+  !phase.eq("unknown") || confirmed || has_evidence || !is_reconcile
+end
+
+export pure fn effect_mark_confirmed_check(evidence_nonempty: Bool) -> Result<Unit, Utf8<0, 32>>
+  if !evidence_nonempty then
+    return Err("ErrCorrupt")
+  end
+  Ok(())
+end
+
+export pure fn effect_mem_dest_fence_check(
+  d_gen: UInt64,
+  d_tok_len: Int64,
+  f_gen: UInt64,
+  tok_eq: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if d_gen == 0u64 || d_tok_len == 0i64 || f_gen != d_gen || !tok_eq then
+    return Err("ErrFenced")
+  end
+  Ok(())
+end
+
+export pure fn effect_mem_dest_auth_err(is_fenced_or_stopped: Bool) -> (Utf8<0, 32>, Bool)
+  if is_fenced_or_stopped then
+    return ("not_dispatched", false)
+  end
+  ("unknown", true)
+end
+
+export pure fn effect_same_ref(t_eq: Bool, ns_eq: Bool, eid_eq: Bool, ag_eq: Bool, dig_eq: Bool) -> Bool
+  t_eq && ns_eq && eid_eq && ag_eq && dig_eq
+end
+
+export pure fn effect_is_outbox_record_shape(
+  has_item: Bool,
+  item_null: Bool,
+  has_intent: Bool,
+  intent_null: Bool
+) -> Bool
+  (has_item && !item_null) && !(has_intent && !intent_null)
+end
+
+# ---------------------------------------------------------------------------
+# 5. Outbox coherence, index counters, admission gate, validation
+# ---------------------------------------------------------------------------
+
+export record BoxMeta
+  valid: Bool
+  dev: UInt64
+  ino: UInt64
+  mod_sec: Int64
+  mod_nsec: Int32
+  size: Int64
+end
+
+export record CoherenceSnap
+  counts_initialized: Bool
+  last_epoch: UInt64
+  last_lock_valid: Bool
+  last_lock_nonce: UInt64
+  last_lock_gen: UInt64
+  last_dir_meta: BoxMeta
+end
+
+export record IndexSetPlan
+  delete_old_first: Bool
+  update_existing_same_tenant: Bool
+  pending_delta: Int64
+  total_delta: Int64
+end
+
+export record AdmissionStepOut
+  ok: Bool
+  err_code: Utf8<0, 32>
+  write_gate: Bool
+  next_gate_stopped: Bool
+  next_gate_gen: UInt64
+  next_inproc_stopped: Bool
+  next_unpersisted: Bool
+end
+
+export pure fn outbox_same_box_meta(a: BoxMeta, b: BoxMeta) -> Bool
+  a.valid && b.valid && a.dev == b.dev && a.ino == b.ino && a.mod_sec == b.mod_sec && a.mod_nsec == b.mod_nsec && a.size == b.size
+end
+
+export pure fn outbox_coherence_hit(
+  snap: CoherenceSnap,
+  cur_epoch: UInt64,
+  cur_lock_valid: Bool,
+  cur_lock_nonce: UInt64,
+  cur_lock_gen: UInt64,
+  cur_dir: BoxMeta
+) -> Bool
+  snap.counts_initialized && cur_epoch == snap.last_epoch && cur_lock_valid && snap.last_lock_valid && cur_lock_nonce == snap.last_lock_nonce && cur_lock_gen == snap.last_lock_gen && outbox_same_box_meta(cur_dir, snap.last_dir_meta)
+end
+
+export pure fn outbox_coherence_after_box_write(
+  was_synced: Bool,
+  pre_epoch: UInt64,
+  post_epoch: UInt64,
+  pre_lock_valid: Bool,
+  pre_lock_nonce: UInt64,
+  pre_lock_gen: UInt64,
+  post_lock_valid: Bool,
+  post_lock_nonce: UInt64,
+  post_lock_gen: UInt64,
+  post_dir_ok: Bool
+) -> Bool
+  if !was_synced || !pre_lock_valid || !post_lock_valid || !post_dir_ok then
+    return false
+  end
+  if pre_epoch == 18446744073709551615u64 || pre_lock_gen == 18446744073709551615u64 then
+    return false
+  end
+  post_epoch == (pre_epoch + 1u64) && post_lock_nonce == pre_lock_nonce && post_lock_gen == (pre_lock_gen + 1u64)
+end
+
+export pure fn outbox_coherence_after_gate_write(
+  was_synced: Bool,
+  pre_epoch: UInt64,
+  post_epoch: UInt64,
+  pre_lock_valid: Bool,
+  pre_lock_nonce: UInt64,
+  pre_lock_gen: UInt64,
+  post_lock_valid: Bool,
+  post_lock_nonce: UInt64,
+  post_lock_gen: UInt64,
+  post_dir_ok: Bool
+) -> Bool
+  was_synced && post_dir_ok && post_epoch == pre_epoch && pre_lock_valid && post_lock_valid && post_lock_nonce == pre_lock_nonce && post_lock_gen == pre_lock_gen
+end
+
+export pure fn outbox_coherence_after_scan(
+  scan_lock_valid: Bool,
+  scan_lock_nonce: UInt64,
+  scan_lock_gen: UInt64,
+  scan_epoch: UInt64,
+  post_epoch: UInt64,
+  post_lock_valid: Bool,
+  post_lock_nonce: UInt64,
+  post_lock_gen: UInt64,
+  scan_dir: BoxMeta,
+  post_dir: BoxMeta
+) -> Bool
+  scan_lock_valid && post_lock_valid && post_epoch == scan_epoch && post_lock_nonce == scan_lock_nonce && post_lock_gen == scan_lock_gen && outbox_same_box_meta(post_dir, scan_dir)
+end
+
+pure fn is_terminal_status(status: Utf8<0, 32>) -> Bool
+  status.eq("resolved") || status.eq("conflict") || status.eq("refused")
+end
+
+export pure fn outbox_index_delete_delta(
+  old_pending: Int64,
+  old_total: Int64,
+  old_status: Utf8<0, 32>
+) -> (Int64, Int64, Bool)
+  let next_total: Int64 = if old_total > 0i64 then old_total - 1i64 else 0i64 end
+  let pend_sub: Int64 = if !is_terminal_status(old_status) && old_pending > 0i64 then 1i64 else 0i64 end
+  let next_pending: Int64 = old_pending - pend_sub
+  (next_pending, next_total, next_total <= 0i64)
+end
+
+export pure fn outbox_index_set_plan(
+  had_old: Bool,
+  same_tenant: Bool,
+  old_status: Utf8<0, 32>,
+  new_status: Utf8<0, 32>
+) -> IndexSetPlan
+  let old_term: Bool = is_terminal_status(old_status)
+  let new_term: Bool = is_terminal_status(new_status)
+  if had_old && same_tenant then
+    let pd: Int64 = if old_term == new_term then 0i64 else if old_term then 1i64 else -1i64 end end
+    return IndexSetPlan {
+      delete_old_first: false,
+      update_existing_same_tenant: true,
+      pending_delta: pd,
+      total_delta: 0i64
+    }
+  end
+  let pd_new: Int64 = if new_term then 0i64 else 1i64 end
+  IndexSetPlan {
+    delete_old_first: had_old && !same_tenant,
+    update_existing_same_tenant: false,
+    pending_delta: pd_new,
+    total_delta: 1i64
+  }
+end
+
+export pure fn outbox_sync_stopped_from_gate(
+  cur_stopped: Bool,
+  stop_unpersisted: Bool,
+  gate_stopped: Bool
+) -> (Bool, Bool)
+  if stop_unpersisted && !gate_stopped then
+    return (true, true)
+  end
+  (gate_stopped, stop_unpersisted)
+end
+
+export pure fn outbox_validate_admission_gate(not_found: Bool, version: Int64) -> Result<Bool, Utf8<0, 32>>
+  if not_found then
+    return Ok(false)
+  end
+  if version != 1i64 then
+    return Err("ErrVersion")
+  end
+  Ok(true)
+end
+
+export pure fn outbox_admission_seal_or_resume(
+  is_seal: Bool,
+  cur_stopped: Bool,
+  stop_unpersisted: Bool,
+  gate_stopped: Bool,
+  gate_gen: UInt64,
+  gate_exists: Bool,
+  req_gen: UInt64
+) -> AdmissionStepOut
+  if req_gen < gate_gen then
+    let synced: (Bool, Bool) = if gate_exists then
+      outbox_sync_stopped_from_gate(cur_stopped, stop_unpersisted, gate_stopped)
+    else
+      (cur_stopped, stop_unpersisted)
+    end
+    return AdmissionStepOut {
+      ok: false,
+      err_code: "ErrActivation",
+      write_gate: false,
+      next_gate_stopped: gate_stopped,
+      next_gate_gen: gate_gen,
+      next_inproc_stopped: synced.0,
+      next_unpersisted: synced.1
+    }
+  end
+  AdmissionStepOut {
+    ok: true,
+    err_code: "",
+    write_gate: true,
+    next_gate_stopped: is_seal,
+    next_gate_gen: req_gen,
+    next_inproc_stopped: is_seal,
+    next_unpersisted: false
+  }
+end
+
+export pure fn outbox_enqueue_existing_check(
+  tenant_eq: Bool,
+  bytes_eq: Bool,
+  ag_eq: Bool,
+  dest_eq: Bool,
+  kind_eq: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !tenant_eq then
+    return Err("ErrTenant")
+  end
+  if !bytes_eq || !ag_eq || !dest_eq || !kind_eq then
+    return Err("ErrConflict")
+  end
+  Ok(())
+end
+
+export pure fn outbox_is_due(
+  tenant_eq: Bool,
+  status: Utf8<0, 32>,
+  next_try_zero: Bool,
+  now_before_next_try: Bool
+) -> Bool
+  tenant_eq && !is_terminal_status(status) && (next_try_zero || !now_before_next_try)
+end
+
+export pure fn outbox_is_unresolved(tenant_eq: Bool, status: Utf8<0, 32>) -> Bool
+  tenant_eq && !status.eq("resolved")
+end
+
+export pure fn outbox_record_verified_precheck(
+  stored_tenant_eq: Bool,
+  resp_tenant_eq: Bool,
+  ag_eq: Bool,
+  req_eq: Bool,
+  hash_eq: Bool,
+  resp_err_empty: Bool,
+  resp_version: Int64,
+  resp_kind: Utf8<0, 32>,
+  matches_kind: Bool,
+  sig_ok: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !stored_tenant_eq || !resp_tenant_eq then
+    return Err("ErrTenant")
+  end
+  if !ag_eq || !req_eq || !hash_eq then
+    return Err("ErrForeign")
+  end
+  if !resp_err_empty || resp_version != 1i64 || !resp_kind.eq("agreement_result") || !matches_kind || !sig_ok then
+    return Err("ErrResponse")
+  end
+  Ok(())
+end
+
+export pure fn outbox_valid_kind(kind: Utf8<0, 32>) -> Bool
+  kind.eq("agreement") || kind.eq("protocol") || kind.eq("accord")
+end
+
+export pure fn outbox_validate_item_header(
+  version: Int64,
+  kind: Utf8<0, 32>,
+  all_ids_valid: Bool,
+  signed_len: Int64,
+  max_bytes: Int64
+) -> Result<Unit, Utf8<0, 32>>
+  if version != 1i64 || !outbox_valid_kind(kind) then
+    return Err("ErrItem")
+  end
+  if !all_ids_valid then
+    return Err("ErrItem")
+  end
+  if signed_len <= 0i64 || signed_len > max_bytes then
+    return Err("ErrItem")
+  end
+  Ok(())
+end
+
+export pure fn outbox_validate_item_binding(
+  item_kind: Utf8<0, 32>,
+  payload_kind: Utf8<0, 32>,
+  has_body: Bool,
+  body_op_eq: Bool,
+  body_ag_eq: Bool,
+  signed_len: Int64,
+  max_action_bytes: Int64
+) -> Result<Unit, Utf8<0, 32>>
+  if !payload_kind.eq(item_kind) || !has_body || !body_op_eq || !body_ag_eq then
+    return Err("ErrItem")
+  end
+  if !item_kind.eq("agreement") && signed_len > max_action_bytes then
+    return Err("ErrItem")
+  end
+  Ok(())
+end
+
+export pure fn outbox_valid_candidate(
+  resp_version: Int64,
+  resp_kind: Utf8<0, 32>,
+  resp_err_empty: Bool,
+  tenant_eq: Bool,
+  ag_eq: Bool,
+  req_eq: Bool,
+  hash_eq: Bool,
+  matches_kind: Bool
+) -> Bool
+  resp_version == 1i64 && resp_kind.eq("agreement_result") && resp_err_empty && tenant_eq && ag_eq && req_eq && hash_eq && matches_kind
+end
+
+export pure fn outbox_same_terminal(
+  a_version: Int64,
+  b_version: Int64,
+  all_str_fields_eq: Bool,
+  a_kind: Utf8<0, 32>,
+  b_kind: Utf8<0, 32>,
+  a_def: Bool,
+  b_def: Bool,
+  a_has_res: Bool,
+  b_has_res: Bool,
+  res_eq: Bool
+) -> Bool
+  if a_version != b_version || !all_str_fields_eq || !a_kind.eq(b_kind) || a_def != b_def || a_has_res != b_has_res then
+    return false
+  end
+  !a_has_res || res_eq
+end
+
+# ---------------------------------------------------------------------------
+# 6. Vault framing, directory permissions, copy manifest & lock state
+# ---------------------------------------------------------------------------
+
+export pure fn vault_check_key_len(key_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if key_len != 32i64 then
+    return Err("ErrStorageKey")
+  end
+  Ok(())
+end
+
+export pure fn vault_check_write_envelope(
+  aad_nonempty: Bool,
+  data_len: Int64,
+  max_record: Int64
+) -> Result<Unit, Utf8<0, 32>>
+  if !aad_nonempty then
+    return Err("ErrItem")
+  end
+  if data_len > max_record then
+    return Err("ErrRecordTooLarge")
+  end
+  Ok(())
+end
+
+export pure fn vault_check_read_envelope(
+  data_len: Int64,
+  max_record: Int64,
+  header_len: Int64,
+  nonce_len: Int64,
+  overhead: Int64,
+  header_matches: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if header_len < 0i64 || nonce_len < 0i64 || overhead < 0i64 then
+    return Err("ErrCorrupt")
+  end
+  let min_len: Int64 = header_len + nonce_len + overhead
+  if data_len > max_record || data_len < min_len then
+    return Err("ErrCorrupt")
+  end
+  if !header_matches then
+    return Err("ErrVersion")
+  end
+  Ok(())
+end
+
+export pure fn vault_require_private_dir(
+  is_symlink: Bool,
+  is_dir: Bool,
+  perm_group_world: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if is_symlink || !is_dir || perm_group_world then
+    return Err("ErrStorageDir")
+  end
+  Ok(())
+end
+
+export pure fn vault_is_subpath(rel: Utf8<0, 8192>, sep: Utf8<0, 8>) -> Result<Bool, Utf8<0, 32>>
+  if rel.eq(".") || rel.eq("..") then
+    return Ok(false)
+  end
+  let r: Result<Utf8<0, 16>, Unit> = "..".concat(sep)
+  let prefix: Utf8<0, 16> = match r
+    Ok(s) -> s
+    Err(_) -> do return Err("ErrStorageDir") end
+  end
+  Ok(!rel.starts_with(prefix))
+end
+
+export pure fn vault_check_copy_paths(
+  src_abs_eq_dst: Bool,
+  same_file: Bool,
+  dst_eq_src_real: Bool,
+  sub1: Bool,
+  sub2: Bool,
+  dst_nonempty: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if src_abs_eq_dst || same_file || dst_eq_src_real || sub1 || sub2 || dst_nonempty then
+    return Err("ErrStorageDir")
+  end
+  Ok(())
+end
+
+export pure fn vault_classify_copy_entry(
+  name: Utf8<0, 512>,
+  is_symlink: Bool,
+  is_dir: Bool,
+  is_regular: Bool
+) -> Result<Utf8<0, 16>, Utf8<0, 32>>
+  if is_symlink then
+    return Err("ErrStorageDir")
+  end
+  if name.ends_with(".lock") then
+    return Ok("skip")
+  end
+  if name.starts_with(".pending-") || is_dir || !is_regular then
+    return Err("ErrStorageDir")
+  end
+  Ok("copy")
+end
+
+export pure fn vault_classify_verify_entry(
+  name: Utf8<0, 512>,
+  is_symlink: Bool,
+  is_regular: Bool,
+  perm_group_world: Bool,
+  in_want: Bool,
+  hash_match: Bool
+) -> Result<Utf8<0, 16>, Utf8<0, 32>>
+  if name.ends_with(".lock") then
+    return Ok("skip")
+  end
+  if name.starts_with(".pending-") || is_symlink || !is_regular || !in_want || !hash_match || perm_group_world then
+    return Err("ErrStorageDir")
+  end
+  Ok("seen")
+end
+
+export pure fn vault_decode_lock_state(
+  active_nil: Bool,
+  read_len: Int64,
+  need_len: Int64,
+  magic: UInt64,
+  want_magic: UInt64,
+  nonce: UInt64,
+  gen: UInt64
+) -> (Bool, UInt64, UInt64)
+  if active_nil || read_len < need_len || magic != want_magic || gen == 0u64 then
+    return (false, 0u64, 0u64)
+  end
+  (true, nonce, gen)
+end
+
+export pure fn vault_bump_lock_state(
+  valid: Bool,
+  nonce: UInt64,
+  gen: UInt64
+) -> (Bool, UInt64, UInt64)
+  if !valid || gen == 18446744073709551615u64 then
+    return (true, 0u64, 0u64)
+  end
+  (false, nonce, gen + 1u64)
+end
+
+# ---------------------------------------------------------------------------
+# 7. Spec property & lifecycle invariants
+# ---------------------------------------------------------------------------
+
+export pure fn prop_sql_bounds_safe(gen: Int64) -> Bool
+  let r_scan: Result<(UInt64, UInt64), Utf8<0, 32>> = sql_row_scan_validate(gen, gen)
+  if gen < 0i64 then
+    match r_scan Ok(_) -> false Err(e) -> e.eq("ErrCorrupt") end
+  else
+    match r_scan
+      Ok(pair) -> match sql_row_write_bounds(pair.0, pair.1)
+        Ok(back) -> back.0 == gen && back.1 == gen
+        Err(_) -> false
+      end
+      Err(_) -> false
+    end
+  end
+end
+
+export pure fn prop_outbox_coherence_step(gen_i: Int64) -> Bool
+  if gen_i < 0i64 then
+    return true
+  end
+  let g: UInt64 = gen_i as UInt64
+  let ok_bump: Bool = outbox_coherence_after_box_write(true, g, g + 1u64, true, 7u64, g, true, 7u64, g + 1u64, true)
+  let bad_epoch: Bool = outbox_coherence_after_box_write(true, g, g, true, 7u64, g, true, 7u64, g + 1u64, true)
+  let max_wrap: Bool = outbox_coherence_after_box_write(true, 18446744073709551615u64, 0u64, true, 7u64, 1u64, true, 7u64, 2u64, true)
+  ok_bump && !bad_epoch && !max_wrap
+end
+
+export pure fn sample_w5_lifecycle(_tick: Int64) -> Bool
+  let p_ok: AuthorityPrepOut = authority_prepare_header(false, true, "accord", "accord")
+  let p_ten: AuthorityPrepOut = authority_prepare_header(false, false, "accord", "accord")
+  let cls_drop: AuthorityClassifyOut = authority_classify_response(AuthorityClassifyIn {
+    authority_kind: "protocol", drop_next: true, missing_transcript_on_finalize: true,
+    has_err: true, is_commit_uncertain: false, is_operation_conflict: false,
+    is_nondef_common: false, is_accord_nondef_phase: false, is_wire_or_store: false,
+    is_base_definitive: true, is_protocol_definitive: true, is_accord_definitive: false,
+    err_msg: ""
+  })
+  let cls_acc_nondef: AuthorityClassifyOut = authority_classify_response(AuthorityClassifyIn {
+    authority_kind: "accord", drop_next: false, missing_transcript_on_finalize: false,
+    has_err: true, is_commit_uncertain: false, is_operation_conflict: false,
+    is_nondef_common: false, is_accord_nondef_phase: true, is_wire_or_store: true,
+    is_base_definitive: false, is_protocol_definitive: false, is_accord_definitive: true,
+    err_msg: ""
+  })
+  let enc_proto_ok: Bool = match encode_protocol_header_step(true, "create", 0i64, "", "")
+    Ok(v) -> v.wire_generation == 3i64 && v.wire_schema.eq("nexum.wire/v3") && v.wire_kind.eq("protocol_spec_v3")
+    Err(_) -> false
+  end
+  let enc_acc_stale: Bool = match encode_accord_step(true, true, true, 0i64, "", "accord_public_v3", true, false, false, 0i64, "", "", false)
+    Ok(_) -> false
+    Err(e) -> e.eq("ErrAccordStale")
+  end
+  let sql_over: Bool = match sql_row_write_bounds(9223372036854775808u64, 0u64)
+    Ok(_) -> false
+    Err(e) -> e.eq("ErrGenerationOverflow")
+  end
+  let adm_stale: AdmissionStepOut = outbox_admission_seal_or_resume(true, false, false, false, 3u64, true, 1u64)
+  let sub_ok: Bool = match vault_is_subpath("child/a", "/") Ok(b) -> b Err(_) -> false end
+  let sub_esc: Bool = match vault_is_subpath("../escape", "/") Ok(b) -> !b Err(_) -> false end
+  let lock_max: (Bool, UInt64, UInt64) = vault_bump_lock_state(true, 9u64, 18446744073709551615u64)
+  p_ok.ok && !p_ten.ok && p_ten.err_code.eq("ErrTenant") && !p_ten.definitive && cls_drop.resp_kind.eq("uncertain") && cls_drop.err_code.eq("ErrLostResponse") && cls_acc_nondef.resp_kind.eq("refused") && !cls_acc_nondef.definitive && enc_proto_ok && enc_acc_stale && sql_over && !adm_stale.ok && !adm_stale.next_inproc_stopped && sub_ok && sub_esc && lock_max.0
+end
+
+export pure fn spec_adm_latch_holds() -> Bool
+  let hold: (Bool, Bool) = outbox_sync_stopped_from_gate(true, true, false)
+  let clear: (Bool, Bool) = outbox_sync_stopped_from_gate(true, false, false)
+  hold.0 && hold.1 && !clear.0 && !clear.1
+end
+
+export pure fn spec_eff_bounds_rejected() -> Bool
+  let over: Bool = match effect_apply_dispatch_step("intended", true, 9223372036854775807i64)
+    Ok(_) -> false
+    Err(e) -> e.eq("ErrCorrupt")
+  end
+  let neg: Bool = match effect_apply_dispatch_step("intended", true, -1i64)
+    Ok(_) -> false
+    Err(e) -> e.eq("ErrCorrupt")
+  end
+  let ok_step: Bool = match effect_apply_dispatch_step("unknown", true, 0i64)
+    Ok(p) -> p.0 && p.1 == 1i64
+    Err(_) -> false
+  end
+  over && neg && ok_step
+end
+
+export pure fn spec_vault_boundary_checks() -> Bool
+  let s_dot: Bool = match vault_is_subpath(".", "/") Ok(b) -> !b Err(_) -> false end
+  let s_dotdot: Bool = match vault_is_subpath("..", "/") Ok(b) -> !b Err(_) -> false end
+  let s_esc: Bool = match vault_is_subpath("../a", "/") Ok(b) -> !b Err(_) -> false end
+  let s_ok: Bool = match vault_is_subpath("a/b", "/") Ok(b) -> b Err(_) -> false end
+  let c_lock: Bool = match vault_classify_copy_entry("outbox.lock", false, false, true) Ok(v) -> v.eq("skip") Err(_) -> false end
+  let c_pend: Bool = match vault_classify_copy_entry(".pending-1", false, false, true) Ok(_) -> false Err(e) -> e.eq("ErrStorageDir") end
+  let c_sym: Bool = match vault_classify_copy_entry("a", true, false, false) Ok(_) -> false Err(e) -> e.eq("ErrStorageDir") end
+  let k_bad: Bool = match vault_check_key_len(31i64) Ok(_) -> false Err(e) -> e.eq("ErrStorageKey") end
+  let k_ok: Bool = match vault_check_key_len(32i64) Ok(_) -> true Err(_) -> false end
+  s_dot && s_dotdot && s_esc && s_ok && c_lock && c_pend && c_sym && k_bad && k_ok
+end
+
+export pure fn spec_sql_and_fence_checks() -> Bool
+  let tok_g0_ok: Bool = match sql_opened_token_check(0u64, 0i64, 0i64, false) Ok(_) -> true Err(_) -> false end
+  let tok_g0_bad: Bool = match sql_opened_token_check(0u64, 1i64, 0i64, false) Ok(_) -> false Err(e) -> e.eq("ErrCorrupt") end
+  let tok_g1_bad: Bool = match sql_opened_token_check(1u64, 32i64, 32i64, false) Ok(_) -> false Err(e) -> e.eq("ErrCorrupt") end
+  let proj_ret: (Bool, Bool) = fence_project_owner(true, "active", "open", 1u64, true, 1u64, true)
+  let proj_ok: (Bool, Bool) = fence_project_owner(false, "active", "open", 1u64, true, 1u64, true)
+  let hand_open: Bool = match fence_handoff_check(false, true, true, true, "open") Ok(_) -> false Err(e) -> e.eq("ErrActivation") end
+  let hand_stop: Bool = match fence_handoff_check(false, true, true, true, "stopped") Ok(_) -> true Err(_) -> false end
+  tok_g0_ok && tok_g0_bad && tok_g1_bad && !proj_ret.0 && !proj_ret.1 && proj_ok.0 && proj_ok.1 && hand_open && hand_stop
+end
+

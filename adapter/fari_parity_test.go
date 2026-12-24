@@ -10,6 +10,8 @@ import (
 
 	"github.com/WillBeebe/mater/effect"
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 func TestFariAdapterCapsAndUTF8Boundaries(t *testing.T) {
@@ -154,4 +156,83 @@ func FuzzFariAdapterIDAndBackoffParity(f *testing.F) {
 			t.Fatalf("backoff mismatch (%d,%d,%d): got=%+v want=(%d,%d,%d)", initNS, maxNS, attempts, res, effInit, effMax, wantD)
 		}
 	})
+}
+
+func TestFariAdapterW5BoundariesAndParity(t *testing.T) {
+	// 1. Authority classification precedence: DropNext > missingTranscriptOnFinalize, Accord non-definitive phase.
+	base := AuthenticatedResponse{Version: Version, Tenant: "t", AgreementID: "a", RequestID: "r"}
+	resp, err := classifyAuthority(base, "protocol", "h", "complete", "accepted", nex.ErrTerminalBindingMismatch, true, true)
+	if !errors.Is(err, ErrLostResponse) || resp.Kind != ResultUncertain || resp.Definitive || resp.Error != "" {
+		t.Fatalf("DropNext precedence failed: resp=%+v err=%v", resp, err)
+	}
+	resp2, err2 := classifyAuthority(base, "protocol", "h", "complete", "accepted", nex.ErrTerminalBindingMismatch, false, true)
+	if !errors.Is(err2, nex.ErrTerminalBindingMismatch) || resp2.Kind != ResultRefused || resp2.Definitive {
+		t.Fatalf("missingTranscriptOnFinalize failed: resp=%+v err=%v", resp2, err2)
+	}
+	resp3, err3 := classifyAccord(base, "", "", "", errors.Join(nex.ErrAccordPhase, nex.ErrAccordStale))
+	if !errors.Is(err3, nex.ErrAccordPhase) || resp3.Kind != ResultRefused || resp3.Definitive {
+		t.Fatalf("Accord non-definitive phase must take precedence: resp=%+v err=%v", resp3, err3)
+	}
+
+	// 2. Encode protocol & accord normalization + boundary failures (UTF-8 / oversized / stale AccordID).
+	pNorm, err := normalizeProtocolCommandV3(ProtocolCommandV3{
+		ProtocolID: "p-1", RequestID: "r-1", Action: ProtocolActionCreateV3,
+		Spec: &nex.ProtocolSpecV3{ProtocolID: "p-1"},
+	})
+	if err != nil || pNorm.WireGeneration != nex.WireGenerationV3 || pNorm.WireKind != nex.WireKindProtocolSpecV3 {
+		t.Fatalf("normalizeProtocolCommandV3 failed: %+v %v", pNorm, err)
+	}
+	if _, err := normalizeProtocolCommandV3(ProtocolCommandV3{Action: "bad\naction"}); !errors.Is(err, nex.ErrWireKindMismatch) {
+		t.Fatalf("bad action with newline should fail ErrWireKindMismatch, got %v", err)
+	}
+	if res, fErr := adapterw5.TryEncodeAccordStep(true, true, true, 0, "", "accord_public_v3", true, false, false, 0, "", "", false); fErr != nil || res.Ok || res.Err != "ErrAccordStale" {
+		t.Fatalf("expected ErrAccordStale on mismatched accord id: res=%+v err=%v", res, fErr)
+	}
+
+	// 3. SQL signed/unsigned cast boundary guards (negative & MaxInt64 overflow).
+	if res, fErr := adapterw5.TrySqlRowScanValidate(-1, 0); fErr != nil || res.Ok || res.Err != "ErrCorrupt" {
+		t.Fatalf("negative scan gen should fail ErrCorrupt: res=%+v err=%v", res, fErr)
+	}
+	if res, fErr := adapterw5.TrySqlRowWriteBounds(uint64(math.MaxInt64)+1, 0); fErr != nil || res.Ok || res.Err != "ErrGenerationOverflow" {
+		t.Fatalf("write bounds MaxInt64+1 should fail ErrGenerationOverflow: res=%+v err=%v", res, fErr)
+	}
+	if res, fErr := adapterw5.TrySqlMintNextGen(uint64(math.MaxInt64)); fErr != nil || res.Ok || res.Err != "ErrGenerationOverflow" {
+		t.Fatalf("mint next gen MaxInt64 should fail ErrGenerationOverflow: res=%+v err=%v", res, fErr)
+	}
+	if res, fErr := adapterw5.TrySqlOpenedTokenCheck(0, 1, 0, false); fErr != nil || res.Ok || res.Err != "ErrCorrupt" {
+		t.Fatalf("gen 0 non-empty token should fail ErrCorrupt: res=%+v err=%v", res, fErr)
+	}
+
+	// 4. Effect dispatch bounds (negative & MaxInt64 overflow).
+	if res, fErr := adapterw5.TryEffectApplyDispatchStep("intended", true, math.MaxInt64); fErr != nil || res.Ok || res.Err != "ErrCorrupt" {
+		t.Fatalf("effect attempts MaxInt64 should fail ErrCorrupt: res=%+v err=%v", res, fErr)
+	}
+	if res, fErr := adapterw5.TryEffectApplyDispatchStep("intended", true, -1); fErr != nil || res.Ok || res.Err != "ErrCorrupt" {
+		t.Fatalf("effect attempts -1 should fail ErrCorrupt: res=%+v err=%v", res, fErr)
+	}
+
+	// 5. Outbox coherence uint64 max wrap-around & admission fail-closed latch.
+	if keep, fErr := adapterw5.TryOutboxCoherenceAfterBoxWrite(true, math.MaxUint64, 0, true, 1, 1, true, 1, 2, true); fErr != nil || keep {
+		t.Fatalf("coherence must reject uint64 max wrap: keep=%v err=%v", keep, fErr)
+	}
+	if latched, fErr := adapterw5.TryOutboxSyncStoppedFromGate(true, true, false); fErr != nil || !latched.F0 || !latched.F1 {
+		t.Fatalf("unpersisted stop latch must stay closed: got=%+v err=%v", latched, fErr)
+	}
+
+	// 6. Vault subpath UTF-8/newline/NUL & lock bump wrap.
+	if sub, err := isSubpath("/tmp/base", "/tmp/base/sub\tname"); err != nil || !sub {
+		t.Fatalf("isSubpath tab-containing child should succeed: sub=%v err=%v", sub, err)
+	}
+	if sub, err := isSubpath("/tmp/base", "/tmp/base"); err != nil || sub {
+		t.Fatalf("isSubpath self should be false: sub=%v err=%v", sub, err)
+	}
+	if sub, err := isSubpath("/tmp/base", "/tmp/other"); err != nil || sub {
+		t.Fatalf("isSubpath sibling should be false: sub=%v err=%v", sub, err)
+	}
+	if _, err := isSubpath("/tmp/base", "/tmp/base/bad\xff"); !errors.Is(err, ErrStorageDir) {
+		t.Fatalf("invalid UTF-8 path must fail closed ErrStorageDir, got %v", err)
+	}
+	if bump, fErr := adapterw5.TryVaultBumpLockState(true, 42, math.MaxUint64); fErr != nil || !bump.F0 {
+		t.Fatalf("lock bump at MaxUint64 must request new state: bump=%+v err=%v", bump, fErr)
+	}
 }

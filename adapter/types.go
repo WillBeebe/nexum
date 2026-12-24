@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -73,6 +74,7 @@ var (
 	ErrEffectReexecute  = errors.New("adapter: refused automatic reexecution")
 	ErrConcurrentOwner  = errors.New("adapter: previous owner still active")
 	ErrNotDue           = errors.New("adapter: backoff not elapsed")
+	errRecordTooLarge   = errors.New("adapter: record too large")
 )
 
 type RetryPolicy struct {
@@ -81,27 +83,38 @@ type RetryPolicy struct {
 }
 
 var adapterCoreErrs = map[string]error{
-	"ErrQuota":              ErrQuota,
-	"ErrDefinitive":         ErrDefinitive,
-	"ErrTenant":             ErrTenant,
-	"ErrForeign":            ErrForeign,
-	"ErrLostResponse":       ErrLostResponse,
-	"ErrFenced":             ErrFenced,
-	"ErrActivation":         ErrActivation,
-	"ErrEffectUnknown":      ErrEffectUnknown,
-	"ErrAdmissionStopped":   ErrAdmissionStopped,
-	"ErrCorrupt":            ErrCorrupt,
-	"ErrNotFound":           ErrNotFound,
-	"ErrConflict":           ErrConflict,
-	"ErrUnresolved":         ErrUnresolved,
-	"ErrVersion":            ErrVersion,
-	"ErrItem":               ErrItem,
-	"ErrResponse":           ErrResponse,
-	"ErrEffectReexecute":    ErrEffectReexecute,
-	"ErrConcurrentOwner":    ErrConcurrentOwner,
-	"ErrNotDue":             ErrNotDue,
-	"ErrGenerationOverflow": ErrGenerationOverflow,
-	"ErrWireKindMismatch":   nex.ErrWireKindMismatch,
+	"ErrQuota":                     ErrQuota,
+	"ErrDefinitive":                ErrDefinitive,
+	"ErrTenant":                    ErrTenant,
+	"ErrForeign":                   ErrForeign,
+	"ErrLostResponse":              ErrLostResponse,
+	"ErrFenced":                    ErrFenced,
+	"ErrActivation":                ErrActivation,
+	"ErrEffectUnknown":             ErrEffectUnknown,
+	"ErrAdmissionStopped":          ErrAdmissionStopped,
+	"ErrCorrupt":                   ErrCorrupt,
+	"ErrNotFound":                  ErrNotFound,
+	"ErrConflict":                  ErrConflict,
+	"ErrUnresolved":                ErrUnresolved,
+	"ErrVersion":                   ErrVersion,
+	"ErrItem":                      ErrItem,
+	"ErrResponse":                  ErrResponse,
+	"ErrEffectReexecute":           ErrEffectReexecute,
+	"ErrConcurrentOwner":           ErrConcurrentOwner,
+	"ErrNotDue":                    ErrNotDue,
+	"ErrGenerationOverflow":        ErrGenerationOverflow,
+	"ErrStorageKey":                ErrStorageKey,
+	"ErrStorageDir":                ErrStorageDir,
+	"ErrRecordTooLarge":            errRecordTooLarge,
+	"ErrWireKindMismatch":          nex.ErrWireKindMismatch,
+	"ErrWireUnsupportedGeneration": nex.ErrWireUnsupportedGeneration,
+	"ErrWireUnsupportedSchema":     nex.ErrWireUnsupportedSchema,
+	"ErrOperationConflict":         nex.ErrOperationConflict,
+	"ErrAccordBinding":             nex.ErrAccordBinding,
+	"ErrAccordStale":               nex.ErrAccordStale,
+	"ErrPublicAccordV3Signature":   nex.ErrPublicAccordV3Signature,
+	"ErrPublicAccordV3Spec":        nex.ErrPublicAccordV3Spec,
+	"ErrTwoPhaseSpec":              nex.ErrTwoPhaseSpec,
 }
 
 func mapAdapterErr(code string, fallback error) error {
@@ -109,6 +122,31 @@ func mapAdapterErr(code string, fallback error) error {
 		return err
 	}
 	return fallback
+}
+
+type w5Fallback struct{ err error }
+
+func w5(fallback error) w5Fallback { return w5Fallback{err: fallback} }
+
+func (f w5Fallback) unit(res adapterw5.F5Result[adapterw5.F5Unit, string], fErr error) error {
+	return unwrapW5Unit(res, fErr, f.err)
+}
+
+func unwrapW5[T any](res adapterw5.F5Result[T, string], fErr error, fallback error) (T, error) {
+	if fErr != nil {
+		var zero T
+		return zero, fallback
+	}
+	if !res.Ok {
+		var zero T
+		return zero, mapAdapterErr(res.Err, fallback)
+	}
+	return res.Val, nil
+}
+
+func unwrapW5Unit(res adapterw5.F5Result[adapterw5.F5Unit, string], fErr error, fallback error) error {
+	_, err := unwrapW5(res, fErr, fallback)
+	return err
 }
 
 func boundUTF8(s string, maxLen int) (string, bool) {

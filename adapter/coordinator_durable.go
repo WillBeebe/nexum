@@ -190,21 +190,37 @@ func mintCoordinatorRecord(next adaptercore.LeaseState) (coordinatorRecord, erro
 	return rec, nil
 }
 
-func (c *DurableCoordinator) Current() (Fence, error) {
+func (c *DurableCoordinator) withLease(fallbackErr error, fn func(coordinatorRecord, adaptercore.LeaseState) error) error {
 	if c == nil || c.vault == nil {
-		return Fence{}, ErrFenced
+		return fallbackErr
 	}
-	var out Fence
-	err := c.withLock(func() error {
+	return c.withLock(func() error {
 		rec, err := c.readLocked()
 		if err != nil {
 			return err
 		}
 		st, ok := rec.toLeaseState()
 		if !ok {
-			return ErrFenced
+			return fallbackErr
 		}
-		res, fErr := adaptercore.TryLeaseCheckCurrent(st)
+		return fn(rec, st)
+	})
+}
+
+func (c *DurableCoordinator) checkLease(fallbackErr error, check func(adaptercore.LeaseState) (adaptercore.F5Result[adaptercore.F5Unit, string], error)) error {
+	return c.withLease(fallbackErr, func(_ coordinatorRecord, st adaptercore.LeaseState) error {
+		res, fErr := check(st)
+		if fErr != nil || !res.Ok {
+			return mapAdapterErr(res.Err, fallbackErr)
+		}
+		return nil
+	})
+}
+
+func (c *DurableCoordinator) readFenceIf(check func(adaptercore.LeaseState) (adaptercore.F5Result[adaptercore.F5Unit, string], error)) (Fence, error) {
+	var out Fence
+	err := c.withLease(ErrFenced, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
+		res, fErr := check(st)
 		if fErr != nil || !res.Ok {
 			return ErrFenced
 		}
@@ -212,49 +228,28 @@ func (c *DurableCoordinator) Current() (Fence, error) {
 		return nil
 	})
 	return out, err
+}
+
+func (c *DurableCoordinator) Current() (Fence, error) {
+	return c.readFenceIf(adaptercore.TryLeaseCheckCurrent)
 }
 
 func (c *DurableCoordinator) Historical() (Fence, error) {
-	if c == nil || c.vault == nil {
-		return Fence{}, ErrFenced
-	}
-	var out Fence
-	err := c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrFenced
-		}
-		res, fErr := adaptercore.TryLeaseCheckHistorical(st)
-		if fErr != nil || !res.Ok {
-			return ErrFenced
-		}
-		out = fenceFromRecord(rec)
-		return nil
-	})
-	return out, err
+	return c.readFenceIf(adaptercore.TryLeaseCheckHistorical)
 }
 
 func (c *DurableCoordinator) Admission() string {
-	if c == nil || c.vault == nil {
+	mode := coordAdmissionStopped
+	if err := c.withLease(ErrFenced, func(_ coordinatorRecord, st adaptercore.LeaseState) error {
+		m, fErr := adaptercore.TryLeaseEffectiveAdmission(st)
+		if fErr != nil {
+			return fErr
+		}
+		mode = m
+		return nil
+	}); err != nil {
 		return coordAdmissionStopped
 	}
-	mode := coordAdmissionStopped
-	_ = c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		if st, ok := rec.toLeaseState(); ok {
-			if m, fErr := adaptercore.TryLeaseEffectiveAdmission(st); fErr == nil {
-				mode = m
-			}
-		}
-		return nil
-	})
 	return mode
 }
 
@@ -263,19 +258,8 @@ func (c *DurableCoordinator) Issue(owner string) (Fence, error) {
 	if !ok || validateID(owner) != nil {
 		return Fence{}, ErrItem
 	}
-	if c == nil || c.vault == nil {
-		return Fence{}, ErrActivation
-	}
 	var out Fence
-	err := c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrActivation
-		}
+	err := c.withLease(ErrActivation, func(_ coordinatorRecord, st adaptercore.LeaseState) error {
 		res, fErr := adaptercore.TryLeaseStepIssue(st, ow, math.MaxUint64)
 		if fErr != nil {
 			return ErrActivation
@@ -300,18 +284,7 @@ func (c *DurableCoordinator) RecordCheckpoint(head string) error {
 	if strings.TrimSpace(head) == "" {
 		return ErrActivation
 	}
-	if c == nil || c.vault == nil {
-		return ErrFenced
-	}
-	return c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrFenced
-		}
+	return c.withLease(ErrFenced, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
 		res, fErr := adaptercore.TryLeaseStepRecordCheckpoint(st, true)
 		if fErr != nil || !res.Ok {
 			return mapAdapterErr(res.Err, ErrFenced)
@@ -323,18 +296,7 @@ func (c *DurableCoordinator) RecordCheckpoint(head string) error {
 }
 
 func (c *DurableCoordinator) StopAdmission() error {
-	if c == nil || c.vault == nil {
-		return ErrFenced
-	}
-	return c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrFenced
-		}
+	return c.withLease(ErrFenced, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
 		res, fErr := adaptercore.TryLeaseStepStopAdmission(st)
 		if fErr != nil || !res.Ok {
 			return mapAdapterErr(res.Err, ErrFenced)
@@ -348,18 +310,7 @@ func (c *DurableCoordinator) StopAdmission() error {
 }
 
 func (c *DurableCoordinator) Resume() error {
-	if c == nil || c.vault == nil {
-		return ErrFenced
-	}
-	return c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrFenced
-		}
+	return c.withLease(ErrFenced, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
 		res, fErr := adaptercore.TryLeaseStepResume(st)
 		if fErr != nil || !res.Ok {
 			return mapAdapterErr(res.Err, ErrActivation)
@@ -371,6 +322,25 @@ func (c *DurableCoordinator) Resume() error {
 
 func (c *DurableCoordinator) StopAndFence(owner string) (Fence, error) {
 	return c.StopAndFenceContext(context.Background(), owner)
+}
+
+func (c *DurableCoordinator) confirmFenceProofLocked(ow string, checkGen bool, expectedGen uint64, requireStopped bool, errCode string, fallbackErr error) (uint64, bool, error) {
+	var gen uint64
+	var alreadyProven bool
+	err := c.withLease(fallbackErr, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
+		res, fErr := adaptercore.TryLeaseStepConfirmFenceCheck(st, ow, checkGen, expectedGen, requireStopped, errCode)
+		if fErr != nil || !res.Ok {
+			return mapAdapterErr(res.Err, fallbackErr)
+		}
+		gen = rec.Generation
+		alreadyProven = res.Val.F1
+		if res.Val.F1 || !checkGen {
+			return nil
+		}
+		rec.applyLeaseState(res.Val.F0)
+		return c.writeLocked(rec)
+	})
+	return gen, alreadyProven, err
 }
 
 func (c *DurableCoordinator) StopAndFenceContext(ctx context.Context, owner string) (Fence, error) {
@@ -387,15 +357,7 @@ func (c *DurableCoordinator) StopAndFenceContext(ctx context.Context, owner stri
 	scope, sealer := c.sealerConfig()
 	var fencedGen uint64
 	var out Fence
-	err := c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrFenced
-		}
+	err := c.withLease(ErrFenced, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
 		res, fErr := adaptercore.TryLeaseStepStopAndFence(st, ow, sealer != nil)
 		if fErr != nil || !res.Ok {
 			return mapAdapterErr(res.Err, ErrFenced)
@@ -414,26 +376,7 @@ func (c *DurableCoordinator) StopAndFenceContext(ctx context.Context, owner stri
 	if err := sealer.SealFenceEpoch(ctx, scope, fencedGen); err != nil {
 		return Fence{}, err
 	}
-	err = c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrFenced
-		}
-		res, fErr := adaptercore.TryLeaseStepConfirmFenceCheck(st, ow, true, fencedGen, false, "ErrFenced")
-		if fErr != nil || !res.Ok {
-			return mapAdapterErr(res.Err, ErrFenced)
-		}
-		if res.Val.F1 {
-			return nil
-		}
-		rec.applyLeaseState(res.Val.F0)
-		return c.writeLocked(rec)
-	})
-	if err != nil {
+	if _, _, err = c.confirmFenceProofLocked(ow, true, fencedGen, false, "ErrFenced", ErrFenced); err != nil {
 		return Fence{}, err
 	}
 	return out, nil
@@ -454,25 +397,7 @@ func (c *DurableCoordinator) ConfirmFenceProofContext(ctx context.Context, owner
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var gen uint64
-	var alreadyProven bool
-	err := c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrActivation
-		}
-		res, fErr := adaptercore.TryLeaseStepConfirmFenceCheck(st, ow, false, 0, true, "ErrActivation")
-		if fErr != nil || !res.Ok {
-			return mapAdapterErr(res.Err, ErrActivation)
-		}
-		alreadyProven = res.Val.F1
-		gen = rec.Generation
-		return nil
-	})
+	gen, alreadyProven, err := c.confirmFenceProofLocked(ow, false, 0, true, "ErrActivation", ErrActivation)
 	if err != nil || alreadyProven {
 		return err
 	}
@@ -481,40 +406,12 @@ func (c *DurableCoordinator) ConfirmFenceProofContext(ctx context.Context, owner
 			return err
 		}
 	}
-	return c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrActivation
-		}
-		res, fErr := adaptercore.TryLeaseStepConfirmFenceCheck(st, ow, true, gen, true, "ErrActivation")
-		if fErr != nil || !res.Ok {
-			return mapAdapterErr(res.Err, ErrActivation)
-		}
-		if res.Val.F1 {
-			return nil
-		}
-		rec.applyLeaseState(res.Val.F0)
-		return c.writeLocked(rec)
-	})
+	_, _, err = c.confirmFenceProofLocked(ow, true, gen, true, "ErrActivation", ErrActivation)
+	return err
 }
 
 func (c *DurableCoordinator) DisableFenceProof() error {
-	if c == nil || c.vault == nil {
-		return ErrActivation
-	}
-	return c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrActivation
-		}
+	return c.withLease(ErrActivation, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
 		next, fErr := adaptercore.TryLeaseStepDisableFenceProof(st)
 		if fErr != nil {
 			return ErrActivation
@@ -529,19 +426,11 @@ func (c *DurableCoordinator) Activate(newOwner, observedHead string) (Fence, err
 	if !ok || validateID(newOwner) != nil {
 		return Fence{}, ErrItem
 	}
-	if observedHead == "" || c == nil || c.vault == nil {
+	if observedHead == "" {
 		return Fence{}, ErrActivation
 	}
 	var out Fence
-	err := c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrActivation
-		}
+	err := c.withLease(ErrActivation, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
 		res, fErr := adaptercore.TryLeaseStepActivate(st, ow, true, observedHead == rec.Checkpoint.Head, math.MaxUint64)
 		if fErr != nil || !res.Ok {
 			return mapAdapterErr(res.Err, ErrActivation)
@@ -563,14 +452,9 @@ func (c *DurableCoordinator) Authorize(fence Fence, fn func() error) error {
 	if c == nil || c.vault == nil || fn == nil {
 		return ErrItem
 	}
-	return c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
+	return c.withLease(ErrFenced, func(rec coordinatorRecord, st adaptercore.LeaseState) error {
 		ow, ok2 := boundUTF8(fence.Owner, 256)
-		if !ok || !ok2 {
+		if !ok2 {
 			return ErrFenced
 		}
 		sum := sha256.Sum256(fence.Token)
@@ -584,22 +468,5 @@ func (c *DurableCoordinator) Authorize(fence Fence, fn func() error) error {
 }
 
 func (c *DurableCoordinator) ReadyForHandoff() error {
-	if c == nil || c.vault == nil {
-		return ErrActivation
-	}
-	return c.withLock(func() error {
-		rec, err := c.readLocked()
-		if err != nil {
-			return err
-		}
-		st, ok := rec.toLeaseState()
-		if !ok {
-			return ErrActivation
-		}
-		res, fErr := adaptercore.TryLeaseReadyForHandoff(st)
-		if fErr != nil || !res.Ok {
-			return ErrActivation
-		}
-		return nil
-	})
+	return c.checkLease(ErrActivation, adaptercore.TryLeaseReadyForHandoff)
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -63,44 +64,46 @@ type SignedPayload struct {
 	ApplyAt   time.Time          `json:"apply_at,omitempty"`
 }
 
-func expectedProtocolWireKindV3(action ProtocolActionV3) (nex.WireKind, bool) {
-	act, ok := boundUTF8(string(action), 32)
-	if !ok {
-		return "", false
+func boundOrSentinel(s string, maxLen int, sentinel string) string {
+	if v, ok := boundUTF8(s, maxLen); ok {
+		return v
 	}
-	res, err := adaptercore.TryEncodeExpectedProtocolWireKind(act)
-	if err != nil || !res.Ok {
-		return "", false
-	}
-	return nex.WireKind(res.Val), true
+	return sentinel
 }
 
-func normalizeProtocolCommandV3(cmd ProtocolCommandV3) (ProtocolCommandV3, error) {
-	wantKind, ok := expectedProtocolWireKindV3(cmd.Action)
+func protocolHeaderStep(cmd ProtocolCommandV3, normalize bool) (ProtocolCommandV3, error) {
+	act, ok := boundUTF8(string(cmd.Action), 32)
 	if !ok {
 		return ProtocolCommandV3{}, fmt.Errorf("%w: invalid protocol v3 action %q", nex.ErrWireKindMismatch, cmd.Action)
 	}
-	if cmd.WireGeneration == 0 {
-		cmd.WireGeneration = nex.WireGenerationV3
-	}
-	if cmd.WireSchema == "" {
-		cmd.WireSchema = nex.WireSchemaV3
-	}
-	if cmd.WireKind == "" {
-		cmd.WireKind = wantKind
-	}
-	if err := validateProtocolCommandV3(cmd); err != nil {
+	ws := boundOrSentinel(cmd.WireSchema, 64, "__invalid__")
+	wk := boundOrSentinel(string(cmd.WireKind), 64, "__invalid__")
+	hdrRes, fErr := adapterw5.TryEncodeProtocolHeaderStep(normalize, act, int64(cmd.WireGeneration), ws, wk)
+	res, err := unwrapW5(hdrRes, fErr, nex.ErrWireKindMismatch)
+	if err != nil {
 		return ProtocolCommandV3{}, err
+	}
+	if normalize {
+		cmd.WireGeneration = int(res.WireGeneration)
+		cmd.WireSchema = res.WireSchema
+		cmd.WireKind = nex.WireKind(res.WireKind)
 	}
 	return cmd, nil
 }
 
-func validateProtocolCommandV3(cmd ProtocolCommandV3) error {
-	wantKind, ok := expectedProtocolWireKindV3(cmd.Action)
-	if !ok {
-		return fmt.Errorf("%w: invalid protocol v3 action %q", nex.ErrWireKindMismatch, cmd.Action)
+func normalizeProtocolCommandV3(cmd ProtocolCommandV3) (ProtocolCommandV3, error) {
+	norm, err := protocolHeaderStep(cmd, true)
+	if err != nil {
+		return ProtocolCommandV3{}, err
 	}
-	if err := nex.ValidateWireHeaderV3(cmd.WireGeneration, cmd.WireSchema, cmd.WireKind, wantKind); err != nil {
+	if err := validateProtocolCommandV3(norm); err != nil {
+		return ProtocolCommandV3{}, err
+	}
+	return norm, nil
+}
+
+func validateProtocolCommandV3(cmd ProtocolCommandV3) error {
+	if _, err := protocolHeaderStep(cmd, false); err != nil {
 		return err
 	}
 	var bodyMatches bool
@@ -141,81 +144,55 @@ func validateProtocolCommandV3(cmd ProtocolCommandV3) error {
 	return nil
 }
 
-func normalizeAccordCommandV3(cmd AccordCommandV3) (AccordCommandV3, error) {
-	if cmd.Bundle.WireGeneration == 0 {
-		cmd.Bundle.WireGeneration = nex.WireGenerationV3
+func accordCommandStep(cmd AccordCommandV3, normalize bool) (AccordCommandV3, error) {
+	bwk := boundOrSentinel(string(cmd.Bundle.WireKind), 64, "__invalid__")
+	bws := boundOrSentinel(cmd.Bundle.WireSchema, 64, "__invalid__")
+	cws := boundOrSentinel(cmd.WireSchema, 64, "__invalid__")
+	cwk := boundOrSentinel(string(cmd.WireKind), 64, "__invalid__")
+	var activeID string
+	switch cmd.Bundle.WireKind {
+	case nex.WireKindAccordPublicV3:
+		if cmd.Bundle.Public != nil {
+			activeID = cmd.Bundle.Public.Spec.AccordID
+		}
+	case nex.WireKindAccordTwoPhaseSealedV3:
+		if cmd.Bundle.TwoPhaseSealed != nil {
+			activeID = cmd.Bundle.TwoPhaseSealed.Spec.AccordID
+		}
+	case nex.WireKindAccordThresholdV3:
+		if cmd.Bundle.Threshold != nil {
+			activeID = cmd.Bundle.Threshold.Accord.Spec.AccordID
+		}
 	}
-	if cmd.Bundle.WireSchema == "" {
-		cmd.Bundle.WireSchema = nex.WireSchemaV3
-	}
-	if cmd.WireGeneration == 0 {
-		cmd.WireGeneration = nex.WireGenerationV3
-	}
-	if cmd.WireSchema == "" {
-		cmd.WireSchema = nex.WireSchemaV3
-	}
-	if cmd.WireKind == "" {
-		cmd.WireKind = cmd.Bundle.WireKind
-	}
-	if err := validateAccordCommandV3(cmd); err != nil {
+	accRes, fErr := adapterw5.TryEncodeAccordStep(
+		normalize, cmd.RequestID != "", cmd.AccordID != "",
+		int64(cmd.Bundle.WireGeneration), bws, bwk,
+		cmd.Bundle.Public != nil, cmd.Bundle.TwoPhaseSealed != nil, cmd.Bundle.Threshold != nil,
+		int64(cmd.WireGeneration), cws, cwk, activeID == cmd.AccordID,
+	)
+	res, err := unwrapW5(accRes, fErr, ErrItem)
+	if err != nil {
 		return AccordCommandV3{}, err
+	}
+	if normalize {
+		cmd.Bundle.WireGeneration = int(res.BundleWireGeneration)
+		cmd.Bundle.WireSchema = res.BundleWireSchema
+		cmd.WireGeneration = int(res.CmdWireGeneration)
+		cmd.WireSchema = res.CmdWireSchema
+		if res.CopyCmdKindFromBundle {
+			cmd.WireKind = cmd.Bundle.WireKind
+		}
 	}
 	return cmd, nil
 }
 
-func accordExportBundleID(b nex.V3AccordExportBundle) (string, bool) {
-	bodies := 0
-	if b.Public != nil {
-		bodies++
-	}
-	if b.TwoPhaseSealed != nil {
-		bodies++
-	}
-	if b.Threshold != nil {
-		bodies++
-	}
-	if bodies != 1 {
-		return "", false
-	}
-	switch b.WireKind {
-	case nex.WireKindAccordPublicV3:
-		if b.Public == nil {
-			return "", false
-		}
-		return b.Public.Spec.AccordID, true
-	case nex.WireKindAccordTwoPhaseSealedV3:
-		if b.TwoPhaseSealed == nil {
-			return "", false
-		}
-		return b.TwoPhaseSealed.Spec.AccordID, true
-	case nex.WireKindAccordThresholdV3:
-		if b.Threshold == nil {
-			return "", false
-		}
-		return b.Threshold.Accord.Spec.AccordID, true
-	default:
-		return "", false
-	}
+func normalizeAccordCommandV3(cmd AccordCommandV3) (AccordCommandV3, error) {
+	return accordCommandStep(cmd, true)
 }
 
 func validateAccordCommandV3(cmd AccordCommandV3) error {
-	if cmd.RequestID == "" || cmd.AccordID == "" {
-		return ErrItem
-	}
-	if err := nex.ValidateWireHeaderV3(cmd.Bundle.WireGeneration, cmd.Bundle.WireSchema, cmd.Bundle.WireKind, cmd.Bundle.WireKind); err != nil {
-		return err
-	}
-	bundleID, ok := accordExportBundleID(cmd.Bundle)
-	if !ok {
-		return fmt.Errorf("%w: invalid V3AccordExportBundle body", nex.ErrWireKindMismatch)
-	}
-	if err := nex.ValidateWireHeaderV3(cmd.WireGeneration, cmd.WireSchema, cmd.WireKind, cmd.Bundle.WireKind); err != nil {
-		return err
-	}
-	if bundleID != cmd.AccordID {
-		return fmt.Errorf("%w: bundle accord_id %q does not match command accord_id %q", nex.ErrAccordStale, bundleID, cmd.AccordID)
-	}
-	return nil
+	_, err := accordCommandStep(cmd, false)
+	return err
 }
 
 // SignProtocolCommandV3 validates V3 protocol command envelope fields and signs

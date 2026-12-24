@@ -12,6 +12,7 @@ import (
 
 	"github.com/WillBeebe/mater/effect"
 	"github.com/WillBeebe/nexum/v3/adapter/internal/adaptercore"
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 )
 
 const (
@@ -116,19 +117,23 @@ func (e *EffectAdapter) Intend(intent EffectIntent) error {
 	id := recordID(intent.Tenant, intent.EffectID)
 	return e.withLock(func() error {
 		existing, err := e.readEffect(id, intent.Tenant, intent.EffectID)
-		if errors.Is(err, ErrNotFound) {
-			return e.writeEffect(id, newIntentRecord(intent))
-		}
-		if err != nil {
-			return err
-		}
-		if existing.Phase == EffectPhaseQuarantined {
+		dec, fErr := adapterw5.TryEffectIntendDecision(
+			errors.Is(err, ErrNotFound), err != nil,
+			boundOrSentinel(existing.Phase, 32, ""), existing.Intent == intent, existing.Digest == effectDigest(intent),
+		)
+		if fErr != nil {
 			return ErrCorrupt
 		}
-		if existing.Intent != intent || existing.Digest != effectDigest(intent) {
-			return ErrConflict
+		switch dec {
+		case "write_new":
+			return e.writeEffect(id, newIntentRecord(intent))
+		case "passthrough_err":
+			return err
+		case "noop":
+			return nil
+		default:
+			return mapAdapterErr(dec, ErrCorrupt)
 		}
-		return nil
 	})
 }
 
@@ -167,21 +172,21 @@ func (e *EffectAdapter) Apply(tenant, effectID string, dest EffectDestination, f
 		if err != nil {
 			return err
 		}
-		if rec.Phase == EffectPhaseQuarantined {
+		pre, fErr := adapterw5.TryEffectApplyPreReconcile(
+			boundOrSentinel(rec.Phase, 32, ""), rec.Namespace != "", rec.Namespace == dest.Namespace(), rec.Legacy,
+		)
+		if fErr != nil {
 			return ErrCorrupt
-		}
-		if rec.Phase == EffectPhaseConfirmed {
-			return nil
-		}
-		if rec.Namespace != "" && rec.Namespace != dest.Namespace() {
-			return ErrConflict
 		}
 		ref := EffectRef{
 			Tenant: rec.Intent.Tenant, EffectID: rec.Intent.EffectID,
 			AgreementID: rec.Intent.AgreementID, Digest: rec.Digest, Namespace: dest.Namespace(),
 		}
-		dispatch := rec.Phase == EffectPhaseIntended && !rec.Legacy
-		if rec.Phase == EffectPhaseDispatching || rec.Phase == EffectPhaseUnknown || rec.Legacy {
+		var dispatch bool
+		switch pre {
+		case "done":
+			return nil
+		case "reconcile":
 			again, err := e.reconcile(&rec, id, ref, dest, fence)
 			if err != nil {
 				return err
@@ -190,16 +195,19 @@ func (e *EffectAdapter) Apply(tenant, effectID string, dest EffectDestination, f
 				return nil
 			}
 			dispatch = again
+		case "dispatch_direct":
+			dispatch = true
+		default:
+			return mapAdapterErr(pre, ErrCorrupt)
 		}
-		if !dispatch {
-			return ErrEffectReexecute
+		sRes, fErr := adapterw5.TryEffectApplyDispatchStep(boundOrSentinel(rec.Phase, 32, ""), dispatch, int64(rec.Attempts))
+		step, err := unwrapW5(sRes, fErr, ErrCorrupt)
+		if err != nil {
+			return err
 		}
-		if rec.Phase != EffectPhaseIntended && rec.Phase != EffectPhaseDispatching && rec.Phase != EffectPhaseUnknown {
-			return ErrCorrupt
-		}
-		priorUncertain := rec.Phase != EffectPhaseIntended
+		priorUncertain := step.F0
 		rec.Phase = EffectPhaseDispatching
-		rec.Attempts++
+		rec.Attempts = int(step.F1)
 		rec.Namespace = dest.Namespace()
 		rec.ConfirmEvidence = ""
 		rec.Legacy = false
@@ -348,7 +356,8 @@ func (e *EffectAdapter) applyEffectAction(rec *EffectRecord, id string, act adap
 }
 
 func (e *EffectAdapter) markUnknown(rec *EffectRecord, id string) error {
-	if rec.Phase == EffectPhaseUnknown && !rec.Confirmed && rec.ConfirmEvidence == "" && rec.Reconcile {
+	need, fErr := adapterw5.TryEffectMarkUnknownNeeded(boundOrSentinel(rec.Phase, 32, ""), rec.Confirmed, rec.ConfirmEvidence != "", rec.Reconcile)
+	if fErr == nil && !need {
 		return nil
 	}
 	rec.Phase = EffectPhaseUnknown
@@ -366,8 +375,8 @@ func (e *EffectAdapter) markIntended(rec *EffectRecord, id string) error {
 }
 
 func (e *EffectAdapter) markConfirmed(rec *EffectRecord, id string, evidence string) error {
-	if evidence == "" {
-		return ErrCorrupt
+	if err := w5(ErrCorrupt).unit(adapterw5.TryEffectMarkConfirmedCheck(evidence != "")); err != nil {
+		return err
 	}
 	rec.Phase = EffectPhaseConfirmed
 	rec.ConfirmEvidence = evidence
@@ -437,9 +446,11 @@ func isOutboxRecordJSON(plain []byte) bool {
 	if json.Unmarshal(plain, &probe) != nil {
 		return false
 	}
-	hasItem := len(probe.Item) > 0 && string(probe.Item) != "null"
-	hasIntent := len(probe.Intent) > 0 && string(probe.Intent) != "null"
-	return hasItem && !hasIntent
+	shape, fErr := adapterw5.TryEffectIsOutboxRecordShape(
+		len(probe.Item) > 0, string(probe.Item) == "null",
+		len(probe.Intent) > 0, string(probe.Intent) == "null",
+	)
+	return fErr == nil && shape
 }
 
 func (e *EffectAdapter) readEffect(id, tenant, effectID string) (EffectRecord, error) {
@@ -556,10 +567,7 @@ func (d *MemoryDestination) DurableIdempotent() bool {
 }
 
 func (d *MemoryDestination) check(fence Fence) error {
-	if d.Fence.Generation == 0 || len(d.Fence.Token) == 0 || fence.Generation != d.Fence.Generation || !bytes.Equal(fence.Token, d.Fence.Token) {
-		return ErrFenced
-	}
-	return nil
+	return w5(ErrFenced).unit(adapterw5.TryEffectMemDestFenceCheck(d.Fence.Generation, int64(len(d.Fence.Token)), fence.Generation, bytes.Equal(fence.Token, d.Fence.Token)))
 }
 
 func (d *MemoryDestination) Execute(intent EffectIntent, ref EffectRef, fence Fence) (DestinationOutcome, error) {
@@ -573,10 +581,14 @@ func (d *MemoryDestination) Execute(intent EffectIntent, ref EffectRef, fence Fe
 			return nil
 		})
 		if err != nil {
-			if errors.Is(err, ErrFenced) || errors.Is(err, ErrAdmissionStopped) {
-				return OutcomeNotDispatched, nil
+			res, fErr := adapterw5.TryEffectMemDestAuthErr(errors.Is(err, ErrFenced) || errors.Is(err, ErrAdmissionStopped))
+			if fErr != nil {
+				return OutcomeUnknown, err
 			}
-			return OutcomeUnknown, err
+			if res.F1 {
+				return DestinationOutcome(res.F0), err
+			}
+			return DestinationOutcome(res.F0), nil
 		}
 		return outcome, merr
 	}
@@ -667,7 +679,8 @@ func (d *MemoryDestination) queryLocked(ref EffectRef) (DestinationOutcome, erro
 }
 
 func sameEffect(a, b EffectRef) bool {
-	return a.Tenant == b.Tenant && a.Namespace == b.Namespace && a.EffectID == b.EffectID && a.AgreementID == b.AgreementID && a.Digest == b.Digest
+	ok, err := adapterw5.TryEffectSameRef(a.Tenant == b.Tenant, a.Namespace == b.Namespace, a.EffectID == b.EffectID, a.AgreementID == b.AgreementID, a.Digest == b.Digest)
+	return err == nil && ok
 }
 
 func (d *MemoryDestination) Executions(effectID string) int {

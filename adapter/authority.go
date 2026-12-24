@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WillBeebe/nexum/v3/adapter/internal/adapterw5"
 	"github.com/WillBeebe/nexum/v3/internal/nexum"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
@@ -35,52 +36,142 @@ func refusalResponse(base AuthenticatedResponse, err error, definitive bool) (Au
 	return base, err
 }
 
-func prepareAuthorityApply(item OutboundItem, tenant string, wantKind Kind) (AuthenticatedResponse, SignedPayload, error) {
+func prepareAuthority(selfNil bool, item OutboundItem, tenant string, wantKind Kind) (AuthenticatedResponse, SignedPayload, error) {
 	base := baseResponse(item)
-	if item.Tenant != tenant {
-		resp, err := refusalResponse(base, ErrTenant, false)
-		return resp, SignedPayload{}, err
-	}
-	if item.Kind != wantKind {
-		resp, err := refusalResponse(base, ErrItem, true)
-		return resp, SignedPayload{}, err
-	}
-	payload, err := DecodePayload(item.SignedObject)
-	if err != nil || payload.Kind != wantKind {
+	ik := boundOrSentinel(string(item.Kind), 32, "__invalid__")
+	wk := boundOrSentinel(string(wantKind), 32, "__invalid__")
+	hdr, fErr := adapterw5.TryAuthorityPrepareHeader(selfNil, item.Tenant == tenant, ik, wk)
+	if fErr != nil {
 		resp, rerr := refusalResponse(base, ErrItem, true)
+		return resp, SignedPayload{}, rerr
+	}
+	if !hdr.Ok {
+		resp, rerr := refusalResponse(base, mapAdapterErr(hdr.ErrCode, ErrItem), hdr.Definitive)
+		return resp, SignedPayload{}, rerr
+	}
+	payload, decErr := DecodePayload(item.SignedObject)
+	var pk string
+	var hasBody, bodyAgMatch, bodyReqMatch bool
+	if decErr == nil {
+		pk = boundOrSentinel(string(payload.Kind), 32, "__invalid__")
+		switch wantKind {
+		case KindAgreement:
+			if payload.Operation != nil {
+				hasBody = true
+				bodyAgMatch = payload.Operation.Command.Terms == item.AgreementID
+				bodyReqMatch = payload.Operation.ID == item.OperationID
+			}
+		case KindProtocol:
+			if payload.Protocol != nil {
+				hasBody = true
+				bodyAgMatch = payload.Protocol.ProtocolID == item.AgreementID
+				bodyReqMatch = payload.Protocol.RequestID == item.OperationID
+			}
+		case KindAccord:
+			if payload.Accord != nil {
+				hasBody = true
+				bodyAgMatch = payload.Accord.AccordID == item.AgreementID
+				bodyReqMatch = payload.Accord.RequestID == item.OperationID
+			}
+		}
+	}
+	bRes, bErr := adapterw5.TryAuthorityPrepareBody(decErr == nil, pk, wk, hasBody, bodyAgMatch, bodyReqMatch)
+	if bErr != nil {
+		resp, rerr := refusalResponse(base, ErrItem, true)
+		return resp, SignedPayload{}, rerr
+	}
+	if !bRes.Ok {
+		resp, rerr := refusalResponse(base, mapAdapterErr(bRes.ErrCode, ErrItem), bRes.Definitive)
 		return resp, SignedPayload{}, rerr
 	}
 	return base, payload, nil
 }
 
-func classifyError(base AuthenticatedResponse, err error, isDefinitive func(error) bool) (AuthenticatedResponse, error) {
-	if errors.Is(err, nex.ErrCommitUncertain) {
-		base.Kind = ResultUncertain
-		base.Error = err.Error()
-		return base, err
+var (
+	baseDefinitiveErrs = []error{nexum.ErrTakeback, nex.ErrProtocolStale}
+	wireOrStoreRefusalErrs = []error{
+		nex.ErrWireDecode, nex.ErrWirePayloadTooLarge, nex.ErrWireInvalidUTF8,
+		nex.ErrWireDuplicateKey, nex.ErrWireUnknownField, nex.ErrWireTrailingData,
+		nex.ErrWireUnsafeNumber, nex.ErrWireDepthExceeded, nex.ErrWireNullValue,
+		nex.ErrWireUnsupportedGeneration, nex.ErrWireUnsupportedSchema, nex.ErrWireKindMismatch,
+		nex.ErrStoreProfileMissing, nex.ErrStoreProfileMismatch, nex.ErrCorruptStore,
 	}
-	if errors.Is(err, nex.ErrOperationConflict) {
-		base.Kind = ResultConflict
-		base.Error = err.Error()
-		return base, err
+	protocolDefinitiveErrs = []error{
+		nex.ErrProtocolStale, nex.ErrProtocolAuthority, nex.ErrProtocolSpec,
+		nex.ErrProtocolEvidence, nex.ErrProtocolV3Spec, nex.ErrProtocolV3Cycle,
+		nex.ErrProtocolV3Unreachable, nex.ErrProtocolV3SoD, nex.ErrProtocolV3Quorum,
+		nex.ErrProtocolV3Review, nex.ErrProtocolV3Signature, nex.ErrProtocolV3Transition,
+		nex.ErrProtocolV3Transcript, nex.ErrProtocolV3Evidence, nex.ErrTerminalBindingMismatch,
+		nex.ErrTaskHandoffV3, nex.ErrSoDPolicyMismatchV3, nex.ErrCausalSoDViolation,
+		nex.ErrForkTaintViolation, nex.ErrLatentTaintViolation, nex.ErrDissentSeizeViolation,
+		nex.ErrWinnerAlreadyCommitted, nex.ErrAttemptAlreadyPruned, nex.ErrSpeculativeAttempt,
 	}
-	base.Kind = ResultRefused
-	base.Error = err.Error()
-	if isDefinitive != nil {
-		base.Definitive = isDefinitive(err)
+	accordNonDefinitivePhaseErrs = []error{
+		nex.ErrAccordPhase, nex.ErrPublicAccordV3Phase, nex.ErrTwoPhasePhase, nex.ErrAccordEvidence,
 	}
-	return base, err
+	accordDefinitiveErrs = []error{
+		nex.ErrAccordStale, nex.ErrAccordEquivocation, nex.ErrAccordSpec,
+		nex.ErrAccordAuthority, nex.ErrAccordBinding, nex.ErrPublicAccordV3Spec,
+		nex.ErrPublicAccordV3Authority, nex.ErrPublicAccordV3Signature, nex.ErrPublicAccordV3Ballot,
+		nex.ErrPublicAccordV3Veto, nex.ErrTwoPhaseSpec, nex.ErrTwoPhaseAuthority,
+		nex.ErrTwoPhaseSignature, nex.ErrTwoPhaseProposalWindow, nex.ErrTwoPhaseOptionDuplicate,
+		nex.ErrTwoPhaseFreezeMismatch, nex.ErrTwoPhaseBallot, nex.ErrTwoPhaseEquivocation,
+		nex.ErrTwoPhaseTally, nex.ErrGovernanceRetiredPrivacy, nex.ErrGovernanceUnverifiedFact,
+		nex.ErrProtocolV3Signature, nex.ErrProtocolV3Spec, nex.ErrProtocolV3SoD,
+		nex.ErrSoDPolicyMismatchV3,
+	}
+)
+
+func errMatchesAny(err error, targets []error) bool {
+	if err == nil {
+		return false
+	}
+	for _, target := range targets {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
-func classifyHead(base AuthenticatedResponse, head, phase, outcome string, err error, isDefinitive func(error) bool) (AuthenticatedResponse, error) {
-	if err == nil {
-		base.Kind = ResultAgreement
+func classifyAuthority(base AuthenticatedResponse, authKind, head, phase, outcome string, err error, dropNext, missingTranscript bool) (AuthenticatedResponse, error) {
+	var errMsg string
+	if err != nil {
+		errMsg = boundOrSentinel(err.Error(), 128, "")
+	}
+	in := adapterw5.AuthorityClassifyIn{
+		AuthorityKind:               authKind,
+		DropNext:                    dropNext,
+		MissingTranscriptOnFinalize: missingTranscript,
+		HasErr:                      err != nil,
+		IsCommitUncertain:           errors.Is(err, nex.ErrCommitUncertain),
+		IsOperationConflict:         errors.Is(err, nex.ErrOperationConflict),
+		IsNondefCommon:              errors.Is(err, nex.ErrNotFound) || errors.Is(err, nex.ErrSoDContextMissingV3),
+		IsAccordNondefPhase:         authKind == "accord" && errMatchesAny(err, accordNonDefinitivePhaseErrs),
+		IsWireOrStore:               errMatchesAny(err, wireOrStoreRefusalErrs),
+		IsBaseDefinitive:            errMatchesAny(err, baseDefinitiveErrs),
+		IsProtocolDefinitive:        authKind == "protocol" && errMatchesAny(err, protocolDefinitiveErrs),
+		IsAccordDefinitive:          authKind == "accord" && errMatchesAny(err, accordDefinitiveErrs),
+		ErrMsg:                      errMsg,
+	}
+	out, fErr := adapterw5.TryAuthorityClassifyResponse(in)
+	if fErr != nil {
+		return refusalResponse(base, ErrItem, false)
+	}
+	base.Kind = ResultKind(out.RespKind)
+	base.Definitive = out.Definitive
+	if out.ErrCode != "" {
+		err = mapAdapterErr(out.ErrCode, ErrLostResponse)
+	}
+	if out.SetErrorText && err != nil {
+		base.Error = err.Error()
+	}
+	if out.SetHeadFields {
 		base.ReceiptHead = head
 		base.Phase = phase
 		base.WorkOutcome = outcome
-		return base, nil
 	}
-	return classifyError(base, err, isDefinitive)
+	return base, err
 }
 
 // StoreAuthority submits exact signed operations to nex.Store.
@@ -99,25 +190,25 @@ func (a *StoreAuthority) clock() time.Time {
 }
 
 func (a *StoreAuthority) Apply(item OutboundItem) (AuthenticatedResponse, error) {
-	base, payload, err := prepareAuthorityApply(item, a.Tenant, KindAgreement)
+	var tenant string
+	if a != nil {
+		tenant = a.Tenant
+	}
+	base, payload, err := prepareAuthority(a == nil, item, tenant, KindAgreement)
 	if err != nil {
 		return base, err
 	}
-	if payload.Operation == nil {
-		return refusalResponse(base, ErrItem, true)
+	if a.Store == nil {
+		return refusalResponse(base, fmt.Errorf("%w: store is nil", ErrItem), false)
 	}
 	op := *payload.Operation
-	if op.Command.Terms != item.AgreementID || op.ID != item.OperationID {
-		return refusalResponse(base, ErrForeign, true)
-	}
 	// The receiver's clock is the service time. A caller-supplied ApplyAt
 	// cannot backdate a first application. Exact committed retries still
 	// return their historical result inside Store.Apply.
 	result, err := a.Store.Apply(item.AgreementID, op, payload.Signature, a.clock())
 	if a.DropNext {
 		a.DropNext = false
-		base.Kind = ResultUncertain
-		return base, ErrLostResponse
+		return classifyAuthority(base, "agreement", "", "", "", nil, true, false)
 	}
 	return classifyStore(base, result, err)
 }
@@ -135,28 +226,11 @@ func (a *StoreAuthority) View(tenant, agreementID string) (ViewSnapshot, error) 
 
 func classifyStore(base AuthenticatedResponse, result nex.Result, err error) (AuthenticatedResponse, error) {
 	if err == nil {
-		copy := result
-		base.Kind = ResultAgreement
-		base.Result = &copy
-		base.ReceiptHead = result.Head
-		return base, nil
+		cp := result
+		base.Result = &cp
+		return classifyAuthority(base, "agreement", result.Head, "", "", nil, false, false)
 	}
-	return classifyError(base, err, definitiveRefusal)
-}
-
-func definitiveRefusal(err error) bool {
-	if err == nil || errors.Is(err, nex.ErrCommitUncertain) {
-		return false
-	}
-	if errors.Is(err, nexum.ErrTakeback) || errors.Is(err, nex.ErrProtocolStale) {
-		return true
-	}
-	switch err.Error() {
-	case "stale or foreign command", "nex: foreign operation", "invalid signature":
-		return true
-	default:
-		return false
-	}
+	return classifyAuthority(base, "agreement", "", "", "", err, false, false)
 }
 
 // ProtocolAuthority submits exact signed V3 protocol commands to nex.ProtocolV3Store.
@@ -178,30 +252,30 @@ type ProtocolAuthority struct {
 }
 
 func protocolDerivedHead(v nex.ProtocolV3DerivedIndex) string {
-	if v.TerminalHead != "" {
+	sel, err := adapterw5.TryAuthoritySelectProtocolHead(v.TerminalHead != "", v.TranscriptDigest != "")
+	if err != nil {
+		return v.SpecDigest
+	}
+	switch sel {
+	case "terminal":
 		return v.TerminalHead
-	}
-	if v.TranscriptDigest != "" {
+	case "transcript":
 		return v.TranscriptDigest
+	default:
+		return v.SpecDigest
 	}
-	return v.SpecDigest
 }
 
 func (a *ProtocolAuthority) Apply(item OutboundItem) (AuthenticatedResponse, error) {
-	if a == nil {
-		return refusalResponse(baseResponse(item), ErrItem, false)
+	var tenant string
+	if a != nil {
+		tenant = a.Tenant
 	}
-	base, payload, err := prepareAuthorityApply(item, a.Tenant, KindProtocol)
+	base, payload, err := prepareAuthority(a == nil, item, tenant, KindProtocol)
 	if err != nil {
 		return base, err
 	}
-	if payload.Protocol == nil {
-		return refusalResponse(base, ErrItem, true)
-	}
 	cmd := *payload.Protocol
-	if cmd.ProtocolID != item.AgreementID || cmd.RequestID != item.OperationID {
-		return refusalResponse(base, ErrForeign, true)
-	}
 	if err := validateProtocolCommandV3(cmd); err != nil {
 		return refusalResponse(base, err, true)
 	}
@@ -224,31 +298,34 @@ func (a *ProtocolAuthority) Apply(item OutboundItem) (AuthenticatedResponse, err
 			return refusalResponse(base, nex.ErrProtocolV3Signature, true)
 		}
 		_, err = a.Store.Create(*cmd.Spec)
-		if errors.Is(err, nex.ErrExists) {
+		var idx nex.ProtocolV3DerivedIndex
+		var viewErr error
+		var expAndEncOK, bytesEqual bool
+		if err == nil {
+			idx, viewErr = a.Store.View(cmd.ProtocolID)
+		} else if errors.Is(err, nex.ErrExists) {
 			rawSpec, _, _, _, expErr := a.Store.ExportSignedBytes(cmd.ProtocolID)
 			wantSpec, encErr := nex.EncodeProtocolSpecV3Canonical(*cmd.Spec)
-			if expErr == nil && encErr == nil && bytes.Equal(rawSpec, wantSpec) {
-				idx, viewErr := a.Store.View(cmd.ProtocolID)
-				if viewErr == nil {
-					err = nil
-					head = idx.SpecDigest
-					phase = "open"
-					outcome = ""
-				} else {
-					err = viewErr
-				}
-			} else if expErr == nil && encErr == nil {
-				err = nex.ErrOperationConflict
+			expAndEncOK = expErr == nil && encErr == nil
+			bytesEqual = expAndEncOK && bytes.Equal(rawSpec, wantSpec)
+			if bytesEqual {
+				idx, viewErr = a.Store.View(cmd.ProtocolID)
 			}
-		} else if err == nil {
-			idx, viewErr := a.Store.View(cmd.ProtocolID)
-			if viewErr == nil {
-				head = idx.SpecDigest
-				phase = "open"
-				outcome = ""
-			} else {
-				err = viewErr
-			}
+		}
+		step, fErr := adapterw5.TryAuthorityProtocolCreateStep(err == nil, errors.Is(err, nex.ErrExists), expAndEncOK, bytesEqual, viewErr == nil)
+		if fErr != nil {
+			return classifyProtocol(base, "", "", "", fErr)
+		}
+		if step.SetOpen {
+			head, phase, outcome = idx.SpecDigest, "open", ""
+		}
+		switch step.OverrideErr {
+		case "clear":
+			err = nil
+		case "conflict":
+			err = nex.ErrOperationConflict
+		case "view":
+			err = viewErr
 		}
 	case ProtocolActionTranscriptV3:
 		rawSpec, _, _, _, expErr := a.Store.ExportSignedBytes(cmd.ProtocolID)
@@ -262,8 +339,10 @@ func (a *ProtocolAuthority) Apply(item OutboundItem) (AuthenticatedResponse, err
 		if !verifyAnyParticipant(spec.Participants, DomainProtocolCommandV3, cmd, payload.Signature) {
 			return refusalResponse(base, nex.ErrProtocolV3Signature, true)
 		}
-		var idx nex.ProtocolV3DerivedIndex
+		var idx, vIdx nex.ProtocolV3DerivedIndex
 		idx, err = a.Store.RecordTranscript(cmd.ProtocolID, *cmd.Transcript, cmd.SoDProof, a.SoDContext)
+		var viewErr error
+		var expAndEncOK, rawTrNonEmpty, trEqual, sodEqual bool
 		if errors.Is(err, nex.ErrProtocolV3Transition) {
 			_, rawTr, _, rawSoD, expErr := a.Store.ExportSignedBytes(cmd.ProtocolID)
 			wantTr, encErr := nex.EncodeProtocolV3TranscriptCanonical(*cmd.Transcript)
@@ -271,23 +350,31 @@ func (a *ProtocolAuthority) Apply(item OutboundItem) (AuthenticatedResponse, err
 			if cmd.SoDProof != nil && encErr == nil {
 				wantSoD, encErr = nex.EncodeCanonicalJSON(cmd.SoDProof, nex.MaxWireBundleBytes)
 			}
-			if expErr == nil && encErr == nil && len(rawTr) > 0 && bytes.Equal(rawTr, wantTr) && bytes.Equal(rawSoD, wantSoD) {
-				vIdx, viewErr := a.Store.View(cmd.ProtocolID)
-				if viewErr == nil {
-					err = nil
-					head = vIdx.TranscriptDigest
-					phase = "active"
-					outcome = ""
-				} else {
-					err = viewErr
-				}
-			} else if expErr == nil && encErr == nil && len(rawTr) > 0 {
-				err = nex.ErrOperationConflict
+			expAndEncOK = expErr == nil && encErr == nil
+			rawTrNonEmpty = len(rawTr) > 0
+			trEqual = bytes.Equal(rawTr, wantTr)
+			sodEqual = bytes.Equal(rawSoD, wantSoD)
+			if expAndEncOK && rawTrNonEmpty && trEqual && sodEqual {
+				vIdx, viewErr = a.Store.View(cmd.ProtocolID)
 			}
-		} else if err == nil {
-			head = idx.TranscriptDigest
-			phase = "active"
-			outcome = ""
+		}
+		step, fErr := adapterw5.TryAuthorityProtocolTranscriptStep(err == nil, errors.Is(err, nex.ErrProtocolV3Transition), expAndEncOK, rawTrNonEmpty, trEqual, sodEqual, viewErr == nil)
+		if fErr != nil {
+			return classifyProtocol(base, "", "", "", fErr)
+		}
+		switch step.HeadMode {
+		case "idx":
+			head, phase, outcome = idx.TranscriptDigest, "active", ""
+		case "view":
+			head, phase, outcome = vIdx.TranscriptDigest, "active", ""
+		}
+		switch step.OverrideErr {
+		case "clear":
+			err = nil
+		case "conflict":
+			err = nex.ErrOperationConflict
+		case "view":
+			err = viewErr
 		}
 	case ProtocolActionFinalizeV3:
 		rawSpec, _, _, _, expErr := a.Store.ExportSignedBytes(cmd.ProtocolID)
@@ -303,30 +390,32 @@ func (a *ProtocolAuthority) Apply(item OutboundItem) (AuthenticatedResponse, err
 		}
 		var idx nex.ProtocolV3DerivedIndex
 		idx, err = a.Store.Finalize(cmd.ProtocolID, *cmd.Authority, *cmd.Terminal, cmd.SoDProof, a.SoDContext)
-		if err == nil {
+		isMissingCand := errors.Is(err, nex.ErrTerminalBindingMismatch) || errors.Is(err, nex.ErrProtocolV3Evidence) || errors.Is(err, nex.ErrProtocolV3Transcript)
+		curTrEmpty := false
+		if err != nil && isMissingCand {
+			if _, curTr, _, _, curErr := a.Store.ExportSignedBytes(cmd.ProtocolID); curErr == nil && len(curTr) == 0 {
+				curTrEmpty = true
+			}
+		}
+		fin, fErr := adapterw5.TryAuthorityProtocolFinalizeStep(err == nil, isMissingCand, curTrEmpty)
+		if fErr != nil {
+			return classifyProtocol(base, "", "", "", fErr)
+		}
+		if fin.F0 {
 			head = idx.TerminalHead
 			phase = idx.ProtocolPhase
 			outcome = string(idx.Outcome)
-		} else if errors.Is(err, nex.ErrTerminalBindingMismatch) ||
-			errors.Is(err, nex.ErrProtocolV3Evidence) ||
-			errors.Is(err, nex.ErrProtocolV3Transcript) {
-			if _, curTr, _, _, curErr := a.Store.ExportSignedBytes(cmd.ProtocolID); curErr == nil && len(curTr) == 0 {
-				missingTranscriptOnFinalize = true
-			}
 		}
+		missingTranscriptOnFinalize = fin.F1
 	default:
 		return refusalResponse(base, ErrItem, true)
 	}
 
-	if a.DropNext {
+	drop := a.DropNext
+	if drop {
 		a.DropNext = false
-		base.Kind = ResultUncertain
-		return base, ErrLostResponse
 	}
-	if missingTranscriptOnFinalize {
-		return refusalResponse(base, err, false)
-	}
-	return classifyProtocol(base, head, phase, outcome, err)
+	return classifyAuthority(base, "protocol", head, phase, outcome, err, drop, missingTranscriptOnFinalize)
 }
 
 func verifyAnyParticipant(participants []nex.Public, domain string, cmd any, signature []byte) bool {
@@ -338,48 +427,48 @@ func verifyAnyParticipant(participants []nex.Public, domain string, cmd any, sig
 	return false
 }
 
+func accordExportVariant(b nex.V3AccordExportBundle) (string, error) {
+	wk := boundOrSentinel(string(b.WireKind), 64, "__invalid__")
+	res, fErr := adapterw5.TryAuthorityAccordBundleVariant(wk, b.Public != nil, b.TwoPhaseSealed != nil, b.Threshold != nil)
+	return unwrapW5(res, fErr, nex.ErrWireKindMismatch)
+}
+
 func accordExportParticipants(b nex.V3AccordExportBundle) []nex.Public {
-	switch b.WireKind {
-	case nex.WireKindAccordPublicV3:
-		if b.Public != nil {
-			return b.Public.Spec.Participants
-		}
-	case nex.WireKindAccordTwoPhaseSealedV3:
-		if b.TwoPhaseSealed != nil {
-			return b.TwoPhaseSealed.Spec.Participants
-		}
-	case nex.WireKindAccordThresholdV3:
-		if b.Threshold != nil {
-			return b.Threshold.Accord.Spec.Participants
-		}
+	v, err := accordExportVariant(b)
+	if err != nil {
+		return nil
 	}
-	return nil
+	switch v {
+	case "public":
+		return b.Public.Spec.Participants
+	case "sealed":
+		return b.TwoPhaseSealed.Spec.Participants
+	case "threshold":
+		return b.Threshold.Accord.Spec.Participants
+	default:
+		return nil
+	}
 }
 
 func accordExportSpecDigest(b nex.V3AccordExportBundle) (nex.WireKind, string, error) {
-	switch b.WireKind {
-	case nex.WireKindAccordPublicV3:
-		if b.Public == nil {
-			return "", "", nex.ErrPublicAccordV3Spec
-		}
+	v, err := accordExportVariant(b)
+	if err != nil {
+		return "", "", err
+	}
+	switch v {
+	case "public":
 		d, err := b.Public.Spec.SpecDigest()
 		if err != nil {
 			return "", "", err
 		}
 		return b.WireKind, d, nil
-	case nex.WireKindAccordTwoPhaseSealedV3:
-		if b.TwoPhaseSealed == nil {
-			return "", "", nex.ErrTwoPhaseSpec
-		}
+	case "sealed":
 		d, err := b.TwoPhaseSealed.Spec.SpecDigest()
 		if err != nil {
 			return "", "", err
 		}
 		return b.WireKind, hex.EncodeToString(d[:]), nil
-	case nex.WireKindAccordThresholdV3:
-		if b.Threshold == nil {
-			return "", "", nex.ErrTwoPhaseSpec
-		}
+	case "threshold":
 		d, err := b.Threshold.Accord.Spec.SpecDigest()
 		if err != nil {
 			return "", "", err
@@ -413,62 +502,7 @@ func (a *ProtocolAuthority) View(tenant, agreementID string) (ViewSnapshot, erro
 }
 
 func classifyProtocol(base AuthenticatedResponse, head, phase, outcome string, err error) (AuthenticatedResponse, error) {
-	return classifyHead(base, head, phase, outcome, err, definitiveProtocolRefusal)
-}
-
-func definitiveProtocolRefusal(err error) bool {
-	if err == nil || errors.Is(err, nex.ErrCommitUncertain) {
-		return false
-	}
-	if errors.Is(err, nex.ErrNotFound) || errors.Is(err, nex.ErrSoDContextMissingV3) {
-		return false
-	}
-	if errors.Is(err, nex.ErrProtocolStale) ||
-		errors.Is(err, nex.ErrProtocolAuthority) ||
-		errors.Is(err, nex.ErrProtocolSpec) ||
-		errors.Is(err, nex.ErrProtocolEvidence) ||
-		errors.Is(err, nex.ErrProtocolV3Spec) ||
-		errors.Is(err, nex.ErrProtocolV3Cycle) ||
-		errors.Is(err, nex.ErrProtocolV3Unreachable) ||
-		errors.Is(err, nex.ErrProtocolV3SoD) ||
-		errors.Is(err, nex.ErrProtocolV3Quorum) ||
-		errors.Is(err, nex.ErrProtocolV3Review) ||
-		errors.Is(err, nex.ErrProtocolV3Signature) ||
-		errors.Is(err, nex.ErrProtocolV3Transition) ||
-		errors.Is(err, nex.ErrProtocolV3Transcript) ||
-		errors.Is(err, nex.ErrProtocolV3Evidence) ||
-		errors.Is(err, nex.ErrTerminalBindingMismatch) ||
-		errors.Is(err, nex.ErrTaskHandoffV3) ||
-		errors.Is(err, nex.ErrSoDPolicyMismatchV3) ||
-		errors.Is(err, nex.ErrCausalSoDViolation) ||
-		errors.Is(err, nex.ErrForkTaintViolation) ||
-		errors.Is(err, nex.ErrLatentTaintViolation) ||
-		errors.Is(err, nex.ErrDissentSeizeViolation) ||
-		errors.Is(err, nex.ErrWinnerAlreadyCommitted) ||
-		errors.Is(err, nex.ErrAttemptAlreadyPruned) ||
-		errors.Is(err, nex.ErrSpeculativeAttempt) ||
-		isWireOrStoreRefusal(err) {
-		return true
-	}
-	return definitiveRefusal(err)
-}
-
-func isWireOrStoreRefusal(err error) bool {
-	return errors.Is(err, nex.ErrWireDecode) ||
-		errors.Is(err, nex.ErrWirePayloadTooLarge) ||
-		errors.Is(err, nex.ErrWireInvalidUTF8) ||
-		errors.Is(err, nex.ErrWireDuplicateKey) ||
-		errors.Is(err, nex.ErrWireUnknownField) ||
-		errors.Is(err, nex.ErrWireTrailingData) ||
-		errors.Is(err, nex.ErrWireUnsafeNumber) ||
-		errors.Is(err, nex.ErrWireDepthExceeded) ||
-		errors.Is(err, nex.ErrWireNullValue) ||
-		errors.Is(err, nex.ErrWireUnsupportedGeneration) ||
-		errors.Is(err, nex.ErrWireUnsupportedSchema) ||
-		errors.Is(err, nex.ErrWireKindMismatch) ||
-		errors.Is(err, nex.ErrStoreProfileMissing) ||
-		errors.Is(err, nex.ErrStoreProfileMismatch) ||
-		errors.Is(err, nex.ErrCorruptStore)
+	return classifyAuthority(base, "protocol", head, phase, outcome, err, false, false)
 }
 
 // AccordAuthority submits exact signed V3 Accord export bundles to nex.AccordV3Store.
@@ -493,20 +527,15 @@ type AccordAuthority struct {
 }
 
 func (a *AccordAuthority) Apply(item OutboundItem) (AuthenticatedResponse, error) {
-	if a == nil {
-		return refusalResponse(baseResponse(item), ErrItem, false)
+	var tenant string
+	if a != nil {
+		tenant = a.Tenant
 	}
-	base, payload, err := prepareAuthorityApply(item, a.Tenant, KindAccord)
+	base, payload, err := prepareAuthority(a == nil, item, tenant, KindAccord)
 	if err != nil {
 		return base, err
 	}
-	if payload.Accord == nil {
-		return refusalResponse(base, ErrItem, true)
-	}
 	cmd := *payload.Accord
-	if cmd.AccordID != item.AgreementID || cmd.RequestID != item.OperationID {
-		return refusalResponse(base, ErrForeign, true)
-	}
 	if err := validateAccordCommandV3(cmd); err != nil {
 		return refusalResponse(base, err, true)
 	}
@@ -518,36 +547,50 @@ func (a *AccordAuthority) Apply(item OutboundItem) (AuthenticatedResponse, error
 	defer a.mu.Unlock()
 
 	existing, expErr := a.Store.ExportBundle(cmd.AccordID)
-	switch {
-	case expErr == nil:
-		existingKind, existingDigest, specErr := accordExportSpecDigest(existing)
-		if specErr != nil {
-			return classifyAccord(base, "", "", "", fmt.Errorf("%w: %w", nex.ErrCorruptStore, specErr))
+	expFound := expErr == nil
+	expNotFound := errors.Is(expErr, nex.ErrNotFound)
+	var exSpecErr, inSpecErr error
+	var kindMatches, digestMatches, partAuth, subAuth, notFoundAuth bool
+	if expFound {
+		existingKind, existingDigest, sErr := accordExportSpecDigest(existing)
+		exSpecErr = sErr
+		if exSpecErr == nil {
+			incomingKind, incomingDigest, iErr := accordExportSpecDigest(cmd.Bundle)
+			inSpecErr = iErr
+			if inSpecErr == nil {
+				kindMatches = existingKind == incomingKind
+				digestMatches = existingDigest == incomingDigest
+				if kindMatches && digestMatches {
+					partAuth = verifyAnyParticipant(accordExportParticipants(existing), DomainAccordCommandV3, cmd, payload.Signature)
+					subAuth = len(a.Submitters) > 0 && verifyAnyParticipant(a.Submitters, DomainAccordCommandV3, cmd, payload.Signature)
+				}
+			}
 		}
-		incomingKind, incomingDigest, specErr := accordExportSpecDigest(cmd.Bundle)
-		if specErr != nil {
-			return classifyAccord(base, "", "", "", specErr)
-		}
-		if existingKind != incomingKind || existingDigest != incomingDigest {
-			return refusalResponse(base, nex.ErrAccordBinding, true)
-		}
-		authed := verifyAnyParticipant(accordExportParticipants(existing), DomainAccordCommandV3, cmd, payload.Signature)
-		if !authed && len(a.Submitters) > 0 {
-			authed = verifyAnyParticipant(a.Submitters, DomainAccordCommandV3, cmd, payload.Signature)
-		}
-		if !authed {
-			return refusalResponse(base, nex.ErrPublicAccordV3Signature, true)
-		}
-	case errors.Is(expErr, nex.ErrNotFound):
+	} else if expNotFound {
 		allowed := a.Submitters
 		if len(allowed) == 0 {
 			allowed = accordExportParticipants(cmd.Bundle)
 		}
-		if !verifyAnyParticipant(allowed, DomainAccordCommandV3, cmd, payload.Signature) {
-			return refusalResponse(base, nex.ErrPublicAccordV3Signature, true)
+		notFoundAuth = verifyAnyParticipant(allowed, DomainAccordCommandV3, cmd, payload.Signature)
+	}
+	gate, fErr := adapterw5.TryAuthorityAccordApplyGate(
+		expFound, expNotFound, exSpecErr == nil, inSpecErr == nil,
+		kindMatches, digestMatches, partAuth, len(a.Submitters) > 0, subAuth, notFoundAuth,
+	)
+	if fErr != nil {
+		return classifyAccord(base, "", "", "", fErr)
+	}
+	if !gate.Proceed {
+		switch gate.Action {
+		case "classify_corrupt_ex":
+			return classifyAccord(base, "", "", "", fmt.Errorf("%w: %w", nex.ErrCorruptStore, exSpecErr))
+		case "classify_in":
+			return classifyAccord(base, "", "", "", inSpecErr)
+		case "classify_exp":
+			return classifyAccord(base, "", "", "", expErr)
+		default:
+			return refusalResponse(base, mapAdapterErr(gate.ErrCode, nex.ErrPublicAccordV3Signature), true)
 		}
-	default:
-		return classifyAccord(base, "", "", "", expErr)
 	}
 
 	var (
@@ -560,12 +603,11 @@ func (a *AccordAuthority) Apply(item OutboundItem) (AuthenticatedResponse, error
 		phase = string(idx.Phase)
 		outcome = idx.WinningOptionID
 	}
-	if a.DropNext {
+	drop := a.DropNext
+	if drop {
 		a.DropNext = false
-		base.Kind = ResultUncertain
-		return base, ErrLostResponse
 	}
-	return classifyAccord(base, head, phase, outcome, err)
+	return classifyAuthority(base, "accord", head, phase, outcome, err, drop, false)
 }
 
 func (a *AccordAuthority) View(tenant, agreementID string) (ViewSnapshot, error) {
@@ -591,56 +633,7 @@ func (a *AccordAuthority) View(tenant, agreementID string) (ViewSnapshot, error)
 }
 
 func classifyAccord(base AuthenticatedResponse, head, phase, outcome string, err error) (AuthenticatedResponse, error) {
-	return classifyHead(base, head, phase, outcome, err, definitiveAccordRefusal)
-}
-
-// definitiveAccordRefusal reports whether a V3 Accord error is permanent for
-// the exact signed bundle bytes.
-//
-// Phase/transition gating, unattested/missing evidence slots, and missing local
-// TrustedSoDContextV3 remain non-definitive so retryable outbox items are not
-// falsely poisoned before prerequisite context/evidence arrives.
-func definitiveAccordRefusal(err error) bool {
-	if err == nil || errors.Is(err, nex.ErrCommitUncertain) {
-		return false
-	}
-	if errors.Is(err, nex.ErrAccordPhase) ||
-		errors.Is(err, nex.ErrPublicAccordV3Phase) ||
-		errors.Is(err, nex.ErrTwoPhasePhase) ||
-		errors.Is(err, nex.ErrAccordEvidence) ||
-		errors.Is(err, nex.ErrSoDContextMissingV3) ||
-		errors.Is(err, nex.ErrNotFound) {
-		return false
-	}
-	if errors.Is(err, nex.ErrAccordStale) ||
-		errors.Is(err, nex.ErrAccordEquivocation) ||
-		errors.Is(err, nex.ErrAccordSpec) ||
-		errors.Is(err, nex.ErrAccordAuthority) ||
-		errors.Is(err, nex.ErrAccordBinding) ||
-		errors.Is(err, nex.ErrPublicAccordV3Spec) ||
-		errors.Is(err, nex.ErrPublicAccordV3Authority) ||
-		errors.Is(err, nex.ErrPublicAccordV3Signature) ||
-		errors.Is(err, nex.ErrPublicAccordV3Ballot) ||
-		errors.Is(err, nex.ErrPublicAccordV3Veto) ||
-		errors.Is(err, nex.ErrTwoPhaseSpec) ||
-		errors.Is(err, nex.ErrTwoPhaseAuthority) ||
-		errors.Is(err, nex.ErrTwoPhaseSignature) ||
-		errors.Is(err, nex.ErrTwoPhaseProposalWindow) ||
-		errors.Is(err, nex.ErrTwoPhaseOptionDuplicate) ||
-		errors.Is(err, nex.ErrTwoPhaseFreezeMismatch) ||
-		errors.Is(err, nex.ErrTwoPhaseBallot) ||
-		errors.Is(err, nex.ErrTwoPhaseEquivocation) ||
-		errors.Is(err, nex.ErrTwoPhaseTally) ||
-		errors.Is(err, nex.ErrGovernanceRetiredPrivacy) ||
-		errors.Is(err, nex.ErrGovernanceUnverifiedFact) ||
-		errors.Is(err, nex.ErrProtocolV3Signature) ||
-		errors.Is(err, nex.ErrProtocolV3Spec) ||
-		errors.Is(err, nex.ErrProtocolV3SoD) ||
-		errors.Is(err, nex.ErrSoDPolicyMismatchV3) ||
-		isWireOrStoreRefusal(err) {
-		return true
-	}
-	return definitiveRefusal(err)
+	return classifyAuthority(base, "accord", head, phase, outcome, err, false, false)
 }
 
 func SignAuthorityResponse(i nex.Identity, r AuthenticatedResponse) []byte {

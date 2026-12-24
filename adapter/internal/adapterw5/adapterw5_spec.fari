@@ -1,0 +1,41 @@
+generator gen_signed_bounds
+  kind int_range
+  output Int64
+  min_int -10
+  max_int 100
+end
+
+generator gen_nonneg_bounds
+  kind int_range
+  output Int64
+  min_int 0
+  max_int 64
+end
+
+property prop_sql_signed_unsigned_bounds
+  forall g: Int64 from gen_signed_bounds
+  invariant prop_sql_bounds_safe(g)
+  max_cases 64
+  shrink_max_steps 4
+end
+
+property prop_outbox_coherence_epoch_step
+  forall g: Int64 from gen_nonneg_bounds
+  invariant prop_outbox_coherence_step(g)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario adapterw5_boundary_checks
+  entry sample_w5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_w5_lifecycle(0) "adapterw5_lifecycle_ok"
+  assert sql_neg_scan prop_sql_bounds_safe(-1)
+  assert sql_zero_scan prop_sql_bounds_safe(0)
+  assert coherence_wrap prop_outbox_coherence_step(0)
+  assert adm_latch spec_adm_latch_holds()
+  assert eff_bounds spec_eff_bounds_rejected()
+  assert vault_bounds spec_vault_boundary_checks()
+  assert sql_fence_bounds spec_sql_and_fence_checks()
+end
