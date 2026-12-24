@@ -14,6 +14,8 @@ import (
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
 )
 
 // Explicit V3 wire profile, generation, schema, and storage identifiers.
@@ -129,37 +131,47 @@ func NewStoreProfileMarker(kind WireStoreKind) StoreProfileMarker {
 
 // ValidateStoreProfileMarker enforces exact V3 storage marker compatibility.
 func ValidateStoreProfileMarker(m StoreProfileMarker, expectedKind WireStoreKind) error {
-	if err := ValidateWireHeaderV3(m.WireGeneration, m.WireSchema, m.WireKind, WireKindStoreProfileMarker); err != nil {
-		return fmt.Errorf("%w: %w", ErrStoreProfileMismatch, err)
+	code, err := nexw5.TryValidateStoreProfileMarker(nexw5.StoreProfileMarkerReq{
+		WireGeneration: int64(m.WireGeneration), WireSchemaMatches: m.WireSchema == WireSchemaV3, WireKindMatches: m.WireKind == WireKindStoreProfileMarker,
+		StoreSchemaMatches: m.StoreSchema == StoreSchemaV3, ProtocolGeneration: int64(m.ProtocolGeneration),
+		WireProfileMatches: m.WireProfile == WireProfileV3, StoreKindMatches: m.StoreKind == expectedKind,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: marker validation failed", ErrStoreProfileMismatch)
 	}
-	if m.StoreSchema != StoreSchemaV3 {
+	switch code {
+	case 0:
+		return nil
+	case 1, 2, 3:
+		return fmt.Errorf("%w: %w", ErrStoreProfileMismatch, ValidateWireHeaderV3(m.WireGeneration, m.WireSchema, m.WireKind, WireKindStoreProfileMarker))
+	case 4:
 		return fmt.Errorf("%w: store_schema=%q want %q", ErrStoreProfileMismatch, m.StoreSchema, StoreSchemaV3)
-	}
-	if m.ProtocolGeneration != WireGenerationV3 {
+	case 5:
 		return fmt.Errorf("%w: protocol_generation=%d want %d", ErrStoreProfileMismatch, m.ProtocolGeneration, WireGenerationV3)
-	}
-	if m.WireProfile != WireProfileV3 {
+	case 6:
 		return fmt.Errorf("%w: wire_profile=%q want %q", ErrStoreProfileMismatch, m.WireProfile, WireProfileV3)
-	}
-	if m.StoreKind != expectedKind {
+	default:
 		return fmt.Errorf("%w: store_kind=%q want %q", ErrStoreProfileMismatch, m.StoreKind, expectedKind)
 	}
-	return nil
 }
 
 // ValidateWireHeaderV3 enforces exact generation, schema, and kind identity.
 // Never falls back to another generation or decoder.
 func ValidateWireHeaderV3(generation int, schema string, kind, expectedKind WireKind) error {
-	if generation != WireGenerationV3 {
+	code, err := nexw5.TryValidateWireHeaderV3(int64(generation), schema == WireSchemaV3, kind == expectedKind)
+	if err != nil {
+		return ErrWireDecode
+	}
+	switch code {
+	case 0:
+		return nil
+	case 1:
 		return fmt.Errorf("%w: got %d, want %d", ErrWireUnsupportedGeneration, generation, WireGenerationV3)
-	}
-	if schema != WireSchemaV3 {
+	case 2:
 		return fmt.Errorf("%w: got %q, want %q", ErrWireUnsupportedSchema, schema, WireSchemaV3)
-	}
-	if kind != expectedKind {
+	default:
 		return fmt.Errorf("%w: got %q, want %q", ErrWireKindMismatch, kind, expectedKind)
 	}
-	return nil
 }
 
 // CanonicalJSONDigest returns the lowercase 64-hex SHA-256 of canonical bytes.
@@ -209,20 +221,21 @@ func checkGoValueCanonicalSafety(rv reflect.Value, depth int) error {
 		return checkGoValueCanonicalSafety(rv.Elem(), depth)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		n := rv.Int()
-		if n > MaxSafeJSONInt || n < MinSafeJSONInt {
+		if ok, err := nexw5.TryValidateWireSafeInt64(n); err != nil || !ok {
 			return fmt.Errorf("%w: signed integer %d outside safe JSON precision range", ErrWireUnsafeNumber, n)
 		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		u := rv.Uint()
-		if u > MaxSafeJSONUint {
+		if ok, err := nexw5.TryValidateWireSafeUint64(u); err != nil || !ok {
 			return fmt.Errorf("%w: unsigned integer %d exceeds safe JSON precision range", ErrWireUnsafeNumber, u)
 		}
 	case reflect.Float32, reflect.Float64:
 		f := rv.Float()
-		if math.IsNaN(f) || math.IsInf(f, 0) {
+		fCode, err := nexw5.TryValidateWireSafeFloat(math.IsNaN(f), math.IsInf(f, 0), math.Signbit(f) && f == 0)
+		if err != nil || fCode == 1 {
 			return fmt.Errorf("%w: non-finite float", ErrWireUnsafeNumber)
 		}
-		if math.Signbit(f) && f == 0 {
+		if fCode == 2 {
 			return fmt.Errorf("%w: non-canonical negative zero", ErrWireUnsafeNumber)
 		}
 	case reflect.String:

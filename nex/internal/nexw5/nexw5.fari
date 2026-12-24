@@ -1,0 +1,1523 @@
+fari 5
+export application nexw5
+
+profile
+  name "nex_nexw5_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 true
+  float_nan canonical
+  float_inf reject
+  float_rounding half_even
+end
+
+# =============================================================================
+# Primitives: Unicode predicates & lowercase 64-hex SHA-256 checks
+# =============================================================================
+
+pure fn is_unicode_control(r: UInt32) -> Bool
+  r <= 0x1Fu32 || (r >= 0x7Fu32 && r <= 0x9Fu32)
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let uni: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || uni
+end
+
+pure fn is_hex_lower_scalar(r: UInt32) -> Bool
+  (r >= 0x30u32 && r <= 0x39u32) || (r >= 0x61u32 && r <= 0x66u32)
+end
+
+export pure fn is_hex64(s: Utf8<0, 128>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 65 with i: UInt64 = 0u64
+    if i >= 64u64 then
+      break true
+    end
+    let opt: Option<UInt32> = s.scalar_at(i)
+    if !opt.is_some() then
+      break false
+    end
+    if !is_hex_lower_scalar(opt.unwrap_or(0u32)) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+# =============================================================================
+# Section 1: validation_error.go — structured field validators
+# =============================================================================
+
+export record FieldCheckResult
+  ok: Bool
+  code: Int64
+  actual: Int64
+  limit: Int64
+  has_bounds: Bool
+  reason: Utf8<0, 128>
+end
+
+pure fn field_ok() -> FieldCheckResult
+  FieldCheckResult { ok: true, code: 0i64, actual: 0i64, limit: 0i64, has_bounds: false, reason: "" }
+end
+
+pure fn field_err(code: Int64, reason: Utf8<0, 128>) -> FieldCheckResult
+  FieldCheckResult { ok: false, code: code, actual: 0i64, limit: 0i64, has_bounds: false, reason: reason }
+end
+
+pure fn field_bound_err(code: Int64, actual: Int64, limit: Int64, reason: Utf8<0, 128>) -> FieldCheckResult
+  FieldCheckResult { ok: false, code: code, actual: actual, limit: limit, has_bounds: true, reason: reason }
+end
+
+# Codes for validate_accord_id_field:
+# 0=ok, 1=invalid_utf8, 2=empty, 3=exceeds_128, 4=nul_or_control, 5=whitespace
+export pure fn validate_accord_id_field(is_valid_utf8: Bool, byte_len: Int64, sample: Utf8<0, 128>) -> FieldCheckResult
+  if !is_valid_utf8 then
+    return field_err(1i64, "must be valid UTF-8")
+  end
+  if byte_len <= 0i64 then
+    return field_err(2i64, "must not be empty")
+  end
+  if byte_len > 128i64 then
+    return field_bound_err(3i64, byte_len, 128i64, "exceeds max identifier byte length")
+  end
+  let n: UInt64 = sample.scalar_len()
+  let scan_code: Int64 = repeat max_iters 129 with i: UInt64 = 0u64
+    if i >= n then
+      break 0i64
+    end
+    let opt: Option<UInt32> = sample.scalar_at(i)
+    if !opt.is_some() then
+      break 1i64
+    end
+    let r: UInt32 = opt.unwrap_or(0u32)
+    if r == 0u32 || is_unicode_control(r) then
+      break 4i64
+    end
+    if is_unicode_space(r) then
+      break 5i64
+    end
+    continue(i + 1u64)
+  end
+  if scan_code == 1i64 then
+    return field_err(1i64, "must be valid UTF-8")
+  end
+  if scan_code == 4i64 then
+    return field_err(4i64, "must not contain NUL or control characters")
+  end
+  if scan_code == 5i64 then
+    return field_err(5i64, "must not contain whitespace")
+  end
+  field_ok()
+end
+
+# Codes for validate_accord_text_field:
+# 0=ok, 1=invalid_utf8_or_control, 2=empty, 3=exceeds_4096, 4=untrimmed
+export pure fn validate_accord_text_field(no_control_ok: Bool, byte_len: Int64, sample: Utf8<0, 4096>) -> FieldCheckResult
+  if !no_control_ok then
+    return field_err(1i64, "must be valid UTF-8 without NUL or control characters")
+  end
+  if byte_len <= 0i64 then
+    return field_err(2i64, "must not be empty")
+  end
+  if byte_len > 4096i64 then
+    return field_bound_err(3i64, byte_len, 4096i64, "exceeds max byte length")
+  end
+  let n: UInt64 = sample.scalar_len()
+  if n == 0u64 then
+    return field_err(2i64, "must not be empty")
+  end
+  let first_opt: Option<UInt32> = sample.scalar_at(0u64)
+  let last_opt: Option<UInt32> = sample.scalar_at(n - 1u64)
+  if !first_opt.is_some() || !last_opt.is_some() then
+    return field_err(1i64, "must be valid UTF-8 without NUL or control characters")
+  end
+  if is_unicode_space(first_opt.unwrap_or(0u32)) || is_unicode_space(last_opt.unwrap_or(0u32)) then
+    return field_err(4i64, "must not have leading or trailing whitespace")
+  end
+  field_ok()
+end
+
+# Codes for validate_utf8_text_field:
+# 0=ok, 1=invalid_utf8_or_nul, 2=empty, 3=exceeds_max_bytes
+export pure fn validate_utf8_text_field(no_nul_ok: Bool, byte_len: Int64, allow_empty: Bool, max_bytes: Int64) -> FieldCheckResult
+  if !no_nul_ok then
+    return field_err(1i64, "must be valid UTF-8 without NUL bytes")
+  end
+  if !allow_empty && byte_len == 0i64 then
+    return field_err(2i64, "must not be empty")
+  end
+  if byte_len > max_bytes then
+    return field_bound_err(3i64, byte_len, max_bytes, "exceeds max byte length")
+  end
+  field_ok()
+end
+
+# Codes for validate_model_family_field:
+# 0=ok, 1=invalid_utf8_or_control, 2=exceeds_128
+export pure fn validate_model_family_field(no_control_ok: Bool, byte_len: Int64) -> FieldCheckResult
+  if !no_control_ok then
+    return field_err(1i64, "must be valid UTF-8 without NUL or control characters")
+  end
+  if byte_len > 128i64 then
+    return field_bound_err(2i64, byte_len, 128i64, "exceeds max byte length")
+  end
+  field_ok()
+end
+
+# Codes for validate_protocol_hash_field:
+# 0=ok, 1=empty, 2=malformed
+export pure fn validate_protocol_hash_field(byte_len: Int64, hash_ok: Bool) -> FieldCheckResult
+  if hash_ok then
+    return field_ok()
+  end
+  if byte_len == 0i64 then
+    return field_err(1i64, "must not be empty (expected 64-char lowercase hex SHA-256 digest)")
+  end
+  field_err(2i64, "must be a 64-char lowercase hex SHA-256 digest")
+end
+
+# Codes for validate_score_field:
+# 0=ok, 1=invalid_score
+export pure fn validate_score_field(is_nan: Bool, is_inf: Bool, score: Float64<canonical, reject, half_even>) -> FieldCheckResult
+  if is_nan || is_inf || score < 0.0 || score > 1.0 then
+    return field_err(1i64, "must be finite in [0.0, 1.0]")
+  end
+  field_ok()
+end
+
+# Codes for validate_positive_timestamp:
+# 0=ok, 1=non_positive
+export pure fn validate_positive_timestamp(ts: Int64) -> FieldCheckResult
+  if ts <= 0i64 then
+    return field_bound_err(1i64, ts, 1i64, "must be > 0")
+  end
+  field_ok()
+end
+
+export record HashSliceEntry
+  val: Utf8<0, 64>
+  empty: Bool
+  valid_hex: Bool
+end
+
+export record HashSliceResult
+  ok: Bool
+  code: Int64
+  fail_index: Int64
+  actual: Int64
+  limit: Int64
+end
+
+# Codes for validate_unique_hash_slice:
+# 0=ok, 1=exceeds_max, 2=elem_empty, 3=elem_malformed, 4=elem_duplicate, 5=capacity_overflow
+export pure fn validate_unique_hash_slice(items: Seq<HashSliceEntry, 0, 256>, total_len: Int64, max_count: Int64) -> HashSliceResult
+  if total_len > max_count then
+    return HashSliceResult { ok: false, code: 1i64, fail_index: -1i64, actual: total_len, limit: max_count }
+  end
+  let n: UInt64 = items.len()
+  let init_seen: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+  repeat max_iters 257 with i: UInt64 = 0u64, seen: Set<Utf8<0, 64>, 256> = init_seen
+    if i >= n then
+      break HashSliceResult { ok: true, code: 0i64, fail_index: -1i64, actual: 0i64, limit: 0i64 }
+    end
+    let entry_opt: Option<HashSliceEntry> = items.get(i)
+    if !entry_opt.is_some() then
+      break HashSliceResult { ok: false, code: 5i64, fail_index: i as Int64, actual: total_len, limit: max_count }
+    end
+    let e: HashSliceEntry = entry_opt.unwrap_or(HashSliceEntry { val: "", empty: true, valid_hex: false })
+    if !e.valid_hex then
+      if e.empty then
+        break HashSliceResult { ok: false, code: 2i64, fail_index: i as Int64, actual: 0i64, limit: 0i64 }
+      end
+      break HashSliceResult { ok: false, code: 3i64, fail_index: i as Int64, actual: 0i64, limit: 0i64 }
+    end
+    if seen.has(e.val) then
+      break HashSliceResult { ok: false, code: 4i64, fail_index: i as Int64, actual: 0i64, limit: 0i64 }
+    end
+    let add_r: Result<Set<Utf8<0, 64>, 256>, Unit> = seen.add(e.val)
+    let added: (Bool, Set<Utf8<0, 64>, 256>) = match add_r
+      Ok(next_seen) -> (true, next_seen)
+      Err(_) -> (false, seen)
+    end
+    if !added.0 then
+      break HashSliceResult { ok: false, code: 5i64, fail_index: i as Int64, actual: total_len, limit: 256i64 }
+    end
+    continue(i + 1u64, added.1)
+  end
+end
+
+# =============================================================================
+# Section 2: protocol_domain.go — ExecutionAttestation, ArtifactRef, Manifest
+# =============================================================================
+
+export record AttestationFieldSpec
+  valid_utf8: Bool
+  byte_len: Int64
+  sample: Utf8<0, 128>
+end
+
+export pure fn valid_attestation_field(is_valid_utf8: Bool, byte_len: Int64, sample: Utf8<0, 128>) -> Bool
+  if !is_valid_utf8 || byte_len < 0i64 || byte_len > 128i64 then
+    return false
+  end
+  let n: UInt64 = sample.scalar_len()
+  repeat max_iters 129 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let opt: Option<UInt32> = sample.scalar_at(i)
+    if !opt.is_some() then
+      break false
+    end
+    let r: UInt32 = opt.unwrap_or(0u32)
+    if r < 0x20u32 || r == 0x7Fu32 then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export record ExecutionAttestationReq
+  provider_family: AttestationFieldSpec
+  model_id: AttestationFieldSpec
+  cost_tier: AttestationFieldSpec
+  metadata_hash: AttestationFieldSpec
+  metadata_hash_hex_ok: Bool
+end
+
+export record ReasonResult
+  ok: Bool
+  code: Int64
+  reason: Utf8<0, 128>
+end
+
+export pure fn validate_execution_attestation(req: ExecutionAttestationReq) -> ReasonResult
+  if !valid_attestation_field(req.provider_family.valid_utf8, req.provider_family.byte_len, req.provider_family.sample) then
+    return ReasonResult { ok: false, code: 1i64, reason: "ExecutionAttestation.ProviderFamily must be <= 128 printable valid UTF-8 bytes" }
+  end
+  if !valid_attestation_field(req.model_id.valid_utf8, req.model_id.byte_len, req.model_id.sample) then
+    return ReasonResult { ok: false, code: 2i64, reason: "ExecutionAttestation.ModelID must be <= 128 printable valid UTF-8 bytes" }
+  end
+  if !valid_attestation_field(req.cost_tier.valid_utf8, req.cost_tier.byte_len, req.cost_tier.sample) then
+    return ReasonResult { ok: false, code: 3i64, reason: "ExecutionAttestation.CostTier must be <= 128 printable valid UTF-8 bytes" }
+  end
+  if !valid_attestation_field(req.metadata_hash.valid_utf8, req.metadata_hash.byte_len, req.metadata_hash.sample) then
+    return ReasonResult { ok: false, code: 4i64, reason: "ExecutionAttestation.MetadataHash must be <= 128 printable valid UTF-8 bytes" }
+  end
+  if req.metadata_hash.byte_len > 0i64 && !req.metadata_hash_hex_ok then
+    return ReasonResult { ok: false, code: 5i64, reason: "ExecutionAttestation.MetadataHash must be a 64-char lowercase hex SHA-256" }
+  end
+  ReasonResult { ok: true, code: 0i64, reason: "" }
+end
+
+export record ArtifactRefReq
+  digest_hex_ok: Bool
+  size: UInt64
+  media_type_len: Int64
+  media_type_utf8_ok: Bool
+  mime_ok: Bool
+end
+
+# Codes for validate_artifact_ref:
+# 0=ok, 1=bad_digest, 2=size_exceeds_max_int64, 3=bad_media_type_utf8_or_len, 4=bad_mime
+export pure fn validate_artifact_ref(req: ArtifactRefReq) -> Int64
+  if !req.digest_hex_ok then
+    return 1i64
+  end
+  if req.size >= 9223372036854775807u64 then
+    return 2i64
+  end
+  if req.media_type_len < 0i64 || req.media_type_len > 255i64 || !req.media_type_utf8_ok then
+    return 3i64
+  end
+  if !req.mime_ok then
+    return 4i64
+  end
+  0i64
+end
+
+export record NamedArtifactEntry
+  name_valid_utf8: Bool
+  name_len: Int64
+  name: Utf8<0, 128>
+  ref_req: ArtifactRefReq
+end
+
+export record NamedArtifactsResult
+  ok: Bool
+  code: Int64
+  fail_index: Int64
+  ref_code: Int64
+end
+
+# Codes for validate_named_artifacts:
+# 0=ok, 1=count_exceeds_64, 2=bad_name, 3=dup_name, 4=bad_ref, 5=capacity_overflow
+export pure fn validate_named_artifacts(items: Seq<NamedArtifactEntry, 0, 64>, total_len: Int64) -> NamedArtifactsResult
+  if total_len > 64i64 || total_len < 0i64 then
+    return NamedArtifactsResult { ok: false, code: 1i64, fail_index: -1i64, ref_code: 0i64 }
+  end
+  let n: UInt64 = items.len()
+  let init_names: Set<Utf8<0, 128>, 64> = set_new<Utf8<0, 128>, 64>()
+  repeat max_iters 65 with i: UInt64 = 0u64, seen: Set<Utf8<0, 128>, 64> = init_names
+    if i >= n then
+      break NamedArtifactsResult { ok: true, code: 0i64, fail_index: -1i64, ref_code: 0i64 }
+    end
+    let opt: Option<NamedArtifactEntry> = items.get(i)
+    if !opt.is_some() then
+      break NamedArtifactsResult { ok: false, code: 5i64, fail_index: i as Int64, ref_code: 0i64 }
+    end
+    let item: NamedArtifactEntry = opt.unwrap_or(NamedArtifactEntry {
+      name_valid_utf8: false,
+      name_len: 0i64,
+      name: "",
+      ref_req: ArtifactRefReq { digest_hex_ok: false, size: 0u64, media_type_len: 0i64, media_type_utf8_ok: false, mime_ok: false }
+    })
+    if item.name_len <= 0i64 || item.name_len > 128i64 || !item.name_valid_utf8 then
+      break NamedArtifactsResult { ok: false, code: 2i64, fail_index: i as Int64, ref_code: 0i64 }
+    end
+    if seen.has(item.name) then
+      break NamedArtifactsResult { ok: false, code: 3i64, fail_index: i as Int64, ref_code: 0i64 }
+    end
+    let rc: Int64 = validate_artifact_ref(item.ref_req)
+    if rc != 0i64 then
+      break NamedArtifactsResult { ok: false, code: 4i64, fail_index: i as Int64, ref_code: rc }
+    end
+    let add_r: Result<Set<Utf8<0, 128>, 64>, Unit> = seen.add(item.name)
+    let added: (Bool, Set<Utf8<0, 128>, 64>) = match add_r
+      Ok(next_seen) -> (true, next_seen)
+      Err(_) -> (false, seen)
+    end
+    if !added.0 then
+      break NamedArtifactsResult { ok: false, code: 5i64, fail_index: i as Int64, ref_code: 0i64 }
+    end
+    continue(i + 1u64, added.1)
+  end
+end
+
+export record EvidenceManifestReq
+  method_hash_ok: Bool
+  claims_total: Int64
+  claims: Seq<HashSliceEntry, 0, 64>
+  inputs_total: Int64
+  inputs: Seq<NamedArtifactEntry, 0, 64>
+  outputs_total: Int64
+  outputs: Seq<NamedArtifactEntry, 0, 64>
+end
+
+export record EvidenceManifestResult
+  ok: Bool
+  section: Int64
+  code: Int64
+  fail_index: Int64
+  ref_code: Int64
+end
+
+# Sections: 0=ok, 1=method_hash, 2=claims, 3=inputs, 4=outputs
+export pure fn validate_evidence_manifest(req: EvidenceManifestReq) -> EvidenceManifestResult
+  if !req.method_hash_ok then
+    return EvidenceManifestResult { ok: false, section: 1i64, code: 1i64, fail_index: -1i64, ref_code: 0i64 }
+  end
+  if req.claims_total > 64i64 || req.claims_total < 0i64 then
+    return EvidenceManifestResult { ok: false, section: 2i64, code: 1i64, fail_index: -1i64, ref_code: 0i64 }
+  end
+  let cn: UInt64 = req.claims.len()
+  let init_c: Set<Utf8<0, 64>, 64> = set_new<Utf8<0, 64>, 64>()
+  let claim_ok: Bool = repeat max_iters 65 with i: UInt64 = 0u64, seen: Set<Utf8<0, 64>, 64> = init_c
+    if i >= cn then
+      break true
+    end
+    let opt: Option<HashSliceEntry> = req.claims.get(i)
+    if !opt.is_some() then
+      break false
+    end
+    let c: HashSliceEntry = opt.unwrap_or(HashSliceEntry { val: "", empty: true, valid_hex: false })
+    if !c.valid_hex || seen.has(c.val) then
+      break false
+    end
+    let add_r: Result<Set<Utf8<0, 64>, 64>, Unit> = seen.add(c.val)
+    let added: (Bool, Set<Utf8<0, 64>, 64>) = match add_r
+      Ok(next_seen) -> (true, next_seen)
+      Err(_) -> (false, seen)
+    end
+    if !added.0 then
+      break false
+    end
+    continue(i + 1u64, added.1)
+  end
+  if !claim_ok then
+    return EvidenceManifestResult { ok: false, section: 2i64, code: 2i64, fail_index: -1i64, ref_code: 0i64 }
+  end
+  let in_res: NamedArtifactsResult = validate_named_artifacts(req.inputs, req.inputs_total)
+  if !in_res.ok then
+    return EvidenceManifestResult { ok: false, section: 3i64, code: in_res.code, fail_index: in_res.fail_index, ref_code: in_res.ref_code }
+  end
+  let out_res: NamedArtifactsResult = validate_named_artifacts(req.outputs, req.outputs_total)
+  if !out_res.ok then
+    return EvidenceManifestResult { ok: false, section: 4i64, code: out_res.code, fail_index: out_res.fail_index, ref_code: out_res.ref_code }
+  end
+  EvidenceManifestResult { ok: true, section: 0i64, code: 0i64, fail_index: -1i64, ref_code: 0i64 }
+end
+
+# =============================================================================
+# Section 3: required_method.go — required method handoff verification
+# =============================================================================
+
+export record NamedDigestPair
+  name: Utf8<0, 128>
+  digest: Utf8<0, 64>
+end
+
+export pure fn check_required_method_pins(criteria_ok: Bool, method_ok: Bool, slot_ok: Bool, has_proof: Bool) -> Bool
+  criteria_ok && method_ok && slot_ok && has_proof
+end
+
+export record RequiredMethodReq
+  outcome: Utf8<0, 32>
+  acceptance_matches: Bool
+  slot: Utf8<0, 128>
+  task_outputs: Seq<Utf8<0, 128>, 0, 256>
+  task_outputs_has_slot_extra: Bool
+  has_manifest: Bool
+  manifest_method_matches: Bool
+  manifest_outputs: Seq<NamedDigestPair, 0, 64>
+  result_artifacts: Seq<NamedDigestPair, 0, 256>
+end
+
+export record RequiredMethodResult
+  ok: Bool
+  code: Int64
+  matched_output_index: Int64
+  reason: Utf8<0, 128>
+end
+
+pure fn seq_has_slot_128(xs: Seq<Utf8<0, 128>, 0, 256>, slot: Utf8<0, 128>) -> Bool
+  let n: UInt64 = xs.len()
+  repeat max_iters 257 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let opt: Option<Utf8<0, 128>> = xs.get(i)
+    if opt.is_some() && opt.unwrap_or("").eq(slot) then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn artifacts_has_pair(arts: Seq<NamedDigestPair, 0, 256>, slot: Utf8<0, 128>, digest: Utf8<0, 64>) -> Bool
+  let n: UInt64 = arts.len()
+  repeat max_iters 257 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let opt: Option<NamedDigestPair> = arts.get(i)
+    let p: NamedDigestPair = opt.unwrap_or(NamedDigestPair { name: "", digest: "" })
+    if opt.is_some() && p.name.eq(slot) && p.digest.eq(digest) then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+# Codes for verify_required_method_binding:
+# 0=ok, 1=not_accepted, 2=task_does_not_commit, 3=manifest_method_mismatch, 4=proof_output_missing
+export pure fn verify_required_method_binding(req: RequiredMethodReq) -> RequiredMethodResult
+  if !req.outcome.eq("accepted") then
+    return RequiredMethodResult { ok: false, code: 1i64, matched_output_index: -1i64, reason: "required method needs an accepted task" }
+  end
+  let has_slot: Bool = req.task_outputs_has_slot_extra || seq_has_slot_128(req.task_outputs, req.slot)
+  if !req.acceptance_matches || !has_slot then
+    return RequiredMethodResult { ok: false, code: 2i64, matched_output_index: -1i64, reason: "task does not commit to the required method and output slot" }
+  end
+  if !req.has_manifest || !req.manifest_method_matches then
+    return RequiredMethodResult { ok: false, code: 3i64, matched_output_index: -1i64, reason: "signed terminal binding does not use the required method" }
+  end
+  let n: UInt64 = req.manifest_outputs.len()
+  let found_idx: Int64 = repeat max_iters 65 with i: UInt64 = 0u64
+    if i >= n then
+      break -1i64
+    end
+    let opt: Option<NamedDigestPair> = req.manifest_outputs.get(i)
+    let out: NamedDigestPair = opt.unwrap_or(NamedDigestPair { name: "", digest: "" })
+    if opt.is_some() && out.name.eq(req.slot) && artifacts_has_pair(req.result_artifacts, req.slot, out.digest) then
+      break i as Int64
+    end
+    continue(i + 1u64)
+  end
+  if found_idx < 0i64 then
+    return RequiredMethodResult { ok: false, code: 4i64, matched_output_index: -1i64, reason: "required proof output is missing from the verified return" }
+  end
+  RequiredMethodResult { ok: true, code: 0i64, matched_output_index: found_idx, reason: "" }
+end
+
+# =============================================================================
+# Section 4: accord_v3_evidence.go, accord_validate.go, accord.go
+# =============================================================================
+
+export pure fn valid_v3_evidence_kind(kind: Utf8<0, 64>) -> Bool
+  kind.eq("task_handoff_v3") || kind.eq("protocol_v3_bundle")
+end
+
+export record EvidenceAttestV3Req
+  protocol_generation: Int64
+  gate_id_nonempty: Bool
+  evidence_id_matches: Bool
+  height: UInt64
+  attester_hex_ok: Bool
+  required_attester_empty: Bool
+  required_attester_matches: Bool
+  slot_require_causal_sod: Bool
+  ctx_require_causal_sod: Bool
+  slot_sod_policy_empty: Bool
+  ctx_sod_policy_empty: Bool
+  sod_policies_equal: Bool
+  slot_kind: Utf8<0, 64>
+  has_handoff_v3: Bool
+  has_protocol_v3: Bool
+end
+
+export record EvidenceAttestV3Result
+  ok: Bool
+  code: Int64
+  effective_require_causal_sod: Bool
+  use_slot_sod_policy: Bool
+  dispatch_kind: Int64
+end
+
+# Codes: 0=ok, 1=invalid_scope, 2=bad_evidence_hdr, 3=authority,
+# 4=sod_policy_mismatch, 5=expected_handoff_v3, 6=expected_protocol_v3, 7=unsupported_kind
+# dispatch_kind: 1=task_handoff_v3, 2=protocol_v3_bundle
+export pure fn prepare_v3_evidence_attestation(req: EvidenceAttestV3Req) -> EvidenceAttestV3Result
+  if req.protocol_generation != 3i64 || !req.gate_id_nonempty then
+    return EvidenceAttestV3Result { ok: false, code: 1i64, effective_require_causal_sod: false, use_slot_sod_policy: false, dispatch_kind: 0i64 }
+  end
+  if !req.evidence_id_matches || req.height == 0u64 || !req.attester_hex_ok then
+    return EvidenceAttestV3Result { ok: false, code: 2i64, effective_require_causal_sod: false, use_slot_sod_policy: false, dispatch_kind: 0i64 }
+  end
+  if !req.required_attester_empty && !req.required_attester_matches then
+    return EvidenceAttestV3Result { ok: false, code: 3i64, effective_require_causal_sod: false, use_slot_sod_policy: false, dispatch_kind: 0i64 }
+  end
+  let eff_sod: Bool = req.ctx_require_causal_sod || req.slot_require_causal_sod
+  let mut_use_slot: Bool = false
+  let use_slot: Bool = if !req.slot_sod_policy_empty then
+    if !req.ctx_sod_policy_empty && !req.sod_policies_equal then
+      return EvidenceAttestV3Result { ok: false, code: 4i64, effective_require_causal_sod: eff_sod, use_slot_sod_policy: false, dispatch_kind: 0i64 }
+    end
+    true
+  else
+    mut_use_slot
+  end
+  if req.slot_kind.eq("task_handoff_v3") then
+    if !req.has_handoff_v3 || req.has_protocol_v3 then
+      return EvidenceAttestV3Result { ok: false, code: 5i64, effective_require_causal_sod: eff_sod, use_slot_sod_policy: use_slot, dispatch_kind: 0i64 }
+    end
+    return EvidenceAttestV3Result { ok: true, code: 0i64, effective_require_causal_sod: eff_sod, use_slot_sod_policy: use_slot, dispatch_kind: 1i64 }
+  end
+  if req.slot_kind.eq("protocol_v3_bundle") then
+    if !req.has_protocol_v3 || req.has_handoff_v3 then
+      return EvidenceAttestV3Result { ok: false, code: 6i64, effective_require_causal_sod: eff_sod, use_slot_sod_policy: use_slot, dispatch_kind: 0i64 }
+    end
+    return EvidenceAttestV3Result { ok: true, code: 0i64, effective_require_causal_sod: eff_sod, use_slot_sod_policy: use_slot, dispatch_kind: 2i64 }
+  end
+  EvidenceAttestV3Result { ok: false, code: 7i64, effective_require_causal_sod: eff_sod, use_slot_sod_policy: use_slot, dispatch_kind: 0i64 }
+end
+
+export record OptionBindingReq
+  v3_only: Bool
+  kind: Utf8<0, 64>
+  has_protocol_spec_v3: Bool
+  has_task_spec: Bool
+  disposition_empty: Bool
+  action_hash_empty: Bool
+  parameters_hash_empty: Bool
+  protocol_v3_version: Int64
+  protocol_v3_valid: Bool
+  task_spec_strings_ok: Bool
+  task_spec_goal_id_ok: Bool
+  task_spec_valid: Bool
+  disposition_allowed: Bool
+  action_hash_ok: Bool
+  parameters_hash_ok: Bool
+end
+
+# Codes for validate_option_binding:
+# 0=ok, 1=v2_retired_binding, 2=ps3_nil, 3=ps3_extra, 4=ps3_version, 5=ps3_invalid,
+# 6=ts_nil, 7=ts_extra, 8=ts_strings, 9=ts_goal_id, 10=ts_invalid,
+# 11=disp_extra, 12=disp_invalid, 13=disp_action_hash, 14=disp_params_hash, 15=unknown_kind
+export pure fn validate_option_binding(req: OptionBindingReq) -> ReasonResult
+  if req.v3_only && req.kind.eq("protocol_spec") then
+    return ReasonResult { ok: false, code: 1i64, reason: "V2 protocol_spec binding is retired on V3" }
+  end
+  if req.kind.eq("protocol_spec_v3") then
+    if !req.has_protocol_spec_v3 then
+      return ReasonResult { ok: false, code: 2i64, reason: "OptionBinding(protocol_spec_v3) requires ProtocolSpecV3" }
+    end
+    if req.has_task_spec || !req.disposition_empty || !req.action_hash_empty || !req.parameters_hash_empty then
+      return ReasonResult { ok: false, code: 3i64, reason: "OptionBinding(protocol_spec_v3) must not set TaskSpec, Disposition, ActionHash, or ParametersHash" }
+    end
+    if req.protocol_v3_version != 3i64 then
+      return ReasonResult { ok: false, code: 4i64, reason: "" }
+    end
+    if !req.protocol_v3_valid then
+      return ReasonResult { ok: false, code: 5i64, reason: "" }
+    end
+    return ReasonResult { ok: true, code: 0i64, reason: "" }
+  end
+  if req.kind.eq("task_spec") then
+    if !req.has_task_spec then
+      return ReasonResult { ok: false, code: 6i64, reason: "OptionBinding(task_spec) requires TaskSpec" }
+    end
+    if req.has_protocol_spec_v3 || !req.disposition_empty || !req.action_hash_empty || !req.parameters_hash_empty then
+      return ReasonResult { ok: false, code: 7i64, reason: "OptionBinding(task_spec) must not set ProtocolSpecV3, Disposition, ActionHash, or ParametersHash" }
+    end
+    if !req.task_spec_strings_ok then
+      return ReasonResult { ok: false, code: 8i64, reason: "OptionBinding(task_spec) contains invalid UTF-8 or NUL bytes" }
+    end
+    if !req.task_spec_goal_id_ok then
+      return ReasonResult { ok: false, code: 9i64, reason: "OptionBinding(task_spec) TaskSpec.GoalID must be a 64-char lowercase hex SHA-256" }
+    end
+    if !req.task_spec_valid then
+      return ReasonResult { ok: false, code: 10i64, reason: "" }
+    end
+    return ReasonResult { ok: true, code: 0i64, reason: "" }
+  end
+  if req.kind.eq("disposition") then
+    if req.has_protocol_spec_v3 || req.has_task_spec then
+      return ReasonResult { ok: false, code: 11i64, reason: "OptionBinding(disposition) must not set ProtocolSpecV3 or TaskSpec" }
+    end
+    if !req.disposition_allowed then
+      return ReasonResult { ok: false, code: 12i64, reason: "" }
+    end
+    if !req.action_hash_ok then
+      return ReasonResult { ok: false, code: 13i64, reason: "OptionBinding(disposition) ActionHash must be a 64-char lowercase hex SHA-256" }
+    end
+    if !req.parameters_hash_empty && !req.parameters_hash_ok then
+      return ReasonResult { ok: false, code: 14i64, reason: "OptionBinding(disposition) ParametersHash must be a 64-char lowercase hex SHA-256 when set" }
+    end
+    return ReasonResult { ok: true, code: 0i64, reason: "" }
+  end
+  ReasonResult { ok: false, code: 15i64, reason: "" }
+end
+
+export pure fn slices_intersect(a: Seq<Utf8<0, 128>, 0, 64>, b: Seq<Utf8<0, 128>, 0, 64>) -> Bool
+  let na: UInt64 = a.len()
+  let nb: UInt64 = b.len()
+  if na == 0u64 || nb == 0u64 then
+    return false
+  end
+  repeat max_iters 65 with i: UInt64 = 0u64
+    if i >= na then
+      break false
+    end
+    let ao: Option<Utf8<0, 128>> = a.get(i)
+    let av: Utf8<0, 128> = ao.unwrap_or("")
+    let hit: Bool = if ao.is_some() then
+      repeat max_iters 65 with j: UInt64 = 0u64
+        if j >= nb then
+          break false
+        end
+        let bo: Option<Utf8<0, 128>> = b.get(j)
+        if bo.is_some() && bo.unwrap_or("").eq(av) then
+          break true
+        end
+        continue(j + 1u64)
+      end
+    else
+      false
+    end
+    if hit then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+# =============================================================================
+# Section 5: contract.go — bilateral contract state machine & consent replay
+# =============================================================================
+
+# Codes: 0=ok, 1=bad_kind, 2=same_party
+export pure fn validate_contract_open(kind_valid: Bool, buyer_id: Utf8<0, 64>, seller_id: Utf8<0, 64>, same_signing_key: Bool) -> Int64
+  if !kind_valid then
+    return 1i64
+  end
+  if buyer_id.eq(seller_id) || same_signing_key then
+    return 2i64
+  end
+  0i64
+end
+
+export pure fn contract_phase(has_agreement: Bool, status: Utf8<0, 32>, agreed: Bool) -> Utf8<0, 32>
+  if !has_agreement then
+    return ""
+  end
+  if status.eq("locked") && agreed then
+    return "agreed"
+  end
+  status
+end
+
+export pure fn contract_signer_is_seller(action: Utf8<0, 32>) -> Bool
+  action.eq("agree") || action.eq("reject")
+end
+
+pure fn time_before(a_sec: Int64, a_nsec: Int64, b_sec: Int64, b_nsec: Int64) -> Bool
+  if a_sec < b_sec then
+    return true
+  end
+  if a_sec > b_sec then
+    return false
+  end
+  a_nsec < b_nsec
+end
+
+export record ContractApplyReq
+  has_agreement: Bool
+  terms_match: Bool
+  head_match: Bool
+  action: Utf8<0, 32>
+  status: Utf8<0, 32>
+  agreed: Bool
+  has_evidence: Bool
+  now_sec: Int64
+  now_nsec: Int64
+  created_sec: Int64
+  created_nsec: Int64
+  deadline_sec: Int64
+  deadline_nsec: Int64
+end
+
+export record ContractApplyResult
+  ok: Bool
+  err_code: Int64
+  op_code: Int64
+  record_consent: Bool
+  set_agreed: Bool
+  err_msg: Utf8<0, 64>
+end
+
+# err_code: 0=ok, 1=stale_or_foreign, 2=outside_window, 3=already_locked, 4=cannot_agree, 5=consent_evidence_req, 6=unknown_cmd
+# op_code: 1=expire, 2=lock, 3=agree, 4=settle, 5=reject
+export pure fn eval_contract_apply(req: ContractApplyReq) -> ContractApplyResult
+  if !req.has_agreement || !req.terms_match || !req.head_match then
+    return ContractApplyResult { ok: false, err_code: 1i64, op_code: 0i64, record_consent: false, set_agreed: false, err_msg: "stale or foreign command" }
+  end
+  if req.action.eq("expire") then
+    return ContractApplyResult { ok: true, err_code: 0i64, op_code: 1i64, record_consent: req.agreed, set_agreed: false, err_msg: "" }
+  end
+  if time_before(req.now_sec, req.now_nsec, req.created_sec, req.created_nsec) || !time_before(req.now_sec, req.now_nsec, req.deadline_sec, req.deadline_nsec) then
+    return ContractApplyResult { ok: false, err_code: 2i64, op_code: 0i64, record_consent: false, set_agreed: false, err_msg: "outside agreement time window" }
+  end
+  if req.action.eq("lock") then
+    if !req.status.eq("open") then
+      return ContractApplyResult { ok: false, err_code: 3i64, op_code: 0i64, record_consent: false, set_agreed: false, err_msg: "already locked" }
+    end
+    return ContractApplyResult { ok: true, err_code: 0i64, op_code: 2i64, record_consent: false, set_agreed: false, err_msg: "" }
+  end
+  if req.action.eq("agree") then
+    if !req.status.eq("locked") || req.agreed then
+      return ContractApplyResult { ok: false, err_code: 4i64, op_code: 0i64, record_consent: false, set_agreed: false, err_msg: "cannot agree" }
+    end
+    return ContractApplyResult { ok: true, err_code: 0i64, op_code: 3i64, record_consent: true, set_agreed: true, err_msg: "" }
+  end
+  if req.action.eq("settle") then
+    if !req.agreed || !req.has_evidence || !req.status.eq("locked") then
+      return ContractApplyResult { ok: false, err_code: 5i64, op_code: 0i64, record_consent: false, set_agreed: false, err_msg: "consent and verified evidence required" }
+    end
+    return ContractApplyResult { ok: true, err_code: 0i64, op_code: 4i64, record_consent: false, set_agreed: false, err_msg: "" }
+  end
+  if req.action.eq("reject") then
+    return ContractApplyResult { ok: true, err_code: 0i64, op_code: 5i64, record_consent: req.agreed, set_agreed: false, err_msg: "" }
+  end
+  ContractApplyResult { ok: false, err_code: 6i64, op_code: 0i64, record_consent: false, set_agreed: false, err_msg: "" }
+end
+
+export record ContractReceiptEntry
+  action: Utf8<0, 32>
+  is_seller: Bool
+  has_signed_consent_prefix: Bool
+  hash: Utf8<0, 128>
+end
+
+export record ContractConsentEventSpec
+  action: Utf8<0, 16>
+  head: Utf8<0, 128>
+end
+
+export record ContractConsentChunkResult
+  ok: Bool
+  end_agreed: Bool
+  events: Seq<ContractConsentEventSpec, 0, 256>
+end
+
+export pure fn rebuild_contract_consent_chunk(start_agreed: Bool, receipts: Seq<ContractReceiptEntry, 0, 256>) -> ContractConsentChunkResult
+  let n: UInt64 = receipts.len()
+  let empty_ev: Seq<ContractConsentEventSpec, 0, 256> = []
+  repeat max_iters 257 with i: UInt64 = 0u64, agreed: Bool = start_agreed, out: Seq<ContractConsentEventSpec, 0, 256> = empty_ev
+    if i >= n then
+      break ContractConsentChunkResult { ok: true, end_agreed: agreed, events: out }
+    end
+    let opt: Option<ContractReceiptEntry> = receipts.get(i)
+    if !opt.is_some() then
+      break ContractConsentChunkResult { ok: false, end_agreed: agreed, events: empty_ev }
+    end
+    let r: ContractReceiptEntry = opt.unwrap_or(ContractReceiptEntry { action: "", is_seller: false, has_signed_consent_prefix: false, hash: "" })
+    let step: (Bool, Bool, Seq<ContractConsentEventSpec, 0, 256>) = if r.action.eq("evidence") && r.is_seller && !agreed && r.has_signed_consent_prefix then
+      let pr: Result<Seq<ContractConsentEventSpec, 0, 256>, Unit> = out.append(ContractConsentEventSpec { action: "agree", head: r.hash })
+      match pr
+        Ok(next_out) -> (true, true, next_out)
+        Err(_) -> (false, true, empty_ev)
+      end
+    else
+      if r.action.eq("reject") && agreed then
+        let pr: Result<Seq<ContractConsentEventSpec, 0, 256>, Unit> = out.append(ContractConsentEventSpec { action: "reject", head: r.hash })
+        match pr
+          Ok(next_out) -> (true, agreed, next_out)
+          Err(_) -> (false, agreed, empty_ev)
+        end
+      else
+        if r.action.eq("expire") && agreed then
+          let pr: Result<Seq<ContractConsentEventSpec, 0, 256>, Unit> = out.append(ContractConsentEventSpec { action: "expire", head: r.hash })
+          match pr
+            Ok(next_out) -> (true, agreed, next_out)
+            Err(_) -> (false, agreed, empty_ev)
+          end
+        else
+          (true, agreed, out)
+        end
+      end
+    end
+    if !step.0 then
+      break ContractConsentChunkResult { ok: false, end_agreed: step.1, events: empty_ev }
+    end
+    continue(i + 1u64, step.1, step.2)
+  end
+end
+
+# =============================================================================
+# Section 6: appeal.go — appeal case validation, conflict checks, ballot replay
+# =============================================================================
+
+export pure fn valid_appeal_rationale(is_valid_utf8: Bool, byte_len: Int64, sample: Utf8<0, 4096>) -> Bool
+  if !is_valid_utf8 || byte_len <= 0i64 || byte_len > 4096i64 then
+    return false
+  end
+  let n: UInt64 = sample.scalar_len()
+  repeat max_iters 4097 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let opt: Option<UInt32> = sample.scalar_at(i)
+    if !opt.is_some() then
+      break false
+    end
+    if !is_unicode_space(opt.unwrap_or(0u32)) then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn check_appeal_case_pre(nonce_ok: Bool, dispute_ok: Bool, panel_len: Int64, interested_len: Int64, min_quorum: UInt64) -> Bool
+  nonce_ok && dispute_ok && panel_len > 0i64 && panel_len < 256i64 && interested_len >= 0i64 && interested_len <= 256i64 && min_quorum > 0u64
+end
+
+export record AppealPanelEntry
+  actor_id: Utf8<0, 64>
+  signing_hex: Utf8<0, 64>
+  pub_valid: Bool
+  weight: UInt64
+end
+
+export record AppealCasePanelReq
+  excluded_ids: Seq<Utf8<0, 64>, 0, 600>
+  excluded_signing_hexes: Seq<Utf8<0, 64>, 0, 600>
+  panel: Seq<AppealPanelEntry, 0, 256>
+  resolver_id: Utf8<0, 64>
+  resolver_signing_hex: Utf8<0, 64>
+  resolver_pub_valid: Bool
+  artifact_slot: Utf8<0, 128>
+  result_artifacts: Seq<NamedDigestPair, 0, 256>
+  tie_break: Utf8<0, 32>
+  min_winning_votes: UInt64
+  min_winning_weight: UInt64
+end
+
+export record AppealCasePanelResult
+  ok: Bool
+  code: Int64
+  normalized_weights: Seq<UInt64, 0, 256>
+  use_artifact_guard: Bool
+  matched_artifact_digest: Utf8<0, 64>
+  effective_tie_break: Utf8<0, 32>
+  effective_min_winning_votes: UInt64
+  effective_min_winning_weight: UInt64
+end
+
+pure fn seq_has_hex64_600(xs: Seq<Utf8<0, 64>, 0, 600>, v: Utf8<0, 64>) -> Bool
+  let n: UInt64 = xs.len()
+  repeat max_iters 601 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let opt: Option<Utf8<0, 64>> = xs.get(i)
+    if opt.is_some() && opt.unwrap_or("").eq(v) then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+# Codes: 0=ok, 2=invalid_panel_id, 3=conflict, 4=invalid_resolver_id, 5=artifact_absent, 6=capacity_overflow
+export pure fn eval_appeal_case_panel(req: AppealCasePanelReq) -> AppealCasePanelResult
+  let empty_w: Seq<UInt64, 0, 256> = []
+  let pn: UInt64 = req.panel.len()
+  let panel_res: (Int64, Seq<UInt64, 0, 256>) = repeat max_iters 257 with i: UInt64 = 0u64, weights: Seq<UInt64, 0, 256> = empty_w
+    if i >= pn then
+      break (0i64, weights)
+    end
+    let opt: Option<AppealPanelEntry> = req.panel.get(i)
+    if !opt.is_some() then
+      break (6i64, empty_w)
+    end
+    let m: AppealPanelEntry = opt.unwrap_or(AppealPanelEntry { actor_id: "", signing_hex: "", pub_valid: false, weight: 0u64 })
+    if !m.pub_valid then
+      break (2i64, empty_w)
+    end
+    if seq_has_hex64_600(req.excluded_ids, m.actor_id) || seq_has_hex64_600(req.excluded_signing_hexes, m.signing_hex) then
+      break (3i64, empty_w)
+    end
+    let w: UInt64 = if m.weight < 1u64 then 1u64 else m.weight end
+    let push_r: Result<Seq<UInt64, 0, 256>, Unit> = weights.append(w)
+    let pushed: (Bool, Seq<UInt64, 0, 256>) = match push_r
+      Ok(next_w) -> (true, next_w)
+      Err(_) -> (false, empty_w)
+    end
+    if !pushed.0 then
+      break (6i64, empty_w)
+    end
+    continue(i + 1u64, pushed.1)
+  end
+  if panel_res.0 != 0i64 then
+    return AppealCasePanelResult {
+      ok: false, code: panel_res.0, normalized_weights: empty_w,
+      use_artifact_guard: false, matched_artifact_digest: "",
+      effective_tie_break: "", effective_min_winning_votes: 0u64, effective_min_winning_weight: 0u64
+    }
+  end
+  if !req.resolver_pub_valid then
+    return AppealCasePanelResult {
+      ok: false, code: 4i64, normalized_weights: empty_w,
+      use_artifact_guard: false, matched_artifact_digest: "",
+      effective_tie_break: "", effective_min_winning_votes: 0u64, effective_min_winning_weight: 0u64
+    }
+  end
+  if seq_has_hex64_600(req.excluded_ids, req.resolver_id) || seq_has_hex64_600(req.excluded_signing_hexes, req.resolver_signing_hex) then
+    return AppealCasePanelResult {
+      ok: false, code: 3i64, normalized_weights: empty_w,
+      use_artifact_guard: false, matched_artifact_digest: "",
+      effective_tie_break: "", effective_min_winning_votes: 0u64, effective_min_winning_weight: 0u64
+    }
+  end
+  let use_guard: Bool = !req.artifact_slot.eq("")
+  let matched_digest: Utf8<0, 64> = if use_guard then
+    let an: UInt64 = req.result_artifacts.len()
+    let found: (Bool, Utf8<0, 64>) = repeat max_iters 257 with i: UInt64 = 0u64
+      if i >= an then
+        break (false, "")
+      end
+      let opt: Option<NamedDigestPair> = req.result_artifacts.get(i)
+      let a: NamedDigestPair = opt.unwrap_or(NamedDigestPair { name: "", digest: "" })
+      if opt.is_some() && a.name.eq(req.artifact_slot) then
+        break (true, a.digest)
+      end
+      continue(i + 1u64)
+    end
+    if !found.0 then
+      return AppealCasePanelResult {
+        ok: false, code: 5i64, normalized_weights: empty_w,
+        use_artifact_guard: false, matched_artifact_digest: "",
+        effective_tie_break: "", effective_min_winning_votes: 0u64, effective_min_winning_weight: 0u64
+      }
+    end
+    found.1
+  else
+    ""
+  end
+  let tb: Utf8<0, 32> = if req.tie_break.eq("") then "deadlock" else req.tie_break end
+  let min_votes: UInt64 = if req.min_winning_votes < 1u64 then 1u64 else req.min_winning_votes end
+  let min_weight: UInt64 = if req.min_winning_weight == 0u64 then min_votes else req.min_winning_weight end
+  AppealCasePanelResult {
+    ok: true,
+    code: 0i64,
+    normalized_weights: panel_res.1,
+    use_artifact_guard: use_guard,
+    matched_artifact_digest: matched_digest,
+    effective_tie_break: tb,
+    effective_min_winning_votes: min_votes,
+    effective_min_winning_weight: min_weight
+  }
+end
+
+export pure fn check_appeal_proof_pre(attests_len: Int64, has_handoff_v3: Bool) -> Bool
+  attests_len == 1i64 && has_handoff_v3
+end
+
+pure fn appeal_choice_valid(option_id: Utf8<0, 128>, position: Utf8<0, 32>) -> Bool
+  if position.eq("approve") then
+    return option_id.eq("reject_handoff") || option_id.eq("remand_for_rework") || option_id.eq("uphold_handoff")
+  end
+  if position.eq("abstain") then
+    return option_id.eq("uphold_handoff")
+  end
+  false
+end
+
+export record AppealBallotEntry
+  voter_id: Utf8<0, 64>
+  choices_len: Int64
+  option_id: Utf8<0, 128>
+  position: Utf8<0, 32>
+  rationale_hash_matches: Bool
+end
+
+export record AppealVerifyReq
+  accord_id_matches: Bool
+  spec_digest_matches: Bool
+  head_matches: Bool
+  has_outcome: Bool
+  phase: Utf8<0, 32>
+  winning_option_id: Utf8<0, 128>
+  rationales_len: Int64
+  ballots: Seq<AppealBallotEntry, 0, 512>
+end
+
+export record AppealVerifyResult
+  ok: Bool
+  code: Int64
+  is_dissent: Seq<Bool, 0, 512>
+end
+
+# Codes: 0=ok, 2=stale_spec_or_head, 3=no_outcome, 4=duplicate_voter,
+# 5=choices_len_ne_1, 6=bad_choice_or_pos, 7=bad_rationale_hash, 8=extra_rationales, 9=capacity_overflow
+export pure fn verify_appeal_ballots(req: AppealVerifyReq) -> AppealVerifyResult
+  let empty_d: Seq<Bool, 0, 512> = []
+  if !req.accord_id_matches || !req.spec_digest_matches || !req.head_matches then
+    return AppealVerifyResult { ok: false, code: 2i64, is_dissent: empty_d }
+  end
+  if !req.has_outcome then
+    return AppealVerifyResult { ok: false, code: 3i64, is_dissent: empty_d }
+  end
+  let bn: UInt64 = req.ballots.len()
+  let init_seen: Set<Utf8<0, 64>, 512> = set_new<Utf8<0, 64>, 512>()
+  let loop_res: (Int64, UInt64, Seq<Bool, 0, 512>) = repeat max_iters 513 with i: UInt64 = 0u64, seen: Set<Utf8<0, 64>, 512> = init_seen, dissents: Seq<Bool, 0, 512> = empty_d
+    if i >= bn then
+      break (0i64, seen.len(), dissents)
+    end
+    let opt: Option<AppealBallotEntry> = req.ballots.get(i)
+    if !opt.is_some() then
+      break (9i64, 0u64, empty_d)
+    end
+    let b: AppealBallotEntry = opt.unwrap_or(AppealBallotEntry { voter_id: "", choices_len: 0i64, option_id: "", position: "", rationale_hash_matches: false })
+    if seen.has(b.voter_id) then
+      break (4i64, 0u64, empty_d)
+    end
+    if b.choices_len != 1i64 then
+      break (5i64, 0u64, empty_d)
+    end
+    if !appeal_choice_valid(b.option_id, b.position) then
+      break (6i64, 0u64, empty_d)
+    end
+    if !b.rationale_hash_matches then
+      break (7i64, 0u64, empty_d)
+    end
+    let add_r: Result<Set<Utf8<0, 64>, 512>, Unit> = seen.add(b.voter_id)
+    let added: (Bool, Set<Utf8<0, 64>, 512>) = match add_r
+      Ok(next_seen) -> (true, next_seen)
+      Err(_) -> (false, seen)
+    end
+    let is_dis: Bool = req.phase.eq("decided") && b.position.eq("approve") && !b.option_id.eq(req.winning_option_id)
+    let push_r: Result<Seq<Bool, 0, 512>, Unit> = dissents.append(is_dis)
+    let pushed: (Bool, Seq<Bool, 0, 512>) = match push_r
+      Ok(next_d) -> (true, next_d)
+      Err(_) -> (false, empty_d)
+    end
+    if !added.0 || !pushed.0 then
+      break (9i64, 0u64, empty_d)
+    end
+    continue(i + 1u64, added.1, pushed.1)
+  end
+  if loop_res.0 != 0i64 then
+    return AppealVerifyResult { ok: false, code: loop_res.0, is_dissent: empty_d }
+  end
+  if req.rationales_len < 0i64 || (req.rationales_len as UInt64) != loop_res.1 then
+    return AppealVerifyResult { ok: false, code: 8i64, is_dissent: empty_d }
+  end
+  AppealVerifyResult { ok: true, code: 0i64, is_dissent: loop_res.2 }
+end
+
+# =============================================================================
+# Section 7: authority_cluster.go & wire_v3.go
+# =============================================================================
+
+export pure fn valid_checkpoint_entry_domain(d: Utf8<0, 32>) -> Bool
+  d.eq("protocol") || d.eq("accord") || d.eq("goal")
+end
+
+export pure fn valid_checkpoint_payload_domain(d: Utf8<0, 32>) -> Bool
+  valid_checkpoint_entry_domain(d) || d.eq("bundle")
+end
+
+export record StateRootEntrySpec
+  domain: Utf8<0, 32>
+  object_id: Utf8<0, 64>
+  head: Utf8<0, 64>
+  object_id_hex_ok: Bool
+  head_hex_ok: Bool
+end
+
+pure fn cmp_state_root_entry(a: StateRootEntrySpec, b: StateRootEntrySpec) -> Int8
+  if a.domain < b.domain then
+    return -1i8
+  end
+  if a.domain > b.domain then
+    return 1i8
+  end
+  if a.object_id < b.object_id then
+    return -1i8
+  end
+  if a.object_id > b.object_id then
+    return 1i8
+  end
+  0i8
+end
+
+export pure fn state_root_entries_strictly_sorted(entries: Seq<StateRootEntrySpec, 0, 1024>) -> Bool
+  let n: UInt64 = entries.len()
+  if n <= 1u64 then
+    return true
+  end
+  repeat max_iters 1025 with i: UInt64 = 1u64
+    if i >= n then
+      break true
+    end
+    let prev_opt: Option<StateRootEntrySpec> = entries.get(i - 1u64)
+    let cur_opt: Option<StateRootEntrySpec> = entries.get(i)
+    if !prev_opt.is_some() || !cur_opt.is_some() then
+      break false
+    end
+    let prev: StateRootEntrySpec = prev_opt.unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false })
+    let cur: StateRootEntrySpec = cur_opt.unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false })
+    if cmp_state_root_entry(prev, cur) >= 0i8 then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export record CanonicalPayloadResult
+  ok: Bool
+  code: Int64
+  fail_index: Int64
+  sorted_entries: Seq<StateRootEntrySpec, 0, 1024>
+end
+
+# Codes: 0=ok, 1=bad_payload_domain, 2=entries_out_of_bounds, 3=bad_summary_hash,
+# 4=bad_entry_domain, 5=entry_domain_mismatch, 6=bad_entry_hex, 7=duplicate_entry
+export pure fn canonicalize_checkpoint_payload(
+  payload_domain: Utf8<0, 32>,
+  summary_hash_empty: Bool,
+  summary_hash_hex_ok: Bool,
+  entries_total: Int64,
+  entries: Seq<StateRootEntrySpec, 0, 1024>
+) -> CanonicalPayloadResult
+  let empty_e: Seq<StateRootEntrySpec, 0, 1024> = []
+  if !valid_checkpoint_payload_domain(payload_domain) then
+    return CanonicalPayloadResult { ok: false, code: 1i64, fail_index: -1i64, sorted_entries: empty_e }
+  end
+  if entries_total <= 0i64 || entries_total > 1024i64 then
+    return CanonicalPayloadResult { ok: false, code: 2i64, fail_index: -1i64, sorted_entries: empty_e }
+  end
+  if !summary_hash_empty && !summary_hash_hex_ok then
+    return CanonicalPayloadResult { ok: false, code: 3i64, fail_index: -1i64, sorted_entries: empty_e }
+  end
+  let n: UInt64 = entries.len()
+  let scan: (Int64, Int64, Bool) = repeat max_iters 1025 with i: UInt64 = 0u64, sorted_strict: Bool = true
+    if i >= n then
+      break (0i64, -1i64, sorted_strict)
+    end
+    let opt: Option<StateRootEntrySpec> = entries.get(i)
+    if !opt.is_some() then
+      break (2i64, i as Int64, false)
+    end
+    let e: StateRootEntrySpec = opt.unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false })
+    if !valid_checkpoint_entry_domain(e.domain) then
+      break (4i64, i as Int64, false)
+    end
+    if !payload_domain.eq("bundle") && !e.domain.eq(payload_domain) then
+      break (5i64, i as Int64, false)
+    end
+    if !e.object_id_hex_ok || !e.head_hex_ok then
+      break (6i64, i as Int64, false)
+    end
+    if i > 0u64 then
+      let prev_opt: Option<StateRootEntrySpec> = entries.get(i - 1u64)
+      let prev: StateRootEntrySpec = prev_opt.unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false })
+      let c: Int8 = cmp_state_root_entry(prev, e)
+      if c == 0i8 then
+        break (7i64, i as Int64, false)
+      end
+      let next_sorted: Bool = if c > 0i8 then false else sorted_strict end
+      continue(i + 1u64, next_sorted)
+    else
+      continue(i + 1u64, sorted_strict)
+    end
+  end
+  if scan.0 != 0i64 then
+    return CanonicalPayloadResult { ok: false, code: scan.0, fail_index: scan.1, sorted_entries: entries }
+  end
+  if scan.2 then
+    return CanonicalPayloadResult { ok: true, code: 0i64, fail_index: -1i64, sorted_entries: entries }
+  end
+  let sorted: Seq<StateRootEntrySpec, 0, 1024> = entries.sort(cmp_state_root_entry)
+  let dup_idx: Int64 = repeat max_iters 1025 with i: UInt64 = 1u64
+    if i >= n then
+      break -1i64
+    end
+    let prev_opt: Option<StateRootEntrySpec> = sorted.get(i - 1u64)
+    let cur_opt: Option<StateRootEntrySpec> = sorted.get(i)
+    let prev: StateRootEntrySpec = prev_opt.unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false })
+    let cur: StateRootEntrySpec = cur_opt.unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false })
+    if prev.domain.eq(cur.domain) && prev.object_id.eq(cur.object_id) then
+      break i as Int64
+    end
+    continue(i + 1u64)
+  end
+  if dup_idx >= 0i64 then
+    return CanonicalPayloadResult { ok: false, code: 7i64, fail_index: dup_idx, sorted_entries: sorted }
+  end
+  CanonicalPayloadResult { ok: true, code: 0i64, fail_index: -1i64, sorted_entries: sorted }
+end
+
+export pure fn canonicalize_state_root_entries(entries: Seq<StateRootEntrySpec, 0, 1024>) -> CanonicalPayloadResult
+  if entries.len() == 0u64 then
+    return CanonicalPayloadResult { ok: true, code: 0i64, fail_index: -1i64, sorted_entries: entries }
+  end
+  canonicalize_checkpoint_payload("bundle", true, false, entries.len() as Int64, entries)
+end
+
+export record CertifiedCheckpointProgressionReq
+  log_len: UInt64
+  cluster_height: UInt64
+  commit_height: UInt64
+  prev_hash_matches: Bool
+  has_last_entry: Bool
+  commit_view: UInt64
+  last_view: UInt64
+end
+
+# Codes: 0=ok, 1=log_len_diverges, 2=stale_height, 3=prev_commit_mismatch, 4=stale_view
+export pure fn check_certified_checkpoint_progression(req: CertifiedCheckpointProgressionReq) -> Int64
+  if req.log_len != req.cluster_height then
+    return 1i64
+  end
+  if req.commit_height != req.cluster_height + 1u64 then
+    return 2i64
+  end
+  if !req.prev_hash_matches then
+    return 3i64
+  end
+  if req.has_last_entry && req.commit_view < req.last_view then
+    return 4i64
+  end
+  0i64
+end
+
+export pure fn select_protocol_v3_anchor_head(terminal_head: Utf8<0, 64>, transcript_digest: Utf8<0, 64>, spec_digest: Utf8<0, 64>) -> Utf8<0, 64>
+  if !terminal_head.eq("") then
+    return terminal_head
+  end
+  if !transcript_digest.eq("") then
+    return transcript_digest
+  end
+  spec_digest
+end
+
+export pure fn check_authority_wal_frame_len(frame_len: Int64, min_payload: Int64, max_checkpoint: Int64) -> Bool
+  frame_len >= min_payload && frame_len <= max_checkpoint
+end
+
+# Codes for validate_wire_header_v3:
+# 0=ok, 1=bad_generation, 2=bad_schema, 3=bad_kind
+export pure fn validate_wire_header_v3(generation: Int64, schema_matches: Bool, kind_matches: Bool) -> Int64
+  if generation != 3i64 then
+    return 1i64
+  end
+  if !schema_matches then
+    return 2i64
+  end
+  if !kind_matches then
+    return 3i64
+  end
+  0i64
+end
+
+export record StoreProfileMarkerReq
+  wire_generation: Int64
+  wire_schema_matches: Bool
+  wire_kind_matches: Bool
+  store_schema_matches: Bool
+  protocol_generation: Int64
+  wire_profile_matches: Bool
+  store_kind_matches: Bool
+end
+
+# Codes for validate_store_profile_marker:
+# 0=ok, 1=wire_gen, 2=wire_schema, 3=wire_kind, 4=store_schema, 5=proto_gen, 6=wire_profile, 7=store_kind
+export pure fn validate_store_profile_marker(req: StoreProfileMarkerReq) -> Int64
+  let hdr: Int64 = validate_wire_header_v3(req.wire_generation, req.wire_schema_matches, req.wire_kind_matches)
+  if hdr != 0i64 then
+    return hdr
+  end
+  if !req.store_schema_matches then
+    return 4i64
+  end
+  if req.protocol_generation != 3i64 then
+    return 5i64
+  end
+  if !req.wire_profile_matches then
+    return 6i64
+  end
+  if !req.store_kind_matches then
+    return 7i64
+  end
+  0i64
+end
+
+export pure fn validate_wire_safe_int64(n: Int64) -> Bool
+  n >= -9007199254740991i64 && n <= 9007199254740991i64
+end
+
+export pure fn validate_wire_safe_uint64(u: UInt64) -> Bool
+  u <= 9007199254740991u64
+end
+
+# Codes: 0=ok, 1=non_finite, 2=neg_zero
+export pure fn validate_wire_safe_float(is_nan: Bool, is_inf: Bool, is_neg_zero: Bool) -> Int64
+  if is_nan || is_inf then
+    return 1i64
+  end
+  if is_neg_zero then
+    return 2i64
+  end
+  0i64
+end
+
+# =============================================================================
+# Section 8: P7 Property & Scenario Test Hooks
+# =============================================================================
+
+export pure fn prop_wire_safe_int_bounds(n: Int64) -> Bool
+  let max_safe: Int64 = 9007199254740991i64
+  let in_range: Bool = validate_wire_safe_int64(n)
+  let edge_ok: Bool = validate_wire_safe_int64(max_safe) && validate_wire_safe_int64(-max_safe)
+  let edge_bad: Bool = !validate_wire_safe_int64(max_safe + 1i64) && !validate_wire_safe_int64(-max_safe - 1i64)
+  let pos_ok: Bool = validate_positive_timestamp(n).ok == (n > 0i64)
+  in_range && edge_ok && edge_bad && pos_ok
+end
+
+export pure fn prop_validation_field_bounds(n: Int64) -> Bool
+  let id_r: FieldCheckResult = validate_accord_id_field(true, n, "ok-id")
+  let id_check: Bool = if n <= 0i64 then
+    !id_r.ok && id_r.code == 2i64
+  else
+    if n > 128i64 then !id_r.ok && id_r.code == 3i64 && id_r.actual == n && id_r.limit == 128i64 else id_r.ok end
+  end
+  let fam_r: FieldCheckResult = validate_model_family_field(true, n)
+  let fam_check: Bool = if n > 128i64 then !fam_r.ok && fam_r.code == 2i64 else fam_r.ok end
+  id_check && fam_check
+end
+
+export pure fn sample_nexw5_lifecycle(unused: Int64) -> Bool
+  let h1: Utf8<0, 64> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let h2: Utf8<0, 64> = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  let hex_ok: Bool = is_hex64(h1) && !is_hex64("short")
+  let id_ok: Bool = validate_accord_id_field(true, 5i64, "id-01").ok && !validate_accord_id_field(true, 5i64, "id 01").ok
+  let text_ok: Bool = validate_accord_text_field(true, 5i64, "hello").ok && !validate_accord_text_field(true, 6i64, " hello").ok
+  let big_text: FieldCheckResult = validate_accord_text_field(true, 65537i64, "")
+  let big_utf8_over: FieldCheckResult = validate_utf8_text_field(true, 65537i64, false, 4096i64)
+  let big_utf8_ok: FieldCheckResult = validate_utf8_text_field(true, 65537i64, false, 70000i64)
+  let big_fam: FieldCheckResult = validate_model_family_field(true, 65537i64)
+  let big_text_ok: Bool = !big_text.ok && big_text.code == 3i64 && big_text.actual == 65537i64 && big_text.limit == 4096i64
+  let big_utf8_bounds_ok: Bool = !big_utf8_over.ok && big_utf8_over.code == 3i64 && big_utf8_over.actual == 65537i64 && big_utf8_over.limit == 4096i64 && big_utf8_ok.ok
+  let big_fam_ok: Bool = !big_fam.ok && big_fam.code == 2i64 && big_fam.actual == 65537i64 && big_fam.limit == 128i64
+  let big_bounds_ok: Bool = big_text_ok && big_utf8_bounds_ok && big_fam_ok
+  let appeal_pre_ok: Bool = check_appeal_proof_pre(1i64, true) && !check_appeal_proof_pre(0i64, true) && !check_appeal_proof_pre(1i64, false)
+  let appeal_extra_rat: AppealVerifyResult = verify_appeal_ballots(AppealVerifyReq {
+    accord_id_matches: true, spec_digest_matches: true, head_matches: true, has_outcome: true,
+    phase: "decided", winning_option_id: "reject_handoff", rationales_len: 2i64,
+    ballots: [AppealBallotEntry { voter_id: h1, choices_len: 1i64, option_id: "reject_handoff", position: "approve", rationale_hash_matches: true }]
+  })
+  let appeal_ok: Bool = appeal_pre_ok && !appeal_extra_rat.ok && appeal_extra_rat.code == 8i64
+  let att_ok: Bool = valid_attestation_field(true, 6i64, "google") && !valid_attestation_field(true, 4i64, "a\nb\t")
+  let ref_ok: Bool = validate_artifact_ref(ArtifactRefReq { digest_hex_ok: true, size: 128u64, media_type_len: 10i64, media_type_utf8_ok: true, mime_ok: true }) == 0i64
+  let rm_res: RequiredMethodResult = verify_required_method_binding(RequiredMethodReq {
+    outcome: "accepted",
+    acceptance_matches: true,
+    slot: "answer",
+    task_outputs: ["answer"],
+    task_outputs_has_slot_extra: false,
+    has_manifest: true,
+    manifest_method_matches: true,
+    manifest_outputs: [NamedDigestPair { name: "answer", digest: h1 }],
+    result_artifacts: [NamedDigestPair { name: "answer", digest: h1 }]
+  })
+  let ev_res: EvidenceAttestV3Result = prepare_v3_evidence_attestation(EvidenceAttestV3Req {
+    protocol_generation: 3i64,
+    gate_id_nonempty: true,
+    evidence_id_matches: true,
+    height: 1u64,
+    attester_hex_ok: true,
+    required_attester_empty: true,
+    required_attester_matches: false,
+    slot_require_causal_sod: true,
+    ctx_require_causal_sod: false,
+    slot_sod_policy_empty: true,
+    ctx_sod_policy_empty: true,
+    sod_policies_equal: true,
+    slot_kind: "task_handoff_v3",
+    has_handoff_v3: true,
+    has_protocol_v3: false
+  })
+  let bind_ok: Bool = validate_option_binding(OptionBindingReq {
+    v3_only: true, kind: "protocol_spec", has_protocol_spec_v3: false, has_task_spec: false,
+    disposition_empty: true, action_hash_empty: true, parameters_hash_empty: true,
+    protocol_v3_version: 0i64, protocol_v3_valid: false, task_spec_strings_ok: false,
+    task_spec_goal_id_ok: false, task_spec_valid: false, disposition_allowed: false,
+    action_hash_ok: false, parameters_hash_ok: false
+  }).code == 1i64
+  let c_lock: ContractApplyResult = eval_contract_apply(ContractApplyReq {
+    has_agreement: true, terms_match: true, head_match: true, action: "lock", status: "open",
+    agreed: false, has_evidence: false, now_sec: 100i64, now_nsec: 0i64, created_sec: 50i64, created_nsec: 0i64, deadline_sec: 200i64, deadline_nsec: 0i64
+  })
+  let c_consent: ContractConsentChunkResult = rebuild_contract_consent_chunk(false, [
+    ContractReceiptEntry { action: "evidence", is_seller: true, has_signed_consent_prefix: true, hash: h1 },
+    ContractReceiptEntry { action: "reject", is_seller: true, has_signed_consent_prefix: false, hash: h2 }
+  ])
+  let cp_res: CanonicalPayloadResult = canonicalize_checkpoint_payload("bundle", true, false, 2i64, [
+    StateRootEntrySpec { domain: "protocol", object_id: h2, head: h1, object_id_hex_ok: true, head_hex_ok: true },
+    StateRootEntrySpec { domain: "accord", object_id: h1, head: h2, object_id_hex_ok: true, head_hex_ok: true }
+  ])
+  let cp_sorted_ok: Bool = cp_res.ok && cp_res.sorted_entries.len() == 2u64 && cp_res.sorted_entries.get(0u64).unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false }).domain.eq("accord")
+  let wire_ok: Bool = validate_wire_header_v3(3i64, true, true) == 0i64 && validate_wire_header_v3(2i64, true, true) == 1i64
+  let part1: Bool = hex_ok && id_ok && text_ok && big_bounds_ok && appeal_ok && att_ok && ref_ok && rm_res.ok && rm_res.matched_output_index == 0i64
+  let part2: Bool = ev_res.ok && ev_res.dispatch_kind == 1i64 && bind_ok && c_lock.ok && c_lock.op_code == 2i64
+  let part3: Bool = c_consent.ok && c_consent.end_agreed && c_consent.events.len() == 2u64 && cp_sorted_ok && wire_ok && unused == 0i64
+  part1 && part2 && part3
+end

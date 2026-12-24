@@ -1,6 +1,10 @@
 package nex
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
+)
 
 // VerifyEvidenceAttestationV3 is the single unified V3 evidence verifier used
 // identically at live admission and pure offline replay across PublicAccordV3,
@@ -18,33 +22,50 @@ func VerifyEvidenceAttestationV3(
 	scope GovernanceEvidenceScope,
 	sodCtx TrustedSoDContextV3,
 ) (GovernanceEvidenceFact, VerifiedEvidenceFact, error) {
-	if scope.ProtocolGeneration != WireGenerationV3 || scope.GateID == "" {
-		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: invalid V3 evidence scope", ErrAccordEvidence)
+	slotKind := string(slot.Kind)
+	if len(slotKind) > 64 {
+		slotKind = "__oversize__"
 	}
-	if payload.EvidenceID != slot.ID || height == 0 || !protocolHash(attester) {
-		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, ErrAccordEvidence
+	plan, err := nexw5.TryPrepareV3EvidenceAttestation(nexw5.EvidenceAttestV3Req{
+		ProtocolGeneration: int64(scope.ProtocolGeneration), GateIdNonempty: scope.GateID != "",
+		EvidenceIdMatches: payload.EvidenceID == slot.ID, Height: height, AttesterHexOk: protocolHash(attester),
+		RequiredAttesterEmpty: slot.RequiredAttester == "", RequiredAttesterMatches: attester == slot.RequiredAttester,
+		SlotRequireCausalSod: slot.RequireCausalSoD, CtxRequireCausalSod: sodCtx.RequireCausalSoD,
+		SlotSodPolicyEmpty: slot.ExpectedSoDPolicyHash == "", CtxSodPolicyEmpty: sodCtx.ExpectedPolicyDigest == "",
+		SodPoliciesEqual: sodCtx.ExpectedPolicyDigest == slot.ExpectedSoDPolicyHash,
+		SlotKind: slotKind, HasHandoffV3: payload.HandoffV3 != nil, HasProtocolV3: payload.ProtocolV3 != nil,
+	})
+	if err != nil {
+		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: evidence attestation validation failed", ErrAccordEvidence)
 	}
-	if slot.RequiredAttester != "" && attester != slot.RequiredAttester {
-		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, ErrAccordAuthority
+	if !plan.Ok {
+		switch plan.Code {
+		case 1:
+			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: invalid V3 evidence scope", ErrAccordEvidence)
+		case 2:
+			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, ErrAccordEvidence
+		case 3:
+			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, ErrAccordAuthority
+		case 4:
+			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrAccordEvidence, ErrSoDPolicyMismatchV3)
+		case 5:
+			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: expected task_handoff_v3 body", ErrAccordEvidence)
+		case 6:
+			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: expected protocol_v3_bundle body", ErrAccordEvidence)
+		default:
+			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: unsupported or retired evidence kind %q", ErrAccordEvidence, slot.Kind)
+		}
 	}
 
 	effectiveSoD := sodCtx
-	if slot.RequireCausalSoD {
-		effectiveSoD.RequireCausalSoD = true
-	}
-	if slot.ExpectedSoDPolicyHash != "" {
-		if effectiveSoD.ExpectedPolicyDigest != "" && effectiveSoD.ExpectedPolicyDigest != slot.ExpectedSoDPolicyHash {
-			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: %w", ErrAccordEvidence, ErrSoDPolicyMismatchV3)
-		}
+	effectiveSoD.RequireCausalSoD = plan.EffectiveRequireCausalSod
+	if plan.UseSlotSodPolicy {
 		effectiveSoD.ExpectedPolicyDigest = slot.ExpectedSoDPolicyHash
 	}
 
 	var fact VerifiedEvidenceFact
-	switch slot.Kind {
-	case EvidenceTaskHandoffV3:
-		if payload.HandoffV3 == nil || payload.ProtocolV3 != nil {
-			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: expected task_handoff_v3 body", ErrAccordEvidence)
-		}
+	switch plan.DispatchKind {
+	case 1:
 		h := *payload.HandoffV3
 		expectedResHash := slot.ExpectedResultHash
 		if expectedResHash == "" {
@@ -64,10 +85,7 @@ func VerifyEvidenceAttestationV3(
 		}
 		fact = verifiedFact
 
-	case EvidenceProtocolV3:
-		if payload.ProtocolV3 == nil || payload.HandoffV3 != nil {
-			return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: expected protocol_v3_bundle body", ErrAccordEvidence)
-		}
+	case 2:
 		verifiedFact, err := VerifyProtocolV3EvidenceBundle(*payload.ProtocolV3, ProtocolV3EvidencePins{
 			ExpectedProtocolID: slot.ProtocolID,
 			ExpectedAuthority:  slot.ExpectedAuthority,
@@ -81,7 +99,6 @@ func VerifyEvidenceAttestationV3(
 		fact = verifiedFact
 
 	default:
-		// Rejects V2 EvidenceTaskHandoff / EvidenceProtocolBundle and unknown kinds.
 		return GovernanceEvidenceFact{}, VerifiedEvidenceFact{}, fmt.Errorf("%w: unsupported or retired evidence kind %q", ErrAccordEvidence, slot.Kind)
 	}
 
@@ -93,10 +110,14 @@ func VerifyEvidenceAttestationV3(
 }
 
 func validateEvidenceSlotV3Only(slot EvidenceSlot, attesterActors map[string]bool) error {
-	switch slot.Kind {
-	case EvidenceTaskHandoffV3, EvidenceProtocolV3:
-		return validateEvidenceSlot(slot, attesterActors)
-	default:
-		return fmt.Errorf("%w: %w: V3 accord requires native V3 evidence kind (got %q)", ErrAccordSpec, ErrAccordEvidence, slot.Kind)
+	k := string(slot.Kind)
+	ok := false
+	if len(k) <= 64 {
+		v, err := nexw5.TryValidV3EvidenceKind(k)
+		ok = err == nil && v
 	}
+	if ok {
+		return validateEvidenceSlot(slot, attesterActors)
+	}
+	return fmt.Errorf("%w: %w: V3 accord requires native V3 evidence kind (got %q)", ErrAccordSpec, ErrAccordEvidence, slot.Kind)
 }
