@@ -1,0 +1,315 @@
+fari 5
+export application consequencecore
+
+profile
+  name "nex_consequencecore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 false
+end
+
+export record FrontierState
+  ledger: Utf8<0, 64>
+  actor_id: Utf8<0, 64>
+  observer: Utf8<0, 64>
+  action: Utf8<0, 64>
+  outcome: Utf8<0, 64>
+  state: Utf8<0, 64>
+  count: Int64
+  size: Int64
+end
+
+export record DecisionRecView
+  ledger: Utf8<0, 64>
+  author: Utf8<0, 64>
+  previous: Utf8<0, 64>
+  scope: Utf8<0, 64>
+  content: Utf8<0, 64>
+  parents_len: Int64
+  parent0: Utf8<0, 64>
+end
+
+export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+pure fn matches_action_record(f: FrontierState, got: DecisionRecView, want_scope: Utf8<0, 64>, want_content: Utf8<0, 64>) -> Bool
+  let parents_ok: Bool = if f.outcome.eq("") then
+    got.parents_len == 0i64
+  else
+    got.parents_len == 1i64 && got.parent0.eq(f.outcome)
+  end
+  got.ledger.eq(f.ledger) && got.author.eq(f.actor_id) && got.previous.eq(f.action) && got.scope.eq(want_scope) && got.content.eq(want_content) && parents_ok
+end
+
+pure fn matches_outcome_record(f: FrontierState, got: DecisionRecView, action_id: Utf8<0, 64>, want_scope: Utf8<0, 64>, want_content: Utf8<0, 64>) -> Bool
+  got.ledger.eq(f.ledger) && got.author.eq(f.observer) && got.previous.eq(f.outcome) && got.parents_len == 1i64 && got.parent0.eq(action_id) && got.scope.eq(want_scope) && got.content.eq(want_content)
+end
+
+export pure fn start_verify(
+  steps_len: Int64,
+  policy: Utf8<0, 64>,
+  initial: Utf8<0, 64>,
+  actor_valid: Bool,
+  observer_valid: Bool,
+  distinct_keys: Bool,
+  ledger: Utf8<0, 64>,
+  actor_id: Utf8<0, 64>,
+  observer_id: Utf8<0, 64>
+) -> Result<FrontierState, Utf8<0, 32>>
+  if steps_len < 0i64 || steps_len > 4096i64 then
+    return Err("ErrLimit")
+  end
+  if !is_hex64(policy) || !is_hex64(initial) || !actor_valid || !observer_valid || !distinct_keys || !is_hex64(ledger) || !is_hex64(actor_id) || !is_hex64(observer_id) then
+    return Err("ErrInvalid")
+  end
+  Ok(FrontierState {
+    ledger: ledger,
+    actor_id: actor_id,
+    observer: observer_id,
+    action: "",
+    outcome: "",
+    state: initial,
+    count: 0i64,
+    size: 0i64
+  })
+end
+
+export pure fn check_action_intent(
+  f: FrontierState,
+  before: Utf8<0, 64>,
+  action_box_len: Int64,
+  got: DecisionRecView,
+  want_scope: Utf8<0, 64>,
+  want_content: Utf8<0, 64>,
+  sig_ok: Bool
+) -> Bool
+  let overhead: Int64 = 28i64
+  let max_payload: Int64 = 1048576i64
+  before.eq(f.state) && action_box_len > overhead && action_box_len <= (max_payload + overhead) && matches_action_record(f, got, want_scope, want_content) && sig_ok
+end
+
+export pure fn step_verify(
+  f: FrontierState,
+  st_before: Utf8<0, 64>,
+  st_after: Utf8<0, 64>,
+  action_box_len: Int64,
+  evidence_box_len: Int64,
+  action_rec: DecisionRecView,
+  action_scope: Utf8<0, 64>,
+  action_content: Utf8<0, 64>,
+  action_sig_ok: Bool,
+  action_id: Utf8<0, 64>,
+  outcome_rec: DecisionRecView,
+  outcome_scope: Utf8<0, 64>,
+  outcome_content: Utf8<0, 64>,
+  outcome_sig_ok: Bool,
+  outcome_id: Utf8<0, 64>
+) -> Result<FrontierState, Utf8<0, 32>>
+  let max_payload: Int64 = 1048576i64
+  let min_ev: Int64 = 60i64
+  let max_sealed: Int64 = 67108864i64
+  if !check_action_intent(f, st_before, action_box_len, action_rec, action_scope, action_content, action_sig_ok) then
+    return Err("ErrInvalid")
+  end
+  if !is_hex64(st_after) || evidence_box_len <= min_ev || evidence_box_len > (max_payload + min_ev) then
+    return Err("ErrInvalid")
+  end
+  let next_size: Int64 = f.size + action_box_len + evidence_box_len
+  if next_size > max_sealed then
+    return Err("ErrLimit")
+  end
+  if !is_hex64(action_id) || !is_hex64(outcome_id) || !outcome_sig_ok || !matches_outcome_record(f, outcome_rec, action_id, outcome_scope, outcome_content) then
+    return Err("ErrInvalid")
+  end
+  Ok(FrontierState {
+    ledger: f.ledger,
+    actor_id: f.actor_id,
+    observer: f.observer,
+    action: action_id,
+    outcome: outcome_id,
+    state: st_after,
+    count: f.count + 1i64,
+    size: next_size
+  })
+end
+
+export pure fn finalize_verify(f: FrontierState, head: Utf8<0, 128>) -> Result<FrontierState, Utf8<0, 32>>
+  if !f.outcome.eq(head) then
+    return Err("ErrStale")
+  end
+  Ok(f)
+end
+
+export pure fn check_apply_output(next_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if next_len == 0i64 then
+    return Err("ErrInvalid")
+  end
+  if next_len > 1048576i64 then
+    return Err("ErrLimit")
+  end
+  Ok(())
+end
+
+export pure fn check_restore_pre(key_len: Int64, initial_len: Int64, has_reduce: Bool, initial_hash_matches: Bool) -> Result<Unit, Utf8<0, 32>>
+  if key_len != 32i64 || initial_len <= 0i64 || !has_reduce then
+    return Err("ErrInvalid")
+  end
+  if initial_len > 1048576i64 then
+    return Err("ErrLimit")
+  end
+  if !initial_hash_matches then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_authorize_bounds(count: Int64, size: Int64, action_len: Int64, pub_matches_actor: Bool) -> Result<Unit, Utf8<0, 32>>
+  if action_len <= 0i64 then
+    return Err("ErrInvalid")
+  end
+  if !pub_matches_actor then
+    return Err("ErrInvalidActor")
+  end
+  if count == 4096i64 || action_len > 1048576i64 || (size + action_len + 89i64) > 67108864i64 then
+    return Err("ErrLimit")
+  end
+  Ok(())
+end
+
+export pure fn check_open_intent_bounds(action_ok: Bool, count: Int64, size: Int64, action_box_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if !action_ok then
+    return Err("ErrInvalid")
+  end
+  if count == 4096i64 || action_box_len < 0i64 || (size + action_box_len + 61i64) > 67108864i64 then
+    return Err("ErrLimit")
+  end
+  Ok(())
+end
+
+export pure fn check_observe_bounds(pub_matches_observer: Bool, evidence_len: Int64, size: Int64, action_box_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if !pub_matches_observer || evidence_len <= 0i64 then
+    return Err("ErrInvalid")
+  end
+  if evidence_len > 1048576i64 || action_box_len < 0i64 || (size + action_box_len + evidence_len + 60i64) > 67108864i64 then
+    return Err("ErrLimit")
+  end
+  Ok(())
+end
+
+export pure fn check_disclosure_pre(state_len: Int64, salt_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if state_len > 1048576i64 then
+    return Err("ErrLimit")
+  end
+  if state_len <= 0i64 || salt_len != 32i64 then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_disclosure_commit(count: Int64, commit_matches: Bool) -> Result<Unit, Utf8<0, 32>>
+  if count == 0i64 || !commit_matches then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_tradeoff_bounds(chosen: Int64, num_rows: Int64, first_row_cols: Int64, all_rows_match_len: Bool) -> Result<Unit, Utf8<0, 32>>
+  if chosen < 0i64 || num_rows <= 0i64 || chosen >= num_rows || first_row_cols <= 0i64 then
+    return Err("ErrInvalid")
+  end
+  if num_rows > 4096i64 || first_row_cols > (131072i64 / num_rows) then
+    return Err("ErrLimit")
+  end
+  if !all_rows_match_len then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_tradeoff_chunk(
+  selected: Seq<UInt64, 0, 256>,
+  cand: Seq<UInt64, 0, 256>,
+  prev_better: Bool,
+  prev_worse: Bool
+) -> Result<(Bool, Bool), Utf8<0, 32>>
+  let n: UInt64 = selected.len()
+  if n != cand.len() || n > 256u64 then
+    return Err("ErrInvalid")
+  end
+  if prev_worse then
+    return Ok((false, true))
+  end
+  repeat max_iters 258 with i: UInt64 = 0u64, better: Bool = prev_better
+    let idx: UInt64 = i
+    let cur_better: Bool = better
+    if idx >= n then
+      break Ok((cur_better, false))
+    end
+    let s: UInt64 = selected.get(idx).unwrap_or(0u64)
+    let c: UInt64 = cand.get(idx).unwrap_or(0u64)
+    if c > s then
+      break Ok((false, true))
+    end
+    let nb: Bool = cur_better || (c < s)
+    continue(idx + 1u64, nb)
+  end
+end
+
+export pure fn prop_consequence_boundaries(idx: Int64) -> Bool
+  let h1: Utf8<0, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let h2: Utf8<0, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let h3: Utf8<0, 64> = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  if idx == 0i64 then
+    let ok0: Bool = match start_verify(4096i64, h1, h2, true, true, true, h3, h1, h2) Ok(_) -> true Err(_) -> false end
+    let err0: Bool = match start_verify(4097i64, h1, h2, true, true, true, h3, h1, h2) Ok(_) -> false Err(e) -> e.eq("ErrLimit") end
+    return ok0 && err0
+  end
+  if idx == 1i64 then
+    let ok1: Bool = match check_tradeoff_bounds(0i64, 1i64, 131072i64, true) Ok(_) -> true Err(_) -> false end
+    let err1: Bool = match check_tradeoff_bounds(0i64, 2i64, 131072i64, true) Ok(_) -> false Err(e) -> e.eq("ErrLimit") end
+    return ok1 && err1
+  end
+  let sel: Seq<UInt64, 0, 256> = [5u64, 7u64]
+  let dom: Seq<UInt64, 0, 256> = [4u64, 7u64]
+  let inc: Seq<UInt64, 0, 256> = [6u64, 6u64]
+  let r1: Bool = match check_tradeoff_chunk(sel, dom, false, false) Ok(t) -> t.0 && !t.1 Err(_) -> false end
+  let r2: Bool = match check_tradeoff_chunk(sel, inc, false, false) Ok(t) -> !t.0 && t.1 Err(_) -> false end
+  r1 && r2
+end
+
+export pure fn sample_consequence_lifecycle(_tick: Int64) -> Bool
+  let pol: Utf8<0, 64> = "1111111111111111111111111111111111111111111111111111111111111111"
+  let init_h: Utf8<0, 64> = "2222222222222222222222222222222222222222222222222222222222222222"
+  let ledger: Utf8<0, 64> = "3333333333333333333333333333333333333333333333333333333333333333"
+  let actor_id: Utf8<0, 64> = "4444444444444444444444444444444444444444444444444444444444444444"
+  let obs: Utf8<0, 64> = "5555555555555555555555555555555555555555555555555555555555555555"
+  let a_id: Utf8<0, 64> = "6666666666666666666666666666666666666666666666666666666666666666"
+  let o_id: Utf8<0, 64> = "7777777777777777777777777777777777777777777777777777777777777777"
+  let after_h: Utf8<0, 64> = "8888888888888888888888888888888888888888888888888888888888888888"
+  let sc1: Utf8<0, 64> = "9999999999999999999999999999999999999999999999999999999999999999"
+  let c1: Utf8<0, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let sc2: Utf8<0, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let c2: Utf8<0, 64> = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let f0: FrontierState = match start_verify(1i64, pol, init_h, true, true, true, ledger, actor_id, obs) Ok(f) -> f Err(_) -> do return false end end
+  let r_act: DecisionRecView = DecisionRecView { ledger: ledger, author: actor_id, previous: "", scope: sc1, content: c1, parents_len: 0i64, parent0: "" }
+  let r_out: DecisionRecView = DecisionRecView { ledger: ledger, author: obs, previous: "", scope: sc2, content: c2, parents_len: 1i64, parent0: a_id }
+  let f1: FrontierState = match step_verify(f0, init_h, after_h, 64i64, 96i64, r_act, sc1, c1, true, a_id, r_out, sc2, c2, true, o_id) Ok(f) -> f Err(_) -> do return false end end
+  match finalize_verify(f1, o_id) Ok(ff) -> ff.count == 1i64 && ff.size == 160i64 && ff.state.eq(after_h) Err(_) -> false end
+end

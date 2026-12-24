@@ -1,0 +1,129 @@
+fari 5
+export application packetmuxcore
+
+profile
+  name "nex_packetmuxcore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 false
+end
+
+export record ManifestEntry
+  stream_id: Utf8<0, 128>
+  total_bytes: UInt64
+  total_packets: UInt64
+  summary_empty: Bool
+  sig_len: Int64
+  merkle_len: Int64
+  author_id_len: Int64
+  kind_valid: Bool
+end
+
+export pure fn check_pack_pre(streams_len: Int64, max_streams: Int64, chunk: Int64, max_payload: Int64) -> Result<Unit, Utf8<0, 32>>
+  if streams_len < 1i64 || streams_len > max_streams || chunk <= 0i64 || chunk > max_payload then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn step_pack_stream(
+  body_len: Int64,
+  total: Int64,
+  count: Int64,
+  chunk: Int64,
+  max_bytes: Int64,
+  max_packets: Int64
+) -> Result<(Int64, Int64), Utf8<0, 32>>
+  if chunk <= 0i64 || body_len <= 0i64 || body_len > (max_bytes - total) then
+    return Err("ErrInvalid")
+  end
+  let next_total: Int64 = total + body_len
+  let next_count: Int64 = count + ((body_len - 1i64) / chunk) + 1i64
+  if next_count > max_packets then
+    return Err("ErrInvalid")
+  end
+  Ok((next_total, next_count))
+end
+
+export pure fn validate_directory(
+  author_valid: Bool,
+  dir: Seq<ManifestEntry, 0, 64>,
+  id_matches: Bool,
+  max_streams: UInt64,
+  max_bytes: UInt64,
+  max_packets: UInt64
+) -> Result<Unit, Utf8<0, 32>>
+  let n: UInt64 = dir.len()
+  if n == 0u64 || n > max_streams || !author_valid then
+    return Err("ErrInvalid")
+  end
+  let loop_res: Result<Unit, Utf8<0, 32>> = repeat max_iters 66 with i: UInt64 = 0u64, bytes: UInt64 = 0u64, pkts: UInt64 = 0u64, prev_id: Utf8<0, 128> = ""
+    let idx: UInt64 = i
+    let cur_b: UInt64 = bytes
+    let cur_p: UInt64 = pkts
+    let prev: Utf8<0, 128> = prev_id
+    if idx >= n then
+      break Ok(())
+    end
+    let m: ManifestEntry = dir.get(idx).unwrap_or(ManifestEntry {
+      stream_id: "", total_bytes: 0u64, total_packets: 0u64,
+      summary_empty: false, sig_len: 0i64, merkle_len: 0i64, author_id_len: 0i64, kind_valid: false
+    })
+    if m.total_bytes == 0u64 || m.total_bytes > (max_bytes - cur_b) || m.total_packets == 0u64 || m.total_packets > (max_packets - cur_p) then
+      break Err("ErrInvalid")
+    end
+    if !m.summary_empty || m.sig_len != 64i64 || m.merkle_len > 64i64 || m.author_id_len > 64i64 || !m.kind_valid then
+      break Err("ErrInvalid")
+    end
+    if idx > 0u64 && !(prev < m.stream_id) then
+      break Err("ErrInvalid")
+    end
+    continue(idx + 1u64, cur_b + m.total_bytes, cur_p + m.total_packets, m.stream_id)
+  end
+  match loop_res
+    Err(e) -> do return Err(e) end
+    Ok(_) -> ()
+  end
+  if !id_matches then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_read_all_ready(streams_len: Int64, all_complete: Bool) -> Result<Unit, Utf8<0, 32>>
+  if streams_len <= 0i64 then
+    return Err("ErrInvalid")
+  end
+  if !all_complete then
+    return Err("ErrIncomplete")
+  end
+  Ok(())
+end
+
+export pure fn prop_packetmux_boundaries(idx: Int64) -> Bool
+  if idx == 0i64 then
+    let ok1: Bool = match check_pack_pre(64i64, 64i64, 1i64, 65536i64) Ok(_) -> true Err(_) -> false end
+    let bad0: Bool = match check_pack_pre(2i64, 64i64, 0i64, 65536i64) Ok(_) -> false Err(_) -> true end
+    let bad65: Bool = match check_pack_pre(65i64, 64i64, 1i64, 65536i64) Ok(_) -> false Err(_) -> true end
+    return ok1 && bad0 && bad65
+  end
+  let ok_s: Bool = match step_pack_stream(16384i64, 0i64, 0i64, 1i64, 16777216i64, 16384i64) Ok(t) -> t.1 == 16384i64 Err(_) -> false end
+  let bad_s: Bool = match step_pack_stream(16385i64, 0i64, 0i64, 1i64, 16777216i64, 16384i64) Ok(_) -> false Err(_) -> true end
+  ok_s && bad_s
+end
+
+export pure fn sample_packetmux_lifecycle(_tick: Int64) -> Bool
+  match check_pack_pre(2i64, 64i64, 4i64, 65536i64) Ok(_) -> () Err(_) -> do return false end end
+  let p1: (Int64, Int64) = match step_pack_stream(15i64, 0i64, 0i64, 4i64, 16777216i64, 16384i64) Ok(t) -> t Err(_) -> do return false end end
+  let p2: (Int64, Int64) = match step_pack_stream(7i64, p1.0, p1.1, 4i64, 16777216i64, 16384i64) Ok(t) -> t Err(_) -> do return false end end
+  if p2.0 != 22i64 || p2.1 != 6i64 then
+    return false
+  end
+  let m1: ManifestEntry = ManifestEntry { stream_id: "alpha", total_bytes: 15u64, total_packets: 4u64, summary_empty: true, sig_len: 64i64, merkle_len: 64i64, author_id_len: 64i64, kind_valid: true }
+  let m2: ManifestEntry = ManifestEntry { stream_id: "beta", total_bytes: 7u64, total_packets: 2u64, summary_empty: true, sig_len: 64i64, merkle_len: 64i64, author_id_len: 64i64, kind_valid: true }
+  match validate_directory(true, [m1, m2], true, 64u64, 16777216u64, 16384u64) Ok(_) -> () Err(_) -> do return false end end
+  let inc_res: Bool = match check_read_all_ready(2i64, false) Ok(_) -> false Err(e) -> e.eq("ErrIncomplete") end
+  let ok_res: Bool = match check_read_all_ready(2i64, true) Ok(_) -> true Err(_) -> false end
+  inc_res && ok_res
+end

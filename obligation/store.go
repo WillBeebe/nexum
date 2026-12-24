@@ -9,6 +9,7 @@ import (
 
 	"github.com/WillBeebe/nexum/v3/decision"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/obligation/internal/obligationcore"
 )
 
 // Store is a single local writer shared by cooperating processes. Only
@@ -217,8 +218,12 @@ func (st *Store) Load() ([]Entry, string, error) {
 // approved Spec.ID(). An empty base denotes genesis. A retry may overlap the
 // local tail exactly. The directory lock spans verification and durable commit.
 func (st *Store) ApplySuffix(ledger, base, head string, entries []Entry) error {
-	if len(entries) == 0 || base == head || ledger != st.spec.ID() {
+	preRes, err := obligationcore.TryCheckApplySuffixPre(int64(len(entries)), base == head, ledger == st.spec.ID())
+	if err != nil {
 		return ErrInvalid
+	}
+	if !preRes.Ok {
+		return mapOblErr(preRes.Err)
 	}
 	return st.locked(func(d *os.File) error {
 		v, r, err := st.verified()
@@ -240,13 +245,14 @@ func (st *Store) ApplySuffix(ledger, base, head string, entries []Entry) error {
 				return ErrStale
 			}
 		}
-		if len(entries) > decision.MaxNodes-start {
-			return decision.ErrLimit
+		ovRes, err := obligationcore.TryCheckApplySuffixOverlap(int64(len(v.Entries)), int64(start), int64(len(entries)), decision.MaxNodes)
+		if err != nil {
+			return ErrInvalid
 		}
-		overlap := len(v.Entries) - start
-		if overlap > len(entries) {
-			return ErrStale
+		if !ovRes.Ok {
+			return mapOblErr(ovRes.Err)
 		}
+		overlap := int(ovRes.Val)
 		for i, local := range v.Entries[start:] {
 			if local.ID() != entries[i].ID() {
 				return ErrStale
@@ -281,8 +287,12 @@ func (st *Store) CompareAndSwap(previous string, entries []Entry, head string) e
 		if err != nil {
 			return err
 		}
-		if v.Head != previous || len(entries) < len(v.Entries) {
-			return ErrStale
+		preRes, err := obligationcore.TryCheckCasPre(v.Head == previous, int64(len(entries)), int64(len(v.Entries)))
+		if err != nil {
+			return ErrInvalid
+		}
+		if !preRes.Ok {
+			return mapOblErr(preRes.Err)
 		}
 		if _, err = Verify(st.spec, entries, head); err != nil {
 			return err

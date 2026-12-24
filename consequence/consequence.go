@@ -9,10 +9,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
+	"unicode/utf8"
 
+	"github.com/WillBeebe/nexum/v3/consequence/internal/consequencecore"
 	"github.com/WillBeebe/nexum/v3/decision"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
@@ -30,8 +31,20 @@ var (
 	ErrInvalid = errors.New("consequence: invalid proof, key or transition")
 	ErrStale   = errors.New("consequence: history does not match the pinned head")
 	ErrLimit   = errors.New("consequence: history or payload exceeds limit")
-	digest     = regexp.MustCompile("^[0-9a-f]{64}$")
 )
+
+func mapErr(code string) error {
+	switch code {
+	case "ErrLimit":
+		return ErrLimit
+	case "ErrStale":
+		return ErrStale
+	case "ErrInvalidActor":
+		return fmt.Errorf("%w: %w", ErrInvalid, decision.ErrInvalid)
+	default:
+		return ErrInvalid
+	}
+}
 
 // Spec is pinned independently of the steps. Policy commits to the versioned
 // application rules. Initial is nex.Hash(initial), where initial is a []byte.
@@ -74,65 +87,111 @@ type frontier struct {
 	count, size             int
 }
 
+func (f frontier) toCore() consequencecore.FrontierState {
+	return consequencecore.FrontierState{
+		Ledger: f.ledger, ActorId: f.actor, Observer: f.observer,
+		Action: f.action, Outcome: f.outcome, State: f.state,
+		Count: int64(f.count), Size: int64(f.size),
+	}
+}
+
+func fromCore(c consequencecore.FrontierState) frontier {
+	return frontier{
+		ledger: c.Ledger, actor: c.ActorId, observer: c.Observer,
+		action: c.Action, outcome: c.Outcome, state: c.State,
+		count: int(c.Count), size: int(c.Size),
+	}
+}
+
+func recView(r decision.Record) consequencecore.DecisionRecView {
+	var p0 string
+	if len(r.Parents) > 0 {
+		p0 = r.Parents[0]
+	}
+	return consequencecore.DecisionRecView{
+		Ledger: r.Ledger, Author: r.Author, Previous: r.Previous,
+		Scope: r.Scope, Content: r.Content,
+		ParentsLen: int64(len(r.Parents)), Parent0: p0,
+	}
+}
+
+func (f frontier) actionScope() string {
+	return nex.Hash([]string{domain + "/action", f.ledger, strconv.Itoa(f.count), f.state, f.action, f.outcome})
+}
+
 func (f frontier) actionRecord(box []byte) decision.Record {
-	r := decision.Record{Ledger: f.ledger, Author: f.actor, Previous: f.action,
-		Scope:   nex.Hash([]string{domain + "/action", f.ledger, strconv.Itoa(f.count), f.state, f.action, f.outcome}),
-		Content: nex.Hash(box)}
+	r := decision.Record{
+		Ledger: f.ledger, Author: f.actor, Previous: f.action,
+		Scope: f.actionScope(), Content: nex.Hash(box),
+	}
 	if f.outcome != "" {
 		r.Parents = []string{f.outcome}
 	}
 	return r
 }
 
-func (f frontier) outcomeRecord(id, after string, box []byte) decision.Record {
-	return decision.Record{Ledger: f.ledger, Author: f.observer, Previous: f.outcome, Parents: []string{id},
-		Scope:   nex.Hash([]string{domain + "/outcome", f.ledger, strconv.Itoa(f.count), f.state, id, after}),
-		Content: nex.Hash(box)}
+func (f frontier) outcomeScope(id, after string) string {
+	return nex.Hash([]string{domain + "/outcome", f.ledger, strconv.Itoa(f.count), f.state, id, after})
 }
 
-// Each edge is prescribed, including each author's predecessor and the other
-// author's immediately preceding node. A generic decision.Graph can also merge
-// these records, but would not by itself enforce this alternating order.
-func matches(n decision.Node, p nex.Public, want decision.Record) bool {
-	r := n.Record
-	return r.Ledger == want.Ledger && r.Author == want.Author && r.Previous == want.Previous &&
-		slices.Equal(r.Parents, want.Parents) && r.Scope == want.Scope && r.Content == want.Content &&
-		n.Verify(p) == nil
+func (f frontier) outcomeRecord(id, after string, box []byte) decision.Record {
+	return decision.Record{
+		Ledger: f.ledger, Author: f.observer, Previous: f.outcome, Parents: []string{id},
+		Scope: f.outcomeScope(id, after), Content: nex.Hash(box),
+	}
 }
 
 func (f frontier) checkAction(p nex.Public, i Intent) bool {
-	return i.Before == f.state && len(i.ActionBox) > overhead && len(i.ActionBox) <= MaxPayload+overhead &&
-		matches(i.Action, p, f.actionRecord(i.ActionBox))
+	ok, err := consequencecore.TryCheckActionIntent(
+		f.toCore(), i.Before, int64(len(i.ActionBox)),
+		recView(i.Action.Record), f.actionScope(), nex.Hash(i.ActionBox),
+		i.Action.Verify(p) == nil,
+	)
+	return err == nil && ok
 }
 
 func verify(s Spec, steps []Step, head string) (frontier, error) {
-	if len(steps) > MaxSteps {
-		return frontier{}, ErrLimit
-	}
-	if !digest.MatchString(s.Policy) || !digest.MatchString(s.Initial) || s.Actor.Validate() != nil || s.Observer.Validate() != nil || bytes.Equal(s.Actor.Signing, s.Observer.Signing) {
+	startRes, err := consequencecore.TryStartVerify(
+		int64(len(steps)), s.Policy, s.Initial,
+		s.Actor.Validate() == nil, s.Observer.Validate() == nil,
+		!bytes.Equal(s.Actor.Signing, s.Observer.Signing),
+		s.ID(), s.Actor.ID(), s.Observer.ID(),
+	)
+	if err != nil {
 		return frontier{}, ErrInvalid
 	}
-	f := frontier{ledger: s.ID(), actor: s.Actor.ID(), observer: s.Observer.ID(), state: s.Initial}
+	if !startRes.Ok {
+		return frontier{}, mapErr(startRes.Err)
+	}
+	cur := startRes.Val
 	for _, st := range steps {
-		if !f.checkAction(s.Actor, Intent{st.Action, st.Before, st.ActionBox}) || !digest.MatchString(st.After) ||
-			len(st.EvidenceBox) <= overhead+saltSize || len(st.EvidenceBox) > MaxPayload+overhead+saltSize {
+		f := fromCore(cur)
+		actionID := st.Action.ID()
+		stepRes, err := consequencecore.TryStepVerify(
+			cur, st.Before, st.After, int64(len(st.ActionBox)), int64(len(st.EvidenceBox)),
+			recView(st.Action.Record), f.actionScope(), nex.Hash(st.ActionBox), st.Action.Verify(s.Actor) == nil, actionID,
+			recView(st.Outcome.Record), f.outcomeScope(actionID, st.After), nex.Hash(st.EvidenceBox), st.Outcome.Verify(s.Observer) == nil, st.Outcome.ID(),
+		)
+		if err != nil {
 			return frontier{}, ErrInvalid
 		}
-		f.size += len(st.ActionBox) + len(st.EvidenceBox)
-		if f.size > MaxSealed {
-			return frontier{}, ErrLimit
+		if !stepRes.Ok {
+			return frontier{}, mapErr(stepRes.Err)
 		}
-		id := st.Action.ID()
-		if !matches(st.Outcome, s.Observer, f.outcomeRecord(id, st.After, st.EvidenceBox)) {
-			return frontier{}, ErrInvalid
-		}
-		f.action, f.outcome, f.state = id, st.Outcome.ID(), st.After
-		f.count++
+		cur = stepRes.Val
 	}
-	if f.outcome != head {
-		return frontier{}, ErrStale
+	safeHead := head
+	if len(safeHead) > 128 || !utf8.ValidString(safeHead) {
+		safeHead = "__invalid_head__"
 	}
-	return f, nil
+	finRes, err := consequencecore.TryFinalizeVerify(cur, safeHead)
+	if err != nil {
+		return frontier{}, ErrInvalid
+	}
+	if !finRes.Ok {
+		return frontier{}, mapErr(finRes.Err)
+	}
+	return fromCore(finRes.Val), nil
 }
 
 // Verify checks the pinned history and signed boxes. Only Replay checks the
@@ -156,11 +215,12 @@ func apply(reduce Reduce, before, action, evidence []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(next) == 0 {
+	res, ferr := consequencecore.TryCheckApplyOutput(int64(len(next)))
+	if ferr != nil {
 		return nil, ErrInvalid
 	}
-	if len(next) > MaxPayload {
-		return nil, ErrLimit
+	if !res.Ok {
+		return nil, mapErr(res.Err)
 	}
 	return bytes.Clone(next), nil
 }
@@ -173,14 +233,14 @@ type session struct {
 }
 
 func restore(s Spec, steps []Step, head string, initial, key []byte, reduce Reduce) (session, error) {
-	if len(key) != 32 || len(initial) == 0 || reduce == nil {
+	res, err := consequencecore.TryCheckRestorePre(
+		int64(len(key)), int64(len(initial)), reduce != nil, nex.Hash(initial) == s.Initial,
+	)
+	if err != nil {
 		return session{}, ErrInvalid
 	}
-	if len(initial) > MaxPayload {
-		return session{}, ErrLimit
-	}
-	if nex.Hash(initial) != s.Initial {
-		return session{}, ErrInvalid
+	if !res.Ok {
+		return session{}, mapErr(res.Err)
 	}
 	f, err := verify(s, steps, head)
 	if err != nil {
@@ -223,15 +283,15 @@ func Replay(s Spec, steps []Step, head string, initial, key []byte, reduce Reduc
 }
 
 func (r session) authorize(actor nex.Identity, action []byte) (Intent, error) {
-	if len(action) == 0 {
+	pub, err := actor.Public()
+	res, ferr := consequencecore.TryCheckAuthorizeBounds(
+		int64(r.count), int64(r.size), int64(len(action)), err == nil && pub.ID() == r.actor,
+	)
+	if ferr != nil {
 		return Intent{}, ErrInvalid
 	}
-	pub, err := actor.Public()
-	if err != nil || pub.ID() != r.actor {
-		return Intent{}, fmt.Errorf("%w: %w", ErrInvalid, decision.ErrInvalid)
-	}
-	if r.count == MaxSteps || len(action) > MaxPayload || r.size+len(action)+overhead*2+saltSize+1 > MaxSealed {
-		return Intent{}, ErrLimit
+	if !res.Ok {
+		return Intent{}, mapErr(res.Err)
 	}
 	record := r.actionRecord(nil)
 	box := r.aead.Seal(nil, nil, action, []byte(record.Scope))
@@ -253,11 +313,14 @@ func Authorize(s Spec, previous []Step, head string, initial, key []byte, actor 
 }
 
 func (r session) openIntent(s Spec, i Intent) ([]byte, error) {
-	if !r.checkAction(s.Actor, i) {
+	res, err := consequencecore.TryCheckOpenIntentBounds(
+		r.checkAction(s.Actor, i), int64(r.count), int64(r.size), int64(len(i.ActionBox)),
+	)
+	if err != nil {
 		return nil, ErrInvalid
 	}
-	if r.count == MaxSteps || r.size+len(i.ActionBox)+overhead+saltSize+1 > MaxSealed {
-		return nil, ErrLimit
+	if !res.Ok {
+		return nil, mapErr(res.Err)
 	}
 	action, err := r.aead.Open(nil, nil, i.ActionBox, []byte(i.Action.Record.Scope))
 	if err != nil {
@@ -278,11 +341,14 @@ func OpenIntent(s Spec, previous []Step, head string, initial, key []byte, i Int
 
 func (r session) observe(s Spec, observer nex.Identity, i Intent, evidence []byte) (Step, []byte, error) {
 	pub, err := observer.Public()
-	if err != nil || pub.ID() != r.observer || len(evidence) == 0 {
+	res, ferr := consequencecore.TryCheckObserveBounds(
+		err == nil && pub.ID() == r.observer, int64(len(evidence)), int64(r.size), int64(len(i.ActionBox)),
+	)
+	if ferr != nil {
 		return Step{}, nil, ErrInvalid
 	}
-	if len(evidence) > MaxPayload || r.size+len(i.ActionBox)+len(evidence)+saltSize+overhead > MaxSealed {
-		return Step{}, nil, ErrLimit
+	if !res.Ok {
+		return Step{}, nil, mapErr(res.Err)
 	}
 	action, err := r.openIntent(s, i)
 	if err != nil {
@@ -293,7 +359,9 @@ func (r session) observe(s Spec, observer nex.Identity, i Intent, evidence []byt
 		return Step{}, nil, err
 	}
 	raw := make([]byte, saltSize+len(evidence))
-	rand.Read(raw[:saltSize])
+	if _, err := rand.Read(raw[:saltSize]); err != nil {
+		return Step{}, nil, err
+	}
 	copy(raw[saltSize:], evidence)
 	after := stateCommit(raw[:saltSize], state)
 	record := r.outcomeRecord(i.Action.ID(), after, nil)

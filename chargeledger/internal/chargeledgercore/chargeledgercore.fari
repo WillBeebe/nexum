@@ -1,0 +1,357 @@
+fari 5
+export application chargeledgercore
+
+profile
+  name "nex_chargeledgercore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 false
+end
+
+export record AccountState
+  available: UInt64
+  reserved: UInt64
+  spent: UInt64
+  revision: UInt64
+end
+
+export record CommitOut
+  acct: AccountState
+  released: UInt64
+end
+
+export record MoveOut
+  src: AccountState
+  dst: AccountState
+end
+
+export pure fn scope_account_total(a: AccountState, max_charge: UInt64) -> Result<UInt64, Utf8<0, 32>>
+  if a.available > max_charge || a.reserved > max_charge || a.spent > max_charge then
+    return Err("ErrChargeAmount")
+  end
+  if a.available > (max_charge - a.reserved) then
+    return Err("ErrChargeAmount")
+  end
+  let s1: UInt64 = a.available + a.reserved
+  if s1 > (max_charge - a.spent) then
+    return Err("ErrChargeAmount")
+  end
+  Ok(s1 + a.spent)
+end
+
+export pure fn verify_grant_chunk(running_sum: UInt64, root_max: UInt64, max_charge: UInt64, amounts: Seq<UInt64, 0, 256>) -> Result<UInt64, Utf8<0, 32>>
+  if root_max > max_charge || running_sum > max_charge then
+    return Err("ErrChargeAmount")
+  end
+  let n: UInt64 = amounts.len()
+  if n > 256u64 then
+    return Err("ErrChargeAmount")
+  end
+  repeat max_iters 258 with i: UInt64 = 0u64, sum: UInt64 = running_sum
+    let idx: UInt64 = i
+    let cur: UInt64 = sum
+    if idx >= n then
+      break Ok(cur)
+    end
+    let amt: UInt64 = amounts.get(idx).unwrap_or(0u64)
+    if amt > max_charge || cur > (max_charge - amt) then
+      break Err("ErrChargeAmount")
+    end
+    continue(idx + 1u64, cur + amt)
+  end
+end
+
+export pure fn verify_grant_finalize(sum: UInt64, root_max: UInt64) -> Result<Unit, Utf8<0, 32>>
+  if sum > root_max then
+    return Err("ErrConservation")
+  end
+  Ok(())
+end
+
+export pure fn check_new_ledger(root_nonempty: Bool, max_tokens: UInt64, max_charge: UInt64) -> Result<Unit, Utf8<0, 32>>
+  if !root_nonempty then
+    return Err("ErrScopeInvalid")
+  end
+  if max_tokens == 0u64 || max_tokens > max_charge then
+    return Err("ErrChargeAmount")
+  end
+  Ok(())
+end
+
+export pure fn plan_reserve(
+  scope_nonempty: Bool,
+  res_id_nonempty: Bool,
+  amount: UInt64,
+  signer_ok: Bool,
+  res_exists: Bool,
+  scope_found: Bool,
+  acct: AccountState,
+  max_charge: UInt64
+) -> Result<AccountState, Utf8<0, 32>>
+  if !scope_nonempty || !res_id_nonempty then
+    return Err("ErrScopeInvalid")
+  end
+  if amount == 0u64 || amount > max_charge then
+    return Err("ErrChargeAmount")
+  end
+  if !signer_ok then
+    return Err("ErrChargeSignature")
+  end
+  if res_exists then
+    return Err("ErrReservationExists")
+  end
+  if !scope_found then
+    return Err("ErrScopeUnknown")
+  end
+  if acct.available < amount then
+    return Err("ErrBudgetCapacity")
+  end
+  if acct.reserved > (max_charge - amount) then
+    return Err("ErrChargeAmount")
+  end
+  Ok(AccountState {
+    available: acct.available - amount,
+    reserved: acct.reserved + amount,
+    spent: acct.spent,
+    revision: acct.revision + 1u64
+  })
+end
+
+export pure fn plan_commit(
+  res_id_nonempty: Bool,
+  consumed: UInt64,
+  signer_ok: Bool,
+  res_found: Bool,
+  res_amount: UInt64,
+  acct_found: Bool,
+  acct: AccountState,
+  max_charge: UInt64
+) -> Result<CommitOut, Utf8<0, 32>>
+  if !res_id_nonempty then
+    return Err("ErrScopeInvalid")
+  end
+  if consumed > max_charge then
+    return Err("ErrChargeAmount")
+  end
+  if !signer_ok then
+    return Err("ErrChargeSignature")
+  end
+  if !res_found then
+    return Err("ErrReservationNotFnd")
+  end
+  if consumed > res_amount then
+    return Err("ErrChargeAmount")
+  end
+  let released: UInt64 = res_amount - consumed
+  if !acct_found || acct.reserved < res_amount then
+    return Err("ErrConservation")
+  end
+  if acct.spent > (max_charge - consumed) || acct.available > (max_charge - released) then
+    return Err("ErrChargeAmount")
+  end
+  Ok(CommitOut {
+    acct: AccountState {
+      available: acct.available + released,
+      reserved: acct.reserved - res_amount,
+      spent: acct.spent + consumed,
+      revision: acct.revision + 1u64
+    },
+    released: released
+  })
+end
+
+export pure fn plan_release(
+  res_id_nonempty: Bool,
+  signer_ok: Bool,
+  res_found: Bool,
+  res_amount: UInt64,
+  acct_found: Bool,
+  acct: AccountState,
+  max_charge: UInt64
+) -> Result<AccountState, Utf8<0, 32>>
+  if !res_id_nonempty then
+    return Err("ErrScopeInvalid")
+  end
+  if !signer_ok then
+    return Err("ErrChargeSignature")
+  end
+  if !res_found then
+    return Err("ErrReservationNotFnd")
+  end
+  if !acct_found || acct.reserved < res_amount then
+    return Err("ErrConservation")
+  end
+  if acct.available > (max_charge - res_amount) then
+    return Err("ErrChargeAmount")
+  end
+  Ok(AccountState {
+    available: acct.available + res_amount,
+    reserved: acct.reserved - res_amount,
+    spent: acct.spent,
+    revision: acct.revision + 1u64
+  })
+end
+
+export pure fn plan_move_pre(
+  from_nonempty: Bool,
+  to_nonempty: Bool,
+  same_scope: Bool,
+  amount: UInt64,
+  check_amount: Bool,
+  signer_ok: Bool,
+  max_charge: UInt64
+) -> Result<Unit, Utf8<0, 32>>
+  if !from_nonempty || !to_nonempty || same_scope then
+    return Err("ErrScopeInvalid")
+  end
+  if check_amount && (amount == 0u64 || amount > max_charge) then
+    return Err("ErrChargeAmount")
+  end
+  if !signer_ok then
+    return Err("ErrChargeSignature")
+  end
+  Ok(())
+end
+
+export pure fn plan_move_locked(
+  is_reclaim: Bool,
+  src_found: Bool,
+  src: AccountState,
+  dst_found: Bool,
+  dst: AccountState,
+  amount: UInt64,
+  max_charge: UInt64
+) -> Result<MoveOut, Utf8<0, 32>>
+  if !src_found then
+    return Err("ErrScopeUnknown")
+  end
+  if amount == 0u64 || src.available < amount then
+    return Err("ErrBudgetCapacity")
+  end
+  if !dst_found && is_reclaim then
+    return Err("ErrScopeUnknown")
+  end
+  if dst.available > (max_charge - amount) then
+    return Err("ErrChargeAmount")
+  end
+  Ok(MoveOut {
+    src: AccountState {
+      available: src.available - amount,
+      reserved: src.reserved,
+      spent: src.spent,
+      revision: src.revision + 1u64
+    },
+    dst: AccountState {
+      available: dst.available + amount,
+      reserved: dst.reserved,
+      spent: dst.spent,
+      revision: dst.revision + 1u64
+    }
+  })
+end
+
+export pure fn conservation_add_res(
+  cur_sum: UInt64,
+  amount: UInt64,
+  scope_exists: Bool,
+  max_charge: UInt64
+) -> Result<UInt64, Utf8<0, 32>>
+  if amount == 0u64 || amount > max_charge || !scope_exists || cur_sum > (max_charge - amount) then
+    return Err("ErrConservation")
+  end
+  Ok(cur_sum + amount)
+end
+
+export pure fn conservation_check_acct(
+  acct: AccountState,
+  name_matches: Bool,
+  expected_reserved: UInt64,
+  is_root: Bool,
+  cur_total: UInt64,
+  cur_child: UInt64,
+  max_charge: UInt64
+) -> Result<(UInt64, UInt64), Utf8<0, 32>>
+  if !name_matches then
+    return Err("ErrConservation")
+  end
+  if acct.reserved != expected_reserved then
+    return Err("ErrConservationReserved")
+  end
+  let acct_total: UInt64 = match scope_account_total(acct, max_charge)
+    Ok(v) -> v
+    Err(_) -> do return Err("ErrConservationAcct") end
+  end
+  if cur_total > (max_charge - acct_total) then
+    return Err("ErrConservation")
+  end
+  let next_total: UInt64 = cur_total + acct_total
+  if !is_root then
+    if cur_child > (max_charge - acct_total) then
+      return Err("ErrConservation")
+    end
+    return Ok((next_total, cur_child + acct_total))
+  end
+  Ok((next_total, cur_child))
+end
+
+export pure fn conservation_finalize(total: UInt64, child_total: UInt64, root_max: UInt64) -> Result<Unit, Utf8<0, 32>>
+  if total != root_max then
+    return Err("ErrConservationSupply")
+  end
+  if child_total > root_max then
+    return Err("ErrConservationChild")
+  end
+  Ok(())
+end
+
+export pure fn check_receipt_step(idx: UInt64, receipt_seq: UInt64, prev_hash_eq: Bool, sig_ok: Bool) -> Result<Unit, Utf8<0, 32>>
+  let want_seq: UInt64 = idx + 1u64
+  if receipt_seq != want_seq then
+    return Err("ErrHistorySeq")
+  end
+  if !prev_hash_eq then
+    return Err("ErrHistoryChain")
+  end
+  if !sig_ok then
+    return Err("ErrChargeSignature")
+  end
+  Ok(())
+end
+
+export pure fn check_receipt_head(head_eq: Bool) -> Result<Unit, Utf8<0, 32>>
+  if !head_eq then
+    return Err("ErrHistoryHead")
+  end
+  Ok(())
+end
+
+export pure fn prop_conservation_overflow_safe(idx: Int64) -> Bool
+  let max_c: UInt64 = 1152921504606846976u64
+  if idx == 0i64 then
+    let ok_tot: Bool = match scope_account_total(AccountState { available: max_c, reserved: 0u64, spent: 0u64, revision: 0u64 }, max_c) Ok(v) -> v == max_c Err(_) -> false end
+    let ov_tot: Bool = match scope_account_total(AccountState { available: max_c, reserved: 1u64, spent: 0u64, revision: 0u64 }, max_c) Ok(_) -> false Err(e) -> e.eq("ErrChargeAmount") end
+    return ok_tot && ov_tot
+  end
+  if idx == 1i64 then
+    let s: UInt64 = match verify_grant_chunk(0u64, max_c, max_c, [600u64, 400u64]) Ok(v) -> v Err(_) -> do return false end end
+    let g_ok: Bool = match verify_grant_finalize(s, 1000u64) Ok(_) -> true Err(_) -> false end
+    let g_bad: Bool = match verify_grant_finalize(s, 999u64) Ok(_) -> false Err(e) -> e.eq("ErrConservation") end
+    return g_ok && g_bad
+  end
+  match verify_grant_chunk(0u64, max_c, max_c, [max_c, 1u64]) Ok(_) -> false Err(e) -> e.eq("ErrChargeAmount") end
+end
+
+export pure fn sample_chargeledger_lifecycle(_tick: Int64) -> Bool
+  let max_c: UInt64 = 1152921504606846976u64
+  match check_new_ledger(true, 1000u64, max_c) Ok(_) -> () Err(_) -> do return false end end
+  let root0: AccountState = AccountState { available: 1000u64, reserved: 0u64, spent: 0u64, revision: 0u64 }
+  let empty_a: AccountState = AccountState { available: 0u64, reserved: 0u64, spent: 0u64, revision: 0u64 }
+  let m1: MoveOut = match plan_move_locked(false, true, root0, false, empty_a, 400u64, max_c) Ok(m) -> m Err(_) -> do return false end end
+  let c_res: AccountState = match plan_reserve(true, true, 150u64, true, false, true, m1.dst, max_c) Ok(a) -> a Err(_) -> do return false end end
+  let c_com: CommitOut = match plan_commit(true, 90u64, true, true, 150u64, true, c_res, max_c) Ok(c) -> c Err(_) -> do return false end end
+  let r_rec: MoveOut = match plan_move_locked(true, true, c_com.acct, true, m1.src, 100u64, max_c) Ok(m) -> m Err(_) -> do return false end end
+  let t0: (UInt64, UInt64) = match conservation_check_acct(r_rec.dst, true, 0u64, true, 0u64, 0u64, max_c) Ok(v) -> v Err(_) -> do return false end end
+  let t1: (UInt64, UInt64) = match conservation_check_acct(r_rec.src, true, 0u64, false, t0.0, t0.1, max_c) Ok(v) -> v Err(_) -> do return false end end
+  match conservation_finalize(t1.0, t1.1, 1000u64) Ok(_) -> c_com.released == 60u64 && r_rec.dst.available == 700u64 && r_rec.src.available == 210u64 && r_rec.src.spent == 90u64 Err(_) -> false end
+end

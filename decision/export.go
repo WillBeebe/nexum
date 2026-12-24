@@ -1,5 +1,9 @@
 package decision
 
+import "github.com/WillBeebe/nexum/v3/decision/internal/decisioncore"
+
+const exportChunkSize = 256
+
 // Nodes returns a detached snapshot with dependencies before their children.
 // Equal node sets serialize identically regardless of merge order.
 func (g *Graph) Nodes() []Node {
@@ -21,24 +25,39 @@ func (g *Graph) Missing(known []string) ([]Node, error) {
 }
 
 func (g *Graph) export(roots []string, complement bool) ([]Node, error) {
-	if len(roots) > MaxNodes {
-		return nil, ErrLimit
+	lRes, err := decisioncore.TryCheckExportRootsLen(int64(len(roots)), MaxNodes)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if !lRes.Ok {
+		return nil, mapDecErr(lRes.Err)
+	}
+	for off := 0; off < len(roots); off += exportChunkSize {
+		end := min(off+exportChunkSize, len(roots))
+		cRes, err := decisioncore.TryCheckExportRootsChunk(roots[off:end])
+		if err != nil {
+			return nil, ErrInvalid
+		}
+		if !cRes.Ok {
+			return nil, mapDecErr(cRes.Err)
+		}
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	reached := map[string]bool{}
 	todo := make([]string, 0, len(roots))
 	for _, id := range roots {
-		if !digest(id) {
+		_, found := g.nodes[id]
+		lkRes, err := decisioncore.TryCheckExportRootLookup(found, complement)
+		if err != nil {
 			return nil, ErrInvalid
 		}
-		if _, ok := g.nodes[id]; !ok {
-			if complement {
-				continue
-			}
-			return nil, ErrMissing
+		if !lkRes.Ok {
+			return nil, mapDecErr(lkRes.Err)
 		}
-		todo = append(todo, id)
+		if lkRes.Val {
+			todo = append(todo, id)
+		}
 	}
 	for len(todo) > 0 {
 		id := todo[len(todo)-1]

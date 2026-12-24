@@ -5,6 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/initiative/internal/initiativecore"
 )
 
 // Trigger identifies a condition that can activate an opportunity.
@@ -12,30 +15,39 @@ type Trigger struct {
 	Kind, Ref string
 }
 
+func (t Trigger) toCore() initiativecore.TriggerSpec {
+	return initiativecore.TriggerSpec{Kind: t.Kind, Ref: t.Ref}
+}
+
+func (t Trigger) toSafeCore() initiativecore.TriggerSpec {
+	if len(t.Kind) > 32 || !utf8.ValidString(t.Kind) || len(t.Ref) > 128 || !utf8.ValidString(t.Ref) {
+		return initiativecore.TriggerSpec{Kind: "__invalid__", Ref: ""}
+	}
+	return initiativecore.TriggerSpec{Kind: t.Kind, Ref: t.Ref}
+}
+
+func toDateParts(at time.Time) initiativecore.DateParts {
+	u := at.UTC()
+	return initiativecore.DateParts{
+		Year:   int64(u.Year()),
+		Month:  int64(u.Month()),
+		Day:    int64(u.Day()),
+		Hour:   int64(u.Hour()),
+		Minute: int64(u.Minute()),
+		Second: int64(u.Second()),
+	}
+}
+
 // Valid reports whether t uses a supported kind and canonical reference.
 func (t Trigger) Valid() bool {
-	switch t.Kind {
-	case "source", "reply":
-		return validLabel(t.Ref)
-	case "date":
-		_, ok := parseDate(t.Ref)
-		return ok
-	default:
-		return false
-	}
+	ok, err := initiativecore.TryTriggerValid(t.toCore())
+	return err == nil && ok
 }
 
 // Match reports whether a valid trigger matches event at time at.
 func (t Trigger) Match(event Trigger, at time.Time) bool {
-	switch t.Kind {
-	case "source", "reply":
-		return validLabel(t.Ref) && t == event
-	case "date":
-		due, ok := parseDate(t.Ref)
-		return ok && event == Trigger{} && !at.Before(due)
-	default:
-		return false
-	}
+	ok, err := initiativecore.TryTriggerMatch(t.toCore(), event.toCore(), toDateParts(at))
+	return err == nil && ok
 }
 
 // Namespace separates otherwise identical opportunities in different journals.
@@ -56,49 +68,4 @@ func (ns Namespace) Opportunity(owner, id string, t Trigger, revision string) st
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
-}
-
-func validLabel(s string) bool {
-	if len(s) == 0 || len(s) > 80 {
-		return false
-	}
-	if !isLowerAlnum(s[0]) {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		b := s[i]
-		if !isLowerAlnum(b) && b != '.' && b != '_' && b != '-' {
-			return false
-		}
-	}
-	return true
-}
-
-func isLowerAlnum(b byte) bool {
-	return ('a' <= b && b <= 'z') || ('0' <= b && b <= '9')
-}
-
-func parseDate(s string) (time.Time, bool) {
-	if len(s) != 20 {
-		return time.Time{}, false
-	}
-	if s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s[19] != 'Z' {
-		return time.Time{}, false
-	}
-	for i := 0; i < 20; i++ {
-		if i == 4 || i == 7 || i == 10 || i == 13 || i == 16 || i == 19 {
-			continue
-		}
-		if s[i] < '0' || s[i] > '9' {
-			return time.Time{}, false
-		}
-	}
-	ts, err := time.Parse(time.RFC3339, s)
-	if err != nil || ts.Year() < 1 || ts.Year() > 9999 {
-		return time.Time{}, false
-	}
-	if ts.UTC().Format(time.RFC3339) != s {
-		return time.Time{}, false
-	}
-	return ts.UTC(), true
 }

@@ -180,3 +180,19 @@ func TestMovePins(t *testing.T) {
 		}
 	}
 }
+
+func TestAgreementStaleHeadErrorsOnOversizedAndNonUTF8(t *testing.T) {
+	a, owner, _ := parties(t)
+	for _, badHead := range []string{
+		strings.Repeat("x", 65),
+		strings.Repeat("y", 200),
+		"bad\xff",
+	} {
+		if err := delegation.VerifyMoves(a, nil, badHead); !errors.Is(err, delegation.ErrStale) {
+			t.Fatalf("VerifyMoves(nil, %q) = %v, want ErrStale", badHead, err)
+		}
+		if _, err := delegation.SignMove(a, nil, badHead, owner, delegation.Invite, nex.Hash("msg")); !errors.Is(err, delegation.ErrStale) {
+			t.Fatalf("SignMove(nil, %q) = %v, want ErrStale", badHead, err)
+		}
+	}
+}

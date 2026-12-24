@@ -1,6 +1,9 @@
 package initiative
 
 import (
+	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/initiative/internal/initiativecore"
 	"github.com/WillBeebe/nexum/v3/nex"
 	"github.com/WillBeebe/nexum/v3/obligation"
 )
@@ -11,7 +14,11 @@ import (
 // another worker rewrites the draft or proposes a different priority.
 func (a *Agenda) Proposal(id string, priority int) (obligation.Action, error) {
 	item := a.Items[id]
-	if a.Pending != nil || item.State != "prepared" || !pin(a.owner) || !pin(item.Terms) || !pin(item.Task) || priority < 1 || priority > 100 {
+	res, err := initiativecore.TryCheckProposal(
+		a.Pending != nil, safeStr(item.State, 32, "__invalid__"),
+		a.owner, item.Terms, item.Task, int64(priority),
+	)
+	if err != nil || !res.Ok {
 		return obligation.Action{}, ErrInvalid
 	}
 	return obligation.Action{Kind: obligation.Originate, Terms: item.Terms, Priority: priority, Source: a.source(id)}, nil
@@ -26,7 +33,8 @@ func (a *Agenda) source(id string) string {
 // Replay these events with the same independently admitted, advancing heads.
 func (a *Agenda) Reconcile(id string, s obligation.Spec, entries []obligation.Entry, head string) error {
 	item := a.Items[id]
-	if a.Pending != nil || (item.State != "prepared" && item.State != "linked") || !pin(a.owner) {
+	res, err := initiativecore.TryCheckReconcilePre(a.Pending != nil, safeStr(item.State, 32, "__invalid__"), a.owner)
+	if err != nil || !res.Ok {
 		return ErrInvalid
 	}
 	state, err := obligation.Verify(s, entries, head)
@@ -50,12 +58,13 @@ func (a *Agenda) Reconcile(id string, s obligation.Spec, entries []obligation.En
 		if d.Creditor != a.owner || d.Source != source || d.Terms != item.Terms {
 			continue
 		}
-		status := "open"
-		switch d.Status {
-		case obligation.Completed:
-			status = "accept"
-		case obligation.Forgiven, obligation.Abandoned:
-			status = "withdrawn"
+		ds := d.Status
+		if len(ds) > 32 || !utf8.ValidString(ds) {
+			ds = ""
+		}
+		status, err := initiativecore.TryReconcileLinkStatus(ds)
+		if err != nil {
+			return ErrInvalid
 		}
 		return a.Link(id, item.Task, head, status)
 	}

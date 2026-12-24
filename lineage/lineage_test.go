@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -194,5 +195,66 @@ func TestSharedRejectsRepeatedPrivatePredecessors(t *testing.T) {
 				t.Fatal("accepted a conflicting source or replay", err)
 			}
 		})
+	}
+}
+
+func TestSummaryAudience4096BoundsAndStaleHead(t *testing.T) {
+	key, err := nex.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := o.ID()
+	scope := nex.Hash("bounds")
+	s4096 := strings.Repeat("s", 4096)
+	s4097 := strings.Repeat("s", 4097)
+	a4096 := strings.Repeat("a", 4096)
+	a4097 := strings.Repeat("a", 4097)
+
+	// Record rejects >4096B and non-UTF-8 summary, accepts exact 4096B.
+	if _, err := o.Record(key, "", scope, nil, []byte("body"), s4097); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Record 4097B summary = %v, want ErrInvalid", err)
+	}
+	if _, err := o.Record(key, "", scope, nil, []byte("body"), "bad\xff"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Record non-UTF-8 summary = %v, want ErrInvalid", err)
+	}
+	ev, err := o.Record(key, "", scope, nil, []byte("body"), s4096)
+	if err != nil {
+		t.Fatalf("Record 4096B summary: %v", err)
+	}
+	g, err := o.Restore(pin, ev.Node.ID(), []Event{ev})
+	if err != nil {
+		t.Fatalf("Restore 4096B summary: %v", err)
+	}
+
+	// Publish & VerifyShared reject >4096B and non-UTF-8 audience, accept exact 4096B.
+	if _, err := o.Publish(key, g, ev, a4097, "", nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Publish 4097B audience = %v, want ErrInvalid", err)
+	}
+	if _, err := o.Publish(key, g, ev, "bad\xff", "", nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Publish non-UTF-8 audience = %v, want ErrInvalid", err)
+	}
+	d, err := o.Publish(key, g, ev, a4096, "", nil)
+	if err != nil {
+		t.Fatalf("Publish 4096B audience/summary: %v", err)
+	}
+	if _, err := o.VerifyShared(pin, d.Publication.ID(), a4096, []Disclosure{d}); err != nil {
+		t.Fatalf("VerifyShared 4096B audience/summary: %v", err)
+	}
+	if _, err := o.VerifyShared(pin, d.Publication.ID(), a4097, []Disclosure{d}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("VerifyShared 4097B audience = %v, want ErrInvalid", err)
+	}
+
+	// Oversized and non-UTF-8 head pins return ErrStale in both Restore and VerifyShared.
+	for _, badHead := range []string{strings.Repeat("x", 65), strings.Repeat("y", 200), "bad\xff"} {
+		if _, err := o.Restore(pin, badHead, []Event{ev}); !errors.Is(err, ErrStale) {
+			t.Fatalf("Restore(%q) = %v, want ErrStale", badHead, err)
+		}
+		if _, err := o.VerifyShared(pin, badHead, a4096, []Disclosure{d}); !errors.Is(err, ErrStale) {
+			t.Fatalf("VerifyShared(%q) = %v, want ErrStale", badHead, err)
+		}
 	}
 }

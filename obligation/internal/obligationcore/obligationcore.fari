@@ -1,0 +1,918 @@
+fari 5
+export application obligationcore
+
+profile
+  name "nex_obligationcore_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+  allow_float64 false
+end
+
+export record ActionSpec
+  kind: Utf8<0, 32>
+  duty: Utf8<0, 64>
+  peer: Utf8<0, 64>
+  terms: Utf8<0, 64>
+  evidence: Utf8<0, 64>
+  priority: Int64
+  source: Utf8<0, 64>
+  basis: Utf8<0, 64>
+end
+
+export record DutySpec
+  id: Utf8<0, 64>
+  owner: Utf8<0, 64>
+  creditor: Utf8<0, 64>
+  performer: Utf8<0, 64>
+  terms: Utf8<0, 64>
+  status: Utf8<0, 32>
+  source: Utf8<0, 64>
+  priority: Int64
+  proposal: Utf8<0, 32>
+  candidate: Utf8<0, 64>
+  assumed: Bool
+  delivery: Utf8<0, 64>
+  review: Utf8<0, 32>
+  assessment: Utf8<0, 64>
+  failures: Int64
+  attempts: Int64
+  transfers: Int64
+end
+
+export record ApplyActionCtx
+  author: Utf8<0, 64>
+  entry_id: Utf8<0, 64>
+  head: Utf8<0, 64>
+  referee: Utf8<0, 64>
+  author_cost: Int64
+  source_used: Bool
+  peer_in_keys: Bool
+  charge_found: Bool
+  charge_spent: Utf8<0, 64>
+  spent_used: Bool
+  duty_found: Bool
+  duty: DutySpec
+  candidate_cost: Int64
+  delivery_used: Bool
+  assessment_matches: Bool
+end
+
+export record RelDelta
+  delegated: Int64
+  withdrawn: Int64
+  failed: Int64
+  completed: Int64
+  repaired: Int64
+  forgiven: Int64
+  false_confirmations: Int64
+end
+
+export record ApplyActionPlan
+  mode: Int64
+  duty: DutySpec
+  rel_creditor: Utf8<0, 64>
+  rel_performer: Utf8<0, 64>
+  rel_delta: RelDelta
+  mark_source: Bool
+  mark_spent: Bool
+  mark_delivery: Bool
+  dec_charge_debtor: Bool
+  add_charge: Bool
+  inc_creditor_cost: Bool
+end
+
+export record AcctEventCtx
+  id_nonempty: Bool
+  seen_id: Bool
+  round_nonempty: Bool
+  round_seen: Bool
+  round_matches: Bool
+  round_empty: Bool
+  available: Bool
+  spent: Bool
+  forfeit_next: Bool
+  target_empty: Bool
+  jobs_len: Int64
+  priority: Int64
+  action: Utf8<0, 32>
+  work_nonempty: Bool
+  terms_ok: Bool
+  check_ok: Bool
+  thread_empty: Bool
+  origin_eq_me: Bool
+  origin_eq_principal: Bool
+  origin_eq_partner: Bool
+  principal_nonempty: Bool
+  partner_nonempty: Bool
+  principal_eq_partner: Bool
+  me_is_principal: Bool
+  me_is_partner: Bool
+  used_id: Bool
+  used_thread: Bool
+  has_job: Bool
+  job_creditor_matches: Bool
+  job_partner_matches: Bool
+  job_last: Utf8<0, 32>
+  job_valid: Bool
+  partner_slot_empty: Bool
+  partner_slot_eq_thread: Bool
+  target_creditor_eq_me: Bool
+end
+
+export record AcctEventOut
+  mode: Int64
+  next_round_start: Bool
+  next_available: Bool
+  next_spent: Bool
+  next_forfeit_next: Bool
+  clear_charged_by: Bool
+  set_charged_by: Bool
+  clear_target: Bool
+  partner_slot_mode: Int64
+  mark_used_id: Bool
+  mark_used_thread: Bool
+  set_owner: Bool
+  add_orig_duty: Bool
+  attempt_target: Bool
+  attempt_pass: Bool
+  upsert_job: Bool
+  del_job: Bool
+  job_set_terms: Bool
+  job_set_attempt: Bool
+  job_next_valid: Bool
+  add_broken_duty: Bool
+  delta_forfeited: Int64
+  delta_originated: Int64
+  delta_fulfilled: Int64
+  delta_broken: Int64
+  delta_attempts: Int64
+  delta_repaired: Int64
+  delta_false_confirmations: Int64
+  h_accepted: Int64
+  h_declined: Int64
+  h_delivered: Int64
+  h_withdrawn: Int64
+  h_broken: Int64
+  h_confirmed: Int64
+  h_false_confirmations: Int64
+  h_disputed: Int64
+  h_attempts: Int64
+  h_repaired: Int64
+end
+
+export pure fn is_hex64(s: Utf8<0, 64>) -> Bool
+  if s.byte_len() != 64u64 || s.scalar_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    let idx: UInt64 = i
+    if idx >= 64u64 then
+      break true
+    end
+    let r: UInt32 = s.scalar_at(idx).unwrap_or(0u32)
+    let is_d: Bool = r >= 0x30u32 && r <= 0x39u32
+    let is_h: Bool = r >= 0x61u32 && r <= 0x66u32
+    if !is_d && !is_h then
+      break false
+    end
+    continue(idx + 1u64)
+  end
+end
+
+export pure fn duty_closed(status: Utf8<0, 32>) -> Bool
+  status.eq("completed") || status.eq("forgiven") || status.eq("abandoned")
+end
+
+export pure fn duty_can_work(proposal: Utf8<0, 32>, status: Utf8<0, 32>) -> Bool
+  proposal.eq("") && (status.eq("open") || status.eq("broken"))
+end
+
+export pure fn duty_work_eligible(
+  performer: Utf8<0, 64>,
+  member: Utf8<0, 64>,
+  proposal: Utf8<0, 32>,
+  status: Utf8<0, 32>,
+  member_cost: Int64
+) -> Bool
+  performer.eq(member) && duty_can_work(proposal, status) && (!status.eq("broken") || member_cost == 0i64)
+end
+
+export pure fn pair_valid(creditor: Utf8<0, 64>, performer: Utf8<0, 64>) -> Bool
+  is_hex64(creditor) && is_hex64(performer)
+end
+
+export pure fn check_spec(
+  nonce: Utf8<0, 64>,
+  policy: Utf8<0, 64>,
+  members_len: Int64,
+  max_authors: Int64,
+  all_members_valid: Bool,
+  distinct_keys: Bool,
+  referee: Utf8<0, 64>,
+  referee_in_keys: Bool
+) -> Result<Unit, Utf8<0, 32>>
+  if !is_hex64(nonce) || !is_hex64(policy) || members_len < 1i64 || members_len > max_authors || !all_members_valid || !distinct_keys then
+    return Err("ErrInvalid")
+  end
+  if !referee.eq("") && (!referee_in_keys || members_len < 2i64) then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_verify_len(entries_len: Int64, max_nodes: Int64, for_sign: Bool) -> Result<Unit, Utf8<0, 32>>
+  if entries_len < 0i64 then
+    return Err("ErrInvalid")
+  end
+  if for_sign then
+    if entries_len >= max_nodes then
+      return Err("ErrLimit")
+    end
+  else
+    if entries_len > max_nodes then
+      return Err("ErrLimit")
+    end
+  end
+  Ok(())
+end
+
+export pure fn check_verify_head(got_head: Utf8<0, 64>, want_head: Utf8<0, 128>) -> Result<Unit, Utf8<0, 32>>
+  if !got_head.eq(want_head) then
+    return Err("ErrStale")
+  end
+  Ok(())
+end
+
+pure fn empty_rel() -> RelDelta
+  RelDelta { delegated: 0i64, withdrawn: 0i64, failed: 0i64, completed: 0i64, repaired: 0i64, forgiven: 0i64, false_confirmations: 0i64 }
+end
+
+pure fn empty_duty() -> DutySpec
+  DutySpec {
+    id: "", owner: "", creditor: "", performer: "", terms: "", status: "", source: "",
+    priority: 0i64, proposal: "", candidate: "", assumed: false,
+    delivery: "", review: "", assessment: "", failures: 0i64, attempts: 0i64, transfers: 0i64
+  }
+end
+
+pure fn clear_duty_proposal(d: DutySpec) -> DutySpec
+  DutySpec {
+    id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: d.status, source: d.source,
+    priority: d.priority, proposal: "", candidate: "", assumed: false,
+    delivery: d.delivery, review: d.review, assessment: d.assessment, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+  }
+end
+
+pure fn settle_duty_and_rel(d: DutySpec, rel: RelDelta, pass: Bool) -> (DutySpec, RelDelta)
+  let next_st: Utf8<0, 32> = if pass then "completed" else "broken" end
+  let next_fail: Int64 = if pass then d.failures else d.failures + 1i64 end
+  let next_d: DutySpec = DutySpec {
+    id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: next_st, source: d.source,
+    priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+    delivery: d.delivery, review: d.review, assessment: d.assessment, failures: next_fail, attempts: d.attempts, transfers: d.transfers
+  }
+  let next_r: RelDelta = RelDelta {
+    delegated: rel.delegated,
+    withdrawn: rel.withdrawn,
+    failed: if pass then rel.failed else rel.failed + 1i64 end,
+    completed: if pass then rel.completed + 1i64 else rel.completed end,
+    repaired: if pass && d.failures != 0i64 then rel.repaired + 1i64 else rel.repaired end,
+    forgiven: rel.forgiven,
+    false_confirmations: rel.false_confirmations
+  }
+  (next_d, next_r)
+end
+
+pure fn needs_peer(k: Utf8<0, 32>) -> Bool
+  k.eq("delegate") || k.eq("transfer")
+end
+
+pure fn needs_evidence(k: Utf8<0, 32>) -> Bool
+  k.eq("deliver") || k.eq("repair") || k.eq("pass") || k.eq("fail") || k.eq("withdraw") || k.eq("forgive") || k.eq("abandon") || k.eq("forfeit")
+end
+
+export pure fn plan_duty_action(a: ActionSpec, ctx: ApplyActionCtx) -> Result<ApplyActionPlan, Utf8<0, 32>>
+  if !a.basis.eq("") then
+    if (!a.kind.eq("pass") && !a.kind.eq("fail")) || !a.basis.eq(ctx.head) then
+      return Err("ErrInvalid")
+    end
+  end
+  if a.kind.eq("originate") then
+    if ctx.author.eq(ctx.referee) || !is_hex64(a.terms) || a.priority < 1i64 || a.priority > 100i64 || !a.duty.eq("") || !a.peer.eq("") || !a.evidence.eq("") then
+      return Err("ErrInvalid")
+    end
+    if ctx.author_cost > 0i64 then
+      return Err("ErrCapacity")
+    end
+    let mut ms: Bool = false
+    if !a.source.eq("") then
+      if !is_hex64(a.source) || ctx.source_used then
+        return Err("ErrInvalid")
+      end
+      ms = true
+    end
+    let nd: DutySpec = DutySpec {
+      id: ctx.entry_id, owner: ctx.author, creditor: ctx.author, performer: ctx.author,
+      terms: a.terms, status: "open", source: a.source, priority: a.priority,
+      proposal: "", candidate: "", assumed: false, delivery: "", review: "", assessment: "",
+      failures: 0i64, attempts: 0i64, transfers: 0i64
+    }
+    return Ok(ApplyActionPlan {
+      mode: 1i64, duty: nd, rel_creditor: "", rel_performer: "", rel_delta: empty_rel(),
+      mark_source: ms, mark_spent: false, mark_delivery: false,
+      dec_charge_debtor: false, add_charge: false, inc_creditor_cost: false
+    })
+  end
+  if a.priority != 0i64 || !a.source.eq("") || !a.terms.eq("") || !is_hex64(a.duty) then
+    return Err("ErrInvalid")
+  end
+  if needs_peer(a.kind) then
+    if !ctx.peer_in_keys || a.peer.eq(ctx.author) || a.peer.eq(ctx.referee) || !a.evidence.eq("") then
+      return Err("ErrInvalid")
+    end
+  else
+    if needs_evidence(a.kind) then
+      if !a.peer.eq("") || !is_hex64(a.evidence) then
+        return Err("ErrInvalid")
+      end
+    else
+      if !a.evidence.eq("") || !a.peer.eq("") then
+        return Err("ErrInvalid")
+      end
+    end
+  end
+  if a.kind.eq("forfeit") then
+    if !ctx.charge_found || !ctx.author.eq(ctx.referee) || !ctx.charge_spent.eq("") || ctx.spent_used then
+      return Err("ErrInvalid")
+    end
+    return Ok(ApplyActionPlan {
+      mode: 2i64, duty: empty_duty(), rel_creditor: "", rel_performer: "", rel_delta: empty_rel(),
+      mark_source: false, mark_spent: true, mark_delivery: false,
+      dec_charge_debtor: true, add_charge: false, inc_creditor_cost: false
+    })
+  end
+  let d: DutySpec = ctx.duty
+  if !ctx.duty_found || duty_closed(d.status) then
+    return Err("ErrInvalid")
+  end
+  let mut rel_c: Utf8<0, 64> = d.creditor
+  let mut rel_p: Utf8<0, 64> = d.performer
+  let mut out_d: DutySpec = d
+  let mut out_r: RelDelta = empty_rel()
+  let mut mark_deliv: Bool = false
+  let mut add_chg: Bool = false
+  let mut inc_cc: Bool = false
+
+  if a.kind.eq("delegate") || a.kind.eq("transfer") then
+    if !duty_can_work(d.proposal, d.status) || !ctx.author.eq(d.owner) || a.peer.eq(d.creditor) then
+      return Err("ErrInvalid")
+    end
+    if a.kind.eq("delegate") && (!d.performer.eq(ctx.author) || !d.status.eq("open")) then
+      return Err("ErrInvalid")
+    end
+    if !d.performer.eq(ctx.author) && !a.peer.eq(d.performer) then
+      return Err("ErrInvalid")
+    end
+    out_d = DutySpec {
+      id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: d.status, source: d.source,
+      priority: d.priority, proposal: a.kind, candidate: a.peer, assumed: d.assumed,
+      delivery: d.delivery, review: d.review, assessment: d.assessment, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+    }
+  else
+    if a.kind.eq("accept") then
+      if !d.proposal.eq("delegate") || !d.candidate.eq(ctx.author) then
+        return Err("ErrInvalid")
+      end
+      if ctx.author_cost > 0i64 then
+        return Err("ErrCapacity")
+      end
+      let cd: DutySpec = clear_duty_proposal(d)
+      out_d = DutySpec {
+        id: cd.id, owner: cd.owner, creditor: cd.creditor, performer: ctx.author, terms: cd.terms, status: cd.status, source: cd.source,
+        priority: cd.priority, proposal: cd.proposal, candidate: cd.candidate, assumed: cd.assumed,
+        delivery: cd.delivery, review: cd.review, assessment: cd.assessment, failures: cd.failures, attempts: cd.attempts, transfers: cd.transfers
+      }
+      rel_p = ctx.author
+      out_r = RelDelta { delegated: 1i64, withdrawn: 0i64, failed: 0i64, completed: 0i64, repaired: 0i64, forgiven: 0i64, false_confirmations: 0i64 }
+    else
+      if a.kind.eq("assume") then
+        if !d.proposal.eq("transfer") || d.assumed || !d.candidate.eq(ctx.author) then
+          return Err("ErrInvalid")
+        end
+        if ctx.author_cost > 0i64 then
+          return Err("ErrCapacity")
+        end
+        out_d = DutySpec {
+          id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: d.status, source: d.source,
+          priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: true,
+          delivery: d.delivery, review: d.review, assessment: d.assessment, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+        }
+      else
+        if a.kind.eq("release") then
+          if !ctx.author.eq(d.creditor) || !d.proposal.eq("transfer") || !d.assumed then
+            return Err("ErrInvalid")
+          end
+          if ctx.candidate_cost > 0i64 then
+            return Err("ErrCapacity")
+          end
+          let cd: DutySpec = clear_duty_proposal(d)
+          out_d = DutySpec {
+            id: cd.id, owner: d.candidate, creditor: cd.creditor, performer: d.candidate, terms: cd.terms, status: cd.status, source: cd.source,
+            priority: cd.priority, proposal: cd.proposal, candidate: cd.candidate, assumed: cd.assumed,
+            delivery: cd.delivery, review: cd.review, assessment: cd.assessment, failures: cd.failures, attempts: cd.attempts, transfers: cd.transfers + 1i64
+          }
+        else
+          if a.kind.eq("cancel") || a.kind.eq("decline") then
+            if d.proposal.eq("") then
+              return Err("ErrInvalid")
+            end
+            if (a.kind.eq("cancel") && !ctx.author.eq(d.owner)) || (a.kind.eq("decline") && !ctx.author.eq(d.candidate) && !ctx.author.eq(d.creditor)) then
+              return Err("ErrInvalid")
+            end
+            out_d = clear_duty_proposal(d)
+          else
+            if a.kind.eq("recall") then
+              if !ctx.author.eq(d.owner) || !duty_can_work(d.proposal, d.status) || d.performer.eq(d.owner) then
+                return Err("ErrInvalid")
+              end
+              out_d = DutySpec {
+                id: d.id, owner: d.owner, creditor: d.creditor, performer: d.owner, terms: d.terms, status: d.status, source: d.source,
+                priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+                delivery: d.delivery, review: d.review, assessment: d.assessment, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+              }
+            else
+              if a.kind.eq("deliver") || a.kind.eq("repair") then
+                let is_rep: Bool = a.kind.eq("repair")
+                if !ctx.author.eq(d.performer) || !duty_can_work(d.proposal, d.status) || is_rep != d.status.eq("broken") then
+                  return Err("ErrInvalid")
+                end
+                let mut next_att: Int64 = d.attempts
+                if is_rep then
+                  if ctx.author_cost > 0i64 then
+                    return Err("ErrCapacity")
+                  end
+                  if ctx.delivery_used then
+                    return Err("ErrInvalid")
+                  end
+                  next_att = d.attempts + 1i64
+                end
+                mark_deliv = true
+                out_d = DutySpec {
+                  id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: "delivered", source: d.source,
+                  priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+                  delivery: a.evidence, review: "", assessment: "", failures: d.failures, attempts: next_att, transfers: d.transfers
+                }
+              else
+                if a.kind.eq("withdraw") then
+                  if !ctx.author.eq(d.performer) || !duty_can_work(d.proposal, d.status) || ctx.author.eq(d.creditor) || !d.status.eq("open") then
+                    return Err("ErrInvalid")
+                  end
+                  out_d = DutySpec {
+                    id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: "broken", source: d.source,
+                    priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+                    delivery: d.delivery, review: d.review, assessment: d.assessment, failures: d.failures + 1i64, attempts: d.attempts, transfers: d.transfers
+                  }
+                  out_r = RelDelta { delegated: 0i64, withdrawn: 1i64, failed: 0i64, completed: 0i64, repaired: 0i64, forgiven: 0i64, false_confirmations: 0i64 }
+                else
+                  if a.kind.eq("confirm") || a.kind.eq("dispute") then
+                    if !d.status.eq("delivered") || !d.creditor.eq(ctx.author) then
+                      return Err("ErrInvalid")
+                    end
+                    let rev_d: DutySpec = DutySpec {
+                      id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: "reviewed", source: d.source,
+                      priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+                      delivery: d.delivery, review: a.kind, assessment: d.assessment, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+                    }
+                    if ctx.referee.eq("") then
+                      let settled: (DutySpec, RelDelta) = settle_duty_and_rel(rev_d, out_r, a.kind.eq("confirm"))
+                      out_d = settled.0
+                      out_r = settled.1
+                    else
+                      out_d = rev_d
+                    end
+                  else
+                    if a.kind.eq("pass") || a.kind.eq("fail") then
+                      if !ctx.author.eq(ctx.referee) || !d.status.eq("reviewed") then
+                        return Err("ErrInvalid")
+                      end
+                      if !a.basis.eq("") && !ctx.assessment_matches then
+                        return Err("ErrInvalid")
+                      end
+                      let ass_d: DutySpec = DutySpec {
+                        id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: d.status, source: d.source,
+                        priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+                        delivery: d.delivery, review: d.review, assessment: a.evidence, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+                      }
+                      let settled: (DutySpec, RelDelta) = settle_duty_and_rel(ass_d, out_r, a.kind.eq("pass"))
+                      out_d = settled.0
+                      if a.kind.eq("fail") && d.review.eq("confirm") then
+                        out_r = RelDelta {
+                          delegated: settled.1.delegated, withdrawn: settled.1.withdrawn, failed: settled.1.failed,
+                          completed: settled.1.completed, repaired: settled.1.repaired, forgiven: settled.1.forgiven,
+                          false_confirmations: settled.1.false_confirmations + 1i64
+                        }
+                        inc_cc = true
+                        add_chg = true
+                      else
+                        out_r = settled.1
+                      end
+                    else
+                      if a.kind.eq("forgive") then
+                        if !ctx.author.eq(d.creditor) || !duty_can_work(d.proposal, d.status) || (d.owner.eq(d.creditor) && d.performer.eq(d.creditor)) then
+                          return Err("ErrInvalid")
+                        end
+                        out_d = DutySpec {
+                          id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: "forgiven", source: d.source,
+                          priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+                          delivery: d.delivery, review: d.review, assessment: d.assessment, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+                        }
+                        out_r = RelDelta { delegated: 0i64, withdrawn: 0i64, failed: 0i64, completed: 0i64, repaired: 0i64, forgiven: 1i64, false_confirmations: 0i64 }
+                      else
+                        if a.kind.eq("abandon") then
+                          if !ctx.author.eq(d.creditor) || !ctx.author.eq(d.owner) || !ctx.author.eq(d.performer) || !duty_can_work(d.proposal, d.status) then
+                            return Err("ErrInvalid")
+                          end
+                          out_d = DutySpec {
+                            id: d.id, owner: d.owner, creditor: d.creditor, performer: d.performer, terms: d.terms, status: "abandoned", source: d.source,
+                            priority: d.priority, proposal: d.proposal, candidate: d.candidate, assumed: d.assumed,
+                            delivery: d.delivery, review: d.review, assessment: d.assessment, failures: d.failures, attempts: d.attempts, transfers: d.transfers
+                          }
+                        else
+                          return Err("ErrInvalid")
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  Ok(ApplyActionPlan {
+    mode: 3i64, duty: out_d, rel_creditor: rel_c, rel_performer: rel_p, rel_delta: out_r,
+    mark_source: false, mark_spent: false, mark_delivery: mark_deliv,
+    dec_charge_debtor: false, add_charge: add_chg, inc_creditor_cost: inc_cc
+  })
+end
+
+pure fn empty_acct_out() -> AcctEventOut
+  AcctEventOut {
+    mode: 0i64, next_round_start: false, next_available: false, next_spent: false, next_forfeit_next: false,
+    clear_charged_by: false, set_charged_by: false, clear_target: false, partner_slot_mode: 0i64,
+    mark_used_id: false, mark_used_thread: false, set_owner: false,
+    add_orig_duty: false, attempt_target: false, attempt_pass: false,
+    upsert_job: false, del_job: false, job_set_terms: false, job_set_attempt: false,
+    job_next_valid: false, add_broken_duty: false,
+    delta_forfeited: 0i64, delta_originated: 0i64, delta_fulfilled: 0i64, delta_broken: 0i64,
+    delta_attempts: 0i64, delta_repaired: 0i64, delta_false_confirmations: 0i64,
+    h_accepted: 0i64, h_declined: 0i64, h_delivered: 0i64, h_withdrawn: 0i64, h_broken: 0i64,
+    h_confirmed: 0i64, h_false_confirmations: 0i64, h_disputed: 0i64, h_attempts: 0i64, h_repaired: 0i64
+  }
+end
+
+export pure fn plan_account_event(c: AcctEventCtx) -> Result<AcctEventOut, Utf8<0, 32>>
+  if !c.id_nonempty || c.seen_id || !c.round_nonempty || c.priority < 0i64 || c.priority > 100i64 then
+    return Err("ErrAccount")
+  end
+  if c.priority != 0i64 && !c.action.eq("invite") && !c.action.eq("originate") then
+    return Err("ErrAccount")
+  end
+  if c.thread_empty then
+    if !c.origin_eq_me || c.principal_nonempty || c.partner_nonempty then
+      return Err("ErrAccount")
+    end
+    if c.action.eq("offer") || c.action.eq("unavailable") then
+      if c.round_seen || (!c.round_empty && (!c.spent || c.jobs_len != 0i64)) then
+        return Err("ErrAccount")
+      end
+      let b: AcctEventOut = empty_acct_out()
+      return Ok(AcctEventOut {
+        mode: 1i64, next_round_start: true, next_available: c.action.eq("offer"), next_spent: false, next_forfeit_next: c.forfeit_next,
+        clear_charged_by: false, set_charged_by: false, clear_target: true, partner_slot_mode: 1i64,
+        mark_used_id: false, mark_used_thread: false, set_owner: false,
+        add_orig_duty: false, attempt_target: false, attempt_pass: false,
+        upsert_job: false, del_job: false, job_set_terms: false, job_set_attempt: false,
+        job_next_valid: false, add_broken_duty: false,
+        delta_forfeited: 0i64, delta_originated: 0i64, delta_fulfilled: 0i64, delta_broken: 0i64,
+        delta_attempts: 0i64, delta_repaired: 0i64, delta_false_confirmations: 0i64,
+        h_accepted: b.h_accepted, h_declined: b.h_declined, h_delivered: b.h_delivered, h_withdrawn: b.h_withdrawn,
+        h_broken: b.h_broken, h_confirmed: b.h_confirmed, h_false_confirmations: b.h_false_confirmations,
+        h_disputed: b.h_disputed, h_attempts: b.h_attempts, h_repaired: b.h_repaired
+      })
+    end
+    if !c.round_matches || c.spent || (c.forfeit_next && !c.action.eq("rest")) then
+      return Err("ErrAccount")
+    end
+    if c.action.eq("rest") then
+      let b: AcctEventOut = empty_acct_out()
+      return Ok(AcctEventOut {
+        mode: 2i64, next_round_start: false, next_available: c.available, next_spent: true, next_forfeit_next: false,
+        clear_charged_by: c.forfeit_next, set_charged_by: false, clear_target: true, partner_slot_mode: 0i64,
+        mark_used_id: false, mark_used_thread: false, set_owner: false,
+        add_orig_duty: false, attempt_target: false, attempt_pass: false,
+        upsert_job: false, del_job: false, job_set_terms: false, job_set_attempt: false,
+        job_next_valid: false, add_broken_duty: false,
+        delta_forfeited: if c.forfeit_next then 1i64 else 0i64 end,
+        delta_originated: 0i64, delta_fulfilled: 0i64, delta_broken: 0i64,
+        delta_attempts: 0i64, delta_repaired: 0i64, delta_false_confirmations: 0i64,
+        h_accepted: b.h_accepted, h_declined: b.h_declined, h_delivered: b.h_delivered, h_withdrawn: b.h_withdrawn,
+        h_broken: b.h_broken, h_confirmed: b.h_confirmed, h_false_confirmations: b.h_false_confirmations,
+        h_disputed: b.h_disputed, h_attempts: b.h_attempts, h_repaired: b.h_repaired
+      })
+    end
+    if c.action.eq("solo") then
+      if c.target_empty || !c.work_nonempty then
+        return Err("ErrAccount")
+      end
+      let b: AcctEventOut = empty_acct_out()
+      let self_d: Bool = c.target_creditor_eq_me
+      let df: Int64 = if self_d && c.check_ok then 1i64 else 0i64 end
+      let da: Int64 = if !self_d then 1i64 else 0i64 end
+      let dr: Int64 = if !self_d && c.check_ok then 1i64 else 0i64 end
+      return Ok(AcctEventOut {
+        mode: 2i64, next_round_start: false, next_available: c.available, next_spent: true, next_forfeit_next: c.forfeit_next,
+        clear_charged_by: false, set_charged_by: false, clear_target: true, partner_slot_mode: 0i64,
+        mark_used_id: false, mark_used_thread: false, set_owner: false,
+        add_orig_duty: false, attempt_target: true, attempt_pass: c.check_ok,
+        upsert_job: false, del_job: false, job_set_terms: false, job_set_attempt: false,
+        job_next_valid: false, add_broken_duty: false,
+        delta_forfeited: 0i64, delta_originated: 0i64, delta_fulfilled: df, delta_broken: 0i64,
+        delta_attempts: da, delta_repaired: dr, delta_false_confirmations: 0i64,
+        h_accepted: b.h_accepted, h_declined: b.h_declined, h_delivered: b.h_delivered, h_withdrawn: b.h_withdrawn,
+        h_broken: b.h_broken, h_confirmed: b.h_confirmed, h_false_confirmations: b.h_false_confirmations,
+        h_disputed: b.h_disputed, h_attempts: da, h_repaired: dr
+      })
+    end
+    if c.action.eq("originate") then
+      if c.used_id || !c.terms_ok then
+        return Err("ErrAccount")
+      end
+      let b: AcctEventOut = empty_acct_out()
+      return Ok(AcctEventOut {
+        mode: 2i64, next_round_start: false, next_available: c.available, next_spent: true, next_forfeit_next: c.forfeit_next,
+        clear_charged_by: false, set_charged_by: false, clear_target: true, partner_slot_mode: 0i64,
+        mark_used_id: true, mark_used_thread: false, set_owner: false,
+        add_orig_duty: true, attempt_target: false, attempt_pass: false,
+        upsert_job: false, del_job: false, job_set_terms: false, job_set_attempt: false,
+        job_next_valid: false, add_broken_duty: false,
+        delta_forfeited: 0i64, delta_originated: 1i64, delta_fulfilled: 0i64, delta_broken: 0i64,
+        delta_attempts: 0i64, delta_repaired: 0i64, delta_false_confirmations: 0i64,
+        h_accepted: b.h_accepted, h_declined: b.h_declined, h_delivered: b.h_delivered, h_withdrawn: b.h_withdrawn,
+        h_broken: b.h_broken, h_confirmed: b.h_confirmed, h_false_confirmations: b.h_false_confirmations,
+        h_disputed: b.h_disputed, h_attempts: b.h_attempts, h_repaired: b.h_repaired
+      })
+    end
+    return Err("ErrAccount")
+  end
+
+  # Bilateral branch
+  if !c.available || !c.round_matches || !c.principal_nonempty || !c.partner_nonempty || c.principal_eq_partner || (!c.me_is_principal && !c.me_is_partner) then
+    return Err("ErrAccount")
+  end
+  if !c.action.eq("invite") && (!c.has_job || !c.job_creditor_matches || !c.job_partner_matches) then
+    return Err("ErrAccount")
+  end
+  let mut next_spent: Bool = c.spent
+  let mut next_forfeit: Bool = c.forfeit_next
+  let mut set_cb: Bool = false
+  let mut clr_tgt: Bool = false
+  let mut pslot_mode: Int64 = 0i64
+  let mut mark_ut: Bool = false
+  let mut del_j: Bool = false
+  let mut up_j: Bool = false
+  let mut j_terms: Bool = false
+  let mut j_att: Bool = false
+  let mut j_val: Bool = c.job_valid
+  let mut add_brk: Bool = false
+  let mut d_brk: Int64 = 0i64
+  let mut d_fc: Int64 = 0i64
+  let mut ha: Int64 = 0i64
+  let mut hd: Int64 = 0i64
+  let mut hdel: Int64 = 0i64
+  let mut hw: Int64 = 0i64
+  let mut hbrk: Int64 = 0i64
+  let mut hconf: Int64 = 0i64
+  let mut hfc: Int64 = 0i64
+  let mut hdisp: Int64 = 0i64
+
+  if c.action.eq("invite") then
+    if !c.origin_eq_principal || c.used_thread || !c.terms_ok || (c.me_is_principal && (c.spent || c.forfeit_next)) then
+      return Err("ErrAccount")
+    end
+    mark_ut = true
+    if c.me_is_principal then
+      next_spent = true
+      clr_tgt = true
+    end
+    j_terms = true
+    up_j = true
+  else
+    if c.action.eq("accept") || c.action.eq("decline") || c.action.eq("counter") then
+      if c.job_last.eq("invite") then
+        if !c.origin_eq_partner then
+          return Err("ErrAccount")
+        end
+      else
+        if c.job_last.eq("counter") then
+          if !c.origin_eq_principal || c.action.eq("counter") then
+            return Err("ErrAccount")
+          end
+        else
+          return Err("ErrAccount")
+        end
+      end
+      if c.action.eq("decline") then
+        if c.me_is_partner && c.partner_slot_eq_thread then
+          pslot_mode = 1i64
+        end
+        hd = 1i64
+      else
+        if c.me_is_partner then
+          if !c.partner_slot_empty && !c.partner_slot_eq_thread then
+            return Err("ErrAccount")
+          end
+          pslot_mode = 2i64
+        end
+        if c.action.eq("counter") then
+          if !c.terms_ok then
+            return Err("ErrAccount")
+          end
+          j_terms = true
+        else
+          ha = 1i64
+        end
+      end
+      up_j = true
+    else
+      if c.action.eq("deliver") || c.action.eq("withdraw") then
+        if !c.origin_eq_partner || !c.job_last.eq("accept") then
+          return Err("ErrAccount")
+        end
+        if c.action.eq("deliver") then
+          if !c.work_nonempty then
+            return Err("ErrAccount")
+          end
+          hdel = 1i64
+          j_att = true
+          j_val = c.check_ok
+        else
+          hw = 1i64
+        end
+        if !j_val then
+          hbrk = 1i64
+          if !c.me_is_principal then
+            add_brk = true
+            d_brk = 1i64
+          end
+        end
+        up_j = true
+      else
+        if c.action.eq("confirm") || c.action.eq("dispute") then
+          if !c.origin_eq_principal || !c.job_last.eq("deliver") then
+            return Err("ErrAccount")
+          end
+          if c.action.eq("dispute") then
+            hdisp = 1i64
+            up_j = true
+          else
+            if c.job_valid then
+              hconf = 1i64
+            else
+              hfc = 1i64
+              if c.me_is_principal then
+                d_fc = 1i64
+                next_forfeit = true
+                set_cb = true
+              end
+            end
+            del_j = true
+          end
+        else
+          if c.action.eq("close") || c.action.eq("solo") then
+            if !c.origin_eq_principal then
+              return Err("ErrAccount")
+            end
+            if c.job_last.eq("invite") then
+              if !c.action.eq("close") then
+                return Err("ErrAccount")
+              end
+            else
+              if !c.job_last.eq("dispute") && !c.job_last.eq("decline") && !c.job_last.eq("withdraw") then
+                return Err("ErrAccount")
+              end
+            end
+            del_j = true
+          else
+            return Err("ErrAccount")
+          end
+        end
+      end
+    end
+  end
+  Ok(AcctEventOut {
+    mode: 3i64, next_round_start: false, next_available: c.available, next_spent: next_spent, next_forfeit_next: next_forfeit,
+    clear_charged_by: false, set_charged_by: set_cb, clear_target: clr_tgt, partner_slot_mode: pslot_mode,
+    mark_used_id: false, mark_used_thread: mark_ut, set_owner: false,
+    add_orig_duty: false, attempt_target: false, attempt_pass: false,
+    upsert_job: up_j, del_job: del_j, job_set_terms: j_terms, job_set_attempt: j_att,
+    job_next_valid: j_val, add_broken_duty: add_brk,
+    delta_forfeited: 0i64, delta_originated: 0i64, delta_fulfilled: 0i64, delta_broken: d_brk,
+    delta_attempts: 0i64, delta_repaired: 0i64, delta_false_confirmations: d_fc,
+    h_accepted: ha, h_declined: hd, h_delivered: hdel, h_withdrawn: hw, h_broken: hbrk,
+    h_confirmed: hconf, h_false_confirmations: hfc, h_disputed: hdisp, h_attempts: 0i64, h_repaired: 0i64
+  })
+end
+
+export pure fn check_assess_pre(has_referee: Bool, policy_matches: Bool, has_check: Bool, terms_utf8: Bool, work_utf8: Bool) -> Bool
+  has_referee && policy_matches && has_check && terms_utf8 && work_utf8
+end
+
+export pure fn check_assess_duty(status: Utf8<0, 32>) -> Bool
+  status.eq("reviewed")
+end
+
+export pure fn assess_verdict_kind(valid: Bool) -> Utf8<0, 16>
+  if valid then "pass" else "fail" end
+end
+
+export pure fn check_apply_suffix_pre(entries_len: Int64, base_eq_head: Bool, ledger_eq_spec: Bool) -> Result<Unit, Utf8<0, 32>>
+  if entries_len <= 0i64 || base_eq_head || !ledger_eq_spec then
+    return Err("ErrInvalid")
+  end
+  Ok(())
+end
+
+export pure fn check_apply_suffix_overlap(local_len: Int64, start: Int64, incoming_len: Int64, max_nodes: Int64) -> Result<Int64, Utf8<0, 32>>
+  if start < 0i64 || incoming_len > (max_nodes - start) then
+    return Err("ErrLimit")
+  end
+  let overlap: Int64 = local_len - start
+  if overlap < 0i64 || overlap > incoming_len then
+    return Err("ErrStale")
+  end
+  Ok(overlap)
+end
+
+export pure fn check_cas_pre(head_eq_prev: Bool, entries_len: Int64, local_len: Int64) -> Result<Unit, Utf8<0, 32>>
+  if !head_eq_prev || entries_len < local_len then
+    return Err("ErrStale")
+  end
+  Ok(())
+end
+
+export pure fn prop_obligation_boundaries(idx: Int64) -> Bool
+  let h1: Utf8<0, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let h2: Utf8<0, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  if idx == 0i64 then
+    let ok1: Bool = match check_verify_len(65536i64, 65536i64, false) Ok(_) -> true Err(_) -> false end
+    let bad1: Bool = match check_verify_len(65537i64, 65536i64, false) Ok(_) -> false Err(e) -> e.eq("ErrLimit") end
+    let bad2: Bool = match check_verify_len(65536i64, 65536i64, true) Ok(_) -> false Err(e) -> e.eq("ErrLimit") end
+    return ok1 && bad1 && bad2
+  end
+  if idx == 1i64 then
+    return duty_closed("completed") && !duty_closed("open") && duty_can_work("", "broken") && !duty_can_work("transfer", "open")
+  end
+  pair_valid(h1, h2) && !pair_valid(h1, "bad")
+end
+
+export pure fn sample_obligation_lifecycle(_tick: Int64) -> Bool
+  let a1: Utf8<0, 64> = "1111111111111111111111111111111111111111111111111111111111111111"
+  let a2: Utf8<0, 64> = "2222222222222222222222222222222222222222222222222222222222222222"
+  let ref_id: Utf8<0, 64> = "3333333333333333333333333333333333333333333333333333333333333333"
+  let terms: Utf8<0, 64> = "4444444444444444444444444444444444444444444444444444444444444444"
+  let e1: Utf8<0, 64> = "5555555555555555555555555555555555555555555555555555555555555555"
+  let ev: Utf8<0, 64> = "6666666666666666666666666666666666666666666666666666666666666666"
+  let orig: ActionSpec = ActionSpec { kind: "originate", duty: "", peer: "", terms: terms, evidence: "", priority: 50i64, source: "", basis: "" }
+  let ctx0: ApplyActionCtx = ApplyActionCtx {
+    author: a1, entry_id: e1, head: "", referee: ref_id, author_cost: 0i64, source_used: false,
+    peer_in_keys: true, charge_found: false, charge_spent: "", spent_used: false,
+    duty_found: false, duty: empty_duty(), candidate_cost: 0i64, delivery_used: false, assessment_matches: true
+  }
+  let p1: ApplyActionPlan = match plan_duty_action(orig, ctx0) Ok(p) -> p Err(_) -> do return false end end
+  let deliv: ActionSpec = ActionSpec { kind: "deliver", duty: e1, peer: "", terms: "", evidence: ev, priority: 0i64, source: "", basis: "" }
+  let ctx1: ApplyActionCtx = ApplyActionCtx {
+    author: a1, entry_id: a2, head: e1, referee: ref_id, author_cost: 0i64, source_used: false,
+    peer_in_keys: true, charge_found: false, charge_spent: "", spent_used: false,
+    duty_found: true, duty: p1.duty, candidate_cost: 0i64, delivery_used: false, assessment_matches: true
+  }
+  let p2: ApplyActionPlan = match plan_duty_action(deliv, ctx1) Ok(p) -> p Err(_) -> do return false end end
+  let conf: ActionSpec = ActionSpec { kind: "confirm", duty: e1, peer: "", terms: "", evidence: "", priority: 0i64, source: "", basis: "" }
+  let ctx2: ApplyActionCtx = ApplyActionCtx {
+    author: a1, entry_id: a2, head: a2, referee: ref_id, author_cost: 0i64, source_used: false,
+    peer_in_keys: true, charge_found: false, charge_spent: "", spent_used: false,
+    duty_found: true, duty: p2.duty, candidate_cost: 0i64, delivery_used: false, assessment_matches: true
+  }
+  let p3: ApplyActionPlan = match plan_duty_action(conf, ctx2) Ok(p) -> p Err(_) -> do return false end end
+  let fail_act: ActionSpec = ActionSpec { kind: "fail", duty: e1, peer: "", terms: "", evidence: ev, priority: 0i64, source: "", basis: "" }
+  let ctx3: ApplyActionCtx = ApplyActionCtx {
+    author: ref_id, entry_id: a2, head: a2, referee: ref_id, author_cost: 0i64, source_used: false,
+    peer_in_keys: true, charge_found: false, charge_spent: "", spent_used: false,
+    duty_found: true, duty: p3.duty, candidate_cost: 0i64, delivery_used: false, assessment_matches: true
+  }
+  let p4: ApplyActionPlan = match plan_duty_action(fail_act, ctx3) Ok(p) -> p Err(_) -> do return false end end
+  p4.duty.status.eq("broken") && p4.add_charge && p4.inc_creditor_cost && p4.rel_delta.false_confirmations == 1i64
+end

@@ -2,8 +2,10 @@ package obligation
 
 import (
 	"errors"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/delegation"
+	"github.com/WillBeebe/nexum/v3/obligation/internal/obligationcore"
 )
 
 // Unilateral actions in a verified personal journal. Bilateral actions use
@@ -90,6 +92,13 @@ type accountReplay struct {
 	targetIndex  int
 }
 
+func safeAcctStr(s string, maxLen int) string {
+	if len(s) > maxLen || !utf8.ValidString(s) {
+		return "__invalid__"
+	}
+	return s
+}
+
 // ReplayAccount checks one participant's capacity and obligations in one
 // domain. Authenticate the complete ordered source, accepted terms and role
 // bindings first (for example via delegation.VerifyMoves). Include a proposed
@@ -107,29 +116,79 @@ func ReplayAccount(me string, events []AccountEvent, policy AccountPolicy) (Acco
 	r.Peers = make(map[string]AccountRelation)
 	seen := make(map[string]bool)
 	for _, e := range events {
-		if e.ID == "" || seen[e.ID] || e.Round == "" || e.Priority < 0 || e.Priority > 100 ||
-			(e.Priority != 0 && e.Action != delegation.Invite && e.Action != AccountOriginate) {
+		if !r.stepEvent(e, seen) {
 			return Account{}, ErrAccount
 		}
 		seen[e.ID] = true
-		if e.Thread == "" {
-			if e.Origin != me || e.Principal != "" || e.Partner != "" || !r.personal(e) {
-				return Account{}, ErrAccount
-			}
-		} else if !r.bilateral(e) {
-			return Account{}, ErrAccount
-		}
 	}
 	return r.Account, nil
 }
 
-func (r *accountReplay) personal(e AccountEvent) bool {
-	if e.Action == AccountOffer || e.Action == AccountUnavailable {
-		if r.rounds[e.Round] || r.Round != "" && (!r.Spent || len(r.jobs) != 0) {
-			return false
+func (r *accountReplay) stepEvent(e AccountEvent, seen map[string]bool) bool {
+	j, jExists := r.jobs[e.Thread]
+	var termsOK, checkOK bool
+	if e.Thread == "" {
+		if e.Action == AccountOriginate {
+			termsOK = r.policy.Terms(e.Work)
+		} else if e.Action == delegation.Solo && r.Target != "" && e.Work != "" {
+			checkOK = r.policy.Check(r.Open[r.targetIndex].Terms, e.Work)
 		}
+	} else {
+		if e.Action == delegation.Invite || e.Action == delegation.Counter {
+			termsOK = r.policy.Terms(e.Work)
+		} else if e.Action == delegation.Deliver && jExists && e.Work != "" {
+			checkOK = r.policy.Check(j.duty.Terms, e.Work)
+		}
+	}
+	var targetCreditorEqMe bool
+	if r.Target != "" {
+		targetCreditorEqMe = r.Open[r.targetIndex].Creditor == r.me
+	}
+	ctx := obligationcore.AcctEventCtx{
+		IdNonempty:           e.ID != "",
+		SeenId:               seen[e.ID],
+		RoundNonempty:        e.Round != "",
+		RoundSeen:            r.rounds[e.Round],
+		RoundMatches:         r.Round == e.Round,
+		RoundEmpty:           r.Round == "",
+		Available:            r.Available,
+		Spent:                r.Spent,
+		ForfeitNext:          r.ForfeitNext,
+		TargetEmpty:          r.Target == "",
+		JobsLen:              int64(len(r.jobs)),
+		Priority:             int64(e.Priority),
+		Action:               e.Action,
+		WorkNonempty:         e.Work != "",
+		TermsOk:              termsOK,
+		CheckOk:              checkOK,
+		ThreadEmpty:          e.Thread == "",
+		OriginEqMe:           e.Origin == r.me,
+		OriginEqPrincipal:    e.Origin == e.Principal,
+		OriginEqPartner:      e.Origin == e.Partner,
+		PrincipalNonempty:    e.Principal != "",
+		PartnerNonempty:      e.Partner != "",
+		PrincipalEqPartner:   e.Principal == e.Partner,
+		MeIsPrincipal:        r.me == e.Principal,
+		MeIsPartner:          r.me == e.Partner,
+		UsedId:               r.used[e.ID],
+		UsedThread:           r.used[e.Thread],
+		HasJob:               jExists,
+		JobCreditorMatches:   e.Principal == j.duty.Creditor,
+		JobPartnerMatches:    e.Partner == j.partner,
+		JobLast:              safeAcctStr(j.last, 32),
+		JobValid:             j.valid,
+		PartnerSlotEmpty:     r.PartnerSlot == "",
+		PartnerSlotEqThread:  r.PartnerSlot == e.Thread,
+		TargetCreditorEqMe:   targetCreditorEqMe,
+	}
+	res, err := obligationcore.TryPlanAccountEvent(ctx)
+	if err != nil || !res.Ok {
+		return false
+	}
+	out := res.Val
+	if out.NextRoundStart {
 		r.rounds[e.Round] = true
-		r.Round, r.Available, r.Spent = e.Round, e.Action == AccountOffer, false
+		r.Round, r.Available, r.Spent = e.Round, out.NextAvailable, out.NextSpent
 		r.PartnerSlot, r.Target = "", ""
 		if !r.ForfeitNext {
 			for i, d := range r.Open {
@@ -140,192 +199,99 @@ func (r *accountReplay) personal(e AccountEvent) bool {
 		}
 		return true
 	}
-	if r.Round != e.Round || r.Spent || r.ForfeitNext && e.Action != AccountRest {
-		return false
+	r.Available, r.Spent, r.ForfeitNext = out.NextAvailable, out.NextSpent, out.NextForfeitNext
+	if out.ClearChargedBy {
+		r.ChargedBy = ""
 	}
-	switch e.Action {
-	case AccountRest:
-		if r.ForfeitNext {
-			r.Forfeited++
-			r.ForfeitNext, r.ChargedBy = false, ""
-		}
-	case delegation.Solo:
-		if r.Target == "" || e.Work == "" {
-			return false
-		}
-		r.attempt(e)
-	case AccountOriginate:
-		if r.used[e.ID] || !r.policy.Terms(e.Work) {
-			return false
-		}
+	if out.SetChargedBy {
+		r.ChargedBy = e.ID
+	}
+	if out.ClearTarget {
+		r.Target = ""
+	}
+	switch out.PartnerSlotMode {
+	case 1:
+		r.PartnerSlot = ""
+	case 2:
+		r.PartnerSlot = e.Thread
+	}
+	if out.MarkUsedId {
 		r.used[e.ID] = true
-		r.Originated++
+	}
+	if out.MarkUsedThread {
+		r.used[e.Thread] = true
+	}
+	r.Forfeited += int(out.DeltaForfeited)
+	r.Originated += int(out.DeltaOriginated)
+	r.Fulfilled += int(out.DeltaFulfilled)
+	r.Broken += int(out.DeltaBroken)
+	r.Attempts += int(out.DeltaAttempts)
+	r.Repaired += int(out.DeltaRepaired)
+	r.FalseConfirmations += int(out.DeltaFalseConfirmations)
+
+	if out.AddOrigDuty {
 		r.Open = append(r.Open, AccountDuty{
 			Thread: e.ID, Creditor: r.me, Terms: e.Work,
 			TermsID: e.ID, OpenedBy: e.ID, Priority: e.Priority,
 		})
-	default:
-		return false
 	}
-	r.Spent, r.Target = true, ""
-	return true
-}
-
-func (r *accountReplay) attempt(e AccountEvent) {
-	i := r.targetIndex
-	d := &r.Open[i]
-	d.Attempt, d.LastAttempt = e.Work, e.ID
-	pass := r.policy.Check(d.Terms, e.Work)
-	if d.Creditor == r.me {
-		if pass {
-			r.Fulfilled++
+	if out.AttemptTarget {
+		i := r.targetIndex
+		d := &r.Open[i]
+		d.Attempt, d.LastAttempt = e.Work, e.ID
+		if out.HAttempts > 0 {
+			peer := r.Peers[d.Creditor]
+			peer.AsPartner.Attempts += int(out.HAttempts)
+			peer.AsPartner.Repaired += int(out.HRepaired)
+			r.Peers[d.Creditor] = peer
 		}
-	} else {
-		peer := r.Peers[d.Creditor]
-		peer.AsPartner.Attempts++
-		r.Attempts++
-		if pass {
-			peer.AsPartner.Repaired++
-			r.Repaired++
+		if out.AttemptPass {
+			r.Open = append(r.Open[:i], r.Open[i+1:]...)
 		}
-		r.Peers[d.Creditor] = peer
 	}
-	if pass {
-		r.Open = append(r.Open[:i], r.Open[i+1:]...)
-	}
-}
-
-func (r *accountReplay) bilateral(e AccountEvent) bool {
-	if !r.Available || r.Round != e.Round || e.Principal == "" || e.Partner == "" ||
-		e.Principal == e.Partner || (r.me != e.Principal && r.me != e.Partner) {
-		return false
-	}
-	principal := r.me == e.Principal
-	peer := e.Principal
-	if principal {
-		peer = e.Partner
-	}
-	relation := r.Peers[peer]
-	history := &relation.AsPartner
-	if principal {
-		history = &relation.AsPrincipal
-	}
-	j, exists := r.jobs[e.Thread]
-	if e.Action != delegation.Invite && (!exists || e.Principal != j.duty.Creditor || e.Partner != j.partner) {
-		return false
-	}
-	switch e.Action {
-	case delegation.Invite:
-		if e.Origin != e.Principal || r.used[e.Thread] || !r.policy.Terms(e.Work) || principal && (r.Spent || r.ForfeitNext) {
-			return false
-		}
-		r.used[e.Thread] = true
+	if out.Mode == 3 {
+		principal := r.me == e.Principal
+		peer := e.Principal
 		if principal {
-			r.Spent, r.Target = true, ""
+			peer = e.Partner
 		}
-		j.partner = e.Partner
-		j.duty = AccountDuty{Thread: e.Thread, Creditor: e.Principal, Terms: e.Work, TermsID: e.ID, Priority: e.Priority}
-	case delegation.Accept, delegation.Decline, delegation.Counter:
-		if !r.respond(&j, e, history) {
-			return false
+		relation := r.Peers[peer]
+		history := &relation.AsPartner
+		if principal {
+			history = &relation.AsPrincipal
 		}
-	case delegation.Deliver, delegation.Withdraw:
-		if e.Origin != e.Partner || j.last != delegation.Accept {
-			return false
-		}
-		if e.Action == delegation.Deliver {
-			if e.Work == "" {
-				return false
-			}
-			history.Delivered++
-			j.duty.Attempt, j.duty.LastAttempt = e.Work, e.ID
-			j.valid = r.policy.Check(j.duty.Terms, e.Work)
+		history.Accepted += int(out.HAccepted)
+		history.Declined += int(out.HDeclined)
+		history.Delivered += int(out.HDelivered)
+		history.Withdrawn += int(out.HWithdrawn)
+		history.Broken += int(out.HBroken)
+		history.Confirmed += int(out.HConfirmed)
+		history.FalseConfirmations += int(out.HFalseConfirmations)
+		history.Disputed += int(out.HDisputed)
+		r.Peers[peer] = relation
+
+		if e.Action == delegation.Invite {
+			j.partner = e.Partner
+			j.duty = AccountDuty{Thread: e.Thread, Creditor: e.Principal, Terms: e.Work, TermsID: e.ID, Priority: e.Priority}
 		} else {
-			history.Withdrawn++
-		}
-		if !j.valid {
-			history.Broken++
-			if !principal {
+			if out.JobSetTerms {
+				j.duty.Terms, j.duty.TermsID = e.Work, e.ID
+			}
+			if out.JobSetAttempt {
+				j.duty.Attempt, j.duty.LastAttempt = e.Work, e.ID
+			}
+			j.valid = out.JobNextValid
+			if out.AddBrokenDuty {
 				j.duty.OpenedBy = e.ID
 				r.Open = append(r.Open, j.duty)
-				r.Broken++
 			}
 		}
-	case delegation.Confirm, delegation.Dispute:
-		if e.Origin != e.Principal || j.last != delegation.Deliver {
-			return false
+		if out.DelJob {
+			delete(r.jobs, e.Thread)
+		} else if out.UpsertJob {
+			j.last = e.Action
+			r.jobs[e.Thread] = j
 		}
-		if e.Action == delegation.Dispute {
-			history.Disputed++
-		} else if j.valid {
-			history.Confirmed++
-		} else {
-			history.FalseConfirmations++
-			if principal {
-				r.FalseConfirmations++
-				r.ForfeitNext, r.ChargedBy = true, e.ID
-			}
-		}
-	case delegation.Close, delegation.Solo:
-		if e.Origin != e.Principal {
-			return false
-		}
-		switch j.last {
-		case delegation.Invite:
-			if e.Action != delegation.Close {
-				return false
-			}
-		case delegation.Dispute, delegation.Decline, delegation.Withdraw:
-		default:
-			return false
-		}
-	default:
-		return false
-	}
-	r.Peers[peer] = relation
-	switch e.Action {
-	case delegation.Confirm, delegation.Close, delegation.Solo:
-		delete(r.jobs, e.Thread)
-	default:
-		j.last = e.Action
-		r.jobs[e.Thread] = j
-	}
-	return true
-}
-
-func (r *accountReplay) respond(j *accountJob, e AccountEvent, history *AccountHistory) bool {
-	switch j.last {
-	case delegation.Invite:
-		if e.Origin != e.Partner {
-			return false
-		}
-	case delegation.Counter:
-		if e.Origin != e.Principal || e.Action == delegation.Counter {
-			return false
-		}
-	default:
-		return false
-	}
-	if e.Action == delegation.Decline {
-		if r.me == e.Partner && r.PartnerSlot == e.Thread {
-			r.PartnerSlot = ""
-		}
-		history.Declined++
-		return true
-	}
-	if r.me == e.Partner {
-		if r.PartnerSlot != "" && r.PartnerSlot != e.Thread {
-			return false
-		}
-		r.PartnerSlot = e.Thread
-	}
-	if e.Action == delegation.Counter {
-		if !r.policy.Terms(e.Work) {
-			return false
-		}
-		j.duty.Terms, j.duty.TermsID = e.Work, e.ID
-	} else {
-		history.Accepted++
 	}
 	return true
 }

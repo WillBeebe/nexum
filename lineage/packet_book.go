@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/decision"
+	"github.com/WillBeebe/nexum/v3/lineage/internal/lineagecore"
 	"github.com/WillBeebe/nexum/v3/nex"
 	"github.com/WillBeebe/nexum/v3/packetmux"
 )
@@ -31,7 +33,10 @@ type Reading struct {
 // No private events or keys are needed by the recipient.
 func (o Origin) PackShared(key nex.Identity, pin, head, audience string, approved []Disclosure, now time.Time) (PacketBook, error) {
 	author, err := key.Public()
-	if err != nil || len(approved) == 0 || o.Authority.Validate() != nil || author.ID() != o.Authority.ID() {
+	preRes, ferr := lineagecore.TryCheckPackSharedPre(
+		err == nil, int64(len(approved)), o.Authority.Validate() == nil, author.ID() == o.Authority.ID(),
+	)
+	if ferr != nil || !preRes.Ok {
 		return PacketBook{}, ErrInvalid
 	}
 	if _, err = o.VerifyShared(pin, head, audience, approved); err != nil {
@@ -53,7 +58,10 @@ func (o Origin) PackShared(key nex.Identity, pin, head, audience string, approve
 		if i != 0 {
 			decisions.WriteByte(',')
 		}
-		if len(b) > packetmux.MaxBytes-len(origin)-decisions.Len()-1 {
+		aRes, ferr := lineagecore.TryCheckPackDecisionsAppend(
+			int64(len(b)), packetmux.MaxBytes, int64(len(origin)), int64(decisions.Len()),
+		)
+		if ferr != nil || !aRes.Ok {
 			return PacketBook{}, packetmux.ErrInvalid
 		}
 		decisions.Write(b)
@@ -82,7 +90,12 @@ func canonicalJSON(raw []byte, dst any) bool {
 // Decode one bounded disclosure at a time. Even a small packet stream could
 // otherwise expand into millions of zero-value disclosures via JSON nulls.
 func readDisclosures(raw []byte) ([]Disclosure, error) {
-	if len(raw) < 3 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+	var first, last byte
+	if len(raw) > 0 {
+		first, last = raw[0], raw[len(raw)-1]
+	}
+	preRes, err := lineagecore.TryCheckDisclosureArrayPre(int64(len(raw)), first, last)
+	if err != nil || !preRes.Ok {
 		return nil, ErrInvalid
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -92,29 +105,32 @@ func readDisclosures(raw []byte) ([]Disclosure, error) {
 	var proofs []Disclosure
 	offset := 1
 	for dec.More() {
-		if len(proofs) >= decision.MaxNodes {
-			return nil, ErrInvalid
-		}
 		var item json.RawMessage
 		if dec.Decode(&item) != nil {
 			return nil, ErrInvalid
 		}
+		var d Disclosure
 		// Both nodes can have 256 extra parents. Audience and summary each
 		// allow 4096 bytes with up to six bytes of JSON escaping per byte.
-		if len(item) > 128<<10 || !bytes.HasPrefix(raw[offset:], item) {
-			return nil, ErrInvalid
-		}
-		var d Disclosure
-		if !canonicalJSON(item, &d) {
+		canonOK := len(item) <= 128<<10 && bytes.HasPrefix(raw[offset:], item) && canonicalJSON(item, &d)
+		iRes, err := lineagecore.TryCheckDisclosureItem(
+			int64(len(proofs)), decision.MaxNodes, int64(len(item)), bytes.HasPrefix(raw[offset:], item), canonOK,
+		)
+		if err != nil || !iRes.Ok {
 			return nil, ErrInvalid
 		}
 		proofs = append(proofs, d)
 		offset += len(item)
-		if offset == len(raw)-1 {
-			return proofs, nil
+		var sep byte
+		if offset < len(raw) {
+			sep = raw[offset]
 		}
-		if offset >= len(raw) || raw[offset] != ',' {
+		sRes, err := lineagecore.TryCheckDisclosureSep(int64(offset), int64(len(raw)), sep)
+		if err != nil || !sRes.Ok {
 			return nil, ErrInvalid
+		}
+		if sRes.Val == 1 {
+			return proofs, nil
 		}
 		offset++
 	}
@@ -125,9 +141,25 @@ func readDisclosures(raw []byte) ([]Disclosure, error) {
 // publication tip and audience. It returns no partial result on failure.
 func (book PacketBook) Read(author nex.Public, subject, head, audience, manifest string) (Reading, *decision.Graph, error) {
 	var empty Reading
-	if head == "" || len(book.Directory) != 2 || len(book.Packets) > packetmux.MaxPackets ||
-		book.Directory[0].StreamID != "decisions" || book.Directory[1].StreamID != "origin" ||
-		book.Directory[0].Kind != nex.PacketKindAudit || book.Directory[1].Kind != nex.PacketKindAudit {
+	var d0Stream, d1Stream string
+	var d0Audit, d1Audit bool
+	if len(book.Directory) == 2 {
+		d0Stream = book.Directory[0].StreamID
+		d1Stream = book.Directory[1].StreamID
+		if len(d0Stream) > 128 || !utf8.ValidString(d0Stream) {
+			d0Stream = "__invalid__"
+		}
+		if len(d1Stream) > 128 || !utf8.ValidString(d1Stream) {
+			d1Stream = "__invalid__"
+		}
+		d0Audit = book.Directory[0].Kind == nex.PacketKindAudit
+		d1Audit = book.Directory[1].Kind == nex.PacketKindAudit
+	}
+	hRes, err := lineagecore.TryCheckPacketBookHeader(
+		head != "", int64(len(book.Directory)), int64(len(book.Packets)), packetmux.MaxPackets,
+		d0Stream, d1Stream, d0Audit, d1Audit,
+	)
+	if err != nil || !hRes.Ok {
 		return empty, nil, ErrInvalid
 	}
 	receiver, err := packetmux.New(author, manifest, book.Directory)
@@ -144,7 +176,10 @@ func (book PacketBook) Read(author nex.Public, subject, head, audience, manifest
 		return empty, nil, err
 	}
 	var o Origin
-	if len(payloads["origin"]) > 1024 || !canonicalJSON(payloads["origin"], &o) || o.Authority.ID() != author.ID() {
+	originBytes := payloads["origin"]
+	canonOrigin := len(originBytes) <= 1024 && canonicalJSON(originBytes, &o)
+	oRes, err := lineagecore.TryCheckOriginPayload(int64(len(originBytes)), canonOrigin, o.Authority.ID() == author.ID())
+	if err != nil || !oRes.Ok {
 		return empty, nil, ErrInvalid
 	}
 	proofs, err := readDisclosures(payloads["decisions"])

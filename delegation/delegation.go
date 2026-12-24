@@ -7,10 +7,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"regexp"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/decision"
+	"github.com/WillBeebe/nexum/v3/delegation/internal/delegationcore"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -32,8 +33,26 @@ const (
 var (
 	ErrInvalid = errors.New("delegation: invalid assignment, receipt or transition")
 	ErrStale   = errors.New("delegation: history differs from the pinned head")
-	digest     = regexp.MustCompile("^[0-9a-f]{64}$")
 )
+
+func isDigest(s string) bool {
+	ok, err := delegationcore.TryIsHex64(s)
+	return err == nil && ok
+}
+
+func mapErr(code string) error {
+	if code == "ErrStale" {
+		return ErrStale
+	}
+	return ErrInvalid
+}
+
+func safeHead(head string) string {
+	if len(head) > 128 || !utf8.ValidString(head) {
+		return "__invalid_head__"
+	}
+	return head
+}
 
 // Spec binds a unique assignment to two distinct signing identities. Task
 // commits to the scope, requirements and evidence policy. Pin Spec or its ID
@@ -49,7 +68,9 @@ type Spec struct {
 // instead construct a Spec with an independently chosen unique Nonce.
 func New(principal, delegate nex.Public, task string) (Spec, error) {
 	var nonce [32]byte
-	rand.Read(nonce[:])
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return Spec{}, err
+	}
 	s := Spec{principal, delegate, hex.EncodeToString(nonce[:]), task}
 	if !s.valid() {
 		return Spec{}, ErrInvalid
@@ -57,10 +78,21 @@ func New(principal, delegate nex.Public, task string) (Spec, error) {
 	return s, nil
 }
 
+func (s Spec) toCore() delegationcore.SpecInput {
+	return delegationcore.SpecInput{
+		PrincipalId:    s.Principal.ID(),
+		DelegateId:     s.Delegate.ID(),
+		Nonce:          s.Nonce,
+		Task:           s.Task,
+		PrincipalValid: s.Principal.Validate() == nil,
+		DelegateValid:  s.Delegate.Validate() == nil,
+		DistinctKeys:   !bytes.Equal(s.Principal.Signing, s.Delegate.Signing),
+	}
+}
+
 func (s Spec) valid() bool {
-	return digest.MatchString(s.Nonce) && digest.MatchString(s.Task) &&
-		s.Principal.Validate() == nil && s.Delegate.Validate() == nil &&
-		!bytes.Equal(s.Principal.Signing, s.Delegate.Signing)
+	ok, err := delegationcore.TryValidateSpec(s.toCore())
+	return err == nil && ok
 }
 
 // ID commits to both roles, the task and the unique assignment nonce.
@@ -90,80 +122,96 @@ type State struct {
 
 func (s State) Closed() bool { return s.CompletedBy != "" }
 
+func recordView(r decision.Record) delegationcore.DecisionRecordView {
+	var p0 string
+	if len(r.Parents) > 0 {
+		p0 = r.Parents[0]
+	}
+	return delegationcore.DecisionRecordView{
+		Ledger: r.Ledger, Author: r.Author, Scope: r.Scope,
+		Content: r.Content, Previous: r.Previous,
+		ParentsLen: int64(len(r.Parents)), Parent0: p0,
+	}
+}
+
+func buildRecord(exp delegationcore.RecordExpectation, content string) decision.Record {
+	var parents []string
+	if exp.HasParent {
+		parents = []string{exp.Parent}
+	}
+	return decision.Record{
+		Ledger: exp.Ledger, Author: exp.Author, Scope: exp.Scope,
+		Content: content, Previous: exp.Previous, Parents: parents,
+	}
+}
+
 type cursor struct {
-	State
-	ask string
+	core delegationcore.DelegationCursor
 }
 
-// record prescribes every edge. A principal who fulfills after a refusal
-// references both their own request and the delegate's decision.
-func (c cursor) record(s Spec, action, evidence string) (decision.Record, nex.Public, error) {
-	var r decision.Record
+func (c cursor) state() State {
+	return State{
+		Head: c.core.Head, Last: c.core.Last, Liable: c.core.Liable,
+		CompletedBy: c.core.CompletedBy, Evidence: c.core.Evidence,
+	}
+}
+
+func (c cursor) record(s Spec, action, evidence string) (decision.Record, delegationcore.RecordExpectation, nex.Public, error) {
+	res, err := delegationcore.TryPlanDelegationRecord(
+		c.core, s.Principal.ID(), s.Delegate.ID(), s.ID(), s.Task, action, evidence,
+	)
+	if err != nil || !res.Ok {
+		return decision.Record{}, delegationcore.RecordExpectation{}, nex.Public{}, ErrInvalid
+	}
 	author := s.Principal
-	complete := false
-	switch {
-	case c.Last == "" && action == Direct:
-		complete = true
-	case c.Last == "" && action == Ask:
-	case c.Last == Ask && (action == Deliver || action == Decline):
+	if res.Val.IsDelegate {
 		author = s.Delegate
-		r.Parents = []string{c.Head}
-		complete = action == Deliver
-	case (c.Last == Ask || c.Last == Decline) && action == Fulfill:
-		r.Previous = c.ask
-		if c.Last == Decline {
-			r.Parents = []string{c.Head}
-		}
-		complete = true
-	default:
-		return decision.Record{}, nex.Public{}, ErrInvalid
 	}
-	if complete && !digest.MatchString(evidence) || !complete && evidence != "" {
-		return decision.Record{}, nex.Public{}, ErrInvalid
-	}
-	r.Ledger, r.Author, r.Scope = s.ID(), author.ID(), s.Task
-	r.Content = nex.Hash([]string{domain + "/step", action, evidence})
-	return r, author, nil
-}
-
-func matches(r, want decision.Record) bool {
-	return r.Ledger == want.Ledger && r.Author == want.Author && r.Scope == want.Scope &&
-		r.Content == want.Content && r.Previous == want.Previous &&
-		slices.Equal(r.Parents, want.Parents)
+	content := nex.Hash([]string{domain + "/step", action, evidence})
+	return buildRecord(res.Val, content), res.Val, author, nil
 }
 
 func (c *cursor) apply(s Spec, step Step) error {
-	want, author, err := c.record(s, step.Action, step.Evidence)
+	want, exp, author, err := c.record(s, step.Action, step.Evidence)
 	if err != nil {
 		return err
 	}
-	r := step.Node.Record
-	if !matches(r, want) || step.Node.Verify(author) != nil {
+	sigOK := step.Node.Verify(author) == nil
+	res, err := delegationcore.TryApplyDelegationStep(
+		c.core, exp, recordView(step.Node.Record), want.Content, sigOK, step.ID(), step.Action, step.Evidence,
+	)
+	if err != nil {
 		return ErrInvalid
 	}
-	c.Last, c.Head = step.Action, step.ID()
-	if c.Last == Ask {
-		c.ask = c.Head
+	if !res.Ok {
+		return mapErr(res.Err)
 	}
-	if step.Evidence != "" {
-		c.Liable, c.CompletedBy, c.Evidence = "", r.Author, step.Evidence
-	}
+	c.core = res.Val
 	return nil
 }
 
 func replay(s Spec, steps []Step, head string) (cursor, error) {
-	if len(steps) > 3 || !s.valid() {
+	startRes, err := delegationcore.TryStartDelegation(s.toCore(), int64(len(steps)))
+	if err != nil {
 		return cursor{}, ErrInvalid
 	}
-	c := cursor{State: State{Liable: s.Principal.ID()}}
+	if !startRes.Ok {
+		return cursor{}, mapErr(startRes.Err)
+	}
+	c := cursor{core: startRes.Val}
 	for _, step := range steps {
 		if err := c.apply(s, step); err != nil {
 			return cursor{}, err
 		}
 	}
-	if head != c.Head {
-		return cursor{}, ErrStale
+	finRes, err := delegationcore.TryFinalizeDelegation(c.core, safeHead(head))
+	if err != nil {
+		return cursor{}, ErrInvalid
 	}
+	if !finRes.Ok {
+		return cursor{}, mapErr(finRes.Err)
+	}
+	c.core = finRes.Val
 	return c, nil
 }
 
@@ -172,7 +220,10 @@ func replay(s Spec, steps []Step, head string) (cursor, error) {
 // against the application's requirements before accepting a completion.
 func Verify(s Spec, steps []Step, head string) (State, error) {
 	c, err := replay(s, steps, head)
-	return c.State, err
+	if err != nil {
+		return State{}, err
+	}
+	return c.state(), nil
 }
 
 // Sign authenticates a single transition after checking the entire pinned
@@ -182,7 +233,7 @@ func Sign(s Spec, steps []Step, head string, actor nex.Identity, action, evidenc
 	if err != nil {
 		return Step{}, err
 	}
-	record, _, err := c.record(s, action, evidence)
+	record, _, _, err := c.record(s, action, evidence)
 	if err != nil {
 		return Step{}, err
 	}
@@ -193,6 +244,11 @@ func Sign(s Spec, steps []Step, head string, actor nex.Identity, action, evidenc
 	return Step{Node: node, Action: action, Evidence: evidence}, nil
 }
 
+func recordsEqual(a, b decision.Record) bool {
+	return a.Ledger == b.Ledger && a.Author == b.Author && a.Scope == b.Scope &&
+		a.Content == b.Content && a.Previous == b.Previous && slices.Equal(a.Parents, b.Parents)
+}
+
 // Receive checks one incoming step against a locally pinned history. Exact
 // redelivery of any previous step leaves the head unchanged. If the returned
 // Head differs from localHead, persist the step and new head atomically.
@@ -201,17 +257,30 @@ func Receive(s Spec, steps []Step, localHead string, incoming Step) (State, erro
 	if err != nil {
 		return State{}, err
 	}
-	for _, old := range steps {
-		if incoming.Action == old.Action {
-			if incoming.Evidence != old.Evidence || !bytes.Equal(incoming.Node.Signature, old.Node.Signature) ||
-				!matches(incoming.Node.Record, old.Node.Record) {
-				return State{}, ErrInvalid
-			}
-			return c.State, nil
-		}
+	oldActions := make([]string, len(steps))
+	oldEvidences := make([]string, len(steps))
+	oldSigEqs := make([]bool, len(steps))
+	oldRecEqs := make([]bool, len(steps))
+	for i, old := range steps {
+		oldActions[i] = old.Action
+		oldEvidences[i] = old.Evidence
+		oldSigEqs[i] = bytes.Equal(incoming.Node.Signature, old.Node.Signature)
+		oldRecEqs[i] = recordsEqual(incoming.Node.Record, old.Node.Record)
+	}
+	dupRes, err := delegationcore.TryCheckReceiveDuplicate(
+		oldActions, oldEvidences, oldSigEqs, oldRecEqs, incoming.Action, incoming.Evidence,
+	)
+	if err != nil {
+		return State{}, ErrInvalid
+	}
+	if !dupRes.Ok {
+		return State{}, mapErr(dupRes.Err)
+	}
+	if dupRes.Val {
+		return c.state(), nil
 	}
 	if err := c.apply(s, incoming); err != nil {
 		return State{}, err
 	}
-	return c.State, nil
+	return c.state(), nil
 }

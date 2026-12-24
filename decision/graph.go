@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/WillBeebe/nexum/v3/decision/internal/decisioncore"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -27,6 +28,19 @@ var (
 	ErrFork    = errors.New("decision: conflicting author history")
 	ErrLimit   = errors.New("decision: capacity exceeded")
 )
+
+func mapDecErr(code string) error {
+	switch code {
+	case "ErrMissing":
+		return ErrMissing
+	case "ErrFork":
+		return ErrFork
+	case "ErrLimit":
+		return ErrLimit
+	default:
+		return ErrInvalid
+	}
+}
 
 // Record contains only lowercase SHA-256 commitments. Author is a nex.Public
 // ID. Previous is empty at genesis. Scope identifies a nested workflow, and
@@ -56,41 +70,29 @@ func (n Node) clone() Node {
 	return n
 }
 
-func digest(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 func (r Record) validate() error {
-	if len(r.Parents) > MaxParents {
-		return ErrLimit
-	}
-	if !digest(r.Ledger) || !digest(r.Author) || !digest(r.Scope) || !digest(r.Content) || (r.Previous != "" && !digest(r.Previous)) {
+	hRes, err := decisioncore.TryValidateRecordHeader(
+		r.Ledger, r.Author, r.Scope, r.Content, r.Previous, int64(len(r.Parents)), MaxParents,
+	)
+	if err != nil {
 		return ErrInvalid
 	}
-	for _, id := range r.Parents {
-		if !digest(id) || id == r.Previous {
-			return ErrInvalid
-		}
+	if !hRes.Ok {
+		return mapDecErr(hRes.Err)
+	}
+	pRes, err := decisioncore.TryValidateParents(r.Parents, r.Previous, false)
+	if err != nil {
+		return ErrInvalid
+	}
+	if !pRes.Ok {
+		return mapDecErr(pRes.Err)
 	}
 	return nil
 }
 
 func (r Record) canonical() bool {
-	for i := 1; i < len(r.Parents); i++ {
-		if r.Parents[i-1] >= r.Parents[i] {
-			return false
-		}
-	}
-	return true
+	res, err := decisioncore.TryValidateParents(r.Parents, r.Previous, true)
+	return err == nil && res.Ok
 }
 
 // Sign sorts a private copy of the additional parents. The signer must check
@@ -116,7 +118,11 @@ func (n Node) checkShape() error {
 	if err := n.Record.validate(); err != nil {
 		return err
 	}
-	if !n.Record.canonical() || len(n.Signature) != ed25519.SignatureSize {
+	if !n.Record.canonical() {
+		return ErrInvalid
+	}
+	sRes, err := decisioncore.TryCheckSigLen(int64(len(n.Signature)))
+	if err != nil || !sRes.Ok {
 		return ErrInvalid
 	}
 	return nil
@@ -136,6 +142,9 @@ func (n Node) Verify(author nex.Public) error {
 	if err := n.checkShape(); err != nil {
 		return err
 	}
+	if len(n.Signature) != ed25519.SignatureSize {
+		return ErrInvalid
+	}
 	return n.verifySignature(author)
 }
 
@@ -153,25 +162,35 @@ type Graph struct {
 // New pins the ledger and approved identities out of band. Two identities
 // sharing a signing key cannot have independent histories in one ledger.
 func New(ledger string, pins []nex.Public) (*Graph, error) {
-	if len(pins) > MaxAuthors {
-		return nil, ErrLimit
+	allValid, distinct := true, true
+	var g *Graph
+	if len(pins) <= MaxAuthors {
+		g = &Graph{
+			ledger: ledger,
+			pins:   make(map[string]nex.Public, len(pins)),
+			heads:  make(map[string]string),
+			nodes:  make(map[string]Node),
+		}
+		keys := map[string]bool{}
+		for _, p := range pins {
+			if p.Validate() != nil {
+				allValid = false
+				break
+			}
+			if keys[string(p.Signing)] {
+				distinct = false
+				break
+			}
+			keys[string(p.Signing)] = true
+			g.pins[p.ID()] = nex.Public{Signing: slices.Clone(p.Signing), Encryption: slices.Clone(p.Encryption)}
+		}
 	}
-	if !digest(ledger) || len(pins) == 0 {
+	res, err := decisioncore.TryCheckNewGraph(ledger, int64(len(pins)), MaxAuthors, allValid, distinct)
+	if err != nil {
 		return nil, ErrInvalid
 	}
-	g := &Graph{
-		ledger: ledger,
-		pins:   make(map[string]nex.Public, len(pins)),
-		heads:  make(map[string]string),
-		nodes:  make(map[string]Node),
-	}
-	keys := map[string]bool{}
-	for _, p := range pins {
-		if p.Validate() != nil || keys[string(p.Signing)] {
-			return nil, ErrInvalid
-		}
-		keys[string(p.Signing)] = true
-		g.pins[p.ID()] = nex.Public{Signing: slices.Clone(p.Signing), Encryption: slices.Clone(p.Encryption)}
+	if !res.Ok {
+		return nil, mapDecErr(res.Err)
 	}
 	return g, nil
 }
@@ -186,8 +205,12 @@ func (r Record) dependencies() []string {
 // Merge verifies and installs an unordered batch atomically. Replays are
 // harmless. A missing dependency or conflicting successor rejects the batch.
 func (g *Graph) Merge(batch []Node) error {
-	if len(batch) > MaxNodes {
-		return ErrLimit
+	bRes, err := decisioncore.TryCheckMergeBatchLen(int64(len(batch)), MaxNodes)
+	if err != nil {
+		return ErrInvalid
+	}
+	if !bRes.Ok {
+		return mapDecErr(bRes.Err)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -199,32 +222,35 @@ func (g *Graph) Merge(batch []Node) error {
 			return err
 		}
 		pin, ok := g.pins[r.Author]
-		if !ok || r.Ledger != g.ledger {
-			return ErrInvalid
-		}
+		id := n.ID()
+		_, inGraph := g.nodes[id]
+		_, inStaged := staged[id]
+		seen := inGraph || inStaged
+		hasPrev := r.Previous != ""
 		count := len(r.Parents)
-		if r.Previous != "" {
+		if hasPrev {
 			count++
 		}
-		batchEdges += count
-		if batchEdges > MaxEdges {
-			return ErrLimit
+		sigOK := false
+		if ok && r.Ledger == g.ledger && !seen && batchEdges+count <= MaxEdges && len(staged)+len(g.nodes) < MaxNodes && edges+count <= MaxEdges {
+			sigOK = n.verifySignature(pin) == nil
 		}
-		id := n.ID()
-		if _, ok := g.nodes[id]; ok {
-			continue
+		mRes, err := decisioncore.TryPlanMergeStep(
+			ok, r.Ledger == g.ledger, int64(len(r.Parents)), hasPrev,
+			int64(batchEdges), seen, int64(len(staged)+len(g.nodes)), int64(edges),
+			sigOK, MaxNodes, MaxEdges,
+		)
+		if err != nil {
+			return ErrInvalid
 		}
-		if _, ok := staged[id]; ok {
-			continue
+		if !mRes.Ok {
+			return mapDecErr(mRes.Err)
 		}
-		edges += count
-		if len(staged)+len(g.nodes) >= MaxNodes || edges > MaxEdges {
-			return ErrLimit
+		batchEdges = int(mRes.Val.F0)
+		edges = int(mRes.Val.F1)
+		if mRes.Val.F2 {
+			staged[id] = n.clone()
 		}
-		if err := n.verifySignature(pin); err != nil {
-			return err
-		}
-		staged[id] = n.clone()
 	}
 	if len(staged) == 0 {
 		return nil
@@ -236,8 +262,12 @@ func (g *Graph) Merge(batch []Node) error {
 	tips := maps.Clone(g.heads)
 	for _, id := range order {
 		r := staged[id].Record
-		if r.Previous != tips[r.Author] {
-			return ErrFork
+		hRes, err := decisioncore.TryCheckMergeHeadStep(r.Previous, tips[r.Author])
+		if err != nil {
+			return ErrInvalid
+		}
+		if !hRes.Ok {
+			return mapDecErr(hRes.Err)
 		}
 		tips[r.Author] = id
 	}
@@ -274,7 +304,8 @@ func ordered(nodes, prefix map[string]Node) ([]string, error) {
 			}
 		}
 	}
-	if len(order) != len(nodes) {
+	fRes, err := decisioncore.TryCheckOrderedFinal(int64(len(order)), int64(len(nodes)))
+	if err != nil || !fRes.Ok {
 		return nil, ErrInvalid
 	}
 	return order, nil
