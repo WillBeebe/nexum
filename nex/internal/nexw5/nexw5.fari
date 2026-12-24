@@ -1065,8 +1065,8 @@ export pure fn eval_appeal_case_panel(req: AppealCasePanelReq) -> AppealCasePane
   }
 end
 
-export pure fn check_appeal_proof_pre(attests_len: Int64, has_handoff_v3: Bool, rationales_len: Int64, panel_len: Int64) -> Bool
-  attests_len == 1i64 && has_handoff_v3 && rationales_len >= 0i64 && rationales_len <= panel_len
+export pure fn check_appeal_proof_pre(attests_len: Int64, has_handoff_v3: Bool) -> Bool
+  attests_len == 1i64 && has_handoff_v3
 end
 
 pure fn appeal_choice_valid(option_id: Utf8<0, 128>, position: Utf8<0, 32>) -> Bool
@@ -1450,6 +1450,21 @@ export pure fn sample_nexw5_lifecycle(unused: Int64) -> Bool
   let hex_ok: Bool = is_hex64(h1) && !is_hex64("short")
   let id_ok: Bool = validate_accord_id_field(true, 5i64, "id-01").ok && !validate_accord_id_field(true, 5i64, "id 01").ok
   let text_ok: Bool = validate_accord_text_field(true, 5i64, "hello").ok && !validate_accord_text_field(true, 6i64, " hello").ok
+  let big_text: FieldCheckResult = validate_accord_text_field(true, 65537i64, "")
+  let big_utf8_over: FieldCheckResult = validate_utf8_text_field(true, 65537i64, false, 4096i64)
+  let big_utf8_ok: FieldCheckResult = validate_utf8_text_field(true, 65537i64, false, 70000i64)
+  let big_fam: FieldCheckResult = validate_model_family_field(true, 65537i64)
+  let big_text_ok: Bool = !big_text.ok && big_text.code == 3i64 && big_text.actual == 65537i64 && big_text.limit == 4096i64
+  let big_utf8_bounds_ok: Bool = !big_utf8_over.ok && big_utf8_over.code == 3i64 && big_utf8_over.actual == 65537i64 && big_utf8_over.limit == 4096i64 && big_utf8_ok.ok
+  let big_fam_ok: Bool = !big_fam.ok && big_fam.code == 2i64 && big_fam.actual == 65537i64 && big_fam.limit == 128i64
+  let big_bounds_ok: Bool = big_text_ok && big_utf8_bounds_ok && big_fam_ok
+  let appeal_pre_ok: Bool = check_appeal_proof_pre(1i64, true) && !check_appeal_proof_pre(0i64, true) && !check_appeal_proof_pre(1i64, false)
+  let appeal_extra_rat: AppealVerifyResult = verify_appeal_ballots(AppealVerifyReq {
+    accord_id_matches: true, spec_digest_matches: true, head_matches: true, has_outcome: true,
+    phase: "decided", winning_option_id: "reject_handoff", rationales_len: 2i64,
+    ballots: [AppealBallotEntry { voter_id: h1, choices_len: 1i64, option_id: "reject_handoff", position: "approve", rationale_hash_matches: true }]
+  })
+  let appeal_ok: Bool = appeal_pre_ok && !appeal_extra_rat.ok && appeal_extra_rat.code == 8i64
   let att_ok: Bool = valid_attestation_field(true, 6i64, "google") && !valid_attestation_field(true, 4i64, "a\nb\t")
   let ref_ok: Bool = validate_artifact_ref(ArtifactRefReq { digest_hex_ok: true, size: 128u64, media_type_len: 10i64, media_type_utf8_ok: true, mime_ok: true }) == 0i64
   let rm_res: RequiredMethodResult = verify_required_method_binding(RequiredMethodReq {
@@ -1501,7 +1516,7 @@ export pure fn sample_nexw5_lifecycle(unused: Int64) -> Bool
   ])
   let cp_sorted_ok: Bool = cp_res.ok && cp_res.sorted_entries.len() == 2u64 && cp_res.sorted_entries.get(0u64).unwrap_or(StateRootEntrySpec { domain: "", object_id: "", head: "", object_id_hex_ok: false, head_hex_ok: false }).domain.eq("accord")
   let wire_ok: Bool = validate_wire_header_v3(3i64, true, true) == 0i64 && validate_wire_header_v3(2i64, true, true) == 1i64
-  let part1: Bool = hex_ok && id_ok && text_ok && att_ok && ref_ok && rm_res.ok && rm_res.matched_output_index == 0i64
+  let part1: Bool = hex_ok && id_ok && text_ok && big_bounds_ok && appeal_ok && att_ok && ref_ok && rm_res.ok && rm_res.matched_output_index == 0i64
   let part2: Bool = ev_res.ok && ev_res.dispatch_kind == 1i64 && bind_ok && c_lock.ok && c_lock.op_code == 2i64
   let part3: Bool = c_consent.ok && c_consent.end_agreed && c_consent.events.len() == 2u64 && cp_sorted_ok && wire_ok && unused == 0i64
   part1 && part2 && part3

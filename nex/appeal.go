@@ -275,7 +275,7 @@ func AppealRationaleHash(rationale string) string {
 // rationale. An abstention uses the AppealUphold option with position BallotAbstain.
 func VerifyAppeal(c AppealCase, proof AppealProof, expectedHead string) (AppealDecision, error) {
 	hasHandoff := len(proof.Accord.Attests) > 0 && proof.Accord.Attests[0].Payload.HandoffV3 != nil
-	preOK, err := nexw5.TryCheckAppealProofPre(int64(len(proof.Accord.Attests)), hasHandoff, int64(len(proof.Rationales)), int64(len(c.Panel)))
+	preOK, err := nexw5.TryCheckAppealProofPre(int64(len(proof.Accord.Attests)), hasHandoff)
 	if err != nil || !preOK {
 		return AppealDecision{}, fmt.Errorf("%w: appeal proof must attest the disputed V3 handoff", ErrAppealProof)
 	}

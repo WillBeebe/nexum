@@ -3,7 +3,9 @@ package nex
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -368,5 +370,129 @@ func TestFariWave5ReviewcoreNewlineTabGuardrail(t *testing.T) {
 	}
 	if res, err := reviewcore.TryValidateReviewSlotVerdictShape(mk("bad\x00nul")); err != nil || res.Ok {
 		t.Fatalf("reviewcore must reject NUL in assessment: res=%+v err=%v", res, err)
+	}
+}
+
+// TestFariWave5LargeFieldBoundsNo65536Cliff verifies that validateAccordIDField,
+// validateAccordTextField, validateUTF8TextField, and validateModelFamilyField
+// report exact Actual/Limit bounds above 65536 bytes without false UTF-8/control
+// errors, and that validateUTF8TextField accepts valid UTF-8 text > 65536 bytes
+// whenever maxBytes permits.
+func TestFariWave5LargeFieldBoundsNo65536Cliff(t *testing.T) {
+	t.Parallel()
+	s65536 := strings.Repeat("a", 65536)
+	s65537 := strings.Repeat("a", 65537)
+
+	assertBound := func(name string, err error, sentinel error, wantReason string, wantActual, wantLimit int64) {
+		t.Helper()
+		var ve *ValidationError
+		if !errors.As(err, &ve) || !errors.Is(err, sentinel) {
+			t.Fatalf("%s: got %v, want *ValidationError wrapping %v", name, err, sentinel)
+		}
+		if ve.Reason != wantReason || ve.Actual != wantActual || ve.Limit != wantLimit {
+			t.Fatalf("%s: got reason=%q actual=%d limit=%d, want %q %d %d",
+				name, ve.Reason, ve.Actual, ve.Limit, wantReason, wantActual, wantLimit)
+		}
+	}
+
+	assertBound("accordID(65537)", validateAccordIDField(ErrProtocolV3Spec, "id", s65537, "h"),
+		ErrProtocolV3Spec, "exceeds max identifier byte length", 65537, 128)
+
+	assertBound("accordText(65536)", validateAccordTextField(ErrAccordSpec, "purpose", s65536, "h"),
+		ErrAccordSpec, "exceeds max byte length", 65536, 4096)
+	assertBound("accordText(65537)", validateAccordTextField(ErrAccordSpec, "purpose", s65537, "h"),
+		ErrAccordSpec, "exceeds max byte length", 65537, 4096)
+	for _, bad := range []string{s65537 + "\x00", s65537 + "\u0085", s65537 + "\xff"} {
+		assertBound("accordText(bad>65536)", validateAccordTextField(ErrAccordSpec, "purpose", bad, "h"),
+			ErrAccordSpec, "must be valid UTF-8 without NUL or control characters", 0, 0)
+	}
+
+	assertBound("utf8Text(65536,max=4096)", validateUTF8TextField(ErrProtocolV3Review, "assessment", s65536, false, 4096, "empty", "over"),
+		ErrProtocolV3Review, "exceeds max byte length", 65536, 4096)
+	assertBound("utf8Text(65537,max=4096)", validateUTF8TextField(ErrProtocolV3Review, "assessment", s65537, false, 4096, "empty", "over"),
+		ErrProtocolV3Review, "exceeds max byte length", 65537, 4096)
+	if err := validateUTF8TextField(ErrProtocolV3Review, "assessment", s65536, false, 65536, "empty", "over"); err != nil {
+		t.Fatalf("utf8Text(65536,max=65536): unexpected err=%v", err)
+	}
+	if err := validateUTF8TextField(ErrProtocolV3Review, "assessment", s65537, false, 70000, "empty", "over"); err != nil {
+		t.Fatalf("utf8Text(65537,max=70000): unexpected err=%v", err)
+	}
+	if err := validateUTF8TextField(ErrProtocolV3Review, "assessment", s65537+"\n\t", false, 70000, "empty", "over"); err != nil {
+		t.Fatalf("utf8Text(65537+nl/tab,max=70000): unexpected err=%v", err)
+	}
+	for _, bad := range []string{s65537 + "\x00", s65537 + "\xff"} {
+		assertBound("utf8Text(bad>65536)", validateUTF8TextField(ErrProtocolV3Review, "assessment", bad, false, 70000, "empty", "over"),
+			ErrProtocolV3Review, "must be valid UTF-8 without NUL bytes", 0, 0)
+	}
+
+	assertBound("modelFamily(65536)", validateModelFamilyField(ErrProtocolV3Review, "model_family", s65536),
+		ErrProtocolV3Review, "exceeds max byte length", 65536, 128)
+	assertBound("modelFamily(65537)", validateModelFamilyField(ErrProtocolV3Review, "model_family", s65537),
+		ErrProtocolV3Review, "exceeds max byte length", 65537, 128)
+	for _, bad := range []string{s65537 + "\x1f", s65537 + "\u0085", s65537 + "\xff"} {
+		assertBound("modelFamily(bad>65536)", validateModelFamilyField(ErrProtocolV3Review, "model_family", bad),
+			ErrProtocolV3Review, "must be valid UTF-8 without NUL or control characters", 0, 0)
+	}
+}
+
+// TestFariWave5AppealExtraRationaleErrorMapping verifies that extra rationales
+// beyond panel length return ErrAppealRationale after case/handoff/accord
+// verification instead of prematurely returning ErrAppealProof or masking
+// case/handoff/stale errors.
+func TestFariWave5AppealExtraRationaleErrorMapping(t *testing.T) {
+	t.Parallel()
+	fx := govV3BuildNativeTaskFixture(t, "appeal-extra-rat", TaskAccepted, false, false)
+	handoff := fx.handoffV3
+	c, voters, resolver := newAppealTestCase(t, handoff, 3)
+	accord := newAttestedAppeal(t, c, handoff, resolver)
+
+	rationales := make(map[string]string, 4)
+	for i, opt := range []string{AppealRemand, AppealRemand, AppealUphold} {
+		rat := fmt.Sprintf("panel rationale %d", i)
+		appendAppealTestVote(t, accord, voters[i], opt, BallotApprove, rat, int64(i+2))
+		rationales[c.Panel[i].Identity.ID()] = rat
+	}
+	head := closeAppealTestAccord(t, accord, resolver, false)
+
+	// Baseline valid proof verifies.
+	baseProof := AppealProof{Accord: accord.Bundle(), Rationales: rationales}
+	if _, err := VerifyAppeal(c, baseProof, head); err != nil {
+		t.Fatalf("baseline VerifyAppeal failed: %v", err)
+	}
+
+	// Extra bogus rationale makes len(Rationales)==4 > len(c.Panel)==3 -> must return ErrAppealRationale.
+	extraRats := maps.Clone(rationales)
+	extraRats["extra"] = "x"
+	extraProof := AppealProof{Accord: accord.Bundle(), Rationales: extraRats}
+	if _, err := VerifyAppeal(c, extraProof, head); !errors.Is(err, ErrAppealRationale) {
+		t.Fatalf("VerifyAppeal(extra rationale > panel len) = %v, want ErrAppealRationale", err)
+	}
+
+	// Extra rationales must not mask bad case, bad handoff, or stale head errors.
+	badCase := c
+	badCase.Dispute = ""
+	if _, err := VerifyAppeal(badCase, extraProof, head); !errors.Is(err, ErrAppealCase) {
+		t.Fatalf("VerifyAppeal(bad case + extra rationale) = %v, want ErrAppealCase", err)
+	}
+	if _, err := VerifyAppeal(c, extraProof, Hash("other-head")); !errors.Is(err, ErrAccordStale) {
+		t.Fatalf("VerifyAppeal(stale head + extra rationale) = %v, want ErrAccordStale", err)
+	}
+	tamperedProof := extraProof
+	tamperedBundle := accord.Bundle()
+	tamperedBundle.Attests = slices.Clone(tamperedBundle.Attests)
+	tamperedHandoff := *tamperedBundle.Attests[0].Payload.HandoffV3
+	tamperedHandoff.Terminal.Signature = slices.Clone(tamperedHandoff.Terminal.Signature)
+	tamperedHandoff.Terminal.Signature[0] ^= 1
+	tamperedBundle.Attests[0].Payload.HandoffV3 = &tamperedHandoff
+	tamperedProof.Accord = tamperedBundle
+	if _, err := VerifyAppeal(c, tamperedProof, head); !errors.Is(err, ErrTaskHandoffV3) {
+		t.Fatalf("VerifyAppeal(tampered handoff + extra rationale) = %v, want ErrTaskHandoffV3", err)
+	}
+
+	// Missing attestation or nil HandoffV3 still fails closed with ErrAppealProof.
+	noAttest := baseProof
+	noAttest.Accord.Attests = nil
+	if _, err := VerifyAppeal(c, noAttest, head); !errors.Is(err, ErrAppealProof) {
+		t.Fatalf("VerifyAppeal(no attests) = %v, want ErrAppealProof", err)
 	}
 }

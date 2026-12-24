@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nexum/v3/nex/internal/nexw5"
@@ -128,6 +129,22 @@ func boundedUTF8Sample(s string, maxBytes int, ok bool) string {
 	return ""
 }
 
+func validUTF8NoControlUnbounded(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == 0 || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validUTF8NoNULUnbounded(s string) bool {
+	return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
+}
+
 func validateAccordIDField(sentinel error, field, value, hint string) error {
 	if validAccordID(value) {
 		return nil
@@ -141,13 +158,13 @@ func validateAccordTextField(sentinel error, field, value, hint string) error {
 	if validAccordText(value) {
 		return nil
 	}
-	noCtrl := validUTF8NoControl(value)
+	noCtrl := validUTF8NoControlUnbounded(value)
 	res, err := nexw5.TryValidateAccordTextField(noCtrl, int64(len(value)), boundedUTF8Sample(value, maxProtocolV3TextBytes, noCtrl))
 	return fieldCheckErr(sentinel, field, hint, "invalid text", res, err)
 }
 
 func validateUTF8TextField(sentinel error, field, value string, allowEmpty bool, maxBytes int, emptyHint, overLimitHint string) error {
-	res, err := nexw5.TryValidateUtf8TextField(validUTF8NoNUL(value), int64(len(value)), allowEmpty, int64(maxBytes))
+	res, err := nexw5.TryValidateUtf8TextField(validUTF8NoNULUnbounded(value), int64(len(value)), allowEmpty, int64(maxBytes))
 	hint := emptyHint
 	if err != nil || res.Code == 1 {
 		hint = "remove invalid UTF-8 or NUL bytes"
@@ -158,7 +175,7 @@ func validateUTF8TextField(sentinel error, field, value string, allowEmpty bool,
 }
 
 func validateModelFamilyField(sentinel error, field, value string) error {
-	res, err := nexw5.TryValidateModelFamilyField(validUTF8NoControl(value), int64(len(value)))
+	res, err := nexw5.TryValidateModelFamilyField(validUTF8NoControlUnbounded(value), int64(len(value)))
 	hint := "keep model_family <= 128 bytes"
 	if err != nil || res.Code == 1 {
 		hint = "remove invalid UTF-8, NUL, or control characters from model_family"
