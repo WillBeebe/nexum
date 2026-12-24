@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/contract"
+	"github.com/WillBeebe/nexum/v3/contract/internal/attestw5"
 	policy "github.com/WillBeebe/nexum/v3/contract/internal/histpolicy"
 	"github.com/WillBeebe/nexum/v3/contract/internal/wire"
 	"github.com/WillBeebe/nexum/v3/contract/trust"
@@ -92,24 +93,36 @@ var _ Codec = (*StandardCodec)(nil)
 // NewCodec returns a stateless StandardCodec.
 func NewCodec() *StandardCodec { return &StandardCodec{} }
 
-func payloadCap(kind string, maxBytes uint64) uint64 {
-	capBytes := min(maxBytes, maxPayloadBytes)
-	if kind == "nexum/execution-grant/v1" || kind == "nexum/sandbox-attestation/v1" {
-		capBytes = min(capBytes, maxExecBodyBytes)
+func mapAttestErr(dec attestw5.AttestDecision, ferr error, fallbackCode, fallbackField string) error {
+	if ferr != nil {
+		return wire.Fail(fallbackCode, fallbackField)
 	}
-	return capBytes
+	if dec.Ok {
+		return nil
+	}
+	return wire.Fail(dec.Code, dec.Field)
+}
+
+func boundedAttestStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return ""
+}
+
+func payloadCap(kind string, maxBytes uint64) uint64 {
+	c, err := attestw5.TryPayloadCap(boundedAttestStr(kind, 64), maxBytes)
+	if err != nil {
+		return min(maxBytes, maxExecBodyBytes)
+	}
+	return c
 }
 
 func validateRefShape(ref contract.Ref, capBytes uint64) (uint64, error) {
-	if !wire.Digest.MatchString(ref.SHA256) || ref.MediaType != "application/json" {
-		return 0, wire.Fail(contract.CodeMalformed, "ref")
-	}
 	n, ok := wire.Number(ref.Size)
-	if !ok || n == 0 {
-		return 0, wire.Fail(contract.CodeMalformed, "ref_size")
-	}
-	if n > capBytes {
-		return 0, wire.Fail(contract.CodeLimit, "ref_size")
+	dec, err := attestw5.TryValidateRefShape(wire.Digest.MatchString(ref.SHA256), int64(len(ref.MediaType)), boundedAttestStr(ref.MediaType, 32), ok, n, capBytes)
+	if aerr := mapAttestErr(dec, err, contract.CodeMalformed, "ref"); aerr != nil {
+		return 0, aerr
 	}
 	return n, nil
 }
@@ -190,21 +203,14 @@ func roleKind(kind, role string) (policy.EvidenceKind, bool) {
 }
 
 func validateAttempt(t *contract.Attempt) bool {
-	if t == nil {
-		return true
+	var idsValid, genOK, leaseOK bool
+	if t != nil {
+		idsValid = wire.Identifier.MatchString(t.Goal) && wire.Identifier.MatchString(t.Task) && wire.Identifier.MatchString(t.Protocol) && wire.Identifier.MatchString(t.Worker) && wire.Identifier.MatchString(t.Request)
+		_, genOK = wire.Number(t.Generation)
+		_, leaseOK = wire.Number(t.LeaseUntilHeight)
 	}
-	for _, s := range []string{t.Goal, t.Task, t.Protocol, t.Worker, t.Request} {
-		if !wire.Identifier.MatchString(s) {
-			return false
-		}
-	}
-	if _, valid := wire.Number(t.Generation); !valid {
-		return false
-	}
-	if _, valid := wire.Number(t.LeaseUntilHeight); !valid {
-		return false
-	}
-	return true
+	ok, err := attestw5.TryValidateAttempt(t != nil, idsValid, genOK, leaseOK)
+	return err == nil && ok
 }
 
 // Sign validates body against the v1 profile and view, checks that signer is
@@ -217,50 +223,39 @@ func (c *StandardCodec) Sign(ctx context.Context, signer contract.Signer, view t
 			return zero, err
 		}
 	}
-	if signer == nil || view == nil || now.IsZero() {
-		return zero, wire.Fail(contract.CodeUntrusted, "signer")
+	idsValid := wire.Identifier.MatchString(body.Domain) && wire.Identifier.MatchString(body.Principal) && wire.Identifier.MatchString(body.Role) && wire.Identifier.MatchString(body.Scope) && wire.Identifier.MatchString(body.Audience) && wire.Identifier.MatchString(body.Kind) && wire.Identifier.MatchString(body.Subject)
+	k, rkOK := roleKind(body.Kind, body.Role)
+	var domainEq, headEq bool
+	if view != nil {
+		domainEq = body.Domain == view.Domain()
+		headEq = body.Head == view.Head()
 	}
-	if body.Schema != Schema {
-		return zero, wire.Fail(contract.CodeUnsupportedSchema, "schema")
-	}
-	if body.Domain != view.Domain() || body.Head != view.Head() {
-		return zero, wire.Fail(contract.CodeWrongContext, "head")
-	}
-	for _, s := range []string{body.Domain, body.Principal, body.Role, body.Scope, body.Audience, body.Kind, body.Subject} {
-		if !wire.Identifier.MatchString(s) {
-			return zero, wire.Fail(contract.CodeMalformed, "context")
-		}
-	}
-	k, ok := roleKind(body.Kind, body.Role)
-	if !ok {
-		return zero, wire.Fail(contract.CodeWrongContext, "role_kind")
-	}
-	if !validateAttempt(body.Attempt) {
-		return zero, wire.Fail(contract.CodeMalformed, "attempt")
-	}
-	if body.Previous != "" && (k != policy.EvidenceKindClaim || !wire.Digest.MatchString(body.Previous)) {
-		return zero, wire.Fail(contract.CodeWrongContext, "previous")
-	}
-	if body.TimeChallengesSHA256 != "" && !wire.Digest.MatchString(body.TimeChallengesSHA256) {
-		return zero, wire.Fail(contract.CodeMalformed, "time_challenges_sha256")
-	}
-	switch k {
-	case policy.EvidenceKindReport:
-		if (body.Attempt == nil) != (body.Manifest == nil) {
-			return zero, wire.Fail(contract.CodeWrongContext, "manifest")
-		}
-	case policy.EvidenceKindClaim:
-		if body.Attempt != nil || body.Manifest != nil {
-			return zero, wire.Fail(contract.CodeWrongContext, "claim_context")
-		}
-	case policy.EvidenceKindGrant:
-		if body.Attempt == nil || body.Manifest != nil {
-			return zero, wire.Fail(contract.CodeWrongContext, "grant_context")
-		}
-	case policy.EvidenceKindReceipt:
-		if body.Attempt == nil || body.Manifest == nil {
-			return zero, wire.Fail(contract.CodeWrongContext, "receipt_context")
-		}
+	exp, expOK := wire.Time(body.Expires)
+	sDec, sErr := attestw5.TryValidateSignBody(attestw5.SignBodySpec{
+		HasSigner:         signer != nil,
+		HasView:           view != nil,
+		NowZero:           now.IsZero(),
+		SchemaEq:          body.Schema == Schema,
+		DomainEq:          domainEq,
+		HeadEq:            headEq,
+		IdsValid:          idsValid,
+		RoleKindOk:        rkOK,
+		KindCode:          int64(k),
+		AttemptValid:      validateAttempt(body.Attempt),
+		HasAttempt:        body.Attempt != nil,
+		HasManifest:       body.Manifest != nil,
+		PreviousEmpty:     body.Previous == "",
+		PreviousDigestOk:  wire.Digest.MatchString(body.Previous),
+		TimeChalEmpty:     body.TimeChallengesSHA256 == "",
+		TimeChalDigestOk:  wire.Digest.MatchString(body.TimeChallengesSHA256),
+		ExpOk:             expOK,
+		NowSec:            now.Unix(),
+		NowNsec:           int64(now.Nanosecond()),
+		ExpSec:            exp.Unix(),
+		ExpNsec:           int64(exp.Nanosecond()),
+	})
+	if aerr := mapAttestErr(sDec, sErr, contract.CodeUntrusted, "signer"); aerr != nil {
+		return zero, aerr
 	}
 	if _, err := validateRefShape(body.Payload, payloadCap(body.Kind, maxPayloadBytes)); err != nil {
 		return zero, err
@@ -270,9 +265,9 @@ func (c *StandardCodec) Sign(ctx context.Context, signer contract.Signer, view t
 			return zero, err
 		}
 	}
-	exp, expOK := wire.Time(body.Expires)
-	if !expOK || !now.Before(exp) {
-		return zero, wire.Fail(contract.CodeExpired, "expires")
+	eDec, eErr := attestw5.TryValidateSignExpiry(expOK, now.Unix(), int64(now.Nanosecond()), exp.Unix(), int64(exp.Nanosecond()))
+	if aerr := mapAttestErr(eDec, eErr, contract.CodeExpired, "expires"); aerr != nil {
+		return zero, aerr
 	}
 	pub, err := signer.Public()
 	if err != nil || pub.Validate() != nil {
@@ -315,8 +310,9 @@ func (c *StandardCodec) Sign(ctx context.Context, signer contract.Signer, view t
 // payload/manifest bytes against a current trust.Snapshot and caller-owned Expect.
 func (c *StandardCodec) Verify(raw []byte, payload, manifest io.Reader, view trust.Snapshot, want Expect, now time.Time) (Verified, error) {
 	var zero Verified
-	if view == nil || now.IsZero() || want.Domain != view.Domain() || want.MaxAge <= 0 || want.MaxBytes == 0 {
-		return zero, wire.Fail(contract.CodeUntrusted, "expect")
+	exDec, exErr := attestw5.TryValidateVerifyExpect(view != nil, now.IsZero(), view != nil && want.Domain == view.Domain(), int64(want.MaxAge), want.MaxBytes)
+	if aerr := mapAttestErr(exDec, exErr, contract.CodeUntrusted, "expect"); aerr != nil {
+		return zero, aerr
 	}
 	var p nex.SignedPacket
 	if err := wire.Decode(raw, wire.PacketLimit, &p); err != nil {
@@ -326,19 +322,11 @@ func (c *StandardCodec) Verify(raw []byte, payload, manifest io.Reader, view tru
 	if err := wire.Decode(p.PayloadBytes, wire.BodyLimit, &a); err != nil {
 		return zero, err
 	}
-	if a.Schema != Schema {
-		return zero, wire.Fail(contract.CodeUnsupportedSchema, "schema")
-	}
 	signedAt, ok := wire.Time(p.CreatedAtUTC)
-	if !ok {
-		return zero, wire.Fail(contract.CodeMalformed, "created_at_utc")
-	}
 	expires, expOK := wire.Time(a.Expires)
-	if !expOK {
-		return zero, wire.Fail(contract.CodeMalformed, "expires")
-	}
-	if a.TimeChallengesSHA256 != "" && !wire.Digest.MatchString(a.TimeChallengesSHA256) {
-		return zero, wire.Fail(contract.CodeMalformed, "time_challenges_sha256")
+	emDec, emErr := attestw5.TryValidateVerifyEnvelopeMeta(a.Schema == Schema, ok, expOK, a.TimeChallengesSHA256 == "", wire.Digest.MatchString(a.TimeChallengesSHA256))
+	if aerr := mapAttestErr(emDec, emErr, contract.CodeMalformed, "envelope"); aerr != nil {
+		return zero, aerr
 	}
 	pub, err := view.Resolve(trust.Query{
 		KeyID:     p.AuthorID,
@@ -360,11 +348,15 @@ func (c *StandardCodec) Verify(raw []byte, payload, manifest io.Reader, view tru
 	if err != nil {
 		return zero, wire.Fail(contract.CodeBadPacket, "packet_id")
 	}
-	if verifiedAt.After(now) {
-		return zero, wire.Fail(contract.CodeBadPacket, "future")
-	}
-	if !now.Before(expires) || !now.Before(verifiedAt.Add(want.MaxAge)) {
-		return zero, wire.Fail(contract.CodeExpired, "attestation")
+	verPlusMax := verifiedAt.Add(want.MaxAge)
+	tmDec, tmErr := attestw5.TryValidateVerifyTiming(
+		verifiedAt.Unix(), int64(verifiedAt.Nanosecond()),
+		now.Unix(), int64(now.Nanosecond()),
+		expires.Unix(), int64(expires.Nanosecond()),
+		verPlusMax.Unix(), int64(verPlusMax.Nanosecond()),
+	)
+	if aerr := mapAttestErr(tmDec, tmErr, contract.CodeExpired, "attestation"); aerr != nil {
+		return zero, aerr
 	}
 	if err := verifyStreamRef(payload, a.Payload, payloadCap(a.Kind, want.MaxBytes)); err != nil {
 		return zero, err
@@ -401,35 +393,32 @@ func (c *StandardCodec) Verify(raw []byte, payload, manifest io.Reader, view tru
 // and, for non-tombstone operations, streams and verifies its complete post-state.
 func VerifyClaimChange(raw []byte, state io.Reader, wantGraph, wantClaim string, wantRevision, maxStateBytes uint64) (ClaimChange, error) {
 	var zero ClaimChange
-	if !wire.Identifier.MatchString(wantGraph) || !wire.Identifier.MatchString(wantClaim) || wantRevision == 0 || maxStateBytes == 0 {
-		return zero, wire.Fail(contract.CodeUntrusted, "claim_expect")
+	preDec, preErr := attestw5.TryValidateClaimChangePre(wire.Identifier.MatchString(wantGraph), wire.Identifier.MatchString(wantClaim), wantRevision, maxStateBytes)
+	if aerr := mapAttestErr(preDec, preErr, contract.CodeUntrusted, "claim_expect"); aerr != nil {
+		return zero, aerr
 	}
 	var cc ClaimChange
 	if err := wire.Decode(raw, wire.BodyLimit, &cc); err != nil {
 		return zero, err
 	}
-	if cc.Schema != ClaimSchema {
-		return zero, wire.Fail(contract.CodeUnsupportedSchema, "claim_schema")
+	bDec, bErr := attestw5.TryValidateClaimChangeBody(attestw5.ClaimChangeSpec{
+		WantGraphOk:    true,
+		WantClaimOk:    true,
+		WantRevision:   wantRevision,
+		MaxStateBytes:  maxStateBytes,
+		SchemaEq:       cc.Schema == ClaimSchema,
+		GraphEq:        cc.Graph == wantGraph,
+		ClaimEq:        cc.Claim == wantClaim,
+		RevisionEq:     cc.Revision == strconv.FormatUint(wantRevision, 10),
+		Op:             boundedAttestStr(cc.Op, 32),
+		HasState:       cc.State != nil,
+		HasStateReader: state != nil,
+	})
+	if aerr := mapAttestErr(bDec, bErr, contract.CodeMalformed, "claim_op"); aerr != nil {
+		return zero, aerr
 	}
-	if cc.Graph != wantGraph || cc.Claim != wantClaim || cc.Revision != strconv.FormatUint(wantRevision, 10) {
-		return zero, wire.Fail(contract.CodeWrongContext, "claim")
-	}
-	switch cc.Op {
-	case "create":
-		if wantRevision != 1 || cc.State == nil {
-			return zero, wire.Fail(contract.CodeWrongContext, "claim_create")
-		}
-	case "replace":
-		if wantRevision <= 1 || cc.State == nil {
-			return zero, wire.Fail(contract.CodeWrongContext, "claim_replace")
-		}
-	case "revoke":
-		if wantRevision <= 1 || cc.State != nil || state != nil {
-			return zero, wire.Fail(contract.CodeWrongContext, "claim_revoke")
-		}
+	if cc.Op == "revoke" {
 		return cc, nil
-	default:
-		return zero, wire.Fail(contract.CodeMalformed, "claim_op")
 	}
 	if err := verifyStreamRef(state, *cc.State, min(maxStateBytes, maxPayloadBytes)); err != nil {
 		return zero, err

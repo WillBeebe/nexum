@@ -5,11 +5,11 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/WillBeebe/nexum/v3/contract"
 	"github.com/WillBeebe/nexum/v3/contract/attest"
+	"github.com/WillBeebe/nexum/v3/contract/internal/execw5"
 	"github.com/WillBeebe/nexum/v3/contract/internal/wire"
 	"github.com/WillBeebe/nexum/v3/contract/trust"
 	"github.com/WillBeebe/nexum/v3/nex"
@@ -17,25 +17,33 @@ import (
 
 const (
 	maxMounts           = 128
-	maxMountPathBytes   = 1024
-	maxMountSegments    = 64
 	maxListEntries      = 64
 	maxObservationBytes = 64 << 20
 )
 
-var knownControls = map[string]bool{
-	"budget":      true,
-	"cpu":         true,
-	"egress":      true,
-	"environment": true,
-	"files":       true,
-	"memory":      true,
-	"models":      true,
-	"mounts":      true,
-	"observer":    true,
-	"region":      true,
-	"timeout":     true,
-	"tools":       true,
+func boundedExecStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return ""
+}
+
+func mapExecErr(dec execw5.ExecDecision, ferr error, fallbackCode, fallbackField string) error {
+	if ferr != nil {
+		return wire.Fail(fallbackCode, fallbackField)
+	}
+	if dec.Ok {
+		return nil
+	}
+	if dec.Detail != "" {
+		return wire.FailDetail(dec.Code, dec.Field, dec.Detail)
+	}
+	return wire.Fail(dec.Code, dec.Field)
+}
+
+func knownControl(name string) bool {
+	ok, err := execw5.TryKnownControl(boundedExecStr(name, 64))
+	return err == nil && ok
 }
 
 // StandardVerifier implements Verifier for live grant admission preflight and
@@ -51,167 +59,139 @@ func NewVerifier() *StandardVerifier {
 	return &StandardVerifier{codec: attest.NewCodec()}
 }
 
-// ValidateGrant enforces the strict Phase 2 wire and least-privilege constraints
-// on an ExecutionGrant structure.
-func ValidateGrant(g ExecutionGrant) error {
-	if g.Schema != GrantSchema {
-		return wire.Fail(contract.CodeUnsupportedSchema, "schema")
-	}
-	for _, s := range []string{g.Attempt.Goal, g.Attempt.Protocol, g.Attempt.Task, g.Attempt.Worker, g.Attempt.Request, g.Reservation.ID, g.Reservation.Machine, g.Host} {
-		if !wire.Identifier.MatchString(s) {
-			return wire.Fail(contract.CodeMalformed, "grant_identifier")
-		}
-	}
-	if _, ok := wire.Number(g.Attempt.Generation); !ok {
-		return wire.Fail(contract.CodeMalformed, "generation")
-	}
-	if h, ok := wire.Number(g.Attempt.LeaseUntilHeight); !ok || h == 0 {
-		return wire.Fail(contract.CodeMalformed, "lease_until_height")
-	}
-	if !wire.Digest.MatchString(g.AgreementDigest) || !wire.Digest.MatchString(g.Reservation.GrantsSHA256) || !wire.Digest.MatchString(g.ProfileDigest) || !wire.Digest.MatchString(g.Observer) {
-		return wire.Fail(contract.CodeMalformed, "grant_digest")
-	}
-	if rev, ok := wire.Number(g.Revision); !ok || rev == 0 {
-		return wire.Fail(contract.CodeMalformed, "revision")
-	}
-	if fence, ok := wire.Number(g.Reservation.Fence); !ok || fence == 0 {
-		return wire.Fail(contract.CodeMalformed, "fence")
-	}
-	if !wire.SessionID.MatchString(g.Session) {
-		return wire.Fail(contract.CodeMalformed, "session")
-	}
-	notBefore, ok := wire.Time(g.NotBefore)
-	expires, expOK := wire.Time(g.Expires)
-	if !ok || !expOK || !notBefore.Before(expires) {
-		return wire.Fail(contract.CodeMalformed, "window")
-	}
-	if err := validateLimits(g.Limits); err != nil {
-		return err
-	}
-	if len(g.Required) == 0 || len(g.Required) > len(knownControls) {
-		return wire.Fail(contract.CodeMalformed, "required")
-	}
-	lastReq := ""
-	for _, name := range g.Required {
-		if !knownControls[name] || name <= lastReq {
-			return wire.Fail(contract.CodeMalformed, "required")
-		}
-		lastReq = name
-	}
-	return nil
-}
-
-func validateLimits(lim Limits) error {
+func buildLimitsSpec(lim Limits) execw5.GrantLimitsSpec {
+	posOK := true
 	for _, pos := range []string{lim.CPUMilli, lim.MemoryBytes, lim.TimeoutSeconds, lim.MaxOpenFiles, lim.ComputeCredits} {
 		n, ok := wire.Number(pos)
 		if !ok || n == 0 {
-			return wire.Fail(contract.CodeMalformed, "limits")
+			posOK = false
+			break
 		}
 	}
-	if _, ok := wire.Number(lim.SpendUSDMicros); !ok {
-		return wire.Fail(contract.CodeMalformed, "spend_usd_micros")
-	}
-	if lim.Egress != "deny" && lim.Egress != "allowlist" {
-		return wire.Fail(contract.CodeMalformed, "egress")
-	}
-	if lim.Models == nil || lim.Mounts == nil || lim.Tools == nil || lim.Regions == nil || lim.EnvAllowlist == nil {
-		return wire.Fail(contract.CodeMalformed, "limits_null")
-	}
-	if len(lim.Models) > maxListEntries {
-		return wire.Fail(contract.CodeLimit, "models")
-	}
-	lastModel := ""
-	for _, m := range lim.Models {
-		tok, tokOK := wire.Number(m.Tokens)
-		usd, usdOK := wire.Number(m.USDMicros)
-		if !wire.Identifier.MatchString(m.ID) || m.ID <= lastModel || !tokOK || tok == 0 || !usdOK || usd == 0 {
-			return wire.Fail(contract.CodeMalformed, "models")
-		}
-		lastModel = m.ID
-	}
-	if len(lim.Mounts) > maxMounts {
-		return wire.Fail(contract.CodeLimit, "mounts")
-	}
-	exactPaths := make(map[string]bool, len(lim.Mounts))
-	ancestors := make(map[string]bool, len(lim.Mounts)*2)
-	lastMount := ""
-	for _, m := range lim.Mounts {
-		if (m.Kind != "file" && m.Kind != "directory" && m.Kind != "repo") || (m.Access != "read" && m.Access != "read_write") {
-			return wire.Fail(contract.CodeMalformed, "mount")
-		}
-		if err := validateMountPath(m.Path); err != nil {
-			return err
-		}
-		if m.Path <= lastMount {
-			return wire.Fail(contract.CodeMalformed, "mount_order")
-		}
-		lastMount = m.Path
-		exactPaths[m.Path] = true
-	}
-	for _, m := range lim.Mounts {
-		segs := strings.Split(m.Path, "/")
-		prefix := ""
-		for i := 0; i < len(segs)-1; i++ {
-			if i == 0 {
-				prefix = segs[0]
-			} else {
-				prefix += "/" + segs[i]
+	_, spendOK := wire.Number(lim.SpendUSDMicros)
+
+	var models []execw5.ModelItem
+	if lim.Models != nil && len(lim.Models) <= maxListEntries {
+		models = make([]execw5.ModelItem, len(lim.Models))
+		for i, m := range lim.Models {
+			tok, tokOK := wire.Number(m.Tokens)
+			usd, usdOK := wire.Number(m.USDMicros)
+			models[i] = execw5.ModelItem{
+				IdValid: wire.Identifier.MatchString(m.ID),
+				Id:      boundedExecStr(m.ID, 256),
+				TokOk:   tokOK,
+				Tok:     tok,
+				UsdOk:   usdOK,
+				Usd:     usd,
 			}
-			if exactPaths[prefix] {
-				return wire.Fail(contract.CodeMalformed, "mount_overlap")
+		}
+	}
+
+	var mounts []execw5.MountItem
+	if lim.Mounts != nil && len(lim.Mounts) <= maxMounts {
+		mounts = make([]execw5.MountItem, len(lim.Mounts))
+		for i, m := range lim.Mounts {
+			mounts[i] = execw5.MountItem{
+				Kind:    boundedExecStr(m.Kind, 32),
+				Access:  boundedExecStr(m.Access, 32),
+				PathLen: int64(len(m.Path)),
+				Path:    boundedExecStr(m.Path, 1025),
 			}
-			ancestors[prefix] = true
-		}
-		if ancestors[m.Path] {
-			return wire.Fail(contract.CodeMalformed, "mount_overlap")
 		}
 	}
-	if err := validateSortedList(lim.Tools, wire.Identifier.MatchString, "tools"); err != nil {
-		return err
+
+	prepList := func(xs []string, match func(string) bool) (bool, []string) {
+		if xs == nil || len(xs) > maxListEntries {
+			return false, nil
+		}
+		valid := true
+		out := make([]string, len(xs))
+		for i, x := range xs {
+			if !match(x) {
+				valid = false
+			}
+			out[i] = boundedExecStr(x, 256)
+		}
+		return valid, out
 	}
-	if err := validateSortedList(lim.Regions, wire.Identifier.MatchString, "regions"); err != nil {
-		return err
+
+	toolsValid, tools := prepList(lim.Tools, wire.Identifier.MatchString)
+	regionsValid, regions := prepList(lim.Regions, wire.Identifier.MatchString)
+	envValid, envs := prepList(lim.EnvAllowlist, wire.EnvName.MatchString)
+
+	return execw5.GrantLimitsSpec{
+		PosNumsOk:     posOK,
+		SpendOk:       spendOK,
+		Egress:        boundedExecStr(lim.Egress, 32),
+		ModelsNonnil:  lim.Models != nil,
+		ModelsCount:   int64(len(lim.Models)),
+		Models:        models,
+		MountsNonnil:  lim.Mounts != nil,
+		MountsCount:   int64(len(lim.Mounts)),
+		Mounts:        mounts,
+		ToolsNonnil:   lim.Tools != nil,
+		ToolsCount:    int64(len(lim.Tools)),
+		ToolsValid:    toolsValid,
+		Tools:         tools,
+		RegionsNonnil: lim.Regions != nil,
+		RegionsCount:  int64(len(lim.Regions)),
+		RegionsValid:  regionsValid,
+		Regions:       regions,
+		EnvNonnil:     lim.EnvAllowlist != nil,
+		EnvCount:      int64(len(lim.EnvAllowlist)),
+		EnvValid:      envValid,
+		EnvAllowlist:  envs,
 	}
-	if err := validateSortedList(lim.EnvAllowlist, wire.EnvName.MatchString, "env_allowlist"); err != nil {
-		return err
-	}
-	return nil
 }
 
-func validateMountPath(p string) error {
-	if p == "" || len(p) > maxMountPathBytes || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
-		return wire.Fail(contract.CodeMalformed, "mount_path")
-	}
-	for i := 0; i < len(p); i++ {
-		c := p[i]
-		if c < 0x20 || c == 0x7f || c == '\\' {
-			return wire.Fail(contract.CodeMalformed, "mount_path")
+// ValidateGrant enforces the strict Phase 2 wire and least-privilege constraints
+// on an ExecutionGrant structure.
+func ValidateGrant(g ExecutionGrant) error {
+	idsValid := true
+	for _, s := range []string{g.Attempt.Goal, g.Attempt.Protocol, g.Attempt.Task, g.Attempt.Worker, g.Attempt.Request, g.Reservation.ID, g.Reservation.Machine, g.Host} {
+		if !wire.Identifier.MatchString(s) {
+			idsValid = false
+			break
 		}
 	}
-	segs := strings.Split(p, "/")
-	if len(segs) > maxMountSegments {
-		return wire.Fail(contract.CodeLimit, "mount_segments")
-	}
-	for _, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." {
-			return wire.Fail(contract.CodeMalformed, "mount_segment")
-		}
-	}
-	return nil
-}
+	_, genOK := wire.Number(g.Attempt.Generation)
+	leaseVal, leaseOK := wire.Number(g.Attempt.LeaseUntilHeight)
+	digestsValid := wire.Digest.MatchString(g.AgreementDigest) && wire.Digest.MatchString(g.Reservation.GrantsSHA256) && wire.Digest.MatchString(g.ProfileDigest) && wire.Digest.MatchString(g.Observer)
+	revVal, revOK := wire.Number(g.Revision)
+	fenceVal, fenceOK := wire.Number(g.Reservation.Fence)
+	nb, nbOK := wire.Time(g.NotBefore)
+	exp, expOK := wire.Time(g.Expires)
 
-func validateSortedList(xs []string, match func(string) bool, field string) error {
-	if len(xs) > maxListEntries {
-		return wire.Fail(contract.CodeLimit, field)
-	}
-	last := ""
-	for _, x := range xs {
-		if !match(x) || x <= last {
-			return wire.Fail(contract.CodeMalformed, field)
+	var reqs []string
+	if len(g.Required) <= 12 {
+		reqs = make([]string, len(g.Required))
+		for i, r := range g.Required {
+			reqs[i] = boundedExecStr(r, 64)
 		}
-		last = x
 	}
-	return nil
+	dec, err := execw5.TryValidateGrant(execw5.GrantSpec{
+		SchemaEq:      g.Schema == GrantSchema,
+		IdsValid:      idsValid,
+		GenOk:         genOK,
+		LeaseOk:       leaseOK,
+		LeaseVal:      leaseVal,
+		DigestsValid:  digestsValid,
+		RevOk:         revOK,
+		RevVal:        revVal,
+		FenceOk:       fenceOK,
+		FenceVal:      fenceVal,
+		SessionOk:     wire.SessionID.MatchString(g.Session),
+		NbOk:          nbOK,
+		ExpOk:         expOK,
+		NbSec:         nb.Unix(),
+		NbNsec:        int64(nb.Nanosecond()),
+		ExpSec:        exp.Unix(),
+		ExpNsec:       int64(exp.Nanosecond()),
+		Limits:        buildLimitsSpec(g.Limits),
+		RequiredCount: int64(len(g.Required)),
+		Required:      reqs,
+	})
+	return mapExecErr(dec, err, contract.CodeMalformed, "grant")
 }
 
 // CheckGrant performs live admission preflight on a signed ExecutionGrant
@@ -219,29 +199,33 @@ func validateSortedList(xs []string, match func(string) bool, field string) erro
 // snapshot, wall clock, and current ledger height. It is not a launch token.
 func (v *StandardVerifier) CheckGrant(input Input, view trust.Snapshot, want Expected, now time.Time, height uint64) (ExecutionGrant, error) {
 	var zero ExecutionGrant
-	if view == nil || now.IsZero() || want.Domain != view.Domain() || want.MaxAge <= 0 || !wire.Identifier.MatchString(want.Issuer) {
-		return zero, wire.Fail(contract.CodeUntrusted, "expected")
-	}
-	if len(input.Manifest) != 0 {
-		return zero, wire.Fail(contract.CodeWrongContext, "extra_manifest")
+	preDec, preErr := execw5.TryCheckGrantPre(
+		view != nil,
+		now.IsZero(),
+		view != nil && want.Domain == view.Domain(),
+		int64(want.MaxAge),
+		wire.Identifier.MatchString(want.Issuer),
+		len(input.Manifest) != 0,
+	)
+	if eerr := mapExecErr(preDec, preErr, contract.CodeUntrusted, "expected"); eerr != nil {
+		return zero, eerr
 	}
 	if err := ValidateGrant(want.Grant); err != nil {
 		return zero, err
 	}
-	if want.Grant.Host == want.Issuer {
-		return zero, wire.Fail(contract.CodeWrongContext, "issuer_host")
-	}
 	leaseUntil, _ := wire.Number(want.Grant.Attempt.LeaseUntilHeight)
-	if height >= leaseUntil {
-		return zero, wire.Fail(contract.CodeStaleLease, "lease_until_height")
-	}
 	notBefore, _ := wire.Time(want.Grant.NotBefore)
 	expires, _ := wire.Time(want.Grant.Expires)
-	if now.Before(notBefore) {
-		return zero, wire.Fail(contract.CodeOutsideGrant, "not_before")
-	}
-	if !now.Before(expires) {
-		return zero, wire.Fail(contract.CodeExpired, "grant")
+	winDec, winErr := execw5.TryCheckGrantWindow(
+		want.Grant.Host == want.Issuer,
+		height,
+		leaseUntil,
+		now.Unix(), int64(now.Nanosecond()),
+		notBefore.Unix(), int64(notBefore.Nanosecond()),
+		expires.Unix(), int64(expires.Nanosecond()),
+	)
+	if eerr := mapExecErr(winDec, winErr, contract.CodeOutsideGrant, "window"); eerr != nil {
+		return zero, eerr
 	}
 	codec := v.codec
 	if codec == nil {
@@ -280,11 +264,18 @@ func (v *StandardVerifier) CheckGrant(input Input, view trust.Snapshot, want Exp
 // trusted local Checks, and returns Review only for complete conforming runs.
 func (v *StandardVerifier) ReviewRun(grant, receipt Input, view trust.Snapshot, want Expected, manifest contract.Ref, checks Checks, now time.Time) (Review, error) {
 	var zero Review
-	if checks == nil || view == nil || now.IsZero() || want.Domain != view.Domain() || want.MaxAge <= 0 || !wire.Identifier.MatchString(want.Issuer) {
-		return zero, wire.Fail(contract.CodeUntrusted, "review")
-	}
-	if len(grant.Manifest) != 0 || len(receipt.Manifest) == 0 {
-		return zero, wire.Fail(contract.CodeWrongContext, "manifest")
+	preDec, preErr := execw5.TryReviewRunPre(
+		checks != nil,
+		view != nil,
+		now.IsZero(),
+		view != nil && want.Domain == view.Domain(),
+		int64(want.MaxAge),
+		wire.Identifier.MatchString(want.Issuer),
+		len(grant.Manifest) == 0,
+		len(receipt.Manifest) == 0,
+	)
+	if eerr := mapExecErr(preDec, preErr, contract.CodeUntrusted, "review"); eerr != nil {
+		return zero, eerr
 	}
 	g := want.Grant
 	if err := ValidateGrant(g); err != nil {
@@ -338,31 +329,13 @@ func (v *StandardVerifier) ReviewRun(grant, receipt Input, view trust.Snapshot, 
 	if err != nil {
 		return zero, err
 	}
-	if gv.SignerID == rv.SignerID {
-		return zero, wire.Fail(contract.CodeUntrusted, "distinct_signers")
-	}
-	if gv.CheckedAt != rv.CheckedAt {
-		return zero, wire.Fail(contract.CodeStaleHead, "review_head")
-	}
 	var r SandboxAttestation
 	if err := wire.Decode(receipt.Body, wire.BodyLimit, &r); err != nil {
 		return zero, err
 	}
-	if r.Schema != ReceiptSchema {
-		return zero, wire.Fail(contract.CodeUnsupportedSchema, "receipt_schema")
-	}
 	var m nex.EvidenceManifest
 	if err := wire.Decode(receipt.Manifest, 1<<20, &m); err != nil {
 		return zero, err
-	}
-	if r.GrantID != gv.PacketID || r.GrantSHA256 != wire.Hash(grant.Body) || r.Host != g.Host || r.Session != g.Session || r.Attempt != g.Attempt {
-		return zero, wire.Fail(contract.CodeWrongContext, "receipt_binding")
-	}
-	if r.Reservation.Fence != g.Reservation.Fence {
-		return zero, wire.Fail(contract.CodeStaleFence, "fence")
-	}
-	if r.Reservation != g.Reservation {
-		return zero, wire.Fail(contract.CodeWrongContext, "reservation")
 	}
 	grantMatched := false
 	for _, in := range m.Inputs {
@@ -370,124 +343,104 @@ func (v *StandardVerifier) ReviewRun(grant, receipt Input, view trust.Snapshot, 
 			grantMatched = in.Ref.Digest == r.GrantSHA256 && in.Ref.Size == uint64(len(grant.Body)) && in.Ref.MediaType == "application/json"
 		}
 	}
-	if !grantMatched {
-		return zero, wire.Fail(contract.CodeWrongContext, "manifest_grant")
-	}
 	ended, endedOK := wire.Time(r.Ended)
-	if !endedOK || rv.SignedAt.Before(ended) {
-		return zero, wire.Fail(contract.CodeOutsideGrant, "ended")
+	bindDec, bindErr := execw5.TryReviewRunBindings(
+		gv.SignerID == rv.SignerID,
+		gv.CheckedAt == rv.CheckedAt,
+		r.Schema == ReceiptSchema,
+		r.GrantID == gv.PacketID && r.GrantSHA256 == wire.Hash(grant.Body) && r.Host == g.Host && r.Session == g.Session && r.Attempt == g.Attempt,
+		r.Reservation.Fence == g.Reservation.Fence,
+		r.Reservation == g.Reservation,
+		grantMatched,
+		endedOK,
+		endedOK && rv.SignedAt.Before(ended),
+	)
+	if eerr := mapExecErr(bindDec, bindErr, contract.CodeWrongContext, "receipt_binding"); eerr != nil {
+		return zero, eerr
 	}
-	if len(r.Controls) != len(g.Required) {
-		return zero, wire.Fail(contract.CodeControlMismatch, "controls_count")
+	ctrlLimit := min(len(r.Controls), 16)
+	ctrlItems := make([]execw5.ControlCheckItem, ctrlLimit)
+	for i := 0; i < ctrlLimit; i++ {
+		c := r.Controls[i]
+		var pDigestOK, pSizeOK bool
+		var pSize uint64
+		var pMedia string
+		if c.Proof != nil {
+			pDigestOK = wire.Digest.MatchString(c.Proof.SHA256)
+			pSize, pSizeOK = wire.Number(c.Proof.Size)
+			pMedia = boundedExecStr(c.Proof.MediaType, 32)
+		}
+		ctrlItems[i] = execw5.ControlCheckItem{
+			Name:           boundedExecStr(c.Name, 64),
+			State:          boundedExecStr(c.State, 32),
+			HasProof:       c.Proof != nil,
+			ProofDigestOk:  pDigestOK,
+			ProofSizeOk:    pSizeOK,
+			ProofSize:      pSize,
+			ProofMediaType: pMedia,
+		}
 	}
-	for i, c := range r.Controls {
-		if c.Name != g.Required[i] {
-			return zero, wire.Fail(contract.CodeControlMismatch, "controls_order")
-		}
-		switch c.State {
-		case "applied":
-			if c.Proof == nil {
-				return zero, wire.Fail(contract.CodeMissingProof, c.Name)
-			}
-			if err := validateControlProofRef(*c.Proof); err != nil {
-				return zero, err
-			}
-		case "failed":
-			if c.Proof != nil {
-				if err := validateControlProofRef(*c.Proof); err != nil {
-					return zero, err
-				}
-			}
-		case "unsupported", "untested":
-			if c.Proof != nil {
-				return zero, wire.Fail(contract.CodeMalformed, c.Name)
-			}
-		default:
-			return zero, wire.Fail(contract.CodeMalformed, c.Name)
-		}
+	if len(r.Controls) > 16 {
+		// Force mismatch against <= 12 required controls without trapping Seq<..., 0, 16>.
+		ctrlItems = ctrlItems[:15]
+	}
+	cDec, cErr := execw5.TryReviewRunControlsShape(ctrlItems, g.Required)
+	if eerr := mapExecErr(cDec, cErr, contract.CodeControlMismatch, "controls"); eerr != nil {
+		return zero, eerr
 	}
 	notBefore, _ := wire.Time(g.NotBefore)
 	expires, _ := wire.Time(g.Expires)
 	timeoutSec, _ := wire.Number(g.Limits.TimeoutSeconds)
-	switch r.Outcome {
-	case "denied":
-		if r.Started != "" || r.Result != nil {
-			return zero, wire.Fail(contract.CodeMalformed, "denied_fields")
-		}
-		return zero, wire.FailDetail(contract.CodeIncomplete, "outcome", "run denied")
-	case "failed", "cancelled":
-		started, ok := wire.Time(r.Started)
-		if !ok || started.Before(notBefore) || started.After(ended) {
-			return zero, wire.Fail(contract.CodeOutsideGrant, "started")
-		}
-		return zero, wire.FailDetail(contract.CodeIncomplete, "outcome", "run "+r.Outcome)
-	case "unknown":
-		return zero, wire.FailDetail(contract.CodeIncomplete, "outcome", "run unknown")
-	case "complete":
-		started, ok := wire.Time(r.Started)
-		if !ok || started.Before(notBefore) || started.After(ended) || !ended.Before(expires) {
-			return zero, wire.Fail(contract.CodeOutsideGrant, "timing")
-		}
-		if timeoutSec > uint64(math.MaxInt64/int64(time.Second)) {
-			return zero, wire.Fail(contract.CodeLimit, "timeout_seconds")
-		}
-		if ended.Sub(started) > time.Duration(timeoutSec)*time.Second {
-			return zero, wire.Fail(contract.CodeOutsideGrant, "timeout")
-		}
-		if r.Result == nil || !wire.Digest.MatchString(r.JournalHead) {
-			return zero, wire.Fail(contract.CodeIncomplete, "complete_evidence")
-		}
+	started, startedOK := wire.Time(r.Started)
+	var resMatched bool
+	if r.Result != nil {
 		resSize, resOK := wire.Number(r.Result.Size)
-		resMatched := false
 		for _, out := range m.Outputs {
 			if out.Name == "result" {
 				resMatched = resOK && out.Ref.Digest == r.Result.SHA256 && out.Ref.Size == resSize && out.Ref.MediaType == r.Result.MediaType
 			}
 		}
-		if !resMatched {
-			return zero, wire.Fail(contract.CodeWrongContext, "manifest_result")
-		}
-		for _, c := range r.Controls {
-			switch c.State {
-			case "unsupported":
-				return zero, wire.Fail(contract.CodeUnsupportedControl, c.Name)
-			case "failed", "untested":
-				return zero, wire.Fail(contract.CodeControlMismatch, c.Name)
-			case "applied":
-				if c.Proof == nil {
-					return zero, wire.Fail(contract.CodeMissingProof, c.Name)
-				}
-				if err := checks.Control(g, r, c); err != nil {
-					return zero, err
-				}
+	}
+	outDec, outErr := execw5.TryReviewRunOutcomeEval(execw5.ReviewOutcomeInput{
+		Outcome:       boundedExecStr(r.Outcome, 32),
+		StartedEmpty:  r.Started == "",
+		StartedOk:     startedOK,
+		StartedSec:    started.Unix(),
+		StartedNsec:   int64(started.Nanosecond()),
+		EndedSec:      ended.Unix(),
+		EndedNsec:     int64(ended.Nanosecond()),
+		NotBeforeSec:  notBefore.Unix(),
+		NotBeforeNsec: int64(notBefore.Nanosecond()),
+		ExpiresSec:    expires.Unix(),
+		ExpiresNsec:   int64(expires.Nanosecond()),
+		TimeoutSec:    timeoutSec,
+		MaxTimeoutSec: uint64(math.MaxInt64 / int64(time.Second)),
+		HasResult:     r.Result != nil,
+		JournalHeadOk: wire.Digest.MatchString(r.JournalHead),
+		ResultMatched: resMatched,
+	}, ctrlItems)
+	if eerr := mapExecErr(outDec, outErr, contract.CodeIncomplete, "outcome"); eerr != nil {
+		return zero, eerr
+	}
+	for _, c := range r.Controls {
+		if c.State == "applied" {
+			if err := checks.Control(g, r, c); err != nil {
+				return zero, err
 			}
 		}
-		if err := checks.Journal(g, r); err != nil {
-			return zero, err
-		}
-		if err := checks.Result(g, r); err != nil {
-			return zero, err
-		}
-		return Review{
-			GrantID:   gv.PacketID,
-			ReceiptID: rv.PacketID,
-			Outcome:   r.Outcome,
-			CheckedAt: rv.CheckedAt,
-		}, nil
-	default:
-		return zero, wire.Fail(contract.CodeMalformed, "outcome")
 	}
-}
-
-func validateControlProofRef(ref contract.Ref) error {
-	n, ok := wire.Number(ref.Size)
-	if !wire.Digest.MatchString(ref.SHA256) || !ok || n == 0 || ref.MediaType != "application/json" {
-		return wire.Fail(contract.CodeMalformed, "proof_ref")
+	if err := checks.Journal(g, r); err != nil {
+		return zero, err
 	}
-	if n > wire.BodyLimit {
-		return wire.Fail(contract.CodeLimit, "proof_ref")
+	if err := checks.Result(g, r); err != nil {
+		return zero, err
 	}
-	return nil
+	return Review{
+		GrantID:   gv.PacketID,
+		ReceiptID: rv.PacketID,
+		Outcome:   r.Outcome,
+		CheckedAt: rv.CheckedAt,
+	}, nil
 }
 
 // VerifyObservation validates a detached nexum/control-observation/v1 record
@@ -495,32 +448,45 @@ func validateControlProofRef(ref contract.Ref) error {
 // and the execution time interval [from, until].
 func VerifyObservation(raw []byte, wantGrantID, wantSession, wantName string, allowedAdapters []string, from, until time.Time, maxEvidenceBytes uint64) (Observation, error) {
 	var zero Observation
-	if !wire.Digest.MatchString(wantGrantID) || !wire.SessionID.MatchString(wantSession) || !knownControls[wantName] || len(allowedAdapters) == 0 || from.IsZero() || until.IsZero() || until.Before(from) || maxEvidenceBytes == 0 {
-		return zero, wire.Fail(contract.CodeUntrusted, "observation_expect")
+	preSpec := execw5.ObservationSpec{
+		WantGrantOk:     wire.Digest.MatchString(wantGrantID),
+		WantSessionOk:   wire.SessionID.MatchString(wantSession),
+		WantNameKnown:   knownControl(wantName),
+		AllowedLen:      int64(len(allowedAdapters)),
+		FromZero:        from.IsZero(),
+		UntilZero:       until.IsZero(),
+		UntilBeforeFrom: until.Before(from),
+		MaxEvBytes:      maxEvidenceBytes,
+	}
+	if preDec, preErr := execw5.TryVerifyObservationPre(preSpec); preErr != nil || !preDec.Ok {
+		return zero, mapExecErr(preDec, preErr, contract.CodeUntrusted, "observation_expect")
 	}
 	var obs Observation
 	if err := wire.Decode(raw, wire.BodyLimit, &obs); err != nil {
 		return zero, err
 	}
-	if obs.Schema != ObservationSchema {
-		return zero, wire.Fail(contract.CodeUnsupportedSchema, "observation_schema")
-	}
-	if obs.GrantID != wantGrantID || obs.Session != wantSession || obs.Name != wantName {
-		return zero, wire.Fail(contract.CodeWrongContext, "observation")
-	}
-	if !wire.Identifier.MatchString(obs.Adapter) || !slices.Contains(allowedAdapters, obs.Adapter) {
-		return zero, wire.Fail(contract.CodeUntrusted, "adapter")
-	}
-	at, ok := wire.Time(obs.ObservedAt)
-	if !ok || at.Before(from) || at.After(until) {
-		return zero, wire.Fail(contract.CodeOutsideGrant, "observed_at")
-	}
-	size, sizeOK := wire.Number(obs.Evidence.Size)
-	if !wire.Digest.MatchString(obs.Evidence.SHA256) || !sizeOK || size == 0 || obs.Evidence.MediaType == "" {
-		return zero, wire.Fail(contract.CodeMalformed, "evidence_ref")
-	}
-	if size > min(maxEvidenceBytes, maxObservationBytes) {
-		return zero, wire.Fail(contract.CodeLimit, "evidence_ref")
+	at, atOK := wire.Time(obs.ObservedAt)
+	evSize, evSizeOK := wire.Number(obs.Evidence.Size)
+	bodyDec, bodyErr := execw5.TryVerifyObservationBody(execw5.ObservationSpec{
+		MaxEvBytes:     maxEvidenceBytes,
+		SchemaEq:       obs.Schema == ObservationSchema,
+		BindingsEq:     obs.GrantID == wantGrantID && obs.Session == wantSession && obs.Name == wantName,
+		AdapterOk:      wire.Identifier.MatchString(obs.Adapter),
+		AdapterAllowed: slices.Contains(allowedAdapters, obs.Adapter),
+		AtOk:           atOK,
+		AtSec:          at.Unix(),
+		AtNsec:         int64(at.Nanosecond()),
+		FromSec:        from.Unix(),
+		FromNsec:       int64(from.Nanosecond()),
+		UntilSec:       until.Unix(),
+		UntilNsec:      int64(until.Nanosecond()),
+		EvDigestOk:     wire.Digest.MatchString(obs.Evidence.SHA256),
+		EvSizeOk:       evSizeOK,
+		EvSize:         evSize,
+		EvMediaEmpty:   obs.Evidence.MediaType == "",
+	})
+	if eerr := mapExecErr(bodyDec, bodyErr, contract.CodeMalformed, "observation"); eerr != nil {
+		return zero, eerr
 	}
 	return obs, nil
 }

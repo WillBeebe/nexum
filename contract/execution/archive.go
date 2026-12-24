@@ -6,6 +6,7 @@ import (
 
 	"github.com/WillBeebe/nexum/v3/contract"
 	"github.com/WillBeebe/nexum/v3/contract/attest"
+	"github.com/WillBeebe/nexum/v3/contract/internal/execw5"
 	"github.com/WillBeebe/nexum/v3/contract/internal/wire"
 	"github.com/WillBeebe/nexum/v3/contract/trust"
 	"github.com/WillBeebe/nexum/v3/nex"
@@ -28,13 +29,15 @@ func TraceArchive(grant, receipt attest.Archive, anchor trust.Anchor, pins attes
 	var zero Trace
 	g := want.Grant
 	bad := wire.Fail(contract.CodeWrongContext, "historical_run")
-	if want.Domain != anchor.Domain || g.Schema != GrantSchema || g.Host == want.Issuer || pins.SignerOperator == "" {
-		return zero, bad
-	}
-	// SignerOperator is the issuer's operator. The trusted caller must also
-	// exclude the host operator and every other interested administrator.
-	if !wire.Identifier.MatchString(operators.Host) || !wire.Identifier.MatchString(operators.Worker) {
-		return zero, wire.Fail(contract.CodeUntrusted, "host_operator")
+	preDec, preErr := execw5.TryTraceArchivePre(
+		want.Domain == anchor.Domain,
+		g.Schema == GrantSchema,
+		g.Host == want.Issuer,
+		pins.SignerOperator == "",
+		wire.Identifier.MatchString(operators.Host) && wire.Identifier.MatchString(operators.Worker),
+	)
+	if eerr := mapExecErr(preDec, preErr, contract.CodeWrongContext, "historical_run"); eerr != nil {
+		return zero, eerr
 	}
 	pins.Excluded = append([]string{operators.Host, operators.Worker}, pins.Excluded...)
 	req := attest.Expect{Domain: want.Domain, Principal: want.Issuer, Role: "grant_issuer", Scope: want.Scope, Audience: want.Audience, Kind: GrantSchema, Subject: g.Session, Attempt: &g.Attempt, MaxAge: want.MaxAge, MaxBytes: wire.BodyLimit}
@@ -88,34 +91,36 @@ func TraceArchive(grant, receipt attest.Archive, anchor trust.Anchor, pins attes
 	if !match {
 		return zero, bad
 	}
-	switch r.Outcome {
-	case "denied":
-		if r.Started != "" || r.Result != nil {
-			return zero, bad
-		}
-	case "complete", "failed", "cancelled":
-		started, ok := wire.Time(r.Started)
-		if !ok || started.Before(start) || started.Before(gv.Latest) || started.After(ended) {
-			return zero, bad
-		}
-		if r.Outcome == "complete" {
-			if !ended.Before(end) || r.Result == nil || !wire.Digest.MatchString(r.JournalHead) {
-				return zero, bad
-			}
-			size, ok := wire.Number(r.Result.Size)
-			match = false
-			for _, out := range m.Outputs {
-				if out.Name == "result" {
-					match = ok && out.Ref.Digest == r.Result.SHA256 && out.Ref.Size == size && out.Ref.MediaType == r.Result.MediaType
-				}
-			}
-			if !match {
-				return zero, bad
+	started, startedOK := wire.Time(r.Started)
+	var resMatched bool
+	if r.Result != nil {
+		size, sizeOK := wire.Number(r.Result.Size)
+		for _, out := range m.Outputs {
+			if out.Name == "result" {
+				resMatched = sizeOK && out.Ref.Digest == r.Result.SHA256 && out.Ref.Size == size && out.Ref.MediaType == r.Result.MediaType
 			}
 		}
-	case "unknown":
-	default:
-		return zero, bad
+	}
+	outDec, outErr := execw5.TryTraceArchiveOutcome(execw5.TraceArchiveOutcomeSpec{
+		Outcome:       boundedExecStr(r.Outcome, 32),
+		StartedEmpty:  r.Started == "",
+		StartedOk:     startedOK,
+		StartedSec:    started.Unix(),
+		StartedNsec:   int64(started.Nanosecond()),
+		StartSec:      start.Unix(),
+		StartNsec:     int64(start.Nanosecond()),
+		GvLatestSec:   gv.Latest.Unix(),
+		GvLatestNsec:  int64(gv.Latest.Nanosecond()),
+		EndedSec:      ended.Unix(),
+		EndedNsec:     int64(ended.Nanosecond()),
+		EndSec:        end.Unix(),
+		EndNsec:       int64(end.Nanosecond()),
+		HasResult:     r.Result != nil,
+		JournalHeadOk: wire.Digest.MatchString(r.JournalHead),
+		ResMatched:    resMatched,
+	})
+	if eerr := mapExecErr(outDec, outErr, contract.CodeWrongContext, "historical_run"); eerr != nil {
+		return zero, eerr
 	}
 	return Trace{Grant: gv, Receipt: rv, ReportedOutcome: r.Outcome}, nil
 }

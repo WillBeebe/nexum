@@ -1,0 +1,726 @@
+fari 5
+export application execw5
+
+profile
+  name "nex_execw5_v1"
+  max_loop_steps 262144
+  max_alloc_bytes 67108864
+  max_call_depth 32
+end
+
+export record ExecDecision
+  ok: Bool
+  code: Utf8<0, 32>
+  field: Utf8<0, 64>
+  detail: Utf8<0, 64>
+end
+
+export record ModelItem
+  id_valid: Bool
+  id: Utf8<0, 256>
+  tok_ok: Bool
+  tok: UInt64
+  usd_ok: Bool
+  usd: UInt64
+end
+
+export record MountItem
+  kind: Utf8<0, 32>
+  access: Utf8<0, 32>
+  path_len: Int64
+  path: Utf8<0, 1025>
+end
+
+export record GrantLimitsSpec
+  pos_nums_ok: Bool
+  spend_ok: Bool
+  egress: Utf8<0, 32>
+  models_nonnil: Bool
+  models_count: Int64
+  models: Seq<ModelItem, 0, 65>
+  mounts_nonnil: Bool
+  mounts_count: Int64
+  mounts: Seq<MountItem, 0, 129>
+  tools_nonnil: Bool
+  tools_count: Int64
+  tools_valid: Bool
+  tools: Seq<Utf8<0, 256>, 0, 65>
+  regions_nonnil: Bool
+  regions_count: Int64
+  regions_valid: Bool
+  regions: Seq<Utf8<0, 256>, 0, 65>
+  env_nonnil: Bool
+  env_count: Int64
+  env_valid: Bool
+  env_allowlist: Seq<Utf8<0, 256>, 0, 65>
+end
+
+export record GrantSpec
+  schema_eq: Bool
+  ids_valid: Bool
+  gen_ok: Bool
+  lease_ok: Bool
+  lease_val: UInt64
+  digests_valid: Bool
+  rev_ok: Bool
+  rev_val: UInt64
+  fence_ok: Bool
+  fence_val: UInt64
+  session_ok: Bool
+  nb_ok: Bool
+  exp_ok: Bool
+  nb_sec: Int64
+  nb_nsec: Int64
+  exp_sec: Int64
+  exp_nsec: Int64
+  limits: GrantLimitsSpec
+  required_count: Int64
+  required: Seq<Utf8<0, 64>, 0, 13>
+end
+
+export record ControlCheckItem
+  name: Utf8<0, 64>
+  state: Utf8<0, 32>
+  has_proof: Bool
+  proof_digest_ok: Bool
+  proof_size_ok: Bool
+  proof_size: UInt64
+  proof_media_type: Utf8<0, 32>
+end
+
+export record ReviewOutcomeInput
+  outcome: Utf8<0, 32>
+  started_empty: Bool
+  started_ok: Bool
+  started_sec: Int64
+  started_nsec: Int64
+  ended_sec: Int64
+  ended_nsec: Int64
+  not_before_sec: Int64
+  not_before_nsec: Int64
+  expires_sec: Int64
+  expires_nsec: Int64
+  timeout_sec: UInt64
+  max_timeout_sec: UInt64
+  has_result: Bool
+  journal_head_ok: Bool
+  result_matched: Bool
+end
+
+export record ObservationSpec
+  want_grant_ok: Bool
+  want_session_ok: Bool
+  want_name_known: Bool
+  allowed_len: Int64
+  from_zero: Bool
+  until_zero: Bool
+  until_before_from: Bool
+  max_ev_bytes: UInt64
+  schema_eq: Bool
+  bindings_eq: Bool
+  adapter_ok: Bool
+  adapter_allowed: Bool
+  at_ok: Bool
+  at_sec: Int64
+  at_nsec: Int64
+  from_sec: Int64
+  from_nsec: Int64
+  until_sec: Int64
+  until_nsec: Int64
+  ev_digest_ok: Bool
+  ev_size_ok: Bool
+  ev_size: UInt64
+  ev_media_empty: Bool
+end
+
+export record TraceArchiveOutcomeSpec
+  outcome: Utf8<0, 32>
+  started_empty: Bool
+  started_ok: Bool
+  started_sec: Int64
+  started_nsec: Int64
+  start_sec: Int64
+  start_nsec: Int64
+  gv_latest_sec: Int64
+  gv_latest_nsec: Int64
+  ended_sec: Int64
+  ended_nsec: Int64
+  end_sec: Int64
+  end_nsec: Int64
+  has_result: Bool
+  journal_head_ok: Bool
+  res_matched: Bool
+end
+
+pure fn ok_edec() -> ExecDecision
+  ExecDecision { ok: true, code: "", field: "", detail: "" }
+end
+
+pure fn err_edec(code: Utf8<0, 32>, field: Utf8<0, 64>) -> ExecDecision
+  ExecDecision { ok: false, code: code, field: field, detail: "" }
+end
+
+pure fn err_edec_detail(code: Utf8<0, 32>, field: Utf8<0, 64>, detail: Utf8<0, 64>) -> ExecDecision
+  ExecDecision { ok: false, code: code, field: field, detail: detail }
+end
+
+export pure fn compare_instants(a_sec: Int64, a_nsec: Int64, b_sec: Int64, b_nsec: Int64) -> Int8
+  if a_sec < b_sec then
+    -1i8
+  else
+    if a_sec > b_sec then
+      1i8
+    else
+      if a_nsec < b_nsec then -1i8 else if a_nsec > b_nsec then 1i8 else 0i8 end end
+    end
+  end
+end
+
+export pure fn known_control(name: Utf8<0, 64>) -> Bool
+  name.eq("budget") || name.eq("cpu") || name.eq("egress") || name.eq("environment") || name.eq("files") || name.eq("memory") || name.eq("models") || name.eq("mounts") || name.eq("observer") || name.eq("region") || name.eq("timeout") || name.eq("tools")
+end
+
+export pure fn validate_mount_path(raw_len: Int64, p: Utf8<0, 1025>) -> ExecDecision
+  if raw_len <= 0i64 || raw_len > 1024i64 || raw_len != (p.byte_len() as Int64) then
+    return err_edec("malformed", "mount_path")
+  end
+  let n: UInt64 = (raw_len as UInt64)
+  if p.byte_at(0u64).unwrap_or(0u8) == 47u8 || p.byte_at(n - 1u64).unwrap_or(0u8) == 47u8 then
+    return err_edec("malformed", "mount_path")
+  end
+  # Scan bytes: reject <0x20, 0x7f, '\', count '/' segments, reject empty / '.' / '..'.
+  let scan: (Bool, Utf8<0, 64>, Int64) = repeat max_iters 1026 with i: UInt64 = 0u64, segs: Int64 = 1i64, seg_start: UInt64 = 0u64
+    if i >= n then
+      let slen: UInt64 = n - seg_start
+      if slen == 0u64 then
+        break (false, "mount_segment", segs)
+      end
+      if slen == 1u64 && p.byte_at(seg_start).unwrap_or(0u8) == 46u8 then
+        break (false, "mount_segment", segs)
+      end
+      if slen == 2u64 && p.byte_at(seg_start).unwrap_or(0u8) == 46u8 && p.byte_at(seg_start + 1u64).unwrap_or(0u8) == 46u8 then
+        break (false, "mount_segment", segs)
+      end
+      break (true, "", segs)
+    end
+    let c: UInt8 = p.byte_at(i).unwrap_or(0u8)
+    if c < 0x20u8 || c == 0x7Fu8 || c == 92u8 then
+      break (false, "mount_path", segs)
+    end
+    if c == 47u8 then
+      let slen: UInt64 = i - seg_start
+      if slen == 0u64 then
+        break (false, "mount_segment", segs)
+      end
+      if slen == 1u64 && p.byte_at(seg_start).unwrap_or(0u8) == 46u8 then
+        break (false, "mount_segment", segs)
+      end
+      if slen == 2u64 && p.byte_at(seg_start).unwrap_or(0u8) == 46u8 && p.byte_at(seg_start + 1u64).unwrap_or(0u8) == 46u8 then
+        break (false, "mount_segment", segs)
+      end
+      let nsegs: Int64 = segs + 1i64
+      if nsegs > 64i64 then
+        break (false, "mount_segments", nsegs)
+      end
+      continue(i + 1u64, nsegs, i + 1u64)
+    end
+    continue(i + 1u64, segs, seg_start)
+  end
+  if !scan.0 then
+    if scan.1.eq("mount_segments") then
+      return err_edec("limit", "mount_segments")
+    end
+    return err_edec("malformed", scan.1)
+  end
+  ok_edec()
+end
+
+pure fn validate_sorted_list_64(nonnil: Bool, count: Int64, all_valid: Bool, items: Seq<Utf8<0, 256>, 0, 65>, field: Utf8<0, 32>) -> ExecDecision
+  if !nonnil then
+    return err_edec("malformed", "limits_null")
+  end
+  if count < 0i64 || count > 64i64 || items.len() > 64u64 then
+    return err_edec("limit", field)
+  end
+  if !all_valid then
+    return err_edec("malformed", field)
+  end
+  let n: UInt64 = items.len()
+  repeat max_iters 66 with i: UInt64 = 0u64, last: Utf8<0, 256> = ""
+    if i >= n then
+      break ok_edec()
+    end
+    let x: Utf8<0, 256> = items.get(i).unwrap_or("")
+    if x <= last then
+      break err_edec("malformed", field)
+    end
+    continue(i + 1u64, x)
+  end
+end
+
+pure fn empty_model() -> ModelItem
+  ModelItem { id_valid: false, id: "", tok_ok: false, tok: 0u64, usd_ok: false, usd: 0u64 }
+end
+
+pure fn empty_mount() -> MountItem
+  MountItem { kind: "", access: "", path_len: 0i64, path: "" }
+end
+
+pure fn is_strict_mount_prefix(a: Utf8<0, 1025>, b: Utf8<0, 1025>) -> Bool
+  let la: UInt64 = a.byte_len()
+  let lb: UInt64 = b.byte_len()
+  la > 0u64 && la < lb && b.starts_with(a) && b.byte_at(la).unwrap_or(0u8) == 47u8
+end
+
+export pure fn validate_limits(lim: GrantLimitsSpec) -> ExecDecision
+  if !lim.pos_nums_ok then
+    return err_edec("malformed", "limits")
+  end
+  if !lim.spend_ok then
+    return err_edec("malformed", "spend_usd_micros")
+  end
+  if !lim.egress.eq("deny") && !lim.egress.eq("allowlist") then
+    return err_edec("malformed", "egress")
+  end
+  if !lim.models_nonnil || !lim.mounts_nonnil || !lim.tools_nonnil || !lim.regions_nonnil || !lim.env_nonnil then
+    return err_edec("malformed", "limits_null")
+  end
+  if lim.models_count < 0i64 || lim.models_count > 64i64 || lim.models.len() > 64u64 then
+    return err_edec("limit", "models")
+  end
+  let mod_len: UInt64 = lim.models.len()
+  let mod_res: ExecDecision = repeat max_iters 66 with i: UInt64 = 0u64, last: Utf8<0, 256> = ""
+    if i >= mod_len then
+      break ok_edec()
+    end
+    let m: ModelItem = lim.models.get(i).unwrap_or(empty_model())
+    if !m.id_valid || m.id <= last || !m.tok_ok || m.tok == 0u64 || !m.usd_ok || m.usd == 0u64 then
+      break err_edec("malformed", "models")
+    end
+    continue(i + 1u64, m.id)
+  end
+  if !mod_res.ok then
+    return mod_res
+  end
+
+  if lim.mounts_count < 0i64 || lim.mounts_count > 128i64 || lim.mounts.len() > 128u64 then
+    return err_edec("limit", "mounts")
+  end
+  let mnt_len: UInt64 = lim.mounts.len()
+  let mnt_res: ExecDecision = repeat max_iters 130 with i: UInt64 = 0u64, last: Utf8<0, 1025> = ""
+    if i >= mnt_len then
+      break ok_edec()
+    end
+    let m: MountItem = lim.mounts.get(i).unwrap_or(empty_mount())
+    if (!m.kind.eq("file") && !m.kind.eq("directory") && !m.kind.eq("repo")) || (!m.access.eq("read") && !m.access.eq("read_write")) then
+      break err_edec("malformed", "mount")
+    end
+    let p_res: ExecDecision = validate_mount_path(m.path_len, m.path)
+    if !p_res.ok then
+      break p_res
+    end
+    if m.path <= last then
+      break err_edec("malformed", "mount_order")
+    end
+    continue(i + 1u64, m.path)
+  end
+  if !mnt_res.ok then
+    return mnt_res
+  end
+
+  let ov_res: ExecDecision = repeat max_iters 130 with i: UInt64 = 0u64
+    if i >= mnt_len then
+      break ok_edec()
+    end
+    let pi: Utf8<0, 1025> = lim.mounts.get(i).unwrap_or(empty_mount()).path
+    let inner: ExecDecision = repeat max_iters 130 with j: UInt64 = i + 1u64
+      if j >= mnt_len then
+        break ok_edec()
+      end
+      let pj: Utf8<0, 1025> = lim.mounts.get(j).unwrap_or(empty_mount()).path
+      if is_strict_mount_prefix(pi, pj) || is_strict_mount_prefix(pj, pi) then
+        break err_edec("malformed", "mount_overlap")
+      end
+      continue(j + 1u64)
+    end
+    if !inner.ok then
+      break inner
+    end
+    continue(i + 1u64)
+  end
+  if !ov_res.ok then
+    return ov_res
+  end
+
+  let t_res: ExecDecision = validate_sorted_list_64(lim.tools_nonnil, lim.tools_count, lim.tools_valid, lim.tools, "tools")
+  if !t_res.ok then
+    return t_res
+  end
+  let r_res: ExecDecision = validate_sorted_list_64(lim.regions_nonnil, lim.regions_count, lim.regions_valid, lim.regions, "regions")
+  if !r_res.ok then
+    return r_res
+  end
+  validate_sorted_list_64(lim.env_nonnil, lim.env_count, lim.env_valid, lim.env_allowlist, "env_allowlist")
+end
+
+export pure fn validate_grant(g: GrantSpec) -> ExecDecision
+  if !g.schema_eq then
+    return err_edec("unsupported_schema", "schema")
+  end
+  if !g.ids_valid then
+    return err_edec("malformed", "grant_identifier")
+  end
+  if !g.gen_ok then
+    return err_edec("malformed", "generation")
+  end
+  if !g.lease_ok || g.lease_val == 0u64 then
+    return err_edec("malformed", "lease_until_height")
+  end
+  if !g.digests_valid then
+    return err_edec("malformed", "grant_digest")
+  end
+  if !g.rev_ok || g.rev_val == 0u64 then
+    return err_edec("malformed", "revision")
+  end
+  if !g.fence_ok || g.fence_val == 0u64 then
+    return err_edec("malformed", "fence")
+  end
+  if !g.session_ok then
+    return err_edec("malformed", "session")
+  end
+  if !g.nb_ok || !g.exp_ok || compare_instants(g.nb_sec, g.nb_nsec, g.exp_sec, g.exp_nsec) >= 0i8 then
+    return err_edec("malformed", "window")
+  end
+  let lim_res: ExecDecision = validate_limits(g.limits)
+  if !lim_res.ok then
+    return lim_res
+  end
+  if g.required_count <= 0i64 || g.required_count > 12i64 || g.required.len() == 0u64 || g.required.len() > 12u64 then
+    return err_edec("malformed", "required")
+  end
+  let rlen: UInt64 = g.required.len()
+  repeat max_iters 14 with i: UInt64 = 0u64, last: Utf8<0, 64> = ""
+    if i >= rlen then
+      break ok_edec()
+    end
+    let name: Utf8<0, 64> = g.required.get(i).unwrap_or("")
+    if !known_control(name) || name <= last then
+      break err_edec("malformed", "required")
+    end
+    continue(i + 1u64, name)
+  end
+end
+
+export pure fn check_grant_pre(
+  has_view: Bool,
+  now_zero: Bool,
+  domain_eq: Bool,
+  max_age_ns: Int64,
+  issuer_ok: Bool,
+  extra_manifest: Bool
+) -> ExecDecision
+  if !has_view || now_zero || !domain_eq || max_age_ns <= 0i64 || !issuer_ok then
+    return err_edec("untrusted", "expected")
+  end
+  if extra_manifest then
+    return err_edec("wrong_context", "extra_manifest")
+  end
+  ok_edec()
+end
+
+export pure fn check_grant_window(
+  host_eq_issuer: Bool,
+  height: UInt64,
+  lease_until: UInt64,
+  now_sec: Int64,
+  now_nsec: Int64,
+  nb_sec: Int64,
+  nb_nsec: Int64,
+  exp_sec: Int64,
+  exp_nsec: Int64
+) -> ExecDecision
+  if host_eq_issuer then
+    return err_edec("wrong_context", "issuer_host")
+  end
+  if height >= lease_until then
+    return err_edec("stale_lease", "lease_until_height")
+  end
+  if compare_instants(now_sec, now_nsec, nb_sec, nb_nsec) < 0i8 then
+    return err_edec("outside_grant", "not_before")
+  end
+  if compare_instants(now_sec, now_nsec, exp_sec, exp_nsec) >= 0i8 then
+    return err_edec("expired", "grant")
+  end
+  ok_edec()
+end
+
+export pure fn validate_control_proof_ref(digest_ok: Bool, size_ok: Bool, size_val: UInt64, media_type_len: Int64, media_type: Utf8<0, 32>) -> ExecDecision
+  if !digest_ok || !size_ok || size_val == 0u64 || media_type_len != 16i64 || !media_type.eq("application/json") then
+    return err_edec("malformed", "proof_ref")
+  end
+  if size_val > 65536u64 then
+    return err_edec("limit", "proof_ref")
+  end
+  ok_edec()
+end
+
+export pure fn review_run_pre(
+  has_checks: Bool,
+  has_view: Bool,
+  now_zero: Bool,
+  domain_eq: Bool,
+  max_age_ns: Int64,
+  issuer_ok: Bool,
+  grant_manifest_empty: Bool,
+  receipt_manifest_empty: Bool
+) -> ExecDecision
+  if !has_checks || !has_view || now_zero || !domain_eq || max_age_ns <= 0i64 || !issuer_ok then
+    return err_edec("untrusted", "review")
+  end
+  if !grant_manifest_empty || receipt_manifest_empty then
+    return err_edec("wrong_context", "manifest")
+  end
+  ok_edec()
+end
+
+export pure fn review_run_bindings(
+  same_signer: Bool,
+  same_checked_at: Bool,
+  receipt_schema_eq: Bool,
+  binding_eq: Bool,
+  fence_eq: Bool,
+  reservation_eq: Bool,
+  manifest_grant_ok: Bool,
+  ended_ok: Bool,
+  signed_before_ended: Bool
+) -> ExecDecision
+  if same_signer then
+    return err_edec("untrusted", "distinct_signers")
+  end
+  if !same_checked_at then
+    return err_edec("stale_head", "review_head")
+  end
+  if !receipt_schema_eq then
+    return err_edec("unsupported_schema", "receipt_schema")
+  end
+  if !binding_eq then
+    return err_edec("wrong_context", "receipt_binding")
+  end
+  if !fence_eq then
+    return err_edec("stale_fence", "fence")
+  end
+  if !reservation_eq then
+    return err_edec("wrong_context", "reservation")
+  end
+  if !manifest_grant_ok then
+    return err_edec("wrong_context", "manifest_grant")
+  end
+  if !ended_ok || signed_before_ended then
+    return err_edec("outside_grant", "ended")
+  end
+  ok_edec()
+end
+
+pure fn empty_ctrl() -> ControlCheckItem
+  ControlCheckItem { name: "", state: "", has_proof: false, proof_digest_ok: false, proof_size_ok: false, proof_size: 0u64, proof_media_type: "" }
+end
+
+pure fn check_control_item(c: ControlCheckItem, req_name: Utf8<0, 64>) -> ExecDecision
+  if !c.name.eq(req_name) then
+    return err_edec("control_mismatch", "controls_order")
+  end
+  if c.state.eq("applied") then
+    if !c.has_proof then
+      return err_edec("missing_proof", c.name)
+    end
+    return validate_control_proof_ref(c.proof_digest_ok, c.proof_size_ok, c.proof_size, (c.proof_media_type.byte_len() as Int64), c.proof_media_type)
+  end
+  if c.state.eq("failed") then
+    if c.has_proof then
+      return validate_control_proof_ref(c.proof_digest_ok, c.proof_size_ok, c.proof_size, (c.proof_media_type.byte_len() as Int64), c.proof_media_type)
+    end
+    return ok_edec()
+  end
+  if c.state.eq("unsupported") || c.state.eq("untested") then
+    if c.has_proof then
+      return err_edec("malformed", c.name)
+    end
+    return ok_edec()
+  end
+  err_edec("malformed", c.name)
+end
+
+export pure fn review_run_controls_shape(controls: Seq<ControlCheckItem, 0, 16>, required: Seq<Utf8<0, 64>, 0, 13>) -> ExecDecision
+  let clen: UInt64 = controls.len()
+  let rlen: UInt64 = required.len()
+  if clen != rlen then
+    return err_edec("control_mismatch", "controls_count")
+  end
+  repeat max_iters 15 with i: UInt64 = 0u64
+    if i >= clen then
+      break ok_edec()
+    end
+    let res: ExecDecision = check_control_item(controls.get(i).unwrap_or(empty_ctrl()), required.get(i).unwrap_or(""))
+    if !res.ok then
+      break res
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn review_run_outcome_eval(inp: ReviewOutcomeInput, controls: Seq<ControlCheckItem, 0, 16>) -> ExecDecision
+  if inp.outcome.eq("denied") then
+    if !inp.started_empty || inp.has_result then
+      return err_edec("malformed", "denied_fields")
+    end
+    return err_edec_detail("incomplete", "outcome", "run denied")
+  end
+  if inp.outcome.eq("failed") || inp.outcome.eq("cancelled") then
+    if !inp.started_ok || compare_instants(inp.started_sec, inp.started_nsec, inp.not_before_sec, inp.not_before_nsec) < 0i8 || compare_instants(inp.started_sec, inp.started_nsec, inp.ended_sec, inp.ended_nsec) > 0i8 then
+      return err_edec("outside_grant", "started")
+    end
+    if inp.outcome.eq("failed") then
+      return err_edec_detail("incomplete", "outcome", "run failed")
+    end
+    return err_edec_detail("incomplete", "outcome", "run cancelled")
+  end
+  if inp.outcome.eq("unknown") then
+    return err_edec_detail("incomplete", "outcome", "run unknown")
+  end
+  if inp.outcome.eq("complete") then
+    if !inp.started_ok || compare_instants(inp.started_sec, inp.started_nsec, inp.not_before_sec, inp.not_before_nsec) < 0i8 || compare_instants(inp.started_sec, inp.started_nsec, inp.ended_sec, inp.ended_nsec) > 0i8 || compare_instants(inp.ended_sec, inp.ended_nsec, inp.expires_sec, inp.expires_nsec) >= 0i8 then
+      return err_edec("outside_grant", "timing")
+    end
+    if inp.timeout_sec > inp.max_timeout_sec then
+      return err_edec("limit", "timeout_seconds")
+    end
+    # Check ended - started > timeout_sec seconds cleanly without Int64 nanosecond overflow.
+    let dur_sec: Int64 = inp.ended_sec - inp.started_sec
+    let dur_nsec: Int64 = inp.ended_nsec - inp.started_nsec
+    let ts_i64: Int64 = (inp.timeout_sec as Int64)
+    let over_timeout: Bool = if dur_sec > ts_i64 then true else if dur_sec == ts_i64 && dur_nsec > 0i64 then true else false end end
+    if over_timeout then
+      return err_edec("outside_grant", "timeout")
+    end
+    if !inp.has_result || !inp.journal_head_ok then
+      return err_edec("incomplete", "complete_evidence")
+    end
+    if !inp.result_matched then
+      return err_edec("wrong_context", "manifest_result")
+    end
+    let clen: UInt64 = controls.len()
+    return repeat max_iters 15 with i: UInt64 = 0u64
+      if i >= clen then
+        break ok_edec()
+      end
+      let c: ControlCheckItem = controls.get(i).unwrap_or(empty_ctrl())
+      if c.state.eq("unsupported") then
+        break err_edec("unsupported_control", c.name)
+      end
+      if c.state.eq("failed") || c.state.eq("untested") then
+        break err_edec("control_mismatch", c.name)
+      end
+      if c.state.eq("applied") && !c.has_proof then
+        break err_edec("missing_proof", c.name)
+      end
+      continue(i + 1u64)
+    end
+  end
+  err_edec("malformed", "outcome")
+end
+
+export pure fn verify_observation_pre(s: ObservationSpec) -> ExecDecision
+  if !s.want_grant_ok || !s.want_session_ok || !s.want_name_known || s.allowed_len <= 0i64 || s.from_zero || s.until_zero || s.until_before_from || s.max_ev_bytes == 0u64 then
+    err_edec("untrusted", "observation_expect")
+  else
+    ok_edec()
+  end
+end
+
+export pure fn verify_observation_body(s: ObservationSpec) -> ExecDecision
+  if !s.schema_eq then
+    return err_edec("unsupported_schema", "observation_schema")
+  end
+  if !s.bindings_eq then
+    return err_edec("wrong_context", "observation")
+  end
+  if !s.adapter_ok || !s.adapter_allowed then
+    return err_edec("untrusted", "adapter")
+  end
+  if !s.at_ok || compare_instants(s.at_sec, s.at_nsec, s.from_sec, s.from_nsec) < 0i8 || compare_instants(s.at_sec, s.at_nsec, s.until_sec, s.until_nsec) > 0i8 then
+    return err_edec("outside_grant", "observed_at")
+  end
+  if !s.ev_digest_ok || !s.ev_size_ok || s.ev_size == 0u64 || s.ev_media_empty then
+    return err_edec("malformed", "evidence_ref")
+  end
+  let cap_ev: UInt64 = if s.max_ev_bytes < 67108864u64 then s.max_ev_bytes else 67108864u64 end
+  if s.ev_size > cap_ev then
+    return err_edec("limit", "evidence_ref")
+  end
+  ok_edec()
+end
+
+export pure fn trace_archive_pre(domain_eq: Bool, schema_eq: Bool, host_eq_issuer: Bool, signer_op_empty: Bool, ops_valid: Bool) -> ExecDecision
+  if !domain_eq || !schema_eq || host_eq_issuer || signer_op_empty then
+    return err_edec("wrong_context", "historical_run")
+  end
+  if !ops_valid then
+    return err_edec("untrusted", "host_operator")
+  end
+  ok_edec()
+end
+
+export pure fn trace_archive_outcome(s: TraceArchiveOutcomeSpec) -> ExecDecision
+  if s.outcome.eq("denied") then
+    if !s.started_empty || s.has_result then
+      return err_edec("wrong_context", "historical_run")
+    end
+    return ok_edec()
+  end
+  if s.outcome.eq("complete") || s.outcome.eq("failed") || s.outcome.eq("cancelled") then
+    if !s.started_ok || compare_instants(s.started_sec, s.started_nsec, s.start_sec, s.start_nsec) < 0i8 || compare_instants(s.started_sec, s.started_nsec, s.gv_latest_sec, s.gv_latest_nsec) < 0i8 || compare_instants(s.started_sec, s.started_nsec, s.ended_sec, s.ended_nsec) > 0i8 then
+      return err_edec("wrong_context", "historical_run")
+    end
+    if s.outcome.eq("complete") then
+      if compare_instants(s.ended_sec, s.ended_nsec, s.end_sec, s.end_nsec) >= 0i8 || !s.has_result || !s.journal_head_ok || !s.res_matched then
+        return err_edec("wrong_context", "historical_run")
+      end
+    end
+    return ok_edec()
+  end
+  if s.outcome.eq("unknown") then
+    return ok_edec()
+  end
+  err_edec("wrong_context", "historical_run")
+end
+
+export pure fn prop_mount_path_len_bounds(raw_len: Int64) -> Bool
+  let ok_res: ExecDecision = validate_mount_path(raw_len, if raw_len == 3i64 then "a/b" else "a" end)
+  if raw_len <= 0i64 || raw_len > 1024i64 then
+    !ok_res.ok
+  else
+    if raw_len == 1i64 || raw_len == 3i64 then ok_res.ok else !ok_res.ok end
+  end
+end
+
+export pure fn sample_execw5_lifecycle(_seed: Int64) -> Bool
+  let m_ok: Bool = validate_mount_path(14i64, "src/input.json").ok
+  let m_dotdot: Bool = validate_mount_path(9i64, "a/../test").field.eq("mount_segment")
+  let ov_bad: Bool = validate_limits(GrantLimitsSpec {
+    pos_nums_ok: true, spend_ok: true, egress: "deny",
+    models_nonnil: true, models_count: 0i64, models: [],
+    mounts_nonnil: true, mounts_count: 2i64,
+    mounts: [
+      MountItem { kind: "directory", access: "read", path_len: 3i64, path: "src" },
+      MountItem { kind: "file", access: "read", path_len: 9i64, path: "src/a.txt" }
+    ],
+    tools_nonnil: true, tools_count: 0i64, tools_valid: true, tools: [],
+    regions_nonnil: true, regions_count: 0i64, regions_valid: true, regions: [],
+    env_nonnil: true, env_count: 0i64, env_valid: true, env_allowlist: []
+  }).field.eq("mount_overlap")
+  let ctrls_ok: Bool = review_run_controls_shape(
+    [ControlCheckItem { name: "budget", state: "applied", has_proof: true, proof_digest_ok: true, proof_size_ok: true, proof_size: 128u64, proof_media_type: "application/json" }],
+    ["budget"]
+  ).ok
+  m_ok && m_dotdot && ov_bad && ctrls_ok
+end

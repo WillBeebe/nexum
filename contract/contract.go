@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 
+	"github.com/WillBeebe/nexum/v3/contract/internal/contractw5"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 
@@ -55,11 +56,14 @@ type LocalSigner struct {
 // copy of its key bytes.
 func NewLocalSigner(id nex.Identity) (*LocalSigner, error) {
 	pub, err := id.Public()
-	if err != nil {
-		return nil, &Failure{Code: CodeUntrusted, Field: "signer", Detail: "invalid local identity"}
-	}
-	if err := pub.Validate(); err != nil {
-		return nil, &Failure{Code: CodeUntrusted, Field: "signer", Detail: "invalid signer public key"}
+	pubValid := err == nil && pub.Validate() == nil
+	dec, werr := contractw5.TryValidateLocalSignerNew(err == nil, pubValid)
+	if werr != nil || !dec.Ok {
+		detail := "invalid local identity"
+		if err == nil && !pubValid {
+			detail = "invalid signer public key"
+		}
+		return nil, &Failure{Code: CodeUntrusted, Field: "signer", Detail: detail}
 	}
 	return &LocalSigner{
 		id: nex.Identity{
@@ -87,16 +91,18 @@ func (s *LocalSigner) Public() (nex.Public, error) {
 // SignPacket signs req after checking context cancellation and author binding.
 func (s *LocalSigner) SignPacket(ctx context.Context, req nex.SignedPacket) (nex.SignedPacket, error) {
 	var zero nex.SignedPacket
-	if s == nil {
-		return zero, &Failure{Code: CodeUntrusted, Field: "signer", Detail: "nil signer"}
-	}
-	if ctx != nil {
+	if s != nil && ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
 	}
-	if req.AuthorID != "" && req.AuthorID != s.pub.ID() {
-		return zero, &Failure{Code: CodeBadPacket, Field: "author_id", Detail: "signer identity mismatch"}
+	authorMatch := s != nil && req.AuthorID == s.pub.ID()
+	dec, werr := contractw5.TryValidateLocalSignerSign(s != nil, req.AuthorID == "", authorMatch)
+	if werr != nil || !dec.Ok {
+		if dec.Code == CodeBadPacket {
+			return zero, &Failure{Code: CodeBadPacket, Field: "author_id", Detail: "signer identity mismatch"}
+		}
+		return zero, &Failure{Code: CodeUntrusted, Field: "signer", Detail: "nil signer"}
 	}
 	return nex.SignPacket(s.id, req)
 }

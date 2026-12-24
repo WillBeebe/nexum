@@ -1,0 +1,656 @@
+fari 5
+export application eventw5
+
+profile
+  name "nex_eventw5_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 134217728
+  max_call_depth 32
+end
+
+export record AttrCheckEntry
+  key_len: Int64
+  key: Utf8<0, 128>
+  val_len: Int64
+  val_bytes: Seq<UInt8, 0, 260>
+end
+
+export record MetricKeyEntry
+  key_len: Int64
+  key: Utf8<0, 128>
+end
+
+export record RecordValidationInput
+  attrs_count: Int64
+  metrics_count: Int64
+  component_len: Int64
+  component: Utf8<0, 128>
+  kind_len: Int64
+  kind: Utf8<0, 128>
+  action_len: Int64
+  action: Utf8<0, 128>
+  outcome_len: Int64
+  outcome: Utf8<0, 128>
+  codify_target_len: Int64
+  codify_target: Utf8<0, 128>
+  origin_len: Int64
+  origin: Utf8<0, 128>
+  subject_digest_len: Int64
+  subject_digest: Utf8<0, 128>
+  policy_digest_len: Int64
+  policy_digest: Utf8<0, 128>
+  prev_digest_len: Int64
+  prev_digest: Utf8<0, 128>
+  observed_at_unix_ms: Int64
+  count: Int64
+  attrs: Seq<AttrCheckEntry, 0, 17>
+  metrics: Seq<MetricKeyEntry, 0, 17>
+end
+
+export record EventDecision
+  ok: Bool
+  err_code: Utf8<0, 32>
+  key: Utf8<0, 128>
+  actual: Int64
+  limit: Int64
+end
+
+export record ChainStepInput
+  idx: Int64
+  env_ok: Bool
+  has_pin: Bool
+  author_matches: Bool
+  seq: UInt64
+  prev_digest_len: Int64
+  prev_digest: Utf8<0, 128>
+  prev_seq: UInt64
+  expected_prev_digest: Utf8<0, 128>
+end
+
+export record FromReceiptMetaInput
+  observed_at_unix_ms: Int64
+  action_len: Int64
+  action_empty: Bool
+  outcome_empty: Bool
+  has_valid_subject: Bool
+  has_valid_prev_hash: Bool
+  actor_key_len: Int64
+  actor_sig_len: Int64
+  receipt_seq: UInt64
+  receipt_at_zero: Bool
+end
+
+export record FromReceiptMetaPlan
+  observed_at_unix_ms: Int64
+  use_receipt_action: Bool
+  include_outcome: Bool
+  use_receipt_subject: Bool
+  include_prev_hash: Bool
+  include_actor_key_digest: Bool
+  include_receipt_signed: Bool
+  include_receipt_seq: Bool
+  include_receipt_at: Bool
+end
+
+pure fn ok_dec() -> EventDecision
+  EventDecision { ok: true, err_code: "", key: "", actual: 0i64, limit: 0i64 }
+end
+
+pure fn err_dec(code: Utf8<0, 32>, key: Utf8<0, 128>, actual: Int64, limit: Int64) -> EventDecision
+  EventDecision { ok: false, err_code: code, key: key, actual: actual, limit: limit }
+end
+
+export pure fn is_lower_alnum(b: UInt8) -> Bool
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+end
+
+export pure fn is_token_byte(b: UInt8) -> Bool
+  is_lower_alnum(b) || b == 95u8 || b == 46u8 || b == 58u8 || b == 47u8 || b == 45u8
+end
+
+export pure fn is_token(raw_len: Int64, s: Utf8<0, 128>) -> Bool
+  if raw_len <= 0i64 || raw_len > 96i64 || raw_len != (s.byte_len() as Int64) then
+    return false
+  end
+  if !is_lower_alnum(s.byte_at(0u64).unwrap_or(0u8)) then
+    return false
+  end
+  let n: UInt64 = (raw_len as UInt64)
+  repeat max_iters 98 with i: UInt64 = 1u64
+    if i >= n then
+      break true
+    end
+    if !is_token_byte(s.byte_at(i).unwrap_or(0u8)) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn is_digest(raw_len: Int64, s: Utf8<0, 128>) -> Bool
+  if raw_len != 64i64 || s.byte_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= 64u64 then
+      break true
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+# utf8_step_attr decodes one UTF-8 scalar from b at offset i (matching Go's utf8.DecodeRune).
+# Returns (valid, codepoint, next_i). On invalid UTF-8, next_i = i + 1 and codepoint = 0xFFFD.
+pure fn utf8_step_260(b: Seq<UInt8, 0, 260>, i: UInt64, n: UInt64) -> (Bool, UInt32, UInt64)
+  let b0: UInt8 = b.get(i).unwrap_or(0u8)
+  if b0 < 0x80u8 then
+    return (true, (b0 as UInt32), i + 1u64)
+  end
+  if b0 >= 0xC2u8 && b0 <= 0xDFu8 then
+    if i + 1u64 >= n then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let b1: UInt8 = b.get(i + 1u64).unwrap_or(0u8)
+    if b1 < 0x80u8 || b1 > 0xBFu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let cp: UInt32 = (((b0 & 0x1Fu8) as UInt32) << 6u32) | ((b1 & 0x3Fu8) as UInt32)
+    return (true, cp, i + 2u64)
+  end
+  if b0 >= 0xE0u8 && b0 <= 0xEFu8 then
+    if i + 2u64 >= n then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let b1: UInt8 = b.get(i + 1u64).unwrap_or(0u8)
+    let b2: UInt8 = b.get(i + 2u64).unwrap_or(0u8)
+    if b1 < 0x80u8 || b1 > 0xBFu8 || b2 < 0x80u8 || b2 > 0xBFu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xE0u8 && b1 < 0xA0u8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xEDu8 && b1 > 0x9Fu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let cp: UInt32 = (((b0 & 0x0Fu8) as UInt32) << 12u32) | (((b1 & 0x3Fu8) as UInt32) << 6u32) | ((b2 & 0x3Fu8) as UInt32)
+    return (true, cp, i + 3u64)
+  end
+  if b0 >= 0xF0u8 && b0 <= 0xF4u8 then
+    if i + 3u64 >= n then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let b1: UInt8 = b.get(i + 1u64).unwrap_or(0u8)
+    let b2: UInt8 = b.get(i + 2u64).unwrap_or(0u8)
+    let b3: UInt8 = b.get(i + 3u64).unwrap_or(0u8)
+    if b1 < 0x80u8 || b1 > 0xBFu8 || b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xF0u8 && b1 < 0x90u8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xF4u8 && b1 > 0x8Fu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let cp: UInt32 = (((b0 & 0x07u8) as UInt32) << 18u32) | (((b1 & 0x3Fu8) as UInt32) << 12u32) | (((b2 & 0x3Fu8) as UInt32) << 6u32) | ((b3 & 0x3Fu8) as UInt32)
+    return (true, cp, i + 4u64)
+  end
+  (false, 0xFFFDu32, i + 1u64)
+end
+
+pure fn validate_attr_value(val_len: Int64, raw: Seq<UInt8, 0, 260>) -> Utf8<0, 32>
+  if val_len < 0i64 || val_len > 256i64 then
+    return "attr_too_long"
+  end
+  let n: UInt64 = raw.len()
+  if n != (val_len as UInt64) then
+    return "attr_too_long"
+  end
+  repeat max_iters 260 with i: UInt64 = 0u64
+    if i >= n then
+      break ""
+    end
+    let step: (Bool, UInt32, UInt64) = utf8_step_260(raw, i, n)
+    if !step.0 then
+      break "attr_bad_utf8"
+    end
+    let cp: UInt32 = step.1
+    if cp == 0u32 || cp == 13u32 || cp == 10u32 then
+      break "attr_control"
+    end
+    continue(step.2)
+  end
+end
+
+pure fn empty_attr_entry() -> AttrCheckEntry
+  AttrCheckEntry { key_len: 0i64, key: "", val_len: 0i64, val_bytes: [] }
+end
+
+export pure fn validate_record(inp: RecordValidationInput) -> EventDecision
+  if inp.attrs_count < 0i64 || inp.attrs_count > 16i64 then
+    return err_dec("too_many_attrs", "", inp.attrs_count, 16i64)
+  end
+  if inp.metrics_count < 0i64 || inp.metrics_count > 16i64 then
+    return err_dec("too_many_metrics", "", inp.metrics_count, 16i64)
+  end
+  if !is_token(inp.component_len, inp.component) then
+    return err_dec("invalid_component", "", 0i64, 0i64)
+  end
+  if !is_token(inp.kind_len, inp.kind) then
+    return err_dec("invalid_kind", "", 0i64, 0i64)
+  end
+  if !is_token(inp.action_len, inp.action) then
+    return err_dec("invalid_action", "", 0i64, 0i64)
+  end
+  if inp.outcome_len != 0i64 && !is_token(inp.outcome_len, inp.outcome) then
+    return err_dec("invalid_outcome", "", 0i64, 0i64)
+  end
+  if inp.codify_target_len != 0i64 && !is_token(inp.codify_target_len, inp.codify_target) then
+    return err_dec("invalid_codify_target", "", 0i64, 0i64)
+  end
+  if inp.origin_len != 0i64 && !is_token(inp.origin_len, inp.origin) then
+    return err_dec("invalid_origin", "", 0i64, 0i64)
+  end
+  if inp.subject_digest_len != 0i64 && !is_digest(inp.subject_digest_len, inp.subject_digest) then
+    return err_dec("invalid_subject_digest", "", 0i64, 0i64)
+  end
+  if inp.policy_digest_len != 0i64 && !is_digest(inp.policy_digest_len, inp.policy_digest) then
+    return err_dec("invalid_policy_digest", "", 0i64, 0i64)
+  end
+  if inp.prev_digest_len != 0i64 then
+    let is_gen: Bool = inp.prev_digest_len == 7i64 && inp.prev_digest.eq("genesis")
+    if !is_gen && !is_digest(inp.prev_digest_len, inp.prev_digest) then
+      return err_dec("invalid_prev_digest", "", 0i64, 0i64)
+    end
+  end
+  if inp.observed_at_unix_ms < 0i64 then
+    return err_dec("neg_observed_at", "", inp.observed_at_unix_ms, 0i64)
+  end
+  if inp.count < 0i64 then
+    return err_dec("neg_count", "", inp.count, 0i64)
+  end
+
+  let acnt: UInt64 = inp.attrs.len()
+  let attr_err: EventDecision = repeat max_iters 18 with i: UInt64 = 0u64
+    if i >= acnt then
+      break ok_dec()
+    end
+    let e: AttrCheckEntry = inp.attrs.get(i).unwrap_or(empty_attr_entry())
+    if !is_token(e.key_len, e.key) then
+      break err_dec("invalid_attr_key", e.key, 0i64, 0i64)
+    end
+    let vcode: Utf8<0, 32> = validate_attr_value(e.val_len, e.val_bytes)
+    if vcode.byte_len() > 0u64 then
+      break err_dec(vcode, e.key, e.val_len, 256i64)
+    end
+    continue(i + 1u64)
+  end
+  if !attr_err.ok then
+    return attr_err
+  end
+
+  let mcnt: UInt64 = inp.metrics.len()
+  repeat max_iters 18 with i: UInt64 = 0u64
+    if i >= mcnt then
+      break ok_dec()
+    end
+    let me: MetricKeyEntry = inp.metrics.get(i).unwrap_or(MetricKeyEntry { key_len: 0i64, key: "" })
+    if !is_token(me.key_len, me.key) then
+      break err_dec("invalid_metric_key", me.key, 0i64, 0i64)
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn is_unicode_space(r: UInt32) -> Bool
+  let latin: Bool = (r >= 0x09u32 && r <= 0x0Du32) || r == 0x20u32 || r == 0x85u32 || r == 0xA0u32
+  let unicode: Bool = r == 0x1680u32 || (r >= 0x2000u32 && r <= 0x200Au32) || r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32
+  latin || unicode
+end
+
+pure fn utf8_step_65537(b: Seq<UInt8, 0, 65537>, i: UInt64, n: UInt64) -> (Bool, UInt32, UInt64)
+  let b0: UInt8 = b.get(i).unwrap_or(0u8)
+  if b0 < 0x80u8 then
+    return (true, (b0 as UInt32), i + 1u64)
+  end
+  if b0 >= 0xC2u8 && b0 <= 0xDFu8 then
+    if i + 1u64 >= n then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let b1: UInt8 = b.get(i + 1u64).unwrap_or(0u8)
+    if b1 < 0x80u8 || b1 > 0xBFu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let cp: UInt32 = (((b0 & 0x1Fu8) as UInt32) << 6u32) | ((b1 & 0x3Fu8) as UInt32)
+    return (true, cp, i + 2u64)
+  end
+  if b0 >= 0xE0u8 && b0 <= 0xEFu8 then
+    if i + 2u64 >= n then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let b1: UInt8 = b.get(i + 1u64).unwrap_or(0u8)
+    let b2: UInt8 = b.get(i + 2u64).unwrap_or(0u8)
+    if b1 < 0x80u8 || b1 > 0xBFu8 || b2 < 0x80u8 || b2 > 0xBFu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xE0u8 && b1 < 0xA0u8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xEDu8 && b1 > 0x9Fu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let cp: UInt32 = (((b0 & 0x0Fu8) as UInt32) << 12u32) | (((b1 & 0x3Fu8) as UInt32) << 6u32) | ((b2 & 0x3Fu8) as UInt32)
+    return (true, cp, i + 3u64)
+  end
+  if b0 >= 0xF0u8 && b0 <= 0xF4u8 then
+    if i + 3u64 >= n then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let b1: UInt8 = b.get(i + 1u64).unwrap_or(0u8)
+    let b2: UInt8 = b.get(i + 2u64).unwrap_or(0u8)
+    let b3: UInt8 = b.get(i + 3u64).unwrap_or(0u8)
+    if b1 < 0x80u8 || b1 > 0xBFu8 || b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xF0u8 && b1 < 0x90u8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    if b0 == 0xF4u8 && b1 > 0x8Fu8 then
+      return (false, 0xFFFDu32, i + 1u64)
+    end
+    let cp: UInt32 = (((b0 & 0x07u8) as UInt32) << 18u32) | (((b1 & 0x3Fu8) as UInt32) << 12u32) | (((b2 & 0x3Fu8) as UInt32) << 6u32) | ((b3 & 0x3Fu8) as UInt32)
+    return (true, cp, i + 4u64)
+  end
+  (false, 0xFFFDu32, i + 1u64)
+end
+
+pure fn seq_append_u8_128(xs: Seq<UInt8, 0, 128>, v: UInt8) -> Seq<UInt8, 0, 128>
+  let r: Result<Seq<UInt8, 0, 128>, Unit> = xs.append(v)
+  match r
+    Ok(out) -> out
+    Err(_) -> xs
+  end
+end
+
+pure fn seq_append_u8_260(xs: Seq<UInt8, 0, 260>, v: UInt8) -> Seq<UInt8, 0, 260>
+  let r: Result<Seq<UInt8, 0, 260>, Unit> = xs.append(v)
+  match r
+    Ok(out) -> out
+    Err(_) -> xs
+  end
+end
+
+# sanitize_token_bytes takes pre-trimmed, lowercased UTF-8 bytes and enforces
+# ^[a-z0-9][a-z0-9_.:/-]{0,95}$, returning "other" if nothing remains.
+export pure fn sanitize_token_bytes(raw: Seq<UInt8, 0, 65537>) -> Seq<UInt8, 0, 128>
+  let n: UInt64 = raw.len()
+  if n == 0u64 then
+    return [111u8, 116u8, 104u8, 101u8, 114u8]
+  end
+  let out: Seq<UInt8, 0, 128> = repeat max_iters 65539 with i: UInt64 = 0u64, started: Bool = false, acc: Seq<UInt8, 0, 128> = []
+    if i >= n || acc.len() >= 96u64 then
+      break acc
+    end
+    let step: (Bool, UInt32, UInt64) = utf8_step_65537(raw, i, n)
+    let cp: UInt32 = step.1
+    let b: UInt8 = if step.0 && cp < 128u32 && is_token_byte((cp as UInt8)) then (cp as UInt8) else 95u8 end
+    if !started then
+      if !is_lower_alnum(b) then
+        continue(step.2, false, acc)
+      end
+      continue(step.2, true, seq_append_u8_128(acc, b))
+    end
+    continue(step.2, true, seq_append_u8_128(acc, b))
+  end
+  if out.len() == 0u64 then
+    [111u8, 116u8, 104u8, 101u8, 114u8]
+  else
+    out
+  end
+end
+
+# utf8_cut_256 computes the largest UTF-8 scalar boundary byte offset <= 256.
+export pure fn utf8_cut_256(b: Seq<UInt8, 0, 513>) -> UInt64
+  let n: UInt64 = b.len()
+  if n <= 256u64 then
+    return n
+  end
+  repeat max_iters 5 with cut: UInt64 = 256u64
+    if cut == 0u64 then
+      break 0u64
+    end
+    let byte: UInt8 = b.get(cut).unwrap_or(0u8)
+    # UTF-8 continuation bytes have top two bits 10 (0x80..0xBF).
+    if (byte & 0xC0u8) != 0x80u8 then
+      break cut
+    end
+    continue(cut - 1u64)
+  end
+end
+
+# sanitize_value_bytes replaces invalid UTF-8 runs with U+FFFD, maps \x00/\r/\n to ' ',
+# trims surrounding Unicode whitespace, and truncates on a UTF-8 rune boundary <= 256 bytes.
+export pure fn sanitize_value_bytes(raw: Seq<UInt8, 0, 65537>) -> Seq<UInt8, 0, 260>
+  let n: UInt64 = raw.len()
+  if n == 0u64 then
+    return []
+  end
+  # Step 1: scan all runes to locate first & last non-whitespace byte offsets,
+  # while normalizing invalid UTF-8 runs to U+FFFD and \x00/\r/\n to ' '.
+  let bounds: (Bool, UInt64, UInt64) = repeat max_iters 65539 with i: UInt64 = 0u64, seen_nonws: Bool = false, first_i: UInt64 = 0u64, last_end: UInt64 = 0u64, in_bad: Bool = false
+    if i >= n then
+      break (seen_nonws, first_i, last_end)
+    end
+    let step: (Bool, UInt32, UInt64) = utf8_step_65537(raw, i, n)
+    if !step.0 then
+      if in_bad then
+        continue(step.2, seen_nonws, first_i, last_end, true)
+      end
+      let nf: UInt64 = if seen_nonws then first_i else i end
+      continue(step.2, true, nf, step.2, true)
+    end
+    let cp: UInt32 = step.1
+    let mapped_cp: UInt32 = if cp == 0u32 || cp == 13u32 || cp == 10u32 then 32u32 else cp end
+    if is_unicode_space(mapped_cp) then
+      continue(step.2, seen_nonws, first_i, last_end, false)
+    end
+    let nf: UInt64 = if seen_nonws then first_i else i end
+    continue(step.2, true, nf, step.2, false)
+  end
+  if !bounds.0 then
+    return []
+  end
+  let start_i: UInt64 = bounds.1
+  let end_i: UInt64 = bounds.2
+  repeat max_iters 262 with i: UInt64 = start_i, acc: Seq<UInt8, 0, 260> = [], in_bad: Bool = false
+    if i >= end_i then
+      break acc
+    end
+    let step: (Bool, UInt32, UInt64) = utf8_step_65537(raw, i, end_i)
+    if !step.0 then
+      if in_bad then
+        continue(step.2, acc, true)
+      end
+      if acc.len() + 3u64 > 256u64 then
+        break acc
+      end
+      let r1: Seq<UInt8, 0, 260> = seq_append_u8_260(acc, 0xEFu8)
+      let r2: Seq<UInt8, 0, 260> = seq_append_u8_260(r1, 0xBFu8)
+      let r3: Seq<UInt8, 0, 260> = seq_append_u8_260(r2, 0xBDu8)
+      continue(step.2, r3, true)
+    end
+    let cp: UInt32 = step.1
+    if cp == 0u32 || cp == 13u32 || cp == 10u32 then
+      if acc.len() + 1u64 > 256u64 then
+        break acc
+      end
+      continue(step.2, seq_append_u8_260(acc, 32u8), false)
+    end
+    let width: UInt64 = step.2 - i
+    if acc.len() + width > 256u64 then
+      break acc
+    end
+    let next_acc: Seq<UInt8, 0, 260> = repeat max_iters 6 with k: UInt64 = 0u64, cur: Seq<UInt8, 0, 260> = acc
+      if k >= width then
+        break cur
+      end
+      let byte: UInt8 = raw.get(i + k).unwrap_or(0u8)
+      continue(k + 1u64, seq_append_u8_260(cur, byte))
+    end
+    continue(step.2, next_acc, false)
+  end
+end
+
+export pure fn validate_envelope_meta(
+  schema_ok: Bool,
+  record_ok: Bool,
+  signing_len: Int64,
+  enc_len: Int64,
+  sig_len: Int64,
+  raw_len: Int64
+) -> EventDecision
+  if !schema_ok then
+    return err_dec("unsupported_schema", "", 0i64, 0i64)
+  end
+  if !record_ok then
+    return err_dec("invalid_record", "", 0i64, 0i64)
+  end
+  if signing_len > 16384i64 || enc_len > 16384i64 || sig_len > 16384i64 then
+    return err_dec("envelope_exceeds_limit", "", 0i64, 16384i64)
+  end
+  if raw_len > 16384i64 then
+    return err_dec("envelope_exceeds_bytes", "", raw_len, 16384i64)
+  end
+  if sig_len != 64i64 then
+    return err_dec("invalid_sig_len", "", sig_len, 64i64)
+  end
+  ok_dec()
+end
+
+export pure fn validate_sign_with_pre(has_signer: Bool, pub_ok: Bool, rec_ok: Bool) -> EventDecision
+  if !has_signer then
+    return err_dec("nil_signer", "", 0i64, 0i64)
+  end
+  if !pub_ok then
+    return err_dec("invalid_author", "", 0i64, 0i64)
+  end
+  if !rec_ok then
+    return err_dec("invalid_record", "", 0i64, 0i64)
+  end
+  ok_dec()
+end
+
+export pure fn validate_sign_with_size(raw_len: Int64) -> EventDecision
+  if raw_len > 16384i64 then
+    return err_dec("envelope_exceeds_bytes", "", raw_len, 16384i64)
+  end
+  ok_dec()
+end
+
+export pure fn validate_chain_step(inp: ChainStepInput) -> EventDecision
+  if !inp.env_ok then
+    return err_dec("verify_failed", "", inp.idx, 0i64)
+  end
+  if inp.has_pin && !inp.author_matches then
+    return err_dec("author_mismatch", "", inp.idx, 0i64)
+  end
+  if inp.idx == 0i64 then
+    if inp.seq == 0u64 then
+      return err_dec("chain0_seq_zero", "", 0i64, 1i64)
+    end
+    let is_gen: Bool = inp.prev_digest_len == 7i64 && inp.prev_digest.eq("genesis")
+    if (inp.prev_digest_len != 0i64 || inp.seq == 1u64) && !is_gen then
+      return err_dec("chain0_prev_not_genesis", "", 0i64, 0i64)
+    end
+  else
+    if inp.prev_seq == 18446744073709551615u64 then
+      return err_dec("seq_overflow", "", inp.idx, 0i64)
+    end
+    if inp.seq != inp.prev_seq + 1u64 then
+      return err_dec("non_sequential_seq", "", inp.idx, 0i64)
+    end
+    if inp.prev_digest_len != (inp.expected_prev_digest.byte_len() as Int64) || !inp.prev_digest.eq(inp.expected_prev_digest) then
+      return err_dec("prev_digest_mismatch", "", inp.idx, 0i64)
+    end
+  end
+  ok_dec()
+end
+
+export pure fn plan_from_receipt_meta(inp: FromReceiptMetaInput) -> FromReceiptMetaPlan
+  let obs: Int64 = if inp.observed_at_unix_ms < 0i64 then 0i64 else inp.observed_at_unix_ms end
+  FromReceiptMetaPlan {
+    observed_at_unix_ms: obs,
+    use_receipt_action: inp.action_empty || inp.action_len == 0i64,
+    include_outcome: !inp.outcome_empty,
+    use_receipt_subject: inp.has_valid_subject,
+    include_prev_hash: inp.has_valid_prev_hash,
+    include_actor_key_digest: inp.actor_key_len > 0i64,
+    include_receipt_signed: inp.actor_key_len > 0i64 && inp.actor_sig_len > 0i64,
+    include_receipt_seq: inp.receipt_seq > 0u64,
+    include_receipt_at: !inp.receipt_at_zero
+  }
+end
+
+export pure fn prop_token_and_digest_bounds(n: Int64) -> Bool
+  let tok_bad_empty: Bool = !is_token(0i64, "")
+  let tok_ok_1: Bool = is_token(1i64, "a")
+  let tok_bad_97: Bool = !is_token(97i64, "")
+  let dig_bad_63: Bool = !is_digest(63i64, "")
+  let dig_ok_64: Bool = is_digest(64i64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  let dig_bad_65: Bool = !is_digest(65i64, "")
+  let obs_norm: Int64 = plan_from_receipt_meta(FromReceiptMetaInput {
+    observed_at_unix_ms: n, action_len: 3i64, action_empty: false, outcome_empty: true,
+    has_valid_subject: true, has_valid_prev_hash: false, actor_key_len: 0i64, actor_sig_len: 0i64,
+    receipt_seq: 0u64, receipt_at_zero: true
+  }).observed_at_unix_ms
+  let obs_ok: Bool = if n < 0i64 then obs_norm == 0i64 else obs_norm == n end
+  tok_bad_empty && tok_ok_1 && tok_bad_97 && dig_bad_63 && dig_ok_64 && dig_bad_65 && obs_ok
+end
+
+export pure fn sample_eventw5_lifecycle(_seed: Int64) -> Bool
+  let h64: Utf8<0, 128> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let rec_ok: Bool = validate_record(RecordValidationInput {
+    attrs_count: 1i64, metrics_count: 1i64,
+    component_len: 6i64, component: "kernel",
+    kind_len: 4i64, kind: "step",
+    action_len: 5i64, action: "claim",
+    outcome_len: 2i64, outcome: "ok",
+    codify_target_len: 0i64, codify_target: "",
+    origin_len: 0i64, origin: "",
+    subject_digest_len: 64i64, subject_digest: h64,
+    policy_digest_len: 0i64, policy_digest: "",
+    prev_digest_len: 7i64, prev_digest: "genesis",
+    observed_at_unix_ms: 1i64, count: 0i64,
+    attrs: [AttrCheckEntry { key_len: 3i64, key: "env", val_len: 3i64, val_bytes: [111u8, 27u8, 107u8] }],
+    metrics: [MetricKeyEntry { key_len: 2i64, key: "m1" }]
+  }).ok
+  let rec_nul: Bool = !validate_record(RecordValidationInput {
+    attrs_count: 1i64, metrics_count: 0i64,
+    component_len: 6i64, component: "kernel",
+    kind_len: 4i64, kind: "step",
+    action_len: 5i64, action: "claim",
+    outcome_len: 0i64, outcome: "",
+    codify_target_len: 0i64, codify_target: "",
+    origin_len: 0i64, origin: "",
+    subject_digest_len: 0i64, subject_digest: "",
+    policy_digest_len: 0i64, policy_digest: "",
+    prev_digest_len: 0i64, prev_digest: "",
+    observed_at_unix_ms: 1i64, count: 0i64,
+    attrs: [AttrCheckEntry { key_len: 1i64, key: "k", val_len: 3i64, val_bytes: [97u8, 0u8, 98u8] }],
+    metrics: []
+  }).ok
+  let tok_san: Seq<UInt8, 0, 128> = sanitize_token_bytes([95u8, 33u8, 97u8, 98u8])
+  let val_san: Seq<UInt8, 0, 260> = sanitize_value_bytes([32u8, 97u8, 0u8, 98u8, 10u8])
+  let chain_ok: Bool = validate_chain_step(ChainStepInput {
+    idx: 0i64, env_ok: true, has_pin: false, author_matches: true,
+    seq: 1u64, prev_digest_len: 7i64, prev_digest: "genesis", prev_seq: 0u64, expected_prev_digest: ""
+  }).ok
+  let chain_bad: Bool = !validate_chain_step(ChainStepInput {
+    idx: 1i64, env_ok: true, has_pin: false, author_matches: true,
+    seq: 0u64, prev_digest_len: 64i64, prev_digest: h64, prev_seq: 18446744073709551615u64, expected_prev_digest: h64
+  }).ok
+  rec_ok && rec_nul && tok_san.len() == 2u64 && val_san.len() == 3u64 && chain_ok && chain_bad
+end

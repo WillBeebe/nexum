@@ -1,0 +1,20 @@
+generator gen_amounts
+  kind int_range
+  output Int64
+  min_int -10
+  max_int 100
+end
+
+property prop_verify_public_and_lock_bounds
+  forall amount: Int64 from gen_amounts
+  invariant prop_verify_public_bounds_safe(amount)
+  max_cases 32
+  shrink_max_steps 4
+end
+
+scenario settlew5_lifecycle
+  entry sample_settlew5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_settlew5_lifecycle(0) "settlew5_lifecycle_ok"
+end

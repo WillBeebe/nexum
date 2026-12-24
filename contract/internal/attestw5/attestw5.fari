@@ -1,0 +1,519 @@
+fari 5
+export application attestw5
+
+profile
+  name "nex_attestw5_v1"
+  max_loop_steps 262144
+  max_alloc_bytes 33554432
+  max_call_depth 32
+end
+
+# Kind codes matching histpolicy.EvidenceKind:
+# 1=Report, 2=Claim, 3=Grant, 4=Receipt
+
+export record AttestDecision
+  ok: Bool
+  code: Utf8<0, 32>
+  field: Utf8<0, 64>
+end
+
+export record SignBodySpec
+  has_signer: Bool
+  has_view: Bool
+  now_zero: Bool
+  schema_eq: Bool
+  domain_eq: Bool
+  head_eq: Bool
+  ids_valid: Bool
+  role_kind_ok: Bool
+  kind_code: Int64
+  attempt_valid: Bool
+  has_attempt: Bool
+  has_manifest: Bool
+  previous_empty: Bool
+  previous_digest_ok: Bool
+  time_chal_empty: Bool
+  time_chal_digest_ok: Bool
+  exp_ok: Bool
+  now_sec: Int64
+  now_nsec: Int64
+  exp_sec: Int64
+  exp_nsec: Int64
+end
+
+export record ClaimChangeSpec
+  want_graph_ok: Bool
+  want_claim_ok: Bool
+  want_revision: UInt64
+  max_state_bytes: UInt64
+  schema_eq: Bool
+  graph_eq: Bool
+  claim_eq: Bool
+  revision_eq: Bool
+  op: Utf8<0, 32>
+  has_state: Bool
+  has_state_reader: Bool
+end
+
+export record HistWindowFlags
+  fresh: Bool
+  ordered: Bool
+  key_ok: Bool
+  data_ok: Bool
+end
+
+export record HistFlagsInput
+  as_of_zero: Bool
+  as_of_sec: Int64
+  as_of_nsec: Int64
+  pins_max_age_ns: Int64
+  now_sec: Int64
+  now_nsec: Int64
+  b_lo_sec: Int64
+  b_lo_nsec: Int64
+  b_hi_sec: Int64
+  b_hi_nsec: Int64
+  checkpoint_sec: Int64
+  checkpoint_nsec: Int64
+  span_ns: Int64
+  b_span_le_r_span: Bool
+  win_from_sec: Int64
+  win_from_nsec: Int64
+  win_until_sec: Int64
+  win_until_nsec: Int64
+  exp_sec: Int64
+  exp_nsec: Int64
+  at_plus_max_sec: Int64
+  at_plus_max_nsec: Int64
+  as_of_plus_max_sec: Int64
+  as_of_plus_max_nsec: Int64
+end
+
+export record CheckTimePairSpec
+  has_pin: Bool
+  receipt_author_eq: Bool
+  start_schema_eq: Bool
+  profile_eq: Bool
+  intent_eq: Bool
+  nonce_ok: Bool
+  nonce_nonzero: Bool
+  nonce_dup: Bool
+  end_eq: Bool
+  after_before: Bool
+  lo_before_from: Bool
+  hi_before_until: Bool
+  at_before_lo: Bool
+  at_after_hi: Bool
+end
+
+pure fn ok_adec() -> AttestDecision
+  AttestDecision { ok: true, code: "", field: "" }
+end
+
+pure fn err_adec(code: Utf8<0, 32>, field: Utf8<0, 64>) -> AttestDecision
+  AttestDecision { ok: false, code: code, field: field }
+end
+
+export pure fn compare_instants(a_sec: Int64, a_nsec: Int64, b_sec: Int64, b_nsec: Int64) -> Int8
+  if a_sec < b_sec then
+    -1i8
+  else
+    if a_sec > b_sec then
+      1i8
+    else
+      if a_nsec < b_nsec then -1i8 else if a_nsec > b_nsec then 1i8 else 0i8 end end
+    end
+  end
+end
+
+export pure fn payload_cap(kind: Utf8<0, 64>, max_bytes: UInt64) -> UInt64
+  let max_pay: UInt64 = 16777216u64
+  let c0: UInt64 = if max_bytes < max_pay then max_bytes else max_pay end
+  if kind.eq("nexum/execution-grant/v1") || kind.eq("nexum/sandbox-attestation/v1") then
+    if c0 < 65536u64 then c0 else 65536u64 end
+  else
+    c0
+  end
+end
+
+export pure fn validate_ref_shape(
+  digest_ok: Bool,
+  media_type_len: Int64,
+  media_type: Utf8<0, 32>,
+  size_ok: Bool,
+  size_val: UInt64,
+  cap_bytes: UInt64
+) -> AttestDecision
+  if !digest_ok || media_type_len != 16i64 || !media_type.eq("application/json") then
+    return err_adec("malformed", "ref")
+  end
+  if !size_ok || size_val == 0u64 then
+    return err_adec("malformed", "ref_size")
+  end
+  if size_val > cap_bytes then
+    return err_adec("limit", "ref_size")
+  end
+  ok_adec()
+end
+
+export pure fn validate_attempt(has_attempt: Bool, ids_valid: Bool, gen_ok: Bool, lease_ok: Bool) -> Bool
+  if !has_attempt then
+    true
+  else
+    ids_valid && gen_ok && lease_ok
+  end
+end
+
+export pure fn validate_sign_body(s: SignBodySpec) -> AttestDecision
+  if !s.has_signer || !s.has_view || s.now_zero then
+    return err_adec("untrusted", "signer")
+  end
+  if !s.schema_eq then
+    return err_adec("unsupported_schema", "schema")
+  end
+  if !s.domain_eq || !s.head_eq then
+    return err_adec("wrong_context", "head")
+  end
+  if !s.ids_valid then
+    return err_adec("malformed", "context")
+  end
+  if !s.role_kind_ok then
+    return err_adec("wrong_context", "role_kind")
+  end
+  if !s.attempt_valid then
+    return err_adec("malformed", "attempt")
+  end
+  if !s.previous_empty && (s.kind_code != 2i64 || !s.previous_digest_ok) then
+    return err_adec("wrong_context", "previous")
+  end
+  if !s.time_chal_empty && !s.time_chal_digest_ok then
+    return err_adec("malformed", "time_challenges_sha256")
+  end
+  if s.kind_code == 1i64 then
+    if s.has_attempt != s.has_manifest then
+      return err_adec("wrong_context", "manifest")
+    end
+  else
+    if s.kind_code == 2i64 then
+      if s.has_attempt || s.has_manifest then
+        return err_adec("wrong_context", "claim_context")
+      end
+    else
+      if s.kind_code == 3i64 then
+        if !s.has_attempt || s.has_manifest then
+          return err_adec("wrong_context", "grant_context")
+        end
+      else
+        if s.kind_code == 4i64 then
+          if !s.has_attempt || !s.has_manifest then
+            return err_adec("wrong_context", "receipt_context")
+          end
+        else
+          return err_adec("wrong_context", "role_kind")
+        end
+      end
+    end
+  end
+  ok_adec()
+end
+
+export pure fn validate_sign_expiry(exp_ok: Bool, now_sec: Int64, now_nsec: Int64, exp_sec: Int64, exp_nsec: Int64) -> AttestDecision
+  if !exp_ok || compare_instants(now_sec, now_nsec, exp_sec, exp_nsec) >= 0i8 then
+    err_adec("expired", "expires")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn validate_verify_expect(has_view: Bool, now_zero: Bool, domain_eq: Bool, max_age_ns: Int64, max_bytes: UInt64) -> AttestDecision
+  if !has_view || now_zero || !domain_eq || max_age_ns <= 0i64 || max_bytes == 0u64 then
+    err_adec("untrusted", "expect")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn validate_verify_envelope_meta(
+  schema_eq: Bool,
+  signed_at_ok: Bool,
+  expires_ok: Bool,
+  time_chal_empty: Bool,
+  time_chal_digest_ok: Bool
+) -> AttestDecision
+  if !schema_eq then
+    return err_adec("unsupported_schema", "schema")
+  end
+  if !signed_at_ok then
+    return err_adec("malformed", "created_at_utc")
+  end
+  if !expires_ok then
+    return err_adec("malformed", "expires")
+  end
+  if !time_chal_empty && !time_chal_digest_ok then
+    return err_adec("malformed", "time_challenges_sha256")
+  end
+  ok_adec()
+end
+
+export pure fn validate_verify_timing(
+  verified_sec: Int64,
+  verified_nsec: Int64,
+  now_sec: Int64,
+  now_nsec: Int64,
+  exp_sec: Int64,
+  exp_nsec: Int64,
+  ver_plus_max_sec: Int64,
+  ver_plus_max_nsec: Int64
+) -> AttestDecision
+  if compare_instants(verified_sec, verified_nsec, now_sec, now_nsec) > 0i8 then
+    return err_adec("bad_packet", "future")
+  end
+  if compare_instants(now_sec, now_nsec, exp_sec, exp_nsec) >= 0i8 || compare_instants(now_sec, now_nsec, ver_plus_max_sec, ver_plus_max_nsec) >= 0i8 then
+    return err_adec("expired", "attestation")
+  end
+  ok_adec()
+end
+
+export pure fn validate_claim_change_pre(want_graph_ok: Bool, want_claim_ok: Bool, want_rev: UInt64, max_bytes: UInt64) -> AttestDecision
+  if !want_graph_ok || !want_claim_ok || want_rev == 0u64 || max_bytes == 0u64 then
+    err_adec("untrusted", "claim_expect")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn validate_claim_change_body(s: ClaimChangeSpec) -> AttestDecision
+  if !s.schema_eq then
+    return err_adec("unsupported_schema", "claim_schema")
+  end
+  if !s.graph_eq || !s.claim_eq || !s.revision_eq then
+    return err_adec("wrong_context", "claim")
+  end
+  if s.op.eq("create") then
+    if s.want_revision != 1u64 || !s.has_state then
+      return err_adec("wrong_context", "claim_create")
+    end
+    return ok_adec()
+  end
+  if s.op.eq("replace") then
+    if s.want_revision <= 1u64 || !s.has_state then
+      return err_adec("wrong_context", "claim_replace")
+    end
+    return ok_adec()
+  end
+  if s.op.eq("revoke") then
+    if s.want_revision <= 1u64 || s.has_state || s.has_state_reader then
+      return err_adec("wrong_context", "claim_revoke")
+    end
+    return ok_adec()
+  end
+  err_adec("malformed", "claim_op")
+end
+
+export pure fn check_ref_match(
+  size_ok: Bool,
+  size_val: UInt64,
+  max_bytes: UInt64,
+  media_type_len: Int64,
+  media_type: Utf8<0, 32>,
+  bytes_len: UInt64,
+  verify_ok: Bool
+) -> AttestDecision
+  if !size_ok || size_val > max_bytes || size_val == 0u64 || media_type_len != 16i64 || !media_type.eq("application/json") || bytes_len != size_val then
+    return err_adec("digest_mismatch", "ref")
+  end
+  if !verify_ok then
+    return err_adec("digest_mismatch", "bytes")
+  end
+  ok_adec()
+end
+
+export pure fn matches_expect(
+  ids_valid: Bool,
+  fields_eq: Bool,
+  role_kind_ok: Bool,
+  kind_code: Int64,
+  prev_nonempty: Bool,
+  prev_digest_ok: Bool,
+  attempt_valid: Bool,
+  has_attempt: Bool,
+  has_manifest: Bool,
+  manifest_report_match: Bool
+) -> Bool
+  if !ids_valid || !fields_eq || !role_kind_ok then
+    return false
+  end
+  if prev_nonempty && (kind_code != 2i64 || !prev_digest_ok) then
+    return false
+  end
+  if !attempt_valid then
+    return false
+  end
+  if kind_code == 1i64 then
+    if !has_attempt then
+      return !has_manifest
+    end
+    return has_manifest && manifest_report_match
+  end
+  if kind_code == 2i64 then
+    return !has_attempt && !has_manifest
+  end
+  if kind_code == 3i64 then
+    return has_attempt && !has_manifest
+  end
+  if kind_code == 4i64 then
+    return has_attempt && has_manifest
+  end
+  false
+end
+
+export pure fn eval_historical_flags(f: HistFlagsInput) -> HistWindowFlags
+  let fresh: Bool = !f.as_of_zero && compare_instants(f.as_of_sec, f.as_of_nsec, f.now_sec, f.now_nsec) <= 0i8 && compare_instants(f.now_sec, f.now_nsec, f.as_of_plus_max_sec, f.as_of_plus_max_nsec) < 0i8 && compare_instants(f.as_of_sec, f.as_of_nsec, f.b_hi_sec, f.b_hi_nsec) >= 0i8 && compare_instants(f.checkpoint_sec, f.checkpoint_nsec, f.b_hi_sec, f.b_hi_nsec) >= 0i8
+  let ordered: Bool = compare_instants(f.b_hi_sec, f.b_hi_nsec, f.now_sec, f.now_nsec) <= 0i8 && f.b_span_le_r_span
+  let key_ok: Bool = compare_instants(f.b_lo_sec, f.b_lo_nsec, f.win_from_sec, f.win_from_nsec) >= 0i8 && compare_instants(f.b_hi_sec, f.b_hi_nsec, f.win_until_sec, f.win_until_nsec) < 0i8
+  let data_ok: Bool = compare_instants(f.b_hi_sec, f.b_hi_nsec, f.exp_sec, f.exp_nsec) < 0i8 && compare_instants(f.b_hi_sec, f.b_hi_nsec, f.at_plus_max_sec, f.at_plus_max_nsec) < 0i8
+  HistWindowFlags { fresh: fresh, ordered: ordered, key_ok: key_ok, data_ok: data_ok }
+end
+
+export pure fn time_sign_pre(has_clock: Bool, has_signer: Bool) -> AttestDecision
+  if !has_clock || !has_signer then
+    err_adec("untrusted", "clock")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn time_sign_clock_check(at_zero: Bool, at_before_after: Bool) -> AttestDecision
+  if at_zero || at_before_after then
+    err_adec("bad_time", "clock")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn time_sign_post(pkt_ok: Bool, seen_eq_at: Bool, body_eq: Bool) -> AttestDecision
+  if !pkt_ok || !seen_eq_at || !body_eq then
+    err_adec("bad_packet", "clock")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn time_begin_check(profile_ok: Bool, intent_ok: Bool) -> AttestDecision
+  if !profile_ok || !intent_ok then
+    err_adec("malformed", "intent")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn sign_bracketed_pre(has_codec: Bool, auth_count: Int64) -> AttestDecision
+  if !has_codec || auth_count <= 0i64 || auth_count > 8i64 then
+    err_adec("bad_time", "authorities")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn challenge_set_pre(count: Int64) -> AttestDecision
+  if count <= 0i64 || count > 8i64 then
+    err_adec("bad_time", "count")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn challenge_set_order_ok(strictly_greater: Bool) -> AttestDecision
+  if !strictly_greater then
+    err_adec("bad_time", "order")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn make_roster_header_check(
+  schema_eq: Bool,
+  fari_sha_eq: Bool,
+  q_ok: Bool,
+  q: UInt64,
+  auth_len: Int64,
+  span_ok: Bool,
+  span: UInt64,
+  max_age_ns: Int64,
+  root_op_ok: Bool,
+  signer_op_ok: Bool
+) -> AttestDecision
+  if !schema_eq || !fari_sha_eq || !q_ok || q == 0u64 || auth_len < 0i64 || auth_len > 8i64 || q > (auth_len as UInt64) || !span_ok || span == 0u64 || span > 300000u64 || max_age_ns <= 0i64 || !root_op_ok || !signer_op_ok then
+    err_adec("untrusted", "time_policy")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn make_roster_authority_check(
+  from_ok: Bool,
+  until_ok: Bool,
+  from_before_until: Bool,
+  radius_ok: Bool,
+  radius: UInt64,
+  key_valid: Bool,
+  id_gt_last: Bool,
+  op_ok: Bool,
+  op_used: Bool,
+  ledger_uses_key: Bool,
+  key_used: Bool
+) -> AttestDecision
+  if !from_ok || !until_ok || !from_before_until || !radius_ok || radius == 0u64 || radius > 30000u64 || !key_valid || !id_gt_last || !op_ok || op_used || ledger_uses_key || key_used then
+    err_adec("untrusted", "time_policy")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn check_time_pre(schema_eq: Bool, pairs_len: Int64) -> AttestDecision
+  if !schema_eq || pairs_len < 1i64 || pairs_len > 8i64 then
+    err_adec("bad_time", "pairs")
+  else
+    ok_adec()
+  end
+end
+
+export pure fn check_time_pair_eval(s: CheckTimePairSpec) -> AttestDecision
+  if !s.has_pin || !s.receipt_author_eq then
+    return err_adec("untrusted", "time_authority")
+  end
+  if !s.start_schema_eq || !s.profile_eq || !s.intent_eq || !s.nonce_ok || !s.nonce_nonzero || s.nonce_dup || !s.end_eq then
+    return err_adec("bad_time", "binding")
+  end
+  if !s.after_before || s.lo_before_from || !s.hi_before_until || s.at_before_lo || s.at_after_hi then
+    return err_adec("bad_time", "interval")
+  end
+  ok_adec()
+end
+
+export pure fn prop_payload_cap_and_ref_bounds(max_b: Int64) -> Bool
+  let u: UInt64 = if max_b < 0i64 then 0u64 else (max_b as UInt64) end
+  let cap_rep: UInt64 = payload_cap("agent-report/v1", u)
+  let cap_gr: UInt64 = payload_cap("nexum/execution-grant/v1", u)
+  let ok_bounds: Bool = cap_rep <= 16777216u64 && cap_gr <= 65536u64 && cap_gr <= cap_rep
+  let ref_lim: Bool = validate_ref_shape(true, 16i64, "application/json", true, 100u64, 99u64).code.eq("limit")
+  let ref_ok: Bool = validate_ref_shape(true, 16i64, "application/json", true, 100u64, 100u64).ok
+  ok_bounds && ref_lim && ref_ok
+end
+
+export pure fn sample_attestw5_lifecycle(_seed: Int64) -> Bool
+  let cc_create_ok: Bool = validate_claim_change_body(ClaimChangeSpec {
+    want_graph_ok: true, want_claim_ok: true, want_revision: 1u64, max_state_bytes: 1024u64,
+    schema_eq: true, graph_eq: true, claim_eq: true, revision_eq: true,
+    op: "create", has_state: true, has_state_reader: true
+  }).ok
+  let cc_rev_ok: Bool = validate_claim_change_body(ClaimChangeSpec {
+    want_graph_ok: true, want_claim_ok: true, want_revision: 2u64, max_state_bytes: 1024u64,
+    schema_eq: true, graph_eq: true, claim_eq: true, revision_eq: true,
+    op: "revoke", has_state: false, has_state_reader: false
+  }).ok
+  let m_rep: Bool = matches_expect(true, true, true, 1i64, false, false, true, true, true, true)
+  let r_ok: Bool = make_roster_header_check(true, true, true, 2u64, 3i64, true, 30000u64, 1000i64, true, true).ok
+  let r_bad: Bool = !make_roster_header_check(true, true, true, 4u64, 3i64, true, 30000u64, 1000i64, true, true).ok
+  cc_create_ok && cc_rev_ok && m_rep && r_ok && r_bad
+end

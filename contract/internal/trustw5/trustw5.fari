@@ -1,0 +1,416 @@
+fari 5
+export application trustw5
+
+profile
+  name "nex_trustw5_v1"
+  max_loop_steps 262144
+  max_alloc_bytes 33554432
+  max_call_depth 32
+end
+
+export record TrustDecision
+  ok: Bool
+  code: Utf8<0, 32>
+  field: Utf8<0, 64>
+  action: Utf8<0, 32>
+end
+
+export record ReplayEventStepSpec
+  schema_eq: Bool
+  domain_eq: Bool
+  seq_eq: Bool
+  prev_hash_eq: Bool
+  at_sec: Int64
+  at_nsec: Int64
+  prev_at_sec: Int64
+  prev_at_nsec: Int64
+  now_sec: Int64
+  now_nsec: Int64
+  seq: UInt64
+  anchor_seq: UInt64
+  floor_hash_eq: Bool
+  op: Utf8<0, 32>
+  target_empty: Bool
+  has_target: Bool
+  has_next: Bool
+  reason: Utf8<0, 32>
+  target_until_sec: Int64
+  target_until_nsec: Int64
+  target_tombstoned: Bool
+  tuple_eq_target: Bool
+  tuple_valid: Bool
+  from_ok: Bool
+  until_ok: Bool
+  from_sec: Int64
+  from_nsec: Int64
+  until_sec: Int64
+  until_nsec: Int64
+  d_key_valid: Bool
+  d_signing_reused: Bool
+  d_id_reused: Bool
+  has_prior_active: Bool
+  prior_until_sec: Int64
+  prior_until_nsec: Int64
+end
+
+export record AppendEventSpec
+  has_signer: Bool
+  now_zero: Bool
+  pub_ok: Bool
+  schema_eq: Bool
+  domain_ok: Bool
+  seq_ok: Bool
+  seq: UInt64
+  prev_ok: Bool
+  prev_eq_empty_sha: Bool
+  op: Utf8<0, 32>
+  target_empty: Bool
+  target_ok: Bool
+  has_next: Bool
+  reason: Utf8<0, 32>
+  tuple_ok: Bool
+  from_ok: Bool
+  until_ok: Bool
+  from_eq_now: Bool
+  until_gt_now: Bool
+  d_key_valid: Bool
+  d_signing_eq_pub: Bool
+  d_id_eq_pub: Bool
+end
+
+pure fn ok_tdec(action: Utf8<0, 32>) -> TrustDecision
+  TrustDecision { ok: true, code: "", field: "", action: action }
+end
+
+pure fn err_tdec(code: Utf8<0, 32>, field: Utf8<0, 64>) -> TrustDecision
+  TrustDecision { ok: false, code: code, field: field, action: "" }
+end
+
+export pure fn compare_instants(a_sec: Int64, a_nsec: Int64, b_sec: Int64, b_nsec: Int64) -> Int8
+  if a_sec < b_sec then
+    -1i8
+  else
+    if a_sec > b_sec then
+      1i8
+    else
+      if a_nsec < b_nsec then -1i8 else if a_nsec > b_nsec then 1i8 else 0i8 end end
+    end
+  end
+end
+
+export pure fn validate_anchor(
+  seq_ok: Bool,
+  seq: UInt64,
+  root_valid: Bool,
+  domain_ok: Bool,
+  hash_ok: Bool,
+  max_age_ns: Int64
+) -> TrustDecision
+  if !seq_ok || seq == 0u64 || seq > 4096u64 || !root_valid || !domain_ok || !hash_ok || max_age_ns <= 0i64 then
+    err_tdec("untrusted", "anchor")
+  else
+    ok_tdec("")
+  end
+end
+
+export pure fn ledger_fresh(
+  now_sec: Int64,
+  now_nsec: Int64,
+  checked_sec: Int64,
+  checked_nsec: Int64,
+  exp_sec: Int64,
+  exp_nsec: Int64
+) -> Bool
+  compare_instants(now_sec, now_nsec, checked_sec, checked_nsec) >= 0i8 && compare_instants(now_sec, now_nsec, exp_sec, exp_nsec) < 0i8
+end
+
+export pure fn has_ancestor_check(has_ledger: Bool, idx_ok: Bool, idx: UInt64, hashes_len: Int64, hash_eq: Bool) -> Bool
+  has_ledger && idx_ok && idx > 0u64 && hashes_len > 0i64 && idx < (hashes_len as UInt64) && hash_eq
+end
+
+export pure fn replay_precheck(
+  anchor_ok: Bool,
+  now_zero: Bool,
+  bundle_schema_eq: Bool,
+  events_len: Int64,
+  anchor_seq: UInt64
+) -> TrustDecision
+  if !anchor_ok || now_zero then
+    return err_tdec("untrusted", "anchor")
+  end
+  if !bundle_schema_eq || events_len <= 0i64 || events_len > 4096i64 then
+    return err_tdec("malformed", "bundle")
+  end
+  if (events_len as UInt64) < anchor_seq then
+    return err_tdec("rollback", "floor")
+  end
+  ok_tdec("")
+end
+
+pure fn valid_revoke_reason(r: Utf8<0, 32>) -> Bool
+  r.eq("compromise") || r.eq("withdrawn") || r.eq("superseded")
+end
+
+export pure fn replay_event_step(s: ReplayEventStepSpec) -> TrustDecision
+  if !s.schema_eq || !s.domain_eq || !s.seq_eq || !s.prev_hash_eq || compare_instants(s.at_sec, s.at_nsec, s.prev_at_sec, s.prev_at_nsec) < 0i8 || compare_instants(s.at_sec, s.at_nsec, s.now_sec, s.now_nsec) > 0i8 then
+    return err_tdec("fork", "event")
+  end
+  if s.seq == s.anchor_seq && !s.floor_hash_eq then
+    return err_tdec("fork", "floor")
+  end
+  if s.op.eq("delegate") then
+    if !s.target_empty || !s.has_next || !s.reason.eq("") then
+      return err_tdec("malformed", "transition")
+    end
+  else
+    if s.op.eq("rotate") then
+      if !s.has_target || !s.has_next || !s.reason.eq("") || compare_instants(s.at_sec, s.at_nsec, s.target_until_sec, s.target_until_nsec) >= 0i8 || !s.tuple_eq_target then
+        return err_tdec("malformed", "transition")
+      end
+    else
+      if s.op.eq("revoke") then
+        if !s.has_target || s.has_next || !valid_revoke_reason(s.reason) || s.target_tombstoned then
+          return err_tdec("malformed", "transition")
+        end
+        return ok_tdec("revoke")
+      else
+        return err_tdec("malformed", "transition")
+      end
+    end
+  end
+  if !s.tuple_valid || !s.from_ok || !s.until_ok || compare_instants(s.from_sec, s.from_nsec, s.at_sec, s.at_nsec) != 0i8 || compare_instants(s.until_sec, s.until_nsec, s.at_sec, s.at_nsec) <= 0i8 || !s.d_key_valid || s.d_signing_reused || s.d_id_reused then
+    return err_tdec("malformed", "transition")
+  end
+  if s.has_prior_active && compare_instants(s.at_sec, s.at_nsec, s.prior_until_sec, s.prior_until_nsec) < 0i8 then
+    return err_tdec("malformed", "transition")
+  end
+  ok_tdec(s.op)
+end
+
+export pure fn replay_checkpoint_check(
+  allow_advance: Bool,
+  tip: Int64,
+  anchor_seq: UInt64,
+  exp_ok: Bool,
+  schema_eq: Bool,
+  domain_eq: Bool,
+  head_eq: Bool,
+  t_before_tip: Bool
+) -> TrustDecision
+  if !allow_advance && tip != (anchor_seq as Int64) then
+    return err_tdec("stale_head", "advance_required")
+  end
+  if !exp_ok || !schema_eq || !domain_eq || !head_eq || t_before_tip then
+    return err_tdec("fork", "checkpoint")
+  end
+  ok_tdec("")
+end
+
+export pure fn replay_freshness_check(fresh: Bool) -> TrustDecision
+  if !fresh then
+    err_tdec("stale_head", "checkpoint")
+  else
+    ok_tdec("")
+  end
+end
+
+export pure fn history_window_check(
+  fresh: Bool,
+  idx_ok: Bool,
+  idx: UInt64,
+  hashes_len: Int64,
+  hash_eq: Bool,
+  has_win: Bool,
+  tuple_eq: Bool,
+  first: Int64,
+  stop: Int64
+) -> TrustDecision
+  if !fresh || !idx_ok || idx == 0u64 || hashes_len <= 0i64 || idx >= (hashes_len as UInt64) || !hash_eq || !has_win || !tuple_eq || first < 0i64 || idx < (first as UInt64) then
+    return err_tdec("untrusted", "delegation")
+  end
+  if stop != 0i64 && (stop < 0i64 || idx >= (stop as UInt64)) then
+    return err_tdec("inactive_key", "head")
+  end
+  ok_tdec("")
+end
+
+export pure fn resolve_check(
+  compromised: Bool,
+  signed_sec: Int64,
+  signed_nsec: Int64,
+  from_sec: Int64,
+  from_nsec: Int64,
+  now_sec: Int64,
+  now_nsec: Int64,
+  until_sec: Int64,
+  until_nsec: Int64
+) -> TrustDecision
+  if compromised || compare_instants(signed_sec, signed_nsec, from_sec, from_nsec) < 0i8 || compare_instants(signed_sec, signed_nsec, now_sec, now_nsec) > 0i8 || compare_instants(now_sec, now_nsec, until_sec, until_nsec) >= 0i8 then
+    err_tdec("inactive_key", "current")
+  else
+    ok_tdec("")
+  end
+end
+
+export pure fn store_read_floor_check(
+  schema_eq: Bool,
+  domain_eq: Bool,
+  root_eq: Bool,
+  seq_ok: Bool,
+  seq: UInt64,
+  hash_ok: Bool
+) -> TrustDecision
+  if !schema_eq || !domain_eq || !root_eq || !seq_ok || seq == 0u64 || seq > 4096u64 || !hash_ok then
+    err_tdec("fork", "floor_store")
+  else
+    ok_tdec("")
+  end
+end
+
+export pure fn store_seed_floor_check(exists: Bool, head_eq: Bool) -> TrustDecision
+  if exists then
+    if head_eq then
+      return ok_tdec("noop")
+    end
+    return err_tdec("conflict", "floor")
+  end
+  ok_tdec("write")
+end
+
+export pure fn store_append_check(s: AppendEventSpec) -> TrustDecision
+  if !s.has_signer || s.now_zero || !s.pub_ok then
+    return err_tdec("untrusted", "signer")
+  end
+  if !s.schema_eq || !s.domain_ok || !s.seq_ok || s.seq == 0u64 || s.seq > 4096u64 || !s.prev_ok then
+    return err_tdec("malformed", "event")
+  end
+  if s.seq == 1u64 && !s.prev_eq_empty_sha then
+    return err_tdec("malformed", "previous")
+  end
+  if s.op.eq("delegate") then
+    if !s.target_empty || !s.has_next || !s.reason.eq("") then
+      return err_tdec("malformed", "transition")
+    end
+  else
+    if s.op.eq("rotate") then
+      if !s.target_ok || !s.has_next || !s.reason.eq("") then
+        return err_tdec("malformed", "transition")
+      end
+    else
+      if s.op.eq("revoke") then
+        if !s.target_ok || s.has_next || !valid_revoke_reason(s.reason) then
+          return err_tdec("malformed", "transition")
+        end
+      else
+        return err_tdec("malformed", "transition")
+      end
+    end
+  end
+  if s.has_next then
+    if !s.tuple_ok || !s.from_ok || !s.until_ok || !s.from_eq_now || !s.until_gt_now || !s.d_key_valid || s.d_signing_eq_pub || s.d_id_eq_pub then
+      return err_tdec("malformed", "transition")
+    end
+  end
+  ok_tdec("")
+end
+
+export pure fn store_seal_check(
+  has_signer: Bool,
+  now_zero: Bool,
+  pub_ok: Bool,
+  schema_eq: Bool,
+  domain_ok: Bool,
+  seq_ok: Bool,
+  seq: UInt64,
+  hash_ok: Bool,
+  exp_ok: Bool,
+  now_before_exp: Bool
+) -> TrustDecision
+  if !has_signer || now_zero || !pub_ok then
+    return err_tdec("untrusted", "signer")
+  end
+  if !schema_eq || !domain_ok || !seq_ok || seq == 0u64 || seq > 4096u64 || !hash_ok || !exp_ok || !now_before_exp then
+    return err_tdec("malformed", "checkpoint")
+  end
+  ok_tdec("")
+end
+
+export pure fn store_verify_persisted_check(has_persisted: Bool, p_seq: UInt64, anchor_seq: UInt64, hash_eq: Bool) -> TrustDecision
+  if has_persisted then
+    if p_seq > anchor_seq then
+      return err_tdec("rollback", "persisted_floor")
+    end
+    if p_seq == anchor_seq && !hash_eq then
+      return err_tdec("fork", "persisted_floor")
+    end
+  end
+  ok_tdec("")
+end
+
+export pure fn store_advance_pre_check(
+  has_dir: Bool,
+  anchor_ok: Bool,
+  ledger_ok: Bool,
+  domain_eq: Bool,
+  root_eq: Bool,
+  has_ancestor: Bool,
+  next_seq_ok: Bool,
+  next_seq: UInt64,
+  anchor_seq: UInt64
+) -> TrustDecision
+  if !has_dir then
+    return err_tdec("untrusted", "floor_dir")
+  end
+  if !anchor_ok then
+    return err_tdec("untrusted", "anchor")
+  end
+  if !ledger_ok then
+    return err_tdec("untrusted", "snapshot")
+  end
+  if !domain_eq || !root_eq || !has_ancestor then
+    return err_tdec("fork", "advance")
+  end
+  if !next_seq_ok || next_seq < anchor_seq then
+    return err_tdec("rollback", "advance")
+  end
+  ok_tdec("")
+end
+
+export pure fn store_advance_cas_check(exists: Bool, cur_eq_next: Bool, anchor_eq_next: Bool, cur_eq_anchor: Bool) -> TrustDecision
+  if !exists then
+    return err_tdec("untrusted", "floor_unseeded")
+  end
+  if cur_eq_next && anchor_eq_next then
+    return ok_tdec("noop")
+  end
+  if !cur_eq_anchor then
+    return err_tdec("conflict", "floor")
+  end
+  ok_tdec("write")
+end
+
+export pure fn build_bundle_check(events_len: Int64, encoded_len: Int64) -> TrustDecision
+  if events_len <= 0i64 || events_len > 4096i64 then
+    return err_tdec("malformed", "bundle")
+  end
+  if encoded_len > 8388608i64 then
+    return err_tdec("limit", "bundle")
+  end
+  ok_tdec("")
+end
+
+export pure fn prop_trust_seq_bounds(seq_i: Int64) -> Bool
+  let seq_u: UInt64 = if seq_i < 0i64 then 0u64 else (seq_i as UInt64) end
+  let ok_a: Bool = validate_anchor(seq_i >= 0i64, seq_u, true, true, true, 1i64).ok
+  let want_a: Bool = seq_i >= 1i64 && seq_i <= 4096i64
+  ok_a == want_a
+end
+
+export pure fn sample_trustw5_lifecycle(_seed: Int64) -> Bool
+  let anc: Bool = validate_anchor(true, 1u64, true, true, true, 1000i64).ok
+  let pre: Bool = replay_precheck(true, false, true, 2i64, 1u64).ok
+  let pre_rb: Bool = replay_precheck(true, false, true, 1i64, 2u64).code.eq("rollback")
+  let cas_noop: Bool = store_advance_cas_check(true, true, true, true).action.eq("noop")
+  let cas_conf: Bool = store_advance_cas_check(true, false, false, false).code.eq("conflict")
+  anc && pre && pre_rb && cas_noop && cas_conf
+end

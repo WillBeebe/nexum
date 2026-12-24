@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/WillBeebe/nexum/v3/internal/message/internal/messagew5"
 )
 
 const (
@@ -26,7 +28,38 @@ const (
 	HPKESuite     = "HPKE-X25519-HKDF-SHA256-AES256GCM"
 )
 
-func supportedKeySuite(s string) bool { return s == HPKESuite }
+func boundedStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return ""
+}
+
+func mapMsgErr(dec messagew5.MsgDecision, ferr error) error {
+	if ferr != nil {
+		return ErrInvalid
+	}
+	if dec.Ok {
+		return nil
+	}
+	switch dec.ErrCode {
+	case "ErrParty":
+		return ErrParty
+	case "ErrState":
+		return ErrState
+	case "ErrExpired":
+		return ErrExpired
+	case "ErrNotReady":
+		return ErrNotReady
+	default:
+		return ErrInvalid
+	}
+}
+
+func supportedKeySuite(s string) bool {
+	ok, err := messagew5.TrySupportedKeySuite(int64(len(s)), boundedStr(s, 64))
+	return err == nil && ok
+}
 
 var (
 	ErrInvalid  = errors.New("message: invalid signed envelope or receipt")
@@ -147,18 +180,19 @@ func validX25519CachePut(key [32]byte) {
 }
 
 func allZero32(b []byte) bool {
-	var acc byte
-	for i := 0; i < 32; i++ {
-		acc |= b[i]
+	if len(b) < 32 {
+		return false
 	}
-	return acc == 0
+	ok, err := messagew5.TryAllZero32(b[:32])
+	return err == nil && ok
 }
 
 func (p Public) Validate() error {
-	if len(p.Signing) != ed25519.PublicKeySize || len(p.Encryption) != 32 {
-		return ErrInvalid
+	var enc []byte
+	if len(p.Encryption) <= 64 {
+		enc = p.Encryption
 	}
-	if allZero32(p.Encryption) {
+	if ok, err := messagew5.TryValidatePublicShape(int64(len(p.Signing)), enc); err != nil || !ok {
 		return ErrInvalid
 	}
 	var key [32]byte
@@ -199,12 +233,13 @@ func NewIdentity() (Identity, error) {
 }
 
 func (i Identity) Public() (Public, error) {
-	if len(i.Signing) != ed25519.PrivateKeySize {
-		return Public{}, ErrInvalid
+	var matchesSeed bool
+	var want ed25519.PrivateKey
+	if len(i.Signing) == ed25519.PrivateKeySize {
+		want = ed25519.NewKeyFromSeed(i.Signing[:ed25519.SeedSize])
+		matchesSeed = subtle.ConstantTimeCompare([]byte(want), i.Signing) == 1
 	}
-	// Detect corrupted private-key files instead of using an inconsistent key.
-	want := ed25519.NewKeyFromSeed(i.Signing[:ed25519.SeedSize])
-	if subtle.ConstantTimeCompare([]byte(want), i.Signing) != 1 {
+	if ok, err := messagew5.TryValidateIdentityShape(int64(len(i.Signing)), matchesSeed); err != nil || !ok {
 		return Public{}, ErrInvalid
 	}
 	k, err := ecdh.X25519().NewPrivateKey(i.Encryption)
@@ -240,21 +275,40 @@ func (o Offer) Hash() string    { return digest("offer", o.unsigned()) }
 
 func (o Offer) Verify() error {
 	t := o.Terms
-	if !supportedKeySuite(t.KeySuite) || (t.ConversationID != "" && !validID(t.ConversationID)) || (t.ReplyTo != "" && !validID(t.ReplyTo)) ||
-		(t.ReplyChain != "" && !validHash(t.ReplyChain)) {
-		return ErrInvalid
+	var rbSec, rbNsec int64
+	if t.ReleaseBy != nil {
+		rbSec, rbNsec = t.ReleaseBy.Unix(), int64(t.ReleaseBy.Nanosecond())
 	}
-	if t.ReleaseBy != nil && !t.ReleaseBy.After(t.ExpiresAt) {
-		return ErrInvalid
-	}
-	if t.Kind != Kind || !validID(t.ID) || t.Sender.Validate() != nil || t.Recipient.Validate() != nil ||
-		t.Sender.ID() == t.Recipient.ID() || len(t.Invitation) > MaxInvitation || !utf8.ValidString(t.Invitation) ||
-		t.CreatedAt.IsZero() || !t.ExpiresAt.After(t.CreatedAt) ||
-		len(o.Ciphertext) < 28 || len(o.Ciphertext) > MaxText+28 ||
-		!verify(t.Sender, "offer", o.unsigned(), o.Signature) {
-		return ErrInvalid
-	}
-	return nil
+	dec, err := messagew5.TryValidateOffer(messagew5.OfferVerifySpec{
+		KeySuiteLen:      int64(len(t.KeySuite)),
+		KeySuite:         boundedStr(t.KeySuite, 64),
+		ConvIdLen:        int64(len(t.ConversationID)),
+		ConvId:           boundedStr(t.ConversationID, 128),
+		ReplyToLen:       int64(len(t.ReplyTo)),
+		ReplyTo:          boundedStr(t.ReplyTo, 128),
+		ReplyChainLen:    int64(len(t.ReplyChain)),
+		ReplyChain:       boundedStr(t.ReplyChain, 128),
+		HasReleaseBy:     t.ReleaseBy != nil,
+		ReleaseBySec:     rbSec,
+		ReleaseByNsec:    rbNsec,
+		KindLen:          int64(len(t.Kind)),
+		Kind:             boundedStr(t.Kind, 64),
+		IdLen:            int64(len(t.ID)),
+		Id:               boundedStr(t.ID, 128),
+		SenderValid:      t.Sender.Validate() == nil,
+		RecipientValid:   t.Recipient.Validate() == nil,
+		SameParty:        t.Sender.ID() == t.Recipient.ID(),
+		InvitationLen:    int64(len(t.Invitation)),
+		InvitationUtf8Ok: utf8.ValidString(t.Invitation),
+		CreatedZero:      t.CreatedAt.IsZero(),
+		CreatedSec:       t.CreatedAt.Unix(),
+		CreatedNsec:      int64(t.CreatedAt.Nanosecond()),
+		ExpiresSec:       t.ExpiresAt.Unix(),
+		ExpiresNsec:      int64(t.ExpiresAt.Nanosecond()),
+		CiphertextLen:    int64(len(o.Ciphertext)),
+		SigOk:            verify(t.Sender, "offer", o.unsigned(), o.Signature),
+	})
+	return mapMsgErr(dec, err)
 }
 
 type Decision struct {
@@ -267,12 +321,19 @@ type Decision struct {
 func (d Decision) unsigned() Decision { d.Signature = nil; return d }
 func (d Decision) Hash() string       { return digest("decision", d.unsigned()) }
 func (d Decision) Verify(o Offer) error {
-	if o.Verify() != nil || d.EnvelopeHash != o.Hash() || (d.Action != "agree" && d.Action != "reject") ||
-		d.At.Before(o.Terms.CreatedAt) || !d.At.Before(o.Terms.ExpiresAt) ||
-		!verify(o.Terms.Recipient, "decision", d.unsigned(), d.Signature) {
-		return ErrInvalid
-	}
-	return nil
+	dec, err := messagew5.TryValidateDecision(messagew5.DecisionVerifySpec{
+		OfferOk:        o.Verify() == nil,
+		EnvelopeHashEq: d.EnvelopeHash == o.Hash(),
+		Action:         boundedStr(d.Action, 16),
+		AtSec:          d.At.Unix(),
+		AtNsec:         int64(d.At.Nanosecond()),
+		CreatedSec:     o.Terms.CreatedAt.Unix(),
+		CreatedNsec:    int64(o.Terms.CreatedAt.Nanosecond()),
+		ExpiresSec:     o.Terms.ExpiresAt.Unix(),
+		ExpiresNsec:    int64(o.Terms.ExpiresAt.Nanosecond()),
+		SigOk:          verify(o.Terms.Recipient, "decision", d.unsigned(), d.Signature),
+	})
+	return mapMsgErr(dec, err)
 }
 
 func Decide(i Identity, o Offer, action string, now time.Time) (Decision, error) {
@@ -283,18 +344,17 @@ func Decide(i Identity, o Offer, action string, now time.Time) (Decision, error)
 	if err := o.Verify(); err != nil {
 		return Decision{}, err
 	}
-	if p.ID() != o.Terms.Recipient.ID() {
-		return Decision{}, ErrParty
-	}
-	if action != "agree" && action != "reject" {
-		return Decision{}, ErrInvalid
-	}
 	at := now.UTC()
-	if !at.Before(o.Terms.ExpiresAt) {
-		return Decision{}, ErrExpired
-	}
-	if at.Before(o.Terms.CreatedAt) {
-		return Decision{}, ErrInvalid
+	dec, ferr := messagew5.TryValidateDecidePre(
+		p.ID() == o.Terms.Recipient.ID(),
+		int64(len(action)),
+		boundedStr(action, 16),
+		at.Unix(), int64(at.Nanosecond()),
+		o.Terms.CreatedAt.Unix(), int64(o.Terms.CreatedAt.Nanosecond()),
+		o.Terms.ExpiresAt.Unix(), int64(o.Terms.ExpiresAt.Nanosecond()),
+	)
+	if merr := mapMsgErr(dec, ferr); merr != nil {
+		return Decision{}, merr
 	}
 	d := Decision{EnvelopeHash: o.Hash(), Action: action, At: at}
 	d.Signature = sign(i, "decision", d.unsigned())
@@ -314,12 +374,16 @@ type Release struct {
 
 func (r Release) unsigned() Release { r.Signature = nil; return r }
 func (r Release) Verify(o Offer, d Decision) error {
-	if d.Verify(o) != nil || d.Action != "agree" || r.EnvelopeHash != o.Hash() ||
-		r.AcceptanceHash != d.Hash() || len(r.Ephemeral) != 32 || len(r.WrappedKey) != 48 ||
-		!verify(o.Terms.Sender, "release", r.unsigned(), r.Signature) {
-		return ErrInvalid
-	}
-	return nil
+	dec, err := messagew5.TryValidateRelease(messagew5.ReleaseVerifySpec{
+		DecisionOk:       d.Verify(o) == nil,
+		DecisionAction:   boundedStr(d.Action, 16),
+		EnvelopeHashEq:   r.EnvelopeHash == o.Hash(),
+		AcceptanceHashEq: r.AcceptanceHash == d.Hash(),
+		EphemeralLen:     int64(len(r.Ephemeral)),
+		WrappedKeyLen:    int64(len(r.WrappedKey)),
+		SigOk:            verify(o.Terms.Sender, "release", r.unsigned(), r.Signature),
+	})
+	return mapMsgErr(dec, err)
 }
 
 // Record is a linked chain of signed receipts: offer -> decision -> release.
@@ -350,54 +414,63 @@ func (r Record) Verify() error {
 }
 
 func (r Record) State(now time.Time) string {
-	if r.Release != nil {
-		return "key-released"
-	}
+	var decAction string
 	if r.Decision != nil {
-		if r.Decision.Action == "agree" {
-			if r.Offer.Terms.ReleaseBy != nil && !now.Before(*r.Offer.Terms.ReleaseBy) {
-				return "expired"
-			}
-			return "accepted"
-		}
-		return "rejected"
+		decAction = boundedStr(r.Decision.Action, 16)
 	}
-	if !now.Before(r.Offer.Terms.ExpiresAt) {
+	var rbSec, rbNsec int64
+	if r.Offer.Terms.ReleaseBy != nil {
+		rbSec, rbNsec = r.Offer.Terms.ReleaseBy.Unix(), int64(r.Offer.Terms.ReleaseBy.Nanosecond())
+	}
+	st, err := messagew5.TryRecordState(
+		r.Release != nil,
+		r.Decision != nil,
+		decAction,
+		r.Offer.Terms.ReleaseBy != nil,
+		now.Unix(), int64(now.Nanosecond()),
+		rbSec, rbNsec,
+		r.Offer.Terms.ExpiresAt.Unix(), int64(r.Offer.Terms.ExpiresAt.Nanosecond()),
+	)
+	if err != nil {
 		return "expired"
 	}
-	return "offered"
+	return st
 }
 
 // canonicalStatus is the stored relay fact. Expiry is evaluated from the
 // offer timestamp when a caller asks; it is not written as a status.
 func canonicalStatus(r Record) string {
-	if r.Release != nil {
-		return "key-released"
-	}
+	var decAction string
 	if r.Decision != nil {
-		if r.Decision.Action == "agree" {
-			return "accepted"
-		}
-		return "rejected"
+		decAction = boundedStr(r.Decision.Action, 16)
 	}
-	return "offered"
+	st, err := messagew5.TryCanonicalStatus(r.Release != nil, r.Decision != nil, decAction)
+	if err != nil {
+		return "offered"
+	}
+	return st
 }
 
 func (r Record) ApplyDecision(d Decision, now time.Time) (Record, error) {
 	if err := d.Verify(r.Offer); err != nil {
 		return r, err
 	}
-	if r.Decision != nil {
-		if equalJSON(*r.Decision, d) {
-			return r, nil
-		} // exact retry, no new step
-		return r, ErrState
+	nowPlusMin := now.Add(time.Minute)
+	equalExisting := r.Decision != nil && equalJSON(*r.Decision, d)
+	dec, ferr := messagew5.TryPlanApplyDecision(
+		true,
+		r.Decision != nil,
+		equalExisting,
+		now.Unix(), int64(now.Nanosecond()),
+		r.Offer.Terms.ExpiresAt.Unix(), int64(r.Offer.Terms.ExpiresAt.Nanosecond()),
+		d.At.Unix(), int64(d.At.Nanosecond()),
+		nowPlusMin.Unix(), int64(nowPlusMin.Nanosecond()),
+	)
+	if merr := mapMsgErr(dec, ferr); merr != nil {
+		return r, merr
 	}
-	if !now.Before(r.Offer.Terms.ExpiresAt) {
-		return r, ErrExpired
-	}
-	if d.At.After(now.Add(time.Minute)) {
-		return r, ErrInvalid
+	if dec.Action == "noop" {
+		return r, nil
 	}
 	r.Decision = &d
 	return r, nil
@@ -414,14 +487,26 @@ func (r Record) ApplyReleaseAt(release Release, now time.Time) (Record, error) {
 	if err := release.Verify(r.Offer, *r.Decision); err != nil {
 		return r, err
 	}
-	if r.Release != nil {
-		if equalJSON(*r.Release, release) {
-			return r, nil
-		}
-		return r, ErrState
+	equalExisting := r.Release != nil && equalJSON(*r.Release, release)
+	var rbSec, rbNsec int64
+	if r.Offer.Terms.ReleaseBy != nil {
+		rbSec, rbNsec = r.Offer.Terms.ReleaseBy.Unix(), int64(r.Offer.Terms.ReleaseBy.Nanosecond())
 	}
-	if !now.IsZero() && r.Offer.Terms.ReleaseBy != nil && !now.Before(*r.Offer.Terms.ReleaseBy) {
-		return r, ErrExpired
+	dec, ferr := messagew5.TryPlanApplyRelease(
+		true,
+		true,
+		r.Release != nil,
+		equalExisting,
+		now.IsZero(),
+		r.Offer.Terms.ReleaseBy != nil,
+		now.Unix(), int64(now.Nanosecond()),
+		rbSec, rbNsec,
+	)
+	if merr := mapMsgErr(dec, ferr); merr != nil {
+		return r, merr
+	}
+	if dec.Action == "noop" {
+		return r, nil
 	}
 	r.Release = &release
 	return r, nil
@@ -449,13 +534,6 @@ func validID(id string) bool  { return validHash(id) }
 
 // validHash accepts exactly a lowercase 64-hex digest, like Record hashes.
 func validHash(h string) bool {
-	if len(h) != 64 {
-		return false
-	}
-	for _, c := range h {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
+	ok, err := messagew5.TryValidHash(int64(len(h)), boundedStr(h, 128))
+	return err == nil && ok
 }

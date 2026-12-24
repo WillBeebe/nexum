@@ -1,0 +1,234 @@
+fari 5
+export application settlew5
+
+profile
+  name "nex_settlew5_v1"
+  max_loop_steps 262144
+  max_alloc_bytes 33554432
+  max_call_depth 32
+end
+
+export record MerkleLayerPlan
+  empty: Bool
+  dup_last: Bool
+  pair_count: Int64
+  next_len: Int64
+end
+
+export record BatchCommitPlan
+  height: UInt64
+  agreements: Int64
+  nodes: Int64
+  gpus: Int64
+end
+
+export record RandShape
+  length: Int64
+  first_byte: UInt8
+end
+
+export record CiphertextShape
+  length: Int64
+  first_byte: UInt8
+  valid_ct: Bool
+end
+
+export record SettleDecision
+  ok: Bool
+  err_code: Utf8<0, 32>
+  mode: Int64
+end
+
+pure fn is_hex_ascii(b: UInt8) -> Bool
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+end
+
+# is_hex32_leaf validates whether a receipt hash string is an exact 32-byte (64-char)
+# hex leaf without trapping when raw_len exceeds 64 bytes.
+export pure fn is_hex32_leaf(raw_len: Int64, s64: Utf8<0, 128>) -> Bool
+  if raw_len != 64i64 || s64.byte_len() != 64u64 then
+    false
+  else
+    repeat max_iters 66 with i: UInt64 = 0u64
+      if i >= 64u64 then
+        break true
+      end
+      let b: UInt8 = s64.byte_at(i).unwrap_or(0u8)
+      if !is_hex_ascii(b) then
+        break false
+      end
+      continue(i + 1u64)
+    end
+  end
+end
+
+# plan_merkle_layer computes odd-leaf duplication and next-layer width for pairwise hashing.
+export pure fn plan_merkle_layer(layer_len: Int64) -> MerkleLayerPlan
+  if layer_len <= 0i64 then
+    MerkleLayerPlan { empty: true, dup_last: false, pair_count: 0i64, next_len: 0i64 }
+  else
+    if layer_len == 1i64 then
+      MerkleLayerPlan { empty: false, dup_last: false, pair_count: 0i64, next_len: 1i64 }
+    else
+      let dup: Bool = (layer_len % 2i64) == 1i64
+      let padded: Int64 = if dup then layer_len + 1i64 else layer_len end
+      let pairs: Int64 = padded / 2i64
+      MerkleLayerPlan { empty: false, dup_last: dup, pair_count: pairs, next_len: pairs }
+    end
+  end
+end
+
+export pure fn plan_batch_commit(height: UInt64, num_agreements: Int64, num_nodes: Int64, gpus: Int64) -> BatchCommitPlan
+  let norm_height: UInt64 = if height == 0u64 then 1u64 else height end
+  let agr: Int64 = if num_agreements < 0i64 then 0i64 else num_agreements end
+  let nds: Int64 = if num_nodes < 0i64 then 0i64 else num_nodes end
+  BatchCommitPlan { height: norm_height, agreements: agr, nodes: nds, gpus: gpus }
+end
+
+export pure fn validate_checkpoint_restore(n_len: Int64, rand_count: Int64, shapes: Seq<RandShape, 0, 129>) -> SettleDecision
+  if rand_count < 0i64 || rand_count > 128i64 || shapes.len() > 128u64 then
+    return SettleDecision { ok: false, err_code: "too_many_locks", mode: 0i64 }
+  end
+  if n_len <= 0i64 && rand_count > 0i64 then
+    return SettleDecision { ok: false, err_code: "invalid_randomness", mode: 0i64 }
+  end
+  let total: UInt64 = shapes.len()
+  let bad: Bool = repeat max_iters 130 with i: UInt64 = 0u64
+    if i >= total then
+      break false
+    end
+    let item: RandShape = shapes.get(i).unwrap_or(RandShape { length: 0i64, first_byte: 0u8 })
+    if item.length <= 0i64 || item.first_byte == 0u8 || item.length > n_len then
+      break true
+    end
+    continue(i + 1u64)
+  end
+  if bad then
+    SettleDecision { ok: false, err_code: "invalid_randomness", mode: 0i64 }
+  else
+    SettleDecision { ok: true, err_code: "", mode: 0i64 }
+  end
+end
+
+export pure fn validate_checkpoint_unit(r_sign: Int64, r_cmp_n: Int64, gcd_eq_1: Bool) -> SettleDecision
+  if r_sign <= 0i64 || r_cmp_n >= 0i64 || !gcd_eq_1 then
+    SettleDecision { ok: false, err_code: "invalid_randomness", mode: 0i64 }
+  else
+    SettleDecision { ok: true, err_code: "", mode: 0i64 }
+  end
+end
+
+export pure fn validate_seal_lock_amount(amount: Int64) -> SettleDecision
+  if amount <= 0i64 then
+    SettleDecision { ok: false, err_code: "ErrBadLock", mode: 0i64 }
+  else
+    SettleDecision { ok: true, err_code: "", mode: 0i64 }
+  end
+end
+
+export pure fn plan_aggregate(has_ledger: Bool, has_paillier: Bool, count: Int64, first_valid: Bool) -> SettleDecision
+  if !has_ledger || !has_paillier || count <= 0i64 then
+    return SettleDecision { ok: false, err_code: "ErrNoLocks", mode: 0i64 }
+  end
+  if !first_valid then
+    return SettleDecision { ok: false, err_code: "ErrAdd", mode: 0i64 }
+  end
+  if count == 1i64 then
+    SettleDecision { ok: true, err_code: "", mode: 1i64 }
+  else
+    SettleDecision { ok: true, err_code: "", mode: 2i64 }
+  end
+end
+
+export pure fn validate_release(total_sign: Int64, is_int64: Bool, total_i64: Int64, committed: Int64) -> SettleDecision
+  if total_sign <= 0i64 then
+    return SettleDecision { ok: false, err_code: "ErrBadSum", mode: 0i64 }
+  end
+  if !is_int64 || total_i64 != committed then
+    return SettleDecision { ok: false, err_code: "ErrSumMismatch", mode: 0i64 }
+  end
+  SettleDecision { ok: true, err_code: "", mode: 0i64 }
+end
+
+export pure fn validate_prove_equal(rs_count: Int64) -> SettleDecision
+  if rs_count <= 0i64 then
+    SettleDecision { ok: false, err_code: "ErrNoLocks", mode: 0i64 }
+  else
+    SettleDecision { ok: true, err_code: "", mode: 0i64 }
+  end
+end
+
+export pure fn validate_verify_public_pre(
+  amount: Int64,
+  ct_count: Int64,
+  agg_len: Int64,
+  agg_first: UInt8,
+  proof_len: Int64
+) -> SettleDecision
+  if amount <= 0i64 then
+    return SettleDecision { ok: false, err_code: "ErrBadLock", mode: 0i64 }
+  end
+  if ct_count <= 0i64 || ct_count > 128i64 || agg_len <= 0i64 || agg_len > 8192i64 || agg_first == 0u8 || proof_len <= 0i64 || proof_len > 65536i64 then
+    return SettleDecision { ok: false, err_code: "ErrSumMismatch", mode: 0i64 }
+  end
+  SettleDecision { ok: true, err_code: "", mode: 0i64 }
+end
+
+export pure fn validate_verify_public_cts(cts: Seq<CiphertextShape, 0, 129>) -> SettleDecision
+  let total: UInt64 = cts.len()
+  if total == 0u64 || total > 128u64 then
+    return SettleDecision { ok: false, err_code: "ErrSumMismatch", mode: 0i64 }
+  end
+  let bad_code: Utf8<0, 32> = repeat max_iters 130 with i: UInt64 = 0u64
+    if i >= total then
+      break ""
+    end
+    let ct: CiphertextShape = cts.get(i).unwrap_or(CiphertextShape { length: 0i64, first_byte: 0u8, valid_ct: false })
+    if ct.length <= 0i64 || ct.length > 8192i64 || ct.first_byte == 0u8 then
+      break "ErrSumMismatch"
+    end
+    if !ct.valid_ct then
+      break "ErrAdd"
+    end
+    continue(i + 1u64)
+  end
+  if bad_code.byte_len() > 0u64 then
+    SettleDecision { ok: false, err_code: bad_code, mode: 0i64 }
+  else
+    SettleDecision { ok: true, err_code: "", mode: 0i64 }
+  end
+end
+
+export pure fn validate_verify_public_post(ct_equal: Bool, proof_ok: Bool) -> SettleDecision
+  if !ct_equal || !proof_ok then
+    SettleDecision { ok: false, err_code: "ErrSumMismatch", mode: 0i64 }
+  else
+    SettleDecision { ok: true, err_code: "", mode: 0i64 }
+  end
+end
+
+export pure fn prop_verify_public_bounds_safe(amount: Int64) -> Bool
+  let pre_bad_amt: Bool = !validate_verify_public_pre(0i64, 1i64, 384i64, 1u8, 64i64).ok
+  let pre_bad_proof: Bool = !validate_verify_public_pre(100i64, 1i64, 384i64, 1u8, 65537i64).ok
+  let pre_ok_proof: Bool = validate_verify_public_pre(100i64, 128i64, 8192i64, 1u8, 65536i64).ok
+  let pre_bad_ct_cnt: Bool = !validate_verify_public_pre(100i64, 129i64, 384i64, 1u8, 64i64).ok
+  let amt_check: Bool = validate_seal_lock_amount(amount).ok == (amount > 0i64)
+  pre_bad_amt && pre_bad_proof && pre_ok_proof && pre_bad_ct_cnt && amt_check
+end
+
+export pure fn sample_settlew5_lifecycle(_seed: Int64) -> Bool
+  let hex_ok: Bool = is_hex32_leaf(64i64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF")
+  let hex_bad_len: Bool = !is_hex32_leaf(63i64, "")
+  let hex_bad_char: Bool = !is_hex32_leaf(64i64, "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  let layer_odd: MerkleLayerPlan = plan_merkle_layer(3i64)
+  let commit_h0: BatchCommitPlan = plan_batch_commit(0u64, 2i64, 3i64, 4i64)
+  let cp_ok: Bool = validate_checkpoint_restore(384i64, 1i64, [RandShape { length: 384i64, first_byte: 1u8 }]).ok
+  let cp_lead0: Bool = validate_checkpoint_restore(384i64, 1i64, [RandShape { length: 384i64, first_byte: 0u8 }]).err_code.eq("invalid_randomness")
+  let cp_over: Bool = validate_checkpoint_restore(384i64, 129i64, []).err_code.eq("too_many_locks")
+  let agg1: SettleDecision = plan_aggregate(true, true, 1i64, true)
+  let rel_ok: Bool = validate_release(1i64, true, 500i64, 500i64).ok
+  let rel_bad: Bool = validate_release(1i64, true, 499i64, 500i64).err_code.eq("ErrSumMismatch")
+  let cts_ok: Bool = validate_verify_public_cts([CiphertextShape { length: 768i64, first_byte: 2u8, valid_ct: true }]).ok
+  let cts_bad: Bool = validate_verify_public_cts([CiphertextShape { length: 768i64, first_byte: 0u8, valid_ct: true }]).err_code.eq("ErrSumMismatch")
+  hex_ok && hex_bad_len && hex_bad_char && layer_odd.dup_last && layer_odd.next_len == 2i64 && commit_h0.height == 1u64 && cp_ok && cp_lead0 && cp_over && agg1.ok && agg1.mode == 1i64 && rel_ok && rel_bad && cts_ok && cts_bad
+end

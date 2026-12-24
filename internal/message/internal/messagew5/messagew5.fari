@@ -1,0 +1,661 @@
+fari 5
+export application messagew5
+
+profile
+  name "nex_messagew5_v1"
+  max_loop_steps 4194304
+  max_alloc_bytes 134217728
+  max_call_depth 32
+end
+
+export record MsgDecision
+  ok: Bool
+  err_code: Utf8<0, 32>
+  action: Utf8<0, 16>
+end
+
+export record OfferVerifySpec
+  key_suite_len: Int64
+  key_suite: Utf8<0, 64>
+  conv_id_len: Int64
+  conv_id: Utf8<0, 128>
+  reply_to_len: Int64
+  reply_to: Utf8<0, 128>
+  reply_chain_len: Int64
+  reply_chain: Utf8<0, 128>
+  has_release_by: Bool
+  release_by_sec: Int64
+  release_by_nsec: Int64
+  kind_len: Int64
+  kind: Utf8<0, 64>
+  id_len: Int64
+  id: Utf8<0, 128>
+  sender_valid: Bool
+  recipient_valid: Bool
+  same_party: Bool
+  invitation_len: Int64
+  invitation_utf8_ok: Bool
+  created_zero: Bool
+  created_sec: Int64
+  created_nsec: Int64
+  expires_sec: Int64
+  expires_nsec: Int64
+  ciphertext_len: Int64
+  sig_ok: Bool
+end
+
+export record DecisionVerifySpec
+  offer_ok: Bool
+  envelope_hash_eq: Bool
+  action: Utf8<0, 16>
+  at_sec: Int64
+  at_nsec: Int64
+  created_sec: Int64
+  created_nsec: Int64
+  expires_sec: Int64
+  expires_nsec: Int64
+  sig_ok: Bool
+end
+
+export record ReleaseVerifySpec
+  decision_ok: Bool
+  decision_action: Utf8<0, 16>
+  envelope_hash_eq: Bool
+  acceptance_hash_eq: Bool
+  ephemeral_len: Int64
+  wrapped_key_len: Int64
+  sig_ok: Bool
+end
+
+export record ConvRecordMeta
+  verified: Bool
+  conv_id: Utf8<0, 128>
+  offer_hash: Utf8<0, 128>
+  id: Utf8<0, 128>
+  reply_to: Utf8<0, 128>
+  reply_chain: Utf8<0, 128>
+end
+
+export record ConvOrderOutcome
+  ok: Bool
+  err_code: Utf8<0, 32>
+  index: Int64
+  target: Utf8<0, 128>
+  aux: Utf8<0, 128>
+end
+
+pure fn is_lower_hex_byte(b: UInt8) -> Bool
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+# valid_hash checks a 64-byte lowercase hex digest without trapping when raw_len != 64.
+export pure fn valid_hash(raw_len: Int64, s64: Utf8<0, 128>) -> Bool
+  if raw_len != 64i64 || s64.byte_len() != 64u64 then
+    false
+  else
+    repeat max_iters 66 with i: UInt64 = 0u64
+      if i >= 64u64 then
+        break true
+      end
+      if !is_lower_hex_byte(s64.byte_at(i).unwrap_or(0u8)) then
+        break false
+      end
+      continue(i + 1u64)
+    end
+  end
+end
+
+export pure fn supported_key_suite(raw_len: Int64, s: Utf8<0, 64>) -> Bool
+  raw_len == (s.byte_len() as Int64) && s.eq("HPKE-X25519-HKDF-SHA256-AES256GCM")
+end
+
+export pure fn all_zero_32(b: Seq<UInt8, 0, 64>) -> Bool
+  if b.len() < 32u64 then
+    return false
+  end
+  repeat max_iters 34 with i: UInt64 = 0u64
+    if i >= 32u64 then
+      break true
+    end
+    if b.get(i).unwrap_or(0u8) != 0u8 then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn validate_public_shape(signing_len: Int64, enc: Seq<UInt8, 0, 64>) -> Bool
+  signing_len == 32i64 && enc.len() == 32u64 && !all_zero_32(enc)
+end
+
+export pure fn validate_identity_shape(signing_len: Int64, matches_seed: Bool) -> Bool
+  signing_len == 64i64 && matches_seed
+end
+
+export pure fn compare_instants(a_sec: Int64, a_nsec: Int64, b_sec: Int64, b_nsec: Int64) -> Int8
+  if a_sec < b_sec then
+    -1i8
+  else
+    if a_sec > b_sec then
+      1i8
+    else
+      if a_nsec < b_nsec then -1i8 else if a_nsec > b_nsec then 1i8 else 0i8 end end
+    end
+  end
+end
+
+pure fn ok_dec() -> MsgDecision
+  MsgDecision { ok: true, err_code: "", action: "" }
+end
+
+pure fn err_dec(code: Utf8<0, 32>) -> MsgDecision
+  MsgDecision { ok: false, err_code: code, action: "" }
+end
+
+export pure fn validate_offer(spec: OfferVerifySpec) -> MsgDecision
+  if !supported_key_suite(spec.key_suite_len, spec.key_suite) then
+    return err_dec("ErrInvalid")
+  end
+  if spec.conv_id_len != 0i64 && !valid_hash(spec.conv_id_len, spec.conv_id) then
+    return err_dec("ErrInvalid")
+  end
+  if spec.reply_to_len != 0i64 && !valid_hash(spec.reply_to_len, spec.reply_to) then
+    return err_dec("ErrInvalid")
+  end
+  if spec.reply_chain_len != 0i64 && !valid_hash(spec.reply_chain_len, spec.reply_chain) then
+    return err_dec("ErrInvalid")
+  end
+  if spec.has_release_by && compare_instants(spec.release_by_sec, spec.release_by_nsec, spec.expires_sec, spec.expires_nsec) <= 0i8 then
+    return err_dec("ErrInvalid")
+  end
+  if spec.kind_len != (spec.kind.byte_len() as Int64) || !spec.kind.eq("message.sealed/v1") then
+    return err_dec("ErrInvalid")
+  end
+  if !valid_hash(spec.id_len, spec.id) || !spec.sender_valid || !spec.recipient_valid || spec.same_party then
+    return err_dec("ErrInvalid")
+  end
+  if spec.invitation_len < 0i64 || spec.invitation_len > 1024i64 || !spec.invitation_utf8_ok then
+    return err_dec("ErrInvalid")
+  end
+  if spec.created_zero || compare_instants(spec.expires_sec, spec.expires_nsec, spec.created_sec, spec.created_nsec) <= 0i8 then
+    return err_dec("ErrInvalid")
+  end
+  if spec.ciphertext_len < 28i64 || spec.ciphertext_len > 65564i64 || !spec.sig_ok then
+    return err_dec("ErrInvalid")
+  end
+  ok_dec()
+end
+
+export pure fn validate_decision(spec: DecisionVerifySpec) -> MsgDecision
+  if !spec.offer_ok || !spec.envelope_hash_eq then
+    return err_dec("ErrInvalid")
+  end
+  if !spec.action.eq("agree") && !spec.action.eq("reject") then
+    return err_dec("ErrInvalid")
+  end
+  if compare_instants(spec.at_sec, spec.at_nsec, spec.created_sec, spec.created_nsec) < 0i8 then
+    return err_dec("ErrInvalid")
+  end
+  if compare_instants(spec.at_sec, spec.at_nsec, spec.expires_sec, spec.expires_nsec) >= 0i8 then
+    return err_dec("ErrInvalid")
+  end
+  if !spec.sig_ok then
+    return err_dec("ErrInvalid")
+  end
+  ok_dec()
+end
+
+export pure fn validate_decide_pre(
+  pub_matches_recipient: Bool,
+  action_len: Int64,
+  action: Utf8<0, 16>,
+  at_sec: Int64,
+  at_nsec: Int64,
+  created_sec: Int64,
+  created_nsec: Int64,
+  expires_sec: Int64,
+  expires_nsec: Int64
+) -> MsgDecision
+  if !pub_matches_recipient then
+    return err_dec("ErrParty")
+  end
+  if (action_len != 5i64 && action_len != 6i64) || (!action.eq("agree") && !action.eq("reject")) then
+    return err_dec("ErrInvalid")
+  end
+  if compare_instants(at_sec, at_nsec, expires_sec, expires_nsec) >= 0i8 then
+    return err_dec("ErrExpired")
+  end
+  if compare_instants(at_sec, at_nsec, created_sec, created_nsec) < 0i8 then
+    return err_dec("ErrInvalid")
+  end
+  ok_dec()
+end
+
+export pure fn validate_release(spec: ReleaseVerifySpec) -> MsgDecision
+  if !spec.decision_ok || !spec.decision_action.eq("agree") then
+    return err_dec("ErrInvalid")
+  end
+  if !spec.envelope_hash_eq || !spec.acceptance_hash_eq || spec.ephemeral_len != 32i64 || spec.wrapped_key_len != 48i64 || !spec.sig_ok then
+    return err_dec("ErrInvalid")
+  end
+  ok_dec()
+end
+
+export pure fn record_state(
+  has_release: Bool,
+  has_decision: Bool,
+  decision_action: Utf8<0, 16>,
+  has_release_by: Bool,
+  now_sec: Int64,
+  now_nsec: Int64,
+  release_by_sec: Int64,
+  release_by_nsec: Int64,
+  expires_sec: Int64,
+  expires_nsec: Int64
+) -> Utf8<0, 32>
+  if has_release then
+    return "key-released"
+  end
+  if has_decision then
+    if decision_action.eq("agree") then
+      if has_release_by && compare_instants(now_sec, now_nsec, release_by_sec, release_by_nsec) >= 0i8 then
+        return "expired"
+      end
+      return "accepted"
+    end
+    return "rejected"
+  end
+  if compare_instants(now_sec, now_nsec, expires_sec, expires_nsec) >= 0i8 then
+    "expired"
+  else
+    "offered"
+  end
+end
+
+export pure fn canonical_status(has_release: Bool, has_decision: Bool, decision_action: Utf8<0, 16>) -> Utf8<0, 32>
+  if has_release then
+    return "key-released"
+  end
+  if has_decision then
+    if decision_action.eq("agree") then
+      return "accepted"
+    end
+    return "rejected"
+  end
+  "offered"
+end
+
+export pure fn plan_apply_decision(
+  decision_ok: Bool,
+  has_existing: Bool,
+  equal_existing: Bool,
+  now_sec: Int64,
+  now_nsec: Int64,
+  expires_sec: Int64,
+  expires_nsec: Int64,
+  d_at_sec: Int64,
+  d_at_nsec: Int64,
+  now_plus_min_sec: Int64,
+  now_plus_min_nsec: Int64
+) -> MsgDecision
+  if !decision_ok then
+    return err_dec("ErrInvalid")
+  end
+  if has_existing then
+    if equal_existing then
+      return MsgDecision { ok: true, err_code: "", action: "noop" }
+    end
+    return err_dec("ErrState")
+  end
+  if compare_instants(now_sec, now_nsec, expires_sec, expires_nsec) >= 0i8 then
+    return err_dec("ErrExpired")
+  end
+  if compare_instants(d_at_sec, d_at_nsec, now_plus_min_sec, now_plus_min_nsec) > 0i8 then
+    return err_dec("ErrInvalid")
+  end
+  MsgDecision { ok: true, err_code: "", action: "apply" }
+end
+
+export pure fn plan_apply_release(
+  has_decision: Bool,
+  release_ok: Bool,
+  has_existing: Bool,
+  equal_existing: Bool,
+  now_zero: Bool,
+  has_release_by: Bool,
+  now_sec: Int64,
+  now_nsec: Int64,
+  release_by_sec: Int64,
+  release_by_nsec: Int64
+) -> MsgDecision
+  if !has_decision then
+    return err_dec("ErrState")
+  end
+  if !release_ok then
+    return err_dec("ErrInvalid")
+  end
+  if has_existing then
+    if equal_existing then
+      return MsgDecision { ok: true, err_code: "", action: "noop" }
+    end
+    return err_dec("ErrState")
+  end
+  if !now_zero && has_release_by && compare_instants(now_sec, now_nsec, release_by_sec, release_by_nsec) >= 0i8 then
+    return err_dec("ErrExpired")
+  end
+  MsgDecision { ok: true, err_code: "", action: "apply" }
+end
+
+export pure fn validate_trade_audit(
+  next_id_len: Int64,
+  next_id: Utf8<0, 128>,
+  prior_id_len: Int64,
+  prior_id: Utf8<0, 128>,
+  attempt_id_len: Int64,
+  attempt_id: Utf8<0, 128>,
+  head_hash_len: Int64,
+  disposition_len: Int64
+) -> MsgDecision
+  if !valid_hash(next_id_len, next_id) || !valid_hash(prior_id_len, prior_id) || !valid_hash(attempt_id_len, attempt_id) || head_hash_len <= 0i64 || disposition_len <= 0i64 then
+    err_dec("ErrInvalid")
+  else
+    ok_dec()
+  end
+end
+
+export pure fn validate_seal_inputs(
+  text_len: Int64,
+  text_utf8_ok: Bool,
+  recipient_ok: Bool,
+  has_key_suite: Bool,
+  key_suite_len: Int64,
+  key_suite: Utf8<0, 64>
+) -> MsgDecision
+  if text_len < 0i64 || text_len > 65536i64 || !text_utf8_ok || !recipient_ok then
+    return err_dec("ErrInvalid")
+  end
+  if has_key_suite && !supported_key_suite(key_suite_len, key_suite) then
+    return err_dec("ErrInvalid")
+  end
+  ok_dec()
+end
+
+export pure fn validate_wrap_key_pre(
+  sender_match: Bool,
+  decision_ok: Bool,
+  decision_action: Utf8<0, 16>,
+  key_suite_len: Int64,
+  key_suite: Utf8<0, 64>,
+  content_key_len: Int64
+) -> MsgDecision
+  if !sender_match then
+    return err_dec("ErrParty")
+  end
+  if !decision_ok || !decision_action.eq("agree") || !supported_key_suite(key_suite_len, key_suite) || content_key_len != 32i64 then
+    return err_dec("ErrInvalid")
+  end
+  ok_dec()
+end
+
+export pure fn validate_open_pre(
+  record_ok: Bool,
+  recipient_match: Bool,
+  has_release: Bool,
+  key_suite_len: Int64,
+  key_suite: Utf8<0, 64>
+) -> MsgDecision
+  if !record_ok then
+    return err_dec("ErrInvalid")
+  end
+  if !recipient_match then
+    return err_dec("ErrParty")
+  end
+  if !has_release then
+    return err_dec("ErrNotReady")
+  end
+  if !supported_key_suite(key_suite_len, key_suite) then
+    return err_dec("ErrInvalid")
+  end
+  ok_dec()
+end
+
+export pure fn validate_decrypt_shape(key_len: Int64, ct_len: Int64, min_len: Int64) -> MsgDecision
+  if key_len != 32i64 || ct_len < min_len then
+    err_dec("ErrInvalid")
+  else
+    ok_dec()
+  end
+end
+
+pure fn conv_ok() -> ConvOrderOutcome
+  ConvOrderOutcome { ok: true, err_code: "", index: 0i64, target: "", aux: "" }
+end
+
+pure fn conv_err(code: Utf8<0, 32>, idx: Int64, target: Utf8<0, 128>, aux: Utf8<0, 128>) -> ConvOrderOutcome
+  ConvOrderOutcome { ok: false, err_code: code, index: idx, target: target, aux: aux }
+end
+
+pure fn map_put_idx_opt(m: Map<Utf8<0, 128>, Int64, 512>, k: Utf8<0, 128>, v: Int64) -> Option<Map<Utf8<0, 128>, Int64, 512>>
+  let r: Result<Map<Utf8<0, 128>, Int64, 512>, Unit> = m.put(k, v)
+  match r
+    Ok(nm) -> Some(nm)
+    Err(_) -> None<Map<Utf8<0, 128>, Int64, 512>>
+  end
+end
+
+pure fn set_add_idx_opt(s: Set<Int64, 512>, v: Int64) -> Option<Set<Int64, 512>>
+  let r: Result<Set<Int64, 512>, Unit> = s.add(v)
+  match r
+    Ok(ns) -> Some(ns)
+    Err(_) -> None<Set<Int64, 512>>
+  end
+end
+
+pure fn seq_append_idx_opt(xs: Seq<Int64, 0, 513>, v: Int64) -> Option<Seq<Int64, 0, 513>>
+  let r: Result<Seq<Int64, 0, 513>, Unit> = xs.append(v)
+  match r
+    Ok(nxs) -> Some(nxs)
+    Err(_) -> None<Seq<Int64, 0, 513>>
+  end
+end
+
+pure fn empty_conv_meta() -> ConvRecordMeta
+  ConvRecordMeta { verified: false, conv_id: "", offer_hash: "", id: "", reply_to: "", reply_chain: "" }
+end
+
+pure fn check_conv_links(e: ConvRecordMeta, conv_id: Utf8<0, 128>, idx: Int64, entries: Seq<ConvRecordMeta, 0, 513>, by_hash: Map<Utf8<0, 128>, Int64, 512>, by_id: Map<Utf8<0, 128>, Int64, 512>) -> ConvOrderOutcome
+  if e.reply_to.byte_len() > 0u64 then
+    if e.reply_to.eq(e.id) then
+      return conv_err("self_reply", idx, e.id, "")
+    end
+    let pidx_opt: Option<Int64> = by_id.get(e.reply_to)
+    if !pidx_opt.is_some() then
+      return conv_err("gap_reply_to", idx, e.reply_to, "")
+    end
+    let pidx: Int64 = pidx_opt.unwrap_or(0i64)
+    let parent: ConvRecordMeta = entries.get((pidx as UInt64)).unwrap_or(empty_conv_meta())
+    if !parent.conv_id.eq(conv_id) then
+      return conv_err("cross_conv", idx, e.reply_to, "")
+    end
+    if e.reply_chain.byte_len() > 0u64 && !e.reply_chain.eq(parent.offer_hash) then
+      return conv_err("chain_mismatch", idx, e.reply_chain, e.reply_to)
+    end
+  end
+  if e.reply_chain.byte_len() > 0u64 then
+    if e.reply_chain.eq(e.offer_hash) then
+      return conv_err("self_chain", idx, e.offer_hash, "")
+    end
+    let pidx_opt2: Option<Int64> = by_hash.get(e.reply_chain)
+    if !pidx_opt2.is_some() then
+      return conv_err("gap_reply_chain", idx, e.reply_chain, "")
+    end
+    let pidx2: Int64 = pidx_opt2.unwrap_or(0i64)
+    let parent2: ConvRecordMeta = entries.get((pidx2 as UInt64)).unwrap_or(empty_conv_meta())
+    if !parent2.conv_id.eq(conv_id) || !e.reply_to.eq(parent2.id) then
+      return conv_err("chain_mismatch", idx, e.reply_chain, e.reply_to)
+    end
+  end
+  conv_ok()
+end
+
+export pure fn verify_conversation_order(entries: Seq<ConvRecordMeta, 0, 513>) -> ConvOrderOutcome
+  let n: UInt64 = entries.len()
+  if n == 0u64 then
+    return conv_ok()
+  end
+  if n > 512u64 then
+    return conv_err("limit", 0i64, "", "")
+  end
+  let first: ConvRecordMeta = entries.get(0u64).unwrap_or(empty_conv_meta())
+  let conv_id: Utf8<0, 128> = first.conv_id
+  if conv_id.byte_len() == 0u64 then
+    return conv_err("conv_id_required", 0i64, "", "")
+  end
+
+  # Pass 1: verify each entry, check conv_id match, and index unique hashes and IDs.
+  let p1: (ConvOrderOutcome, Map<Utf8<0, 128>, Int64, 512>, Map<Utf8<0, 128>, Int64, 512>) = repeat max_iters 514 with i: UInt64 = 0u64, bh: Map<Utf8<0, 128>, Int64, 512> = map_new<Utf8<0, 128>, Int64, 512>(), bi: Map<Utf8<0, 128>, Int64, 512> = map_new<Utf8<0, 128>, Int64, 512>()
+    if i >= n then
+      break (conv_ok(), bh, bi)
+    end
+    let e: ConvRecordMeta = entries.get(i).unwrap_or(empty_conv_meta())
+    if !e.verified then
+      break (conv_err("record_verify_failed", (i as Int64), "", ""), bh, bi)
+    end
+    if !e.conv_id.eq(conv_id) then
+      break (conv_err("conv_id_mismatch", (i as Int64), "", ""), bh, bi)
+    end
+    if bh.has(e.offer_hash) then
+      break (conv_err("dup_record", (i as Int64), e.offer_hash, ""), bh, bi)
+    end
+    if bi.has(e.id) then
+      break (conv_err("dup_id", (i as Int64), e.id, ""), bh, bi)
+    end
+    let nbh_opt: Option<Map<Utf8<0, 128>, Int64, 512>> = map_put_idx_opt(bh, e.offer_hash, (i as Int64))
+    if !nbh_opt.is_some() then
+      break (conv_err("limit", (i as Int64), "", ""), bh, bi)
+    end
+    let nbi_opt: Option<Map<Utf8<0, 128>, Int64, 512>> = map_put_idx_opt(bi, e.id, (i as Int64))
+    if !nbi_opt.is_some() then
+      break (conv_err("limit", (i as Int64), "", ""), bh, bi)
+    end
+    continue(i + 1u64, nbh_opt.unwrap_or(bh), nbi_opt.unwrap_or(bi))
+  end
+  if !p1.0.ok then
+    return p1.0
+  end
+  let by_hash: Map<Utf8<0, 128>, Int64, 512> = p1.1
+  let by_id: Map<Utf8<0, 128>, Int64, 512> = p1.2
+
+  # Pass 2: verify ReplyTo and ReplyChain references and consistency.
+  let p2: ConvOrderOutcome = repeat max_iters 514 with i: UInt64 = 0u64
+    if i >= n then
+      break conv_ok()
+    end
+    let e: ConvRecordMeta = entries.get(i).unwrap_or(empty_conv_meta())
+    let link_res: ConvOrderOutcome = check_conv_links(e, conv_id, (i as Int64), entries, by_hash, by_id)
+    if !link_res.ok then
+      break link_res
+    end
+    continue(i + 1u64)
+  end
+  if !p2.ok then
+    return p2
+  end
+
+  # Pass 3: reject ReplyTo cycles across all nodes.
+  let p3: ConvOrderOutcome = repeat max_iters 514 with i: UInt64 = 0u64, done: Set<Int64, 512> = set_new<Int64, 512>()
+    if i >= n then
+      break conv_ok()
+    end
+    let start: Int64 = (i as Int64)
+    if done.has(start) then
+      continue(i + 1u64, done)
+    end
+    let walk: (ConvOrderOutcome, Seq<Int64, 0, 513>) = repeat max_iters 514 with cur: Int64 = start, visiting: Set<Int64, 512> = set_new<Int64, 512>(), path: Seq<Int64, 0, 513> = []
+      if done.has(cur) then
+        break (conv_ok(), path)
+      end
+      let nvis_opt: Option<Set<Int64, 512>> = set_add_idx_opt(visiting, cur)
+      if !nvis_opt.is_some() then
+        break (conv_err("limit", cur, "", ""), path)
+      end
+      let nvis: Set<Int64, 512> = nvis_opt.unwrap_or(visiting)
+      let npath_opt: Option<Seq<Int64, 0, 513>> = seq_append_idx_opt(path, cur)
+      if !npath_opt.is_some() then
+        break (conv_err("limit", cur, "", ""), path)
+      end
+      let npath: Seq<Int64, 0, 513> = npath_opt.unwrap_or(path)
+      let e: ConvRecordMeta = entries.get((cur as UInt64)).unwrap_or(empty_conv_meta())
+      if e.reply_to.byte_len() == 0u64 then
+        break (conv_ok(), npath)
+      end
+      let next_opt: Option<Int64> = by_id.get(e.reply_to)
+      if !next_opt.is_some() then
+        break (conv_ok(), npath)
+      end
+      let nxt: Int64 = next_opt.unwrap_or(0i64)
+      if nvis.has(nxt) then
+        break (conv_err("reply_cycle", cur, e.reply_to, ""), npath)
+      end
+      continue(nxt, nvis, npath)
+    end
+    if !walk.0.ok then
+      break walk.0
+    end
+    let plen: UInt64 = walk.1.len()
+    let merged: (Bool, Set<Int64, 512>) = repeat max_iters 514 with k: UInt64 = 0u64, acc: Set<Int64, 512> = done
+      if k >= plen then
+        break (true, acc)
+      end
+      let node: Int64 = walk.1.get(k).unwrap_or(0i64)
+      let ns_opt: Option<Set<Int64, 512>> = set_add_idx_opt(acc, node)
+      if !ns_opt.is_some() then
+        break (false, acc)
+      end
+      continue(k + 1u64, ns_opt.unwrap_or(acc))
+    end
+    if !merged.0 then
+      break conv_err("limit", start, "", "")
+    end
+    continue(i + 1u64, merged.1)
+  end
+  p3
+end
+
+export pure fn prop_state_and_bounds_safe(ct_len: Int64) -> Bool
+  let h64: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let off_base: OfferVerifySpec = OfferVerifySpec {
+    key_suite_len: 33i64, key_suite: "HPKE-X25519-HKDF-SHA256-AES256GCM",
+    conv_id_len: 64i64, conv_id: h64, reply_to_len: 0i64, reply_to: "", reply_chain_len: 0i64, reply_chain: "",
+    has_release_by: false, release_by_sec: 0i64, release_by_nsec: 0i64,
+    kind_len: 17i64, kind: "message.sealed/v1", id_len: 64i64, id: h64,
+    sender_valid: true, recipient_valid: true, same_party: false,
+    invitation_len: 2i64, invitation_utf8_ok: true,
+    created_zero: false, created_sec: 100i64, created_nsec: 0i64,
+    expires_sec: 200i64, expires_nsec: 0i64,
+    ciphertext_len: ct_len, sig_ok: true
+  }
+  let got_ok: Bool = validate_offer(off_base).ok
+  let want_ok: Bool = ct_len >= 28i64 && ct_len <= 65564i64
+  got_ok == want_ok
+end
+
+export pure fn sample_messagew5_lifecycle(_seed: Int64) -> Bool
+  let h1: Utf8<0, 128> = "1111111111111111111111111111111111111111111111111111111111111111"
+  let h2: Utf8<0, 128> = "2222222222222222222222222222222222222222222222222222222222222222"
+  let h3: Utf8<0, 128> = "3333333333333333333333333333333333333333333333333333333333333333"
+  let h4: Utf8<0, 128> = "4444444444444444444444444444444444444444444444444444444444444444"
+  let st_acc: Bool = record_state(false, true, "agree", true, 150i64, 0i64, 200i64, 0i64, 180i64, 0i64).eq("accepted")
+  let st_exp: Bool = record_state(false, true, "agree", true, 200i64, 0i64, 200i64, 0i64, 180i64, 0i64).eq("expired")
+  let st_rel: Bool = record_state(true, true, "agree", true, 999i64, 0i64, 200i64, 0i64, 180i64, 0i64).eq("key-released")
+  let conv_ok_res: ConvOrderOutcome = verify_conversation_order([
+    ConvRecordMeta { verified: true, conv_id: h1, offer_hash: h2, id: h1, reply_to: "", reply_chain: "" },
+    ConvRecordMeta { verified: true, conv_id: h1, offer_hash: h4, id: h3, reply_to: h1, reply_chain: h2 }
+  ])
+  let conv_cyc_res: ConvOrderOutcome = verify_conversation_order([
+    ConvRecordMeta { verified: true, conv_id: h1, offer_hash: h2, id: h1, reply_to: h3, reply_chain: "" },
+    ConvRecordMeta { verified: true, conv_id: h1, offer_hash: h4, id: h3, reply_to: h1, reply_chain: "" }
+  ])
+  let ta_ok: Bool = validate_trade_audit(64i64, h1, 64i64, h2, 64i64, h3, 64i64, 8i64).ok
+  st_acc && st_exp && st_rel && conv_ok_res.ok && !conv_cyc_res.ok && conv_cyc_res.err_code.eq("reply_cycle") && ta_ok
+end
