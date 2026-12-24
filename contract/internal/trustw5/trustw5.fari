@@ -33,6 +33,7 @@ export record ReplayEventStepSpec
   target_empty: Bool
   has_target: Bool
   has_next: Bool
+  reason_empty: Bool
   reason: Utf8<0, 32>
   target_until_sec: Int64
   target_until_nsec: Int64
@@ -67,6 +68,7 @@ export record AppendEventSpec
   target_empty: Bool
   target_ok: Bool
   has_next: Bool
+  reason_empty: Bool
   reason: Utf8<0, 32>
   tuple_ok: Bool
   from_ok: Bool
@@ -159,17 +161,17 @@ export pure fn replay_event_step(s: ReplayEventStepSpec) -> TrustDecision
     return err_tdec("fork", "floor")
   end
   if s.op.eq("delegate") then
-    if !s.target_empty || !s.has_next || !s.reason.eq("") then
+    if !s.target_empty || !s.has_next || !s.reason_empty || !s.reason.eq("") then
       return err_tdec("malformed", "transition")
     end
   else
     if s.op.eq("rotate") then
-      if !s.has_target || !s.has_next || !s.reason.eq("") || compare_instants(s.at_sec, s.at_nsec, s.target_until_sec, s.target_until_nsec) >= 0i8 || !s.tuple_eq_target then
+      if !s.has_target || !s.has_next || !s.reason_empty || !s.reason.eq("") || compare_instants(s.at_sec, s.at_nsec, s.target_until_sec, s.target_until_nsec) >= 0i8 || !s.tuple_eq_target then
         return err_tdec("malformed", "transition")
       end
     else
       if s.op.eq("revoke") then
-        if !s.has_target || s.has_next || !valid_revoke_reason(s.reason) || s.target_tombstoned then
+        if !s.has_target || s.has_next || s.reason_empty || !valid_revoke_reason(s.reason) || s.target_tombstoned then
           return err_tdec("malformed", "transition")
         end
         return ok_tdec("revoke")
@@ -288,17 +290,17 @@ export pure fn store_append_check(s: AppendEventSpec) -> TrustDecision
     return err_tdec("malformed", "previous")
   end
   if s.op.eq("delegate") then
-    if !s.target_empty || !s.has_next || !s.reason.eq("") then
+    if !s.target_empty || !s.has_next || !s.reason_empty || !s.reason.eq("") then
       return err_tdec("malformed", "transition")
     end
   else
     if s.op.eq("rotate") then
-      if !s.target_ok || !s.has_next || !s.reason.eq("") then
+      if !s.target_ok || !s.has_next || !s.reason_empty || !s.reason.eq("") then
         return err_tdec("malformed", "transition")
       end
     else
       if s.op.eq("revoke") then
-        if !s.target_ok || s.has_next || !valid_revoke_reason(s.reason) then
+        if !s.target_ok || s.has_next || s.reason_empty || !valid_revoke_reason(s.reason) then
           return err_tdec("malformed", "transition")
         end
       else
@@ -412,5 +414,54 @@ export pure fn sample_trustw5_lifecycle(_seed: Int64) -> Bool
   let pre_rb: Bool = replay_precheck(true, false, true, 1i64, 2u64).code.eq("rollback")
   let cas_noop: Bool = store_advance_cas_check(true, true, true, true).action.eq("noop")
   let cas_conf: Bool = store_advance_cas_check(true, false, false, false).code.eq("conflict")
-  anc && pre && pre_rb && cas_noop && cas_conf
+  let del_over_reason: TrustDecision = replay_event_step(ReplayEventStepSpec {
+    schema_eq: true, domain_eq: true, seq_eq: true, prev_hash_eq: true,
+    at_sec: 100i64, at_nsec: 0i64, prev_at_sec: 0i64, prev_at_nsec: 0i64, now_sec: 200i64, now_nsec: 0i64,
+    seq: 1u64, anchor_seq: 1u64, floor_hash_eq: true,
+    op: "delegate", target_empty: true, has_target: false, has_next: true,
+    reason_empty: false, reason: "",
+    target_until_sec: 0i64, target_until_nsec: 0i64, target_tombstoned: false, tuple_eq_target: false,
+    tuple_valid: true, from_ok: true, until_ok: true,
+    from_sec: 100i64, from_nsec: 0i64, until_sec: 500i64, until_nsec: 0i64,
+    d_key_valid: true, d_signing_reused: false, d_id_reused: false,
+    has_prior_active: false, prior_until_sec: 0i64, prior_until_nsec: 0i64
+  })
+  let rot_over_reason: TrustDecision = replay_event_step(ReplayEventStepSpec {
+    schema_eq: true, domain_eq: true, seq_eq: true, prev_hash_eq: true,
+    at_sec: 150i64, at_nsec: 0i64, prev_at_sec: 100i64, prev_at_nsec: 0i64, now_sec: 200i64, now_nsec: 0i64,
+    seq: 2u64, anchor_seq: 1u64, floor_hash_eq: true,
+    op: "rotate", target_empty: false, has_target: true, has_next: true,
+    reason_empty: false, reason: "",
+    target_until_sec: 500i64, target_until_nsec: 0i64, target_tombstoned: false, tuple_eq_target: true,
+    tuple_valid: true, from_ok: true, until_ok: true,
+    from_sec: 150i64, from_nsec: 0i64, until_sec: 600i64, until_nsec: 0i64,
+    d_key_valid: true, d_signing_reused: false, d_id_reused: false,
+    has_prior_active: false, prior_until_sec: 0i64, prior_until_nsec: 0i64
+  })
+  let app_del_over: TrustDecision = store_append_check(AppendEventSpec {
+    has_signer: true, now_zero: false, pub_ok: true, schema_eq: true, domain_ok: true,
+    seq_ok: true, seq: 1u64, prev_ok: true, prev_eq_empty_sha: true,
+    op: "delegate", target_empty: true, target_ok: false, has_next: true,
+    reason_empty: false, reason: "",
+    tuple_ok: true, from_ok: true, until_ok: true, from_eq_now: true, until_gt_now: true,
+    d_key_valid: true, d_signing_eq_pub: false, d_id_eq_pub: false
+  })
+  let app_rot_over: TrustDecision = store_append_check(AppendEventSpec {
+    has_signer: true, now_zero: false, pub_ok: true, schema_eq: true, domain_ok: true,
+    seq_ok: true, seq: 2u64, prev_ok: true, prev_eq_empty_sha: false,
+    op: "rotate", target_empty: false, target_ok: true, has_next: true,
+    reason_empty: false, reason: "",
+    tuple_ok: true, from_ok: true, until_ok: true, from_eq_now: true, until_gt_now: true,
+    d_key_valid: true, d_signing_eq_pub: false, d_id_eq_pub: false
+  })
+  let app_del_ok: Bool = store_append_check(AppendEventSpec {
+    has_signer: true, now_zero: false, pub_ok: true, schema_eq: true, domain_ok: true,
+    seq_ok: true, seq: 1u64, prev_ok: true, prev_eq_empty_sha: true,
+    op: "delegate", target_empty: true, target_ok: false, has_next: true,
+    reason_empty: true, reason: "",
+    tuple_ok: true, from_ok: true, until_ok: true, from_eq_now: true, until_gt_now: true,
+    d_key_valid: true, d_signing_eq_pub: false, d_id_eq_pub: false
+  }).ok
+  let over_rejected: Bool = !del_over_reason.ok && del_over_reason.code.eq("malformed") && del_over_reason.field.eq("transition") && !rot_over_reason.ok && rot_over_reason.code.eq("malformed") && !app_del_over.ok && app_del_over.code.eq("malformed") && !app_rot_over.ok && app_rot_over.code.eq("malformed") && app_del_ok
+  anc && pre && pre_rb && cas_noop && cas_conf && over_rejected
 end

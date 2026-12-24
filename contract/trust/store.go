@@ -243,6 +243,7 @@ func (f *FileKeyLog) Append(ctx context.Context, signer contract.Signer, e Event
 		TargetEmpty:     e.Target == "",
 		TargetOk:        wire.Digest.MatchString(e.Target),
 		HasNext:         e.Next != nil,
+		ReasonEmpty:     e.Reason == "",
 		Reason:          boundedTrustStr(e.Reason, 32),
 		TupleOk:         tupleOK,
 		FromOk:          fromOK,

@@ -188,6 +188,7 @@ func replay(raw []byte, a Anchor, now time.Time, allowAdvance bool) (*Ledger, er
 			TargetEmpty:      e.Target == "",
 			HasTarget:        target != nil,
 			HasNext:          e.Next != nil,
+			ReasonEmpty:      e.Reason == "",
 			Reason:           boundedTrustStr(e.Reason, 32),
 			TargetUntilSec:   tUntilSec,
 			TargetUntilNsec:  tUntilNsec,
