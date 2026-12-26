@@ -39,7 +39,7 @@
 *The chair changes hands; the obligation stays put.* Nexum is a Go library ([`github.com/WillBeebe/nexum/v3/nex`](nex)) and local CLI ([`nex`](cmd/nex)) for making multi-agent coordination auditable and fail-closed. Instead of trusting prompts or local booleans, every task lease, typed review slot, deliverable, independent review, and group decision is bound to signed receipts that the kernel verifies offline before state can advance (`VerifyTaskHandoffV3` checks a single V3 handoff against caller-supplied `TaskHandoffV3Pins`, and `VerifyTaskHandoffsV3` checks batches in parallel across up to `64` workers with up to `64` artifacts per `EvidenceManifest`).
 
 > [!NOTE]
-> **Layer 02 · Core · Experimental · [`v3.10.1`](https://github.com/WillBeebe/nexum/tree/v3.10.1)** · **[Apache-2.0](LICENSE)** · Go `1.26+` · Two external dependencies (`golang.org/x/sys` `v0.47.0` and [Mater](https://github.com/WillBeebe/mater) `v0.3.0`). No hosted service, model API key, or GPU is required. Cryptography has not yet received an independent third-party security audit, and the independent two-person pilot is still outstanding.
+> **Layer 02 · Core · Experimental · [`v3.10.1`](https://github.com/WillBeebe/nexum/tree/v3.10.1)** · **[Apache-2.0](LICENSE)** · Go `1.26+` · Two direct external dependencies (`golang.org/x/sys` `v0.47.0` and [Mater](https://github.com/WillBeebe/mater) `v0.4.0`, with indirect [pgwire](https://github.com/WillBeebe/pgwire) `v0.1.1` in `go.mod` via `mater/contracttest`). No hosted service, model API key, or GPU is required. Cryptography has not yet received an independent third-party security audit, and the independent two-person pilot is still outstanding.
 
 ```json
 {
@@ -67,7 +67,7 @@ In detail: a parsed or granted Fari decision never grants authority on its own. 
 - **Fail-closed verification, not prompt trust.** Every task lease, stage report, graded review, typed review slot, and group Accord carries signed receipts verified offline before state can advance.
 - **Independent lineage and preserved dissent.** `CausalSoDGraph` separation (including `ErrForkTaintViolation`) stops workers from grading their own lineage, while evidence-cited vetoes, minority rationales, and [appeals](docs/APPEALS.md) remain part of the verifiable record.
 - **Honest closeouts and exact retries.** Missing reviews or failed attempts close explicitly as `TaskIncomplete` with `MissingWitnesses` and `IncompleteArtifacts`, so downstream tasks cannot treat them as passed unless they opt in. Persistent outboxes replay the exact signed command bytes without duplicating receipts.
-- **Minimal footprint, zero ambient services.** One Go module with two external dependencies (`golang.org/x/sys` and Mater). Embed it in-process with encrypted local stores or back it with SQLite/PostgreSQL.
+- **Minimal footprint, zero ambient services.** One Go module with two direct external dependencies (`golang.org/x/sys` and Mater, plus indirect `pgwire` in `go.mod`; `pactum` remains 100% Go stdlib-only). Embed it in-process with encrypted local stores or back it with SQLite/PostgreSQL.
 
 ## Engineering & Drawings
 

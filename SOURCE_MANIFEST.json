@@ -29,7 +29,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "da2067a34023772da1ff288b7676ed38ba947fdad2d14e1c8c79cbc9ba07726a"
+    "sha256": "d2446828f21b99724b95016f5bdfa0527a470fa43b1c24127833275ba534fdca"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -681,7 +681,7 @@
   },
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
-    "sha256": "50fab9dfd615de4ce5351b70a8a3d19afba6484e4d0a692de5d56931704e8cca"
+    "sha256": "9a1da3f27509a697929d97354be7b9a5bab3c8a3fe334bdb2fac9eb16d1bbf86"
   },
   {
     "path": "docs/PHASE2_CONTRACTS.md",
@@ -857,11 +857,11 @@
   },
   {
     "path": "go.mod",
-    "sha256": "208962f198d1753013fd5df4189903374a06d11c972db876d4eb8c087205ce02"
+    "sha256": "b54c5faa02da52ceefdd05e389fa808bc87e9f91c5c2498b48fd7cbc81dfc638"
   },
   {
     "path": "go.sum",
-    "sha256": "d6a45c745a2e522ceb22f8d81e21afdb57e9bed3d5513068adf4cb167bbdb1b9"
+    "sha256": "9342fa704bee23f486a796bb945cea167808fa95d68b7c2278a50d51b6e6d79f"
   },
   {
     "path": "identity/binding.go",
@@ -1853,7 +1853,7 @@
   },
   {
     "path": "pactum/dep_test.go",
-    "sha256": "70300280532b831bcb1ab064c9f6cf381c5e741bb9b1434791ab237cccbdada2"
+    "sha256": "8a16395e85d3a17f039665f9feca130d41d8103c42fbe8fc7b9bd8d2e2af6dd7"
   },
   {
     "path": "pactum/digest.go",
@@ -2117,7 +2117,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "ca86c4cfe530ded56d1dfbd5857e1b41f950c355159d78bf96e5741eb2831a38"
+    "sha256": "c09c8d114ebcad80c87d2c6d0433ebd3fdcd4a0944da78c1894b130cbece5574"
   },
   {
     "path": "site/blueprint.css",
@@ -2141,7 +2141,7 @@
   },
   {
     "path": "site/engineering.html",
-    "sha256": "fd51698511eded56980b90c3ae2bca918b81e3198e86008d5a3ce17ca7451e98"
+    "sha256": "118c9c6ebb2dfddac7bd6e41053cc62457f8bb67d527129ab4a19240fa95da5e"
   },
   {
     "path": "site/favicon.ico",
@@ -2205,7 +2205,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "b19ccabbe3591004ad16a7ec58bf4b364d8a1a542aa36b5082b64a37cbe68cfe"
+    "sha256": "b11c425ff09b24b9d5dc008d4b8052fe50947cad599b71def9a291ab9204c189"
   },
   {
     "path": "site/main.go",

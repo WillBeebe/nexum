@@ -9,7 +9,7 @@ go run ./cmd/nex demo
 go run ./examples/coordination
 ```
 
-The first Go run may download `golang.org/x/sys` and `github.com/WillBeebe/mater`, the two external dependencies. This tag uses the public Go module `github.com/WillBeebe/nexum/v3`. The examples run locally without a hosted service, model key, or GPU.
+The first Go run may download `golang.org/x/sys`, `github.com/WillBeebe/mater` (`v0.4.0`), and indirect `github.com/WillBeebe/pgwire` (`pactum` remains standard-library only). This tag uses the public Go module `github.com/WillBeebe/nexum/v3`. The examples run locally without a hosted service, model key, or GPU.
 
 Check that `go run ./cmd/nex demo` prints JSON with `mode` set to `local demonstration`, `status` set to `accepted`, a `receipt_head`, and `duplicate_settlement` set to `refused`. Check that `go run ./examples/coordination` rejects a stale claim (`stale_claim_rejected: true`), preserves an incomplete rollback check (`incomplete_blocked_as_success: true`), and verifies three portable V3 handoffs (`portable_handoffs_verified: 3`) before accepting the recommendation to hold the release. Investigate any command error or unexpected result before adapting the examples.
 

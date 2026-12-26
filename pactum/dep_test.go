@@ -24,8 +24,9 @@ func TestPactumStdlibOnlyAndZeroNewExternalDeps(t *testing.T) {
 		t.Fatalf("read nexum go.mod: %v", err)
 	}
 	allowedExternal := map[string]bool{
-		"github.com/WillBeebe/mater": true,
-		"golang.org/x/sys":           true,
+		"github.com/WillBeebe/mater":  true,
+		"github.com/WillBeebe/pgwire": true,
+		"golang.org/x/sys":            true,
 	}
 	inRequireBlock := false
 	for rawLine := range strings.SplitSeq(string(goModBytes), "\n") {
@@ -87,6 +88,9 @@ func TestPactumStdlibOnlyAndZeroNewExternalDeps(t *testing.T) {
 			if strings.Contains(strings.ToLower(impPath), "fari") {
 				t.Errorf("%s import path %q violates N3 zero-fari import invariant", path, impPath)
 			}
+			if impPath == "database/sql" || strings.HasPrefix(impPath, "database/sql/") {
+				t.Errorf("%s imports forbidden database/sql package %q", path, impPath)
+			}
 			if impPath == "github.com/WillBeebe/nexum/v3/pactum" ||
 				strings.HasPrefix(impPath, "github.com/WillBeebe/nexum/v3/pactum/") {
 				continue
@@ -103,5 +107,45 @@ func TestPactumStdlibOnlyAndZeroNewExternalDeps(t *testing.T) {
 	}
 	if checkedFiles < 12 {
 		t.Fatalf("expected >= 12 Go files in nexum/pactum, checked %d", checkedFiles)
+	}
+}
+
+func TestNoPGWireImportInNexum(t *testing.T) {
+	t.Parallel()
+
+	pactumDir, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatalf("filepath.Abs(.): %v", err)
+	}
+	modRoot := filepath.Dir(pactumDir)
+	fset := token.NewFileSet()
+	err = filepath.WalkDir(modRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			base := d.Name()
+			if base == ".git" || base == "third_party" || (base == "dist" && filepath.Base(filepath.Dir(path)) == "site") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if parseErr != nil {
+			return parseErr
+		}
+		for _, imp := range f.Imports {
+			impPath := strings.Trim(imp.Path.Value, `"`)
+			if impPath == "github.com/WillBeebe/pgwire" || strings.HasPrefix(impPath, "github.com/WillBeebe/pgwire/") {
+				t.Errorf("%s imports forbidden pgwire package %q", path, impPath)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk nexum: %v", err)
 	}
 }
