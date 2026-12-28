@@ -1,5 +1,5 @@
-github.com/WillBeebe/mater v0.4.0 h1:vwFqG4OX9UJohhbmYqNtPULScoSnBehb1xURxqtttSM=
-github.com/WillBeebe/mater v0.4.0/go.mod h1:7KIPTtOAQWPzAtQFQSeh2UUhLZqKW0ByboOUu28Ondo=
+github.com/WillBeebe/mater v1.0.0 h1:ih8Hb+4SqcI5EmSVduzBZJlZrteFNNrrL3ACoJgg4Ds=
+github.com/WillBeebe/mater v1.0.0/go.mod h1:7KIPTtOAQWPzAtQFQSeh2UUhLZqKW0ByboOUu28Ondo=
 github.com/WillBeebe/pgwire v0.1.1 h1:YtF10gm8AExI7pt51K1VBn+JJ+Ej3sBio7GJXnvnP80=
 github.com/WillBeebe/pgwire v0.1.1/go.mod h1:11pTRzPd98t8C991pjJNmnobsdtFYqMRSnnbVx0qdZs=
 golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
