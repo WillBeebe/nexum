@@ -113,7 +113,7 @@
   },
   {
     "path": "adapter/internal/adaptercore/adaptercore.go",
-    "sha256": "4861a419a311e7cf1fde3d74de53d7b8f5ff7c8ff6724c347515bdb3a212de7a"
+    "sha256": "dd7e2816c202b8075451d5d1675692812d005f67030a5ff9385d0d7ed402f7fa"
   },
   {
     "path": "adapter/internal/adaptercore/adaptercore_spec.fari",
@@ -125,7 +125,7 @@
   },
   {
     "path": "adapter/internal/adapterw5/adapterw5.go",
-    "sha256": "4649e02e691aada7b34b31bc1e02f6d2f50eea58da35cad8742fc540f8a40fc9"
+    "sha256": "b1a612d140003dc3f1116a8f712bcb192504c016b970f9ad499abffc50ffccfa"
   },
   {
     "path": "adapter/internal/adapterw5/adapterw5_spec.fari",
@@ -205,7 +205,7 @@
   },
   {
     "path": "chargeledger/internal/chargeledgercore/chargeledgercore.go",
-    "sha256": "5d94bbe25b107d4e7e103480db747da8c0edc07bc65d2269079eccbfe4c97912"
+    "sha256": "505516ab291203f308e6225d1add8085b10231c541b5b8712fabae1a36b66cee"
   },
   {
     "path": "chargeledger/internal/chargeledgercore/chargeledgercore_spec.fari",
@@ -237,7 +237,7 @@
   },
   {
     "path": "circuit/internal/circuitcore/circuitcore.go",
-    "sha256": "84f6bd6c368b8398e2540913e1577aa785e7dea44a97f04f6f348a26caf924a7"
+    "sha256": "d033a80103a93577fde9b056441f552da72add38acaf132c695334823edf2367"
   },
   {
     "path": "circuit/internal/circuitcore/circuitcore_spec.fari",
@@ -297,7 +297,7 @@
   },
   {
     "path": "consequence/internal/consequencecore/consequencecore.go",
-    "sha256": "eb6fc379d92e1b9e5c39b3c71c44c47b882797c6212c5de5176a43fa756bcf39"
+    "sha256": "91d2699ec28b860310948ce92715aa418a2985a3192d314c1479c4107bdaa70c"
   },
   {
     "path": "consequence/internal/consequencecore/consequencecore_spec.fari",
@@ -369,7 +369,7 @@
   },
   {
     "path": "contract/internal/attestw5/attestw5.go",
-    "sha256": "ed5ef7ac003dcbc1d4035babd4029d7b434d1d609ae845665bf6448b0f7b0d7e"
+    "sha256": "0f913eaea35f2a044de4756f942a998bc210a62abb5740732d75c866bd7255ab"
   },
   {
     "path": "contract/internal/attestw5/attestw5_spec.fari",
@@ -381,7 +381,7 @@
   },
   {
     "path": "contract/internal/contractw5/contractw5.go",
-    "sha256": "284ceb1dc693b3ffc61eb4baf196f3977adb45ab9dada2e4e8ae7cb5e89741d6"
+    "sha256": "e1cbf5edb726b91b9c195568a6f1bcc1ab7f87e9542086d9510d60cbdf212329"
   },
   {
     "path": "contract/internal/contractw5/contractw5_spec.fari",
@@ -393,7 +393,7 @@
   },
   {
     "path": "contract/internal/execw5/execw5.go",
-    "sha256": "5c8c59e8ef6bf3c5cbe0b18039c8169e94a074b1bb798cfb4b0ffd975ab5a70a"
+    "sha256": "ea829b1a5dbc55d1300c989107102efc5281f74f7dde7227edb026fd3b1ff541"
   },
   {
     "path": "contract/internal/execw5/execw5_spec.fari",
@@ -421,7 +421,7 @@
   },
   {
     "path": "contract/internal/trustw5/trustw5.go",
-    "sha256": "98cb0bb8247367f1fdd9d741521987779b189beffef3df8e1a013bc7fecb2bcf"
+    "sha256": "8149a309b6066e0a8c7b72cbaa036a7406e51851f6eba665cc3d0df0de22f290"
   },
   {
     "path": "contract/internal/trustw5/trustw5_spec.fari",
@@ -629,7 +629,7 @@
   },
   {
     "path": "decision/internal/decisioncore/decisioncore.go",
-    "sha256": "eb55f7a38b00e1fa2d3864b0d7ca1210a4da3d199312a3e3a6e192cf1e839520"
+    "sha256": "def1a090fd21636aadc0a344d7ea9f07166c5360542edfa45e2ff48242f1635f"
   },
   {
     "path": "decision/internal/decisioncore/decisioncore_spec.fari",
@@ -661,7 +661,7 @@
   },
   {
     "path": "delegation/internal/delegationcore/delegationcore.go",
-    "sha256": "bc54d661d711737f472faa64033cd15a2a14ea00818fc9be861b31c988000a20"
+    "sha256": "920974e01b9193871bfa19f0ec61d4eed908c7518272e967369aff66fd844cf7"
   },
   {
     "path": "delegation/internal/delegationcore/delegationcore_spec.fari",
@@ -713,7 +713,7 @@
   },
   {
     "path": "event/internal/eventw5/eventw5.go",
-    "sha256": "7f6601f4eff8069320807aee424791ec3b87be975a0e188abd943e9bd125c011"
+    "sha256": "7bebccc0a843f6de432397e5ba5e7b1dc76ab9189b7fc3c4ec2d0dc5e19e6767"
   },
   {
     "path": "event/internal/eventw5/eventw5_spec.fari",
@@ -857,11 +857,11 @@
   },
   {
     "path": "go.mod",
-    "sha256": "b54c5faa02da52ceefdd05e389fa808bc87e9f91c5c2498b48fd7cbc81dfc638"
+    "sha256": "5e38b0e5b04ede8909ebfbe95fae6b6ab3b777df25c8bf521a54c36d1e75d5f0"
   },
   {
     "path": "go.sum",
-    "sha256": "9342fa704bee23f486a796bb945cea167808fa95d68b7c2278a50d51b6e6d79f"
+    "sha256": "9c9cd455a1444bf3fb5793ca57a569125e93a682417891d06712dcc524ba8c66"
   },
   {
     "path": "identity/binding.go",
@@ -901,7 +901,7 @@
   },
   {
     "path": "initiative/internal/initiativecore/initiativecore.go",
-    "sha256": "339e429996300767f57fbe7a99499bbcf8743d50d54fb720ce9bc92a722d87b1"
+    "sha256": "767d50bf10db7606a3c0a9bc8ed9b510da39765398bdf5e1ff3420765c960455"
   },
   {
     "path": "initiative/internal/initiativecore/initiativecore_spec.fari",
@@ -945,7 +945,7 @@
   },
   {
     "path": "internal/consensus/internal/consensuscore/consensuscore.go",
-    "sha256": "7ce477ec47c25d0d84c0bd44666eb36e338dde299649021233b4c3df3bbbe47d"
+    "sha256": "9ec2fd9c2fd3941e9f7760da05952278fbacc77e984d22b43805e36e8dfad28c"
   },
   {
     "path": "internal/consensus/internal/consensuscore/consensuscore_spec.fari",
@@ -1037,7 +1037,7 @@
   },
   {
     "path": "internal/message/internal/messagew5/messagew5.go",
-    "sha256": "48427c1565706cebaaf2afb95e90c02526e1648c0d52a27e167ad62cf209fa03"
+    "sha256": "b6814f316429b56d9969cd7a3f7127185b4e57a17f0c07f7530f3d62bc97a587"
   },
   {
     "path": "internal/message/internal/messagew5/messagew5_spec.fari",
@@ -1145,7 +1145,7 @@
   },
   {
     "path": "internal/settle/internal/settlew5/settlew5.go",
-    "sha256": "f5b360a2cb4d2ad63d1f813c3e082902763438655797069cd71b415d5d37cff1"
+    "sha256": "c4f28ad4b87144e924848c3164a06bee5a69d03b265fde9678d5a1c515b2d702"
   },
   {
     "path": "internal/settle/internal/settlew5/settlew5_spec.fari",
@@ -1173,7 +1173,7 @@
   },
   {
     "path": "lineage/internal/lineagecore/lineagecore.go",
-    "sha256": "4341a88331413adca256d6bb77ee898125466277ef21decf16720087a859994c"
+    "sha256": "fcd511cd96dea616abac97e8fb25c76cbeb4d97b1094e1c304264e8fa1c5488e"
   },
   {
     "path": "lineage/internal/lineagecore/lineagecore_spec.fari",
@@ -1437,7 +1437,7 @@
   },
   {
     "path": "nex/internal/accordcore/accordcore.go",
-    "sha256": "545fb6fa447730c0623f0953e9c5662039a52b618441c5d6148a771d6604c45f"
+    "sha256": "785a226581224072b6792f840171a17c8f99c8683b10bcb8806dd2ebf4017ed5"
   },
   {
     "path": "nex/internal/accordcore/accordcore_spec.fari",
@@ -1449,7 +1449,7 @@
   },
   {
     "path": "nex/internal/coordcore/coordcore.go",
-    "sha256": "4a2a4ffcc2d7e7808226dd5775e8beb80e1d16e8830e537a9f938ed36abdb3c8"
+    "sha256": "2e120b43e059ac9964632f20efd981b72423d1ca183cfde407b1b16dce8b1cb9"
   },
   {
     "path": "nex/internal/coordcore/coordcore_spec.fari",
@@ -1461,7 +1461,7 @@
   },
   {
     "path": "nex/internal/govcore/govcore.go",
-    "sha256": "6c643910aac568cdc2202469b200ced199ed36b9211889bea1b990392e54ce61"
+    "sha256": "9db17cd0a6ed30c256f3865c2e5387eaff252a8a3a2e8092355fa9b6b1c0603b"
   },
   {
     "path": "nex/internal/govcore/govcore_spec.fari",
@@ -1493,7 +1493,7 @@
   },
   {
     "path": "nex/internal/nexw5/nexw5.go",
-    "sha256": "f80e1c1dfd350c4fc0b0a4dd1419794ed0b30ab20ddfdf606666935e252620ca"
+    "sha256": "b358d16a843d93c90586dd2be2a9d13a5f6befb22e6bc7b46d6eb89ee81102fa"
   },
   {
     "path": "nex/internal/nexw5/nexw5_spec.fari",
@@ -1505,7 +1505,7 @@
   },
   {
     "path": "nex/internal/protov3/protov3.go",
-    "sha256": "4014b96c711040805c2781ad50e61825cd1c123c0a9754d1ede64471d0ec8b3a"
+    "sha256": "afabf0b9472c48fdb7d6ef5d1cb9f5ee56dae9ff9d073de986079a078cc1ae41"
   },
   {
     "path": "nex/internal/protov3/protov3_spec.fari",
@@ -1521,7 +1521,7 @@
   },
   {
     "path": "nex/internal/reviewcore/reviewcore.go",
-    "sha256": "af0b0c107f00dab830f7c2c8149c64c0325070ca410de066ce5096dbfeea6e0d"
+    "sha256": "6e9da0de9fc3ec7ad0e69b1d4414d1252dcd3cf0abb96ddfa4fadc8db0844bc1"
   },
   {
     "path": "nex/internal/reviewcore/reviewcore_spec.fari",
@@ -1533,7 +1533,7 @@
   },
   {
     "path": "nex/internal/sodcore/sodcore.go",
-    "sha256": "1ea1c16362f1f2f1a3c7c08a2f6e23dd24ab2d8a16aa8ae77708208e90287afe"
+    "sha256": "b2142d3df5974258db87c2cc8d073c8b61af2a45c4e1bbf6f3e86a24e4996544"
   },
   {
     "path": "nex/internal/sodcore/sodcore_spec.fari",
@@ -1545,7 +1545,7 @@
   },
   {
     "path": "nex/internal/speccore/speccore.go",
-    "sha256": "072ee1c27c6482c39be5ff70223d8f146572fe94b2e6d7cc47b93ce2db4af8a5"
+    "sha256": "54bd658608feeb41796f5535642f72b432345d573fc950718894bc8276935220"
   },
   {
     "path": "nex/internal/speccore/speccore_spec.fari",
@@ -1557,7 +1557,7 @@
   },
   {
     "path": "nex/internal/streamcore/streamcore.go",
-    "sha256": "ce738844d72b4b7fa911fe3a7fe97d66634228699ee6b90722c64120fa282739"
+    "sha256": "4c79d34015fa630c707e6bf2444079048d6b56960479301f14df615874da694e"
   },
   {
     "path": "nex/internal/streamcore/streamcore_spec.fari",
@@ -1793,7 +1793,7 @@
   },
   {
     "path": "obligation/internal/obligationcore/obligationcore.go",
-    "sha256": "0ba278e91a0e08091428764b6067f05f6b55d02bc4c8eec434e388625afa27ff"
+    "sha256": "594e509dc199efe511795ed5f42526ea1f6b6379a5a6c1338f6ed3511db12be2"
   },
   {
     "path": "obligation/internal/obligationcore/obligationcore_spec.fari",
@@ -1833,7 +1833,7 @@
   },
   {
     "path": "packetmux/internal/packetmuxcore/packetmuxcore.go",
-    "sha256": "e4c03a2bcb3151b1dee8b60abd5519b63194e8d3f0fe4cc4bbaa5a7bbe3efe49"
+    "sha256": "e7c224663904c64161a21299dda332ffc3b3cd35fd51f082596282a378c4c76a"
   },
   {
     "path": "packetmux/internal/packetmuxcore/packetmuxcore_spec.fari",
@@ -1881,23 +1881,23 @@
   },
   {
     "path": "pactum/internal/agreementcore/agreementcore.go",
-    "sha256": "e38a2ab7a3201438d8d25e830dad3dd4338b16acd7ec8f773326f17f6be5c3c6"
+    "sha256": "3b7456bb9bce63f10b2f33c1391a6fa426dd4c1e12e46c03a0b3d3cc504083b1"
   },
   {
     "path": "pactum/internal/jsoncore/jsoncore.go",
-    "sha256": "7f7762072f5228a9bf18b75872c5baa47cab8d461eb045d68ac5d24deca89385"
+    "sha256": "4ea53dea52ca273f74bda377a7ecd47f3a53f498dd837c518847c82cf29b5573"
   },
   {
     "path": "pactum/internal/negotiatecore/negotiatecore.go",
-    "sha256": "4041e04bc42da2e3e251c70f3279e9f0e349782bcdb9f787743be071729cb5e2"
+    "sha256": "59b4628e3c9432d7b9dba2f267b3ec4b8fd676da3b9948c7d4a4b84ccd7ac62d"
   },
   {
     "path": "pactum/internal/policycore/policycore.go",
-    "sha256": "5142314934c0666049296b21de27bf673bfde6922730af8f978d650bebe18f76"
+    "sha256": "5bf3faf92ba3b2b11968a53ccf2364e3e02c9076f9688b3488bd11962fe8cbee"
   },
   {
     "path": "pactum/internal/reportcore/reportcore.go",
-    "sha256": "fdb5f48a1c652d3af02d137d19a6c3fc747ac3c589c4c064c5055e8d0c7a53a7"
+    "sha256": "3867a06278c21fcff020a18d5f294381ee540217b404233d1c39cd3f308fae8f"
   },
   {
     "path": "pactum/negotiate.go",
@@ -2065,7 +2065,7 @@
   },
   {
     "path": "session/internal/sessioncore/sessioncore.go",
-    "sha256": "941962defac838505d3e15965619f227dd28a642ae0f625e19b0bb944ba45059"
+    "sha256": "a092ef4d449d4dc80bc33c655b8513b075cdfb279101233b7d1196713f95d886"
   },
   {
     "path": "session/internal/sessioncore/sessioncore_spec.fari",
@@ -2213,7 +2213,7 @@
   },
   {
     "path": "site/main_test.go",
-    "sha256": "d90aed6cb9a30e1899b839461f50655c01fdcbc9551cc4b71c0f0c50d908b547"
+    "sha256": "5cac75627d9820050d333e568dcd0b411ab4ba5cc8b0586c9ce1b421a1997620"
   },
   {
     "path": "site/shell.css",
