@@ -1,6 +1,6 @@
 # Try Nexum locally
 
-Use Go 1.26 or newer and Git. Run these commands from a scratch directory to try the v3.10.1 tag.
+Use Go 1.27 or newer and Git. Run these commands from a scratch directory to try the v3.10.1 tag.
 
 ```sh
 git clone --depth 1 --branch v3.10.1 https://github.com/WillBeebe/nexum.git nexum-demo

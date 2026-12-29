@@ -6,7 +6,7 @@ Nexum v3.5.0 is one Go module under Apache-2.0. Its client package is `nex`:
 import "github.com/WillBeebe/nexum/v3/nex"
 ```
 
-Requires Go 1.26 or newer. No Comlink server, GPU, model account or private
+Requires Go 1.27 or newer. No Comlink server, GPU, model account or private
 implementation checkout is required. The repository and Go module are public;
 normal Go proxy and checksum verification apply.
 

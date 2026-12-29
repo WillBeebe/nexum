@@ -1,11 +1,11 @@
 [
   {
     "path": ".github/workflows/ci.yml",
-    "sha256": "48ece0d6c0e953f75a3db0b8533f2754d1f3c5e9ef83fadfc15955f4cf68fe89"
+    "sha256": "1f378127362b4ab5584f7585e330b29f3a78182ad1c806af87ccc39013ea0c09"
   },
   {
     "path": "AGENTS.md",
-    "sha256": "d266770745f65d4e4b4a3112fe08e8c46d11aa89e4c2b20ae3a30007285cc8de"
+    "sha256": "7f0a2199f6247123e95847f544ef0c23be680e7b297ea77d2e2cace4c3f7ba78"
   },
   {
     "path": "CHANGELOG.md",
@@ -29,7 +29,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "d2446828f21b99724b95016f5bdfa0527a470fa43b1c24127833275ba534fdca"
+    "sha256": "f9536e2f0f2983a2b480a3e8256312fbac11c1db6eadd4ad23fdd94ddcc7c667"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -677,11 +677,11 @@
   },
   {
     "path": "docs/INSTALL.md",
-    "sha256": "c1982137f1a12532f19dfb2d1c0ea436eb01a36b5fdf7b9e57c9eb595c34102d"
+    "sha256": "b22dce35a58a9624ec028b58d5ffd0b1c2bc21c72091b52e62df5c52d653af6d"
   },
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
-    "sha256": "9a1da3f27509a697929d97354be7b9a5bab3c8a3fe334bdb2fac9eb16d1bbf86"
+    "sha256": "de8affd6e6ae383290a0f5bd368ab13df2ce4d82b910d1b39e26312e6efcb9bc"
   },
   {
     "path": "docs/PHASE2_CONTRACTS.md",
@@ -697,7 +697,7 @@
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
-    "sha256": "648f1679b3a8cfa09168acec855b7cd200b46588c4063d37ba2e10391521fcc6"
+    "sha256": "041cba5663b4d126ac423c18c8d92a0dfd83529cbf01831ab65128cdc6fc2fa7"
   },
   {
     "path": "event/event.go",
@@ -725,7 +725,7 @@
   },
   {
     "path": "examples/README.md",
-    "sha256": "d723db16172b3a6ea018097da6a19cb5e70b8710d5da0dd92e87d7080c8a2740"
+    "sha256": "2d3d9ba1b376002c1ba235da811001e94e9c47f51361beb20262395a90cfbf23"
   },
   {
     "path": "examples/accord/README.md",
@@ -1981,7 +1981,7 @@
   },
   {
     "path": "scripts/release/README.md",
-    "sha256": "de95cd8a5f59feea090a413600405a25c9dfb9e03cc99bebf50f1ce32eb74ae8"
+    "sha256": "1227117148c077a1b560a639f8668b84fd661eb7771c8e9cfbf742f395d0ff5a"
   },
   {
     "path": "scripts/release/cmd/collect/main.go",
@@ -2117,7 +2117,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "c09c8d114ebcad80c87d2c6d0433ebd3fdcd4a0944da78c1894b130cbece5574"
+    "sha256": "2dbb0d4d92a9a8d5c6c7fdcdb5cfb99939ba24c6b7c2173343a29a0f9fce941e"
   },
   {
     "path": "site/blueprint.css",
@@ -2141,7 +2141,7 @@
   },
   {
     "path": "site/engineering.html",
-    "sha256": "118c9c6ebb2dfddac7bd6e41053cc62457f8bb67d527129ab4a19240fa95da5e"
+    "sha256": "b8bf910aa3dba91bb7d304c75c9fca12a22788145b5022d1f0fdb671c6dfc616"
   },
   {
     "path": "site/favicon.ico",
@@ -2205,7 +2205,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "b11c425ff09b24b9d5dc008d4b8052fe50947cad599b71def9a291ab9204c189"
+    "sha256": "46976d7b69b41301679d165fd3b86a9a74cfd5a34016dfcbeb3027ac5f5e31f0"
   },
   {
     "path": "site/main.go",
@@ -2245,7 +2245,7 @@
   },
   {
     "path": "site/vercel-build.sh",
-    "sha256": "2c966e3f71fb13098fef772840e85a20d351ba199a29d1b32d09e17274367de5"
+    "sha256": "327a68b8f2f6a136a0aa1081a4f4488e09b9a343843e29dcdeec9aa512868827"
   },
   {
     "path": "site/vercel.json",

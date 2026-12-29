@@ -67,10 +67,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go 1.26
+      - name: Set up Go 1.27
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Run tests with race detector
@@ -164,7 +164,7 @@ jobs:
           fi
 
   static:
-    name: Static checks, vet, and release scripts (Go 1.26)
+    name: Static checks, vet, and release scripts (Go 1.27)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -175,10 +175,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go 1.26
+      - name: Set up Go 1.27
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Check gofmt formatting
@@ -227,10 +227,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go 1.26
+      - name: Set up Go 1.27
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Run 5-second fuzz smoke tests
@@ -337,10 +337,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go 1.26
+      - name: Set up Go 1.27
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Run CLI demo and sharded runnable examples
@@ -392,7 +392,7 @@ jobs:
           PY
 
   site-and-manifest:
-    name: Docs site and SOURCE_MANIFEST.json (Go 1.26)
+    name: Docs site and SOURCE_MANIFEST.json (Go 1.27)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -403,10 +403,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go 1.26
+      - name: Set up Go 1.27
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Verify documentation site build
@@ -499,7 +499,7 @@ jobs:
           EOF
 
   verify:
-    name: Verify (Go 1.26)
+    name: Verify (Go 1.27)
     runs-on: ubuntu-latest
     permissions: {}
     needs: [race, static, fuzz, examples, site-and-manifest]

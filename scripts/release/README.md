@@ -10,7 +10,7 @@ scan can verify the original `go.mod`. No repository checkout is edited.
 
 ## Prepare a trusted machine
 
-Use Bash, Git, tar, Go 1.26 or newer with race support, and Python 3.11 or
+Use Bash, Git, tar, Go 1.27 or newer with race support, and Python 3.11 or
 newer. Use a Python environment with Comlink’s optional Copilot SDK installed
 so the complete adapter suite can run. The test runner executes code from all
 three revisions. Review them first and use a host that permits test loopback

@@ -1,6 +1,6 @@
 # Nexum v3 Architecture (`github.com/WillBeebe/nexum/v3`)
 
-Nexum v3 upgrades the embedded cryptographic coordination kernel from single-authority local checkpoints (v2) to **Tier-2 Sovereign Consensus (R1)** and **Scale-Hardened Programmable Protocols (R2)** with a minimal, allowlisted footprint in `go.mod` under Go 1.26.0: two direct module dependencies (`golang.org/x/sys v0.47.0` and `github.com/WillBeebe/mater v0.4.0`) plus indirect `github.com/WillBeebe/pgwire v0.1.1` via `mater/contracttest` (`pactum` remains 100% Go stdlib-only and `pgwire/driver` is never imported).
+Nexum v3 upgrades the embedded cryptographic coordination kernel from single-authority local checkpoints (v2) to **Tier-2 Sovereign Consensus (R1)** and **Scale-Hardened Programmable Protocols (R2)** with a minimal, allowlisted footprint in `go.mod` under Go 1.27: two direct module dependencies (`golang.org/x/sys v0.47.0` and `github.com/WillBeebe/mater v0.4.0`) plus indirect `github.com/WillBeebe/pgwire v0.1.1` via `mater/contracttest` (`pactum` remains 100% Go stdlib-only and `pgwire/driver` is never imported).
 
 Every v3 subsystem exposes a **pure public-key offline verifier** that replays cryptographic transcripts without private keys, host state, or network access.
 
@@ -132,7 +132,7 @@ Every v3 subsystem exposes a **pure public-key offline verifier** that replays c
 ## Migration Notes: Nexum v2 $\rightarrow$ v3 (`v3.0.1` / `v3.0.2`)
 
 1. **Module Path & Go Version:**
-   - Update imports from `github.com/WillBeebe/nexum/v2/...` to `github.com/WillBeebe/nexum/v3/...` (Go 1.26.0 required).
+   - Update imports from `github.com/WillBeebe/nexum/v2/...` to `github.com/WillBeebe/nexum/v3/...` (Go 1.27 required).
    - No third-party runtime dependencies beyond the allowlisted `go.mod` entries (`golang.org/x/sys v0.47.0`, `github.com/WillBeebe/mater v0.4.0`, and indirect `github.com/WillBeebe/pgwire v0.1.1` via `mater/contracttest`; `pactum` remains 100% Go stdlib-only and `pgwire/driver` is never imported).
    - For current downstream installation instructions and the release pin, see [Using Nexum from Go](INSTALL.md).
 2. **Compatible Existing Surfaces:**

@@ -363,7 +363,7 @@ When `ReleaseBy` is set, `Offer.Verify` requires it to strictly follow
 `ReleaseBy` with `ErrExpired`. `Decide` signs recipient consent to the envelope
 hash. `WrapKey` verifies consent and wraps the content key for that recipient using
 X25519/HKDF-SHA256/AES-256-GCM HPKE. `Open` verifies the linked record before
-decrypting. The implementation uses Go 1.26 standard-library `crypto/hpke` (RFC
+decrypting. The implementation uses Go 1.27 standard-library `crypto/hpke` (RFC
 9180) and standard Go cryptography libraries.
 
 New and verified envelopes require `HPKESuite` fail-closed; unsupported key
