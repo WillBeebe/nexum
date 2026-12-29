@@ -1,6 +1,6 @@
 # Collaboration examples — Nexum v3
 
-Run from the repository root with Go 1.26 or newer:
+Run from the repository root with Go 1.27 or newer:
 
 ```sh
 go run ./examples/work-bounty
