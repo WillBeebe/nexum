@@ -4,8 +4,6 @@ package reportcore
 import (
 	f5json "encoding/json"
 	f5fmt "fmt"
-	f5math "math"
-	f5bits "math/bits"
 	f5slices "slices"
 	f5sort "sort"
 	f5utf8 "unicode/utf8"
@@ -35,11 +33,14 @@ type F5Unit struct{}
 const f5MaxCallDepth = 32
 
 func f5AssertDepth(depth int) int {
-	next := depth + 1
-	if next > f5MaxCallDepth {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", next, f5MaxCallDepth)})
+	if depth >= f5MaxCallDepth {
+		f5TrapDepth(depth + 1)
 	}
-	return next
+	return depth + 1
+}
+
+func f5TrapDepth(depth int) {
+	panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", depth, f5MaxCallDepth)})
 }
 
 type F5Option[T any] struct {
@@ -108,212 +109,12 @@ func (r *F5Result[T, E]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func f5CheckFloat64(v float64, nanPol, infPol string) float64 {
-	if f5math.IsNaN(v) {
-		switch nanPol {
-		case "canonical":
-			return f5math.Float64frombits(0x7ff8000000000000)
-		case "allow":
-			return v
-		default:
-			panic(F5TrapError{Code: "F5-FLOAT", Message: "NaN rejected by Float64Policy"})
-		}
+func f5AddU64(a, b uint64) uint64 {
+	s := a + b
+	if s < a {
+		panic(F5TrapError{Code: "F5-BOUND", Message: "unsigned integer add overflow"})
 	}
-	if f5math.IsInf(v, 0) && infPol != "allow" {
-		panic(F5TrapError{Code: "F5-FLOAT", Message: "Inf rejected by Float64Policy"})
-	}
-	return v
-}
-
-func f5SignedRange[T ~int8 | ~int16 | ~int32 | ~int64]() (int64, int64) {
-	switch any(T(0)).(type) {
-	case int8:
-		return f5math.MinInt8, f5math.MaxInt8
-	case int16:
-		return f5math.MinInt16, f5math.MaxInt16
-	case int32:
-		return f5math.MinInt32, f5math.MaxInt32
-	default:
-		return f5math.MinInt64, f5math.MaxInt64
-	}
-}
-
-func f5UIntMax[T ~uint8 | ~uint16 | ~uint32 | ~uint64]() uint64 {
-	switch any(T(0)).(type) {
-	case uint8:
-		return f5math.MaxUint8
-	case uint16:
-		return f5math.MaxUint16
-	case uint32:
-		return f5math.MaxUint32
-	default:
-		return f5math.MaxUint64
-	}
-}
-
-func f5SignedNeg[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	if int64(v) == minV {
-		if pol == "saturating" {
-			return T(maxV)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: "signed negation overflow"})
-	}
-	return -v
-}
-
-func f5SignedAbs[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	if v < 0 {
-		return f5SignedNeg(v, pol)
-	}
-	return v
-}
-
-func f5ShiftOp[T ~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64](v T, sh int64, bw int, op string) T {
-	if sh < 0 || sh >= int64(bw) {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("shift %d out of range [0, %d)", sh, bw)})
-	}
-	if op == "shl" {
-		return v << uint(sh)
-	}
-	return v >> uint(sh)
-}
-
-func f5SignedBinOp[T ~int8 | ~int16 | ~int32 | ~int64](op string, a, b T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	ai, bi := int64(a), int64(b)
-	var res int64
-	overflow := false
-	switch op {
-	case "add":
-		if (bi > 0 && ai > maxV-bi) || (bi < 0 && ai < minV-bi) {
-			overflow = true
-			if ai > 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai + bi
-		}
-	case "sub":
-		if (bi < 0 && ai > maxV+bi) || (bi > 0 && ai < minV+bi) {
-			overflow = true
-			if ai >= 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai - bi
-		}
-	case "mul":
-		if ai != 0 && bi != 0 {
-			if ai == minV && bi == -1 || bi == minV && ai == -1 {
-				overflow = true
-				res = maxV
-			} else {
-				hi, lo := f5bits.Mul64(uint64(absInt64(ai)), uint64(absInt64(bi)))
-				neg := (ai < 0) != (bi < 0)
-				if hi != 0 || (!neg && lo > uint64(maxV)) || (neg && lo > uint64(maxV)+1) {
-					overflow = true
-					if neg {
-						res = minV
-					} else {
-						res = maxV
-					}
-				} else if neg {
-					res = -int64(lo)
-				} else {
-					res = int64(lo)
-				}
-			}
-		}
-	case "div":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = maxV
-		} else {
-			res = ai / bi
-		}
-	case "mod":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = 0
-		} else {
-			res = ai % bi
-		}
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("signed integer %s overflow", op)})
-	}
-	return T(res)
-}
-
-func absInt64(x int64) uint64 {
-	if x < 0 {
-		return uint64(-(x + 1)) + 1
-	}
-	return uint64(x)
-}
-
-func f5UIntBinOp[T ~uint8 | ~uint16 | ~uint32 | ~uint64](op string, a, b T, pol string) T {
-	maxV := f5UIntMax[T]()
-	au, bu := uint64(a), uint64(b)
-	var res uint64
-	overflow := false
-	switch op {
-	case "add":
-		sum, c := f5bits.Add64(au, bu, 0)
-		if c != 0 || sum > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = sum
-		}
-	case "sub":
-		diff, br := f5bits.Sub64(au, bu, 0)
-		if br != 0 {
-			overflow = true
-			res = 0
-		} else {
-			res = diff
-		}
-	case "mul":
-		hi, lo := f5bits.Mul64(au, bu)
-		if hi != 0 || lo > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = lo
-		}
-	case "div":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		res = au / bu
-	case "mod":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		res = au % bu
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("unsigned integer %s overflow", op)})
-	}
-	return T(res)
+	return s
 }
 
 type DemoPolicySpec struct {
@@ -382,27 +183,7 @@ func f5Valid_3(v string) error {
 	return nil
 }
 
-func f5Cmp_12(a, b uint64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Cmp_33(a, b uint8) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Valid_40(v string) error {
+func f5Valid_38(v string) error {
 	if !f5utf8.ValidString(v) {
 		return f5fmt.Errorf("invalid UTF-8 string")
 	}
@@ -413,7 +194,7 @@ func f5Valid_40(v string) error {
 	return nil
 }
 
-func f5Valid_44(v string) error {
+func f5Valid_42(v string) error {
 	if !f5utf8.ValidString(v) {
 		return f5fmt.Errorf("invalid UTF-8 string")
 	}
@@ -424,12 +205,12 @@ func f5Valid_44(v string) error {
 	return nil
 }
 
-func f5Valid_81(v []string) error {
+func f5Valid_79(v []string) error {
 	if uint64(len(v)) > 64 {
 		return f5fmt.Errorf("seq length %d exceeds max 64", len(v))
 	}
 	for _, item := range v {
-		if err := f5Valid_40(item); err != nil {
+		if err := f5Valid_38(item); err != nil {
 			return err
 		}
 	}
@@ -437,56 +218,38 @@ func f5Valid_81(v []string) error {
 	return nil
 }
 
-func f5Valid_80(v DemoReportInput) error {
-	if err := f5Valid_81(v.ConflictFields); err != nil {
+func f5Valid_78(v DemoReportInput) error {
+	if err := f5Valid_79(v.ConflictFields); err != nil {
 		return err
 	}
-	if err := f5Valid_81(v.MissingFields); err != nil {
+	if err := f5Valid_79(v.MissingFields); err != nil {
 		return err
 	}
-	if err := f5Valid_44(v.FailureDetail); err != nil {
+	if err := f5Valid_42(v.FailureDetail); err != nil {
 		return err
 	}
 	_ = v
 	return nil
 }
 
-func f5Eq_110(a, b uint64) bool { return f5Cmp_12(a, b) == 0 }
-
-func f5Cmp_150(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_151(a, b int64) bool { return f5Cmp_150(a, b) == 0 }
-
-func f5Cmp_153(a, b bool) int {
-	if a == b {
-		return 0
-	}
-	if !a {
-		return -1
-	}
-	return 1
-}
-
-func f5Eq_154(a, b bool) bool { return f5Cmp_153(a, b) == 0 }
-
 func f5Impl_cmp_utf8(f5Depth int, v_a_1 string, v_b_2 string) int8 {
+	return f5Checked_cmp_utf8(f5Depth, 0, v_a_1, v_b_2)
+}
+
+func f5Checked_cmp_utf8(f5Depth int, f5Checked uint64, v_a_1 string, v_b_2 string) int8 {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_a_1
-	if err := f5Valid_3(v_a_1); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_3(v_a_1); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
 	_ = v_b_2
-	if err := f5Valid_3(v_b_2); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	if f5Checked&0x2 == 0 {
+		if err := f5Valid_3(v_b_2); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
 	var _f5Ret_4 int8
 	var _tmp_5 bool
@@ -510,117 +273,117 @@ func f5Impl_cmp_utf8(f5Depth int, v_a_1 string, v_b_2 string) int8 {
 			_ = _tmp_10
 			var _tmp_11 bool
 			_ = _tmp_11
-			_tmp_11 = f5Cmp_12(v_la_7, v_lb_9) < 0
+			_tmp_11 = (v_la_7 < v_lb_9)
 			if _tmp_11 {
 				_tmp_10 = v_la_7
 			} else {
 				_tmp_10 = v_lb_9
 			}
-			var v_lim_13 uint64 = _tmp_10
-			_ = v_lim_13
+			var v_lim_12 uint64 = _tmp_10
+			_ = v_lim_12
 			{
-				var v_i_14 uint64 = uint64(0)
-				_ = v_i_14
-				var _repRes_16 int8 = (*new(int8))
-				_repBrk_17 := false
-			f5Loop_15:
-				for _rIter_18 := uint64(0); _rIter_18 < uint64(257); _rIter_18++ {
-					var _tmp_19 F5Unit
-					_ = _tmp_19
+				var v_i_13 uint64 = uint64(0)
+				_ = v_i_13
+				var _repRes_15 int8 = (*new(int8))
+				_repBrk_16 := false
+			f5Loop_14:
+				for _rIter_17 := uint64(0); _rIter_17 < uint64(257); _rIter_17++ {
+					var _tmp_18 F5Unit
+					_ = _tmp_18
 					{
-						var _tmp_20 bool
-						_ = _tmp_20
-						_tmp_20 = f5Cmp_12(v_i_14, v_lim_13) >= 0
-						if _tmp_20 {
-							var _tmp_21 bool
-							_ = _tmp_21
-							_tmp_21 = f5Cmp_12(v_la_7, v_lb_9) < 0
-							if _tmp_21 {
-								var _tmp_22 int8
-								_ = _tmp_22
-								_repRes_16 = int8(-1)
-								_repBrk_17 = true
-								break f5Loop_15
+						var _tmp_19 bool
+						_ = _tmp_19
+						_tmp_19 = (v_i_13 >= v_lim_12)
+						if _tmp_19 {
+							var _tmp_20 bool
+							_ = _tmp_20
+							_tmp_20 = (v_la_7 < v_lb_9)
+							if _tmp_20 {
+								var _tmp_21 int8
+								_ = _tmp_21
+								_repRes_15 = int8(-1)
+								_repBrk_16 = true
+								break f5Loop_14
 							}
-							var _tmp_23 bool
-							_ = _tmp_23
-							_tmp_23 = f5Cmp_12(v_la_7, v_lb_9) > 0
-							if _tmp_23 {
-								var _tmp_24 int8
-								_ = _tmp_24
-								_repRes_16 = int8(1)
-								_repBrk_17 = true
-								break f5Loop_15
+							var _tmp_22 bool
+							_ = _tmp_22
+							_tmp_22 = (v_la_7 > v_lb_9)
+							if _tmp_22 {
+								var _tmp_23 int8
+								_ = _tmp_23
+								_repRes_15 = int8(1)
+								_repBrk_16 = true
+								break f5Loop_14
 							}
-							var _tmp_25 int8
-							_ = _tmp_25
-							_repRes_16 = int8(0)
-							_repBrk_17 = true
-							break f5Loop_15
+							var _tmp_24 int8
+							_ = _tmp_24
+							_repRes_15 = int8(0)
+							_repBrk_16 = true
+							break f5Loop_14
 						}
-						var _tmp_26 uint8
+						var _tmp_25 uint8
+						_ = _tmp_25
+						var _tmp_26 F5Option[uint8]
 						_ = _tmp_26
-						var _tmp_27 F5Option[uint8]
-						_ = _tmp_27
-						if uint64(v_i_14) < uint64(len(v_a_1)) {
-							_tmp_27 = F5Option[uint8]{Some: true, Val: v_a_1[v_i_14]}
+						if uint64(v_i_13) < uint64(len(v_a_1)) {
+							_tmp_26 = F5Option[uint8]{Some: true, Val: v_a_1[v_i_13]}
 						} else {
-							_tmp_27 = F5Option[uint8]{Some: false}
+							_tmp_26 = F5Option[uint8]{Some: false}
 						}
-						if _tmp_27.Some {
-							_tmp_26 = _tmp_27.Val
+						if _tmp_26.Some {
+							_tmp_25 = _tmp_26.Val
 						} else {
-							_tmp_26 = uint8(0)
+							_tmp_25 = uint8(0)
 						}
-						var v_ba_28 uint8 = _tmp_26
-						_ = v_ba_28
-						var _tmp_29 uint8
+						var v_ba_27 uint8 = _tmp_25
+						_ = v_ba_27
+						var _tmp_28 uint8
+						_ = _tmp_28
+						var _tmp_29 F5Option[uint8]
 						_ = _tmp_29
-						var _tmp_30 F5Option[uint8]
-						_ = _tmp_30
-						if uint64(v_i_14) < uint64(len(v_b_2)) {
-							_tmp_30 = F5Option[uint8]{Some: true, Val: v_b_2[v_i_14]}
+						if uint64(v_i_13) < uint64(len(v_b_2)) {
+							_tmp_29 = F5Option[uint8]{Some: true, Val: v_b_2[v_i_13]}
 						} else {
-							_tmp_30 = F5Option[uint8]{Some: false}
+							_tmp_29 = F5Option[uint8]{Some: false}
 						}
-						if _tmp_30.Some {
-							_tmp_29 = _tmp_30.Val
+						if _tmp_29.Some {
+							_tmp_28 = _tmp_29.Val
 						} else {
-							_tmp_29 = uint8(0)
+							_tmp_28 = uint8(0)
 						}
-						var v_bb_31 uint8 = _tmp_29
-						_ = v_bb_31
-						var _tmp_32 bool
-						_ = _tmp_32
-						_tmp_32 = f5Cmp_33(v_ba_28, v_bb_31) < 0
-						if _tmp_32 {
+						var v_bb_30 uint8 = _tmp_28
+						_ = v_bb_30
+						var _tmp_31 bool
+						_ = _tmp_31
+						_tmp_31 = (v_ba_27 < v_bb_30)
+						if _tmp_31 {
+							var _tmp_32 int8
+							_ = _tmp_32
+							_repRes_15 = int8(-1)
+							_repBrk_16 = true
+							break f5Loop_14
+						}
+						var _tmp_33 bool
+						_ = _tmp_33
+						_tmp_33 = (v_ba_27 > v_bb_30)
+						if _tmp_33 {
 							var _tmp_34 int8
 							_ = _tmp_34
-							_repRes_16 = int8(-1)
-							_repBrk_17 = true
-							break f5Loop_15
+							_repRes_15 = int8(1)
+							_repBrk_16 = true
+							break f5Loop_14
 						}
-						var _tmp_35 bool
+						var _tmp_35 uint64
 						_ = _tmp_35
-						_tmp_35 = f5Cmp_33(v_ba_28, v_bb_31) > 0
-						if _tmp_35 {
-							var _tmp_36 int8
-							_ = _tmp_36
-							_repRes_16 = int8(1)
-							_repBrk_17 = true
-							break f5Loop_15
-						}
-						var _tmp_37 uint64
-						_ = _tmp_37
-						_tmp_37 = f5UIntBinOp("add", v_i_14, uint64(1), "checked")
-						v_i_14 = _tmp_37
-						continue f5Loop_15
+						_tmp_35 = f5AddU64(v_i_13, uint64(1))
+						v_i_13 = _tmp_35
+						continue f5Loop_14
 					}
 				}
-				if !_repBrk_17 {
+				if !_repBrk_16 {
 					panic(F5TrapError{Code: "F5-BOUND", Message: "repeat loop exceeded MaxIters without break"})
 				}
-				_f5Ret_4 = _repRes_16
+				_f5Ret_4 = _repRes_15
 			}
 		}
 	}
@@ -631,102 +394,102 @@ func fn_cmp_utf8(v_a_1 string, v_b_2 string) int8 {
 	return f5Impl_cmp_utf8(0, v_a_1, v_b_2)
 }
 
-func f5Impl_cmp_field(f5Depth int, v_a_38 string, v_b_39 string) int8 {
+func f5Impl_cmp_field(f5Depth int, v_a_36 string, v_b_37 string) int8 {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_a_38
-	if err := f5Valid_40(v_a_38); err != nil {
+	_ = v_a_36
+	if err := f5Valid_38(v_a_36); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_b_39
-	if err := f5Valid_40(v_b_39); err != nil {
+	_ = v_b_37
+	if err := f5Valid_38(v_b_37); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_41 int8
-	_f5Ret_41 = f5Impl_cmp_utf8(f5Depth, v_a_38, v_b_39)
-	return _f5Ret_41
+	var _f5Ret_39 int8
+	_f5Ret_39 = f5Checked_cmp_utf8(f5Depth, 0x3, v_a_36, v_b_37)
+	return _f5Ret_39
 }
 
-func fn_cmp_field(v_a_38 string, v_b_39 string) int8 {
-	return f5Impl_cmp_field(0, v_a_38, v_b_39)
+func fn_cmp_field(v_a_36 string, v_b_37 string) int8 {
+	return f5Impl_cmp_field(0, v_a_36, v_b_37)
 }
 
-func f5Impl_cat512(f5Depth int, v_a_42 string, v_b_43 string) string {
+func f5Impl_cat512(f5Depth int, v_a_40 string, v_b_41 string) string {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_a_42
-	if err := f5Valid_44(v_a_42); err != nil {
+	_ = v_a_40
+	if err := f5Valid_42(v_a_40); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_b_43
-	if err := f5Valid_44(v_b_43); err != nil {
+	_ = v_b_41
+	if err := f5Valid_42(v_b_41); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_45 string
+	var _f5Ret_43 string
 	{
-		var _tmp_46 F5Result[string, F5Unit]
-		_ = _tmp_46
-		_sconc_47 := v_a_42 + v_b_43
-		if uint64(len(_sconc_47)) > uint64(512) {
-			_tmp_46 = F5Result[string, F5Unit]{Ok: false, Err: F5Unit{}}
+		var _tmp_44 F5Result[string, F5Unit]
+		_ = _tmp_44
+		_sconc_45 := v_a_40 + v_b_41
+		if uint64(len(_sconc_45)) > uint64(512) {
+			_tmp_44 = F5Result[string, F5Unit]{Ok: false, Err: F5Unit{}}
 		} else {
-			_tmp_46 = F5Result[string, F5Unit]{Ok: true, Val: _sconc_47}
+			_tmp_44 = F5Result[string, F5Unit]{Ok: true, Val: _sconc_45}
 		}
-		var v_r_48 F5Result[string, F5Unit] = _tmp_46
-		_ = v_r_48
-		_scrut_49 := v_r_48
-		_ = _scrut_49
-		_matched_50 := false
-		if !_matched_50 {
-			if _scrut_49.Ok {
-				_okV_51 := _scrut_49.Val
-				_ = _okV_51
-				var v_v_52 string = _okV_51
-				_ = v_v_52
-				_matched_50 = true
-				_f5Ret_45 = v_v_52
+		var v_r_46 F5Result[string, F5Unit] = _tmp_44
+		_ = v_r_46
+		_scrut_47 := v_r_46
+		_ = _scrut_47
+		_matched_48 := false
+		if !_matched_48 {
+			if _scrut_47.Ok {
+				_okV_49 := _scrut_47.Val
+				_ = _okV_49
+				var v_v_50 string = _okV_49
+				_ = v_v_50
+				_matched_48 = true
+				_f5Ret_43 = v_v_50
 			}
 		}
-		if !_matched_50 {
-			if !_scrut_49.Ok {
-				_errV_53 := _scrut_49.Err
-				_ = _errV_53
-				_matched_50 = true
-				_f5Ret_45 = v_a_42
+		if !_matched_48 {
+			if !_scrut_47.Ok {
+				_errV_51 := _scrut_47.Err
+				_ = _errV_51
+				_matched_48 = true
+				_f5Ret_43 = v_a_40
 			}
 		}
-		if !_matched_50 {
+		if !_matched_48 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
 	}
-	return _f5Ret_45
+	return _f5Ret_43
 }
 
-func fn_cat512(v_a_42 string, v_b_43 string) string {
-	return f5Impl_cat512(0, v_a_42, v_b_43)
+func fn_cat512(v_a_40 string, v_b_41 string) string {
+	return f5Impl_cat512(0, v_a_40, v_b_41)
 }
 
 func f5Impl_demo_acme_policy(f5Depth int) DemoPolicySpec {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_54 DemoPolicySpec
+	var _f5Ret_52 DemoPolicySpec
+	var _tmp_53 []string
+	_ = _tmp_53
+	_tmp_53 = []string{"git-diff", "go-test", "read-file", "static-check"}
+	var _tmp_54 []string
+	_ = _tmp_54
+	_tmp_54 = []string{"go-test", "read-file"}
 	var _tmp_55 []string
 	_ = _tmp_55
-	_tmp_55 = []string{"git-diff", "go-test", "read-file", "static-check"}
+	_tmp_55 = []string{"eu-central", "us-west"}
 	var _tmp_56 []string
 	_ = _tmp_56
-	_tmp_56 = []string{"go-test", "read-file"}
+	_tmp_56 = []string{"human_signoff", "repro_check", "witness_attestation"}
 	var _tmp_57 []string
 	_ = _tmp_57
-	_tmp_57 = []string{"eu-central", "us-west"}
-	var _tmp_58 []string
-	_ = _tmp_58
-	_tmp_58 = []string{"human_signoff", "repro_check", "witness_attestation"}
-	var _tmp_59 []string
-	_ = _tmp_59
-	_tmp_59 = []string{"witness_attestation"}
-	_f5Ret_54 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "acme-requester", ToolsAllowed: _tmp_55, ToolsRequired: _tmp_56, DataRegions: _tmp_57, Currency: "USD", MinCents: int64(5000), MaxCents: int64(25000), Earliest: "2026-12-14T09:00:00Z", Latest: "2026-12-18T18:00:00Z", MinDurSec: int64(3600), MaxDurSec: int64(86400), MinRev: int64(1), MaxRev: int64(3), ReqIndep: true, ReqHuman: false, AllowedModes: _tmp_58, RequiredModes: _tmp_59}
-	return _f5Ret_54
+	_tmp_57 = []string{"witness_attestation"}
+	_f5Ret_52 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "acme-requester", ToolsAllowed: _tmp_53, ToolsRequired: _tmp_54, DataRegions: _tmp_55, Currency: "USD", MinCents: int64(5000), MaxCents: int64(25000), Earliest: "2026-12-14T09:00:00Z", Latest: "2026-12-18T18:00:00Z", MinDurSec: int64(3600), MaxDurSec: int64(86400), MinRev: int64(1), MaxRev: int64(3), ReqIndep: true, ReqHuman: false, AllowedModes: _tmp_56, RequiredModes: _tmp_57}
+	return _f5Ret_52
 }
 
 func DemoAcmePolicy() DemoPolicySpec {
@@ -750,24 +513,24 @@ func TryDemoAcmePolicy() (ret DemoPolicySpec, err error) {
 func f5Impl_demo_nova_initial_policy(f5Depth int) DemoPolicySpec {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_60 DemoPolicySpec
+	var _f5Ret_58 DemoPolicySpec
+	var _tmp_59 []string
+	_ = _tmp_59
+	_tmp_59 = []string{"go-test", "read-file", "static-check", "write-patch"}
+	var _tmp_60 []string
+	_ = _tmp_60
+	_tmp_60 = []string{"static-check"}
 	var _tmp_61 []string
 	_ = _tmp_61
-	_tmp_61 = []string{"go-test", "read-file", "static-check", "write-patch"}
+	_tmp_61 = []string{"ap-northeast", "us-west"}
 	var _tmp_62 []string
 	_ = _tmp_62
-	_tmp_62 = []string{"static-check"}
+	_tmp_62 = []string{"repro_check", "witness_attestation"}
 	var _tmp_63 []string
 	_ = _tmp_63
-	_tmp_63 = []string{"ap-northeast", "us-west"}
-	var _tmp_64 []string
-	_ = _tmp_64
-	_tmp_64 = []string{"repro_check", "witness_attestation"}
-	var _tmp_65 []string
-	_ = _tmp_65
-	_tmp_65 = make([]string, 0)
-	_f5Ret_60 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "nova-executor", ToolsAllowed: _tmp_61, ToolsRequired: _tmp_62, DataRegions: _tmp_63, Currency: "USD", MinCents: int64(10000), MaxCents: int64(40000), Earliest: "2026-12-14T12:00:00Z", Latest: "2026-12-16T12:00:00Z", MinDurSec: int64(7200), MaxDurSec: int64(172800), MinRev: int64(2), MaxRev: int64(4), ReqIndep: false, ReqHuman: false, AllowedModes: _tmp_64, RequiredModes: _tmp_65}
-	return _f5Ret_60
+	_tmp_63 = make([]string, 0)
+	_f5Ret_58 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "nova-executor", ToolsAllowed: _tmp_59, ToolsRequired: _tmp_60, DataRegions: _tmp_61, Currency: "USD", MinCents: int64(10000), MaxCents: int64(40000), Earliest: "2026-12-14T12:00:00Z", Latest: "2026-12-16T12:00:00Z", MinDurSec: int64(7200), MaxDurSec: int64(172800), MinRev: int64(2), MaxRev: int64(4), ReqIndep: false, ReqHuman: false, AllowedModes: _tmp_62, RequiredModes: _tmp_63}
+	return _f5Ret_58
 }
 
 func DemoNovaInitialPolicy() DemoPolicySpec {
@@ -791,24 +554,24 @@ func TryDemoNovaInitialPolicy() (ret DemoPolicySpec, err error) {
 func f5Impl_demo_nova_amendment_policy(f5Depth int) DemoPolicySpec {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_66 DemoPolicySpec
+	var _f5Ret_64 DemoPolicySpec
+	var _tmp_65 []string
+	_ = _tmp_65
+	_tmp_65 = []string{"go-test", "read-file", "static-check", "write-patch"}
+	var _tmp_66 []string
+	_ = _tmp_66
+	_tmp_66 = []string{"static-check"}
 	var _tmp_67 []string
 	_ = _tmp_67
-	_tmp_67 = []string{"go-test", "read-file", "static-check", "write-patch"}
+	_tmp_67 = []string{"ap-northeast", "us-west"}
 	var _tmp_68 []string
 	_ = _tmp_68
-	_tmp_68 = []string{"static-check"}
+	_tmp_68 = []string{"repro_check", "witness_attestation"}
 	var _tmp_69 []string
 	_ = _tmp_69
-	_tmp_69 = []string{"ap-northeast", "us-west"}
-	var _tmp_70 []string
-	_ = _tmp_70
-	_tmp_70 = []string{"repro_check", "witness_attestation"}
-	var _tmp_71 []string
-	_ = _tmp_71
-	_tmp_71 = []string{"repro_check"}
-	_f5Ret_66 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "nova-executor", ToolsAllowed: _tmp_67, ToolsRequired: _tmp_68, DataRegions: _tmp_69, Currency: "USD", MinCents: int64(12000), MaxCents: int64(20000), Earliest: "2026-12-14T12:00:00Z", Latest: "2026-12-16T12:00:00Z", MinDurSec: int64(7200), MaxDurSec: int64(86400), MinRev: int64(2), MaxRev: int64(3), ReqIndep: true, ReqHuman: false, AllowedModes: _tmp_70, RequiredModes: _tmp_71}
-	return _f5Ret_66
+	_tmp_69 = []string{"repro_check"}
+	_f5Ret_64 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "nova-executor", ToolsAllowed: _tmp_65, ToolsRequired: _tmp_66, DataRegions: _tmp_67, Currency: "USD", MinCents: int64(12000), MaxCents: int64(20000), Earliest: "2026-12-14T12:00:00Z", Latest: "2026-12-16T12:00:00Z", MinDurSec: int64(7200), MaxDurSec: int64(86400), MinRev: int64(2), MaxRev: int64(3), ReqIndep: true, ReqHuman: false, AllowedModes: _tmp_68, RequiredModes: _tmp_69}
+	return _f5Ret_64
 }
 
 func DemoNovaAmendmentPolicy() DemoPolicySpec {
@@ -832,24 +595,24 @@ func TryDemoNovaAmendmentPolicy() (ret DemoPolicySpec, err error) {
 func f5Impl_demo_conflict_policy(f5Depth int) DemoPolicySpec {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_72 DemoPolicySpec
+	var _f5Ret_70 DemoPolicySpec
+	var _tmp_71 []string
+	_ = _tmp_71
+	_tmp_71 = []string{"shell-exec"}
+	var _tmp_72 []string
+	_ = _tmp_72
+	_tmp_72 = []string{"shell-exec"}
 	var _tmp_73 []string
 	_ = _tmp_73
-	_tmp_73 = []string{"shell-exec"}
+	_tmp_73 = []string{"ap-south"}
 	var _tmp_74 []string
 	_ = _tmp_74
-	_tmp_74 = []string{"shell-exec"}
+	_tmp_74 = []string{"manual_audit"}
 	var _tmp_75 []string
 	_ = _tmp_75
-	_tmp_75 = []string{"ap-south"}
-	var _tmp_76 []string
-	_ = _tmp_76
-	_tmp_76 = []string{"manual_audit"}
-	var _tmp_77 []string
-	_ = _tmp_77
-	_tmp_77 = []string{"manual_audit"}
-	_f5Ret_72 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "orion-conflict", ToolsAllowed: _tmp_73, ToolsRequired: _tmp_74, DataRegions: _tmp_75, Currency: "USD", MinCents: int64(50000), MaxCents: int64(90000), Earliest: "2026-12-25T00:00:00Z", Latest: "2026-12-26T00:00:00Z", MinDurSec: int64(3600), MaxDurSec: int64(7200), MinRev: int64(4), MaxRev: int64(5), ReqIndep: true, ReqHuman: true, AllowedModes: _tmp_76, RequiredModes: _tmp_77}
-	return _f5Ret_72
+	_tmp_75 = []string{"manual_audit"}
+	_f5Ret_70 = DemoPolicySpec{Schema: "pactum-policy/v1", PartyId: "orion-conflict", ToolsAllowed: _tmp_71, ToolsRequired: _tmp_72, DataRegions: _tmp_73, Currency: "USD", MinCents: int64(50000), MaxCents: int64(90000), Earliest: "2026-12-25T00:00:00Z", Latest: "2026-12-26T00:00:00Z", MinDurSec: int64(3600), MaxDurSec: int64(7200), MinRev: int64(4), MaxRev: int64(5), ReqIndep: true, ReqHuman: true, AllowedModes: _tmp_74, RequiredModes: _tmp_75}
+	return _f5Ret_70
 }
 
 func DemoConflictPolicy() DemoPolicySpec {
@@ -873,9 +636,9 @@ func TryDemoConflictPolicy() (ret DemoPolicySpec, err error) {
 func f5Impl_demo_run_config(f5Depth int) DemoRunConfig {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_78 DemoRunConfig
-	_f5Ret_78 = DemoRunConfig{AcmeSeedLabel: "acme-demo-key", NovaSeedLabel: "nova-demo-key", V1AcmeAt: "2026-12-13T18:00:00Z", V1NovaAt: "2026-12-13T18:01:00Z", V2AcmeAt: "2026-12-13T19:00:00Z", V2NovaAt: "2026-12-13T19:01:00Z", MissingPolicyJson: "{\"schema\":\"pactum-policy/v1\",\"party_id\":\"incomplete-party\",\"tools\":{\"allowed\":[\"go-test\"],\"required\":[]},\"data_regions\":[\"us-west\"],\"budget\":{\"currency\":\"USD\",\"max_cents\":10000},\"completion_window\":{\"earliest\":\"2026-12-14T09:00:00Z\",\"latest\":\"2026-12-15T09:00:00Z\",\"min_duration_seconds\":3600,\"max_duration_seconds\":7200},\"review\":{\"min_reviewers\":1,\"max_reviewers\":2,\"require_human_approval\":false,\"allowed_modes\":[\"witness_attestation\"],\"required_modes\":[]}}"}
-	return _f5Ret_78
+	var _f5Ret_76 DemoRunConfig
+	_f5Ret_76 = DemoRunConfig{AcmeSeedLabel: "acme-demo-key", NovaSeedLabel: "nova-demo-key", V1AcmeAt: "2026-12-13T18:00:00Z", V1NovaAt: "2026-12-13T18:01:00Z", V2AcmeAt: "2026-12-13T19:00:00Z", V2NovaAt: "2026-12-13T19:01:00Z", MissingPolicyJson: "{\"schema\":\"pactum-policy/v1\",\"party_id\":\"incomplete-party\",\"tools\":{\"allowed\":[\"go-test\"],\"required\":[]},\"data_regions\":[\"us-west\"],\"budget\":{\"currency\":\"USD\",\"max_cents\":10000},\"completion_window\":{\"earliest\":\"2026-12-14T09:00:00Z\",\"latest\":\"2026-12-15T09:00:00Z\",\"min_duration_seconds\":3600,\"max_duration_seconds\":7200},\"review\":{\"min_reviewers\":1,\"max_reviewers\":2,\"require_human_approval\":false,\"allowed_modes\":[\"witness_attestation\"],\"required_modes\":[]}}"}
+	return _f5Ret_76
 }
 
 func DemoRunConfig_2() DemoRunConfig {
@@ -896,62 +659,66 @@ func TryDemoRunConfig_2() (ret DemoRunConfig, err error) {
 	return DemoRunConfig_2(), nil
 }
 
-func f5Impl_build_demo_report_verdict(f5Depth int, v_inp_79 DemoReportInput) DemoReportVerdict {
+func f5Impl_build_demo_report_verdict(f5Depth int, v_inp_77 DemoReportInput) DemoReportVerdict {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_inp_79
-	if err := f5Valid_80(v_inp_79); err != nil {
+	_ = v_inp_77
+	if err := f5Valid_78(v_inp_77); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_82 DemoReportVerdict
+	var _f5Ret_80 DemoReportVerdict
 	{
-		var _tmp_83 []string
-		_ = _tmp_83
-		var _tmp_84 []string
-		_ = _tmp_84
-		_tmp_84 = v_inp_79.ConflictFields
-		_sorted_85 := f5slices.Clone(_tmp_84)
-		_cf_86 := func(_p0 string, _p1 string) int8 { return f5Impl_cmp_field(f5Depth, _p0, _p1) }
-		f5sort.SliceStable(_sorted_85, func(i, j int) bool { return _cf_86(_sorted_85[i], _sorted_85[j]) < 0 })
-		_tmp_83 = _sorted_85
-		var v_conflicts_87 []string = _tmp_83
-		_ = v_conflicts_87
-		var _tmp_88 []string
-		_ = _tmp_88
-		var _tmp_89 []string
-		_ = _tmp_89
-		_tmp_89 = v_inp_79.MissingFields
-		_sorted_90 := f5slices.Clone(_tmp_89)
-		_cf_91 := func(_p0 string, _p1 string) int8 { return f5Impl_cmp_field(f5Depth, _p0, _p1) }
-		f5sort.SliceStable(_sorted_90, func(i, j int) bool { return _cf_91(_sorted_90[i], _sorted_90[j]) < 0 })
-		_tmp_88 = _sorted_90
-		var v_missing_92 []string = _tmp_88
-		_ = v_missing_92
+		var _tmp_81 []string
+		_ = _tmp_81
+		var _tmp_82 []string
+		_ = _tmp_82
+		_tmp_82 = v_inp_77.ConflictFields
+		_sorted_83 := f5slices.Clone(_tmp_82)
+		_cf_84 := func(_p0 string, _p1 string) int8 { return f5Impl_cmp_field(f5Depth, _p0, _p1) }
+		f5sort.SliceStable(_sorted_83, func(i, j int) bool { return _cf_84(_sorted_83[i], _sorted_83[j]) < 0 })
+		_tmp_81 = _sorted_83
+		var v_conflicts_85 []string = _tmp_81
+		_ = v_conflicts_85
+		var _tmp_86 []string
+		_ = _tmp_86
+		var _tmp_87 []string
+		_ = _tmp_87
+		_tmp_87 = v_inp_77.MissingFields
+		_sorted_88 := f5slices.Clone(_tmp_87)
+		_cf_89 := func(_p0 string, _p1 string) int8 { return f5Impl_cmp_field(f5Depth, _p0, _p1) }
+		f5sort.SliceStable(_sorted_88, func(i, j int) bool { return _cf_89(_sorted_88[i], _sorted_88[j]) < 0 })
+		_tmp_86 = _sorted_88
+		var v_missing_90 []string = _tmp_86
+		_ = v_missing_90
+		var _tmp_91 bool
+		_ = _tmp_91
+		var _tmp_92 bool
+		_ = _tmp_92
 		var _tmp_93 bool
 		_ = _tmp_93
-		var _tmp_94 bool
-		_ = _tmp_94
-		var _tmp_95 bool
-		_ = _tmp_95
-		_tmp_95 = v_inp_79.HasConflictResult
-		if _tmp_95 {
-			var _tmp_96 bool
-			_ = _tmp_96
-			_tmp_96 = v_inp_79.ConflictFeasible
-			_tmp_94 = !_tmp_96
+		_tmp_93 = v_inp_77.HasConflictResult
+		if _tmp_93 {
+			var _tmp_94 bool
+			_ = _tmp_94
+			_tmp_94 = v_inp_77.ConflictFeasible
+			_tmp_92 = !_tmp_94
 		} else {
-			_tmp_94 = false
+			_tmp_92 = false
 		}
-		if _tmp_94 {
-			var _tmp_97 uint64
-			_ = _tmp_97
-			_tmp_97 = uint64(len(v_conflicts_87))
-			_tmp_93 = f5Cmp_12(_tmp_97, uint64(0)) > 0
+		if _tmp_92 {
+			var _tmp_95 uint64
+			_ = _tmp_95
+			_tmp_95 = uint64(len(v_conflicts_85))
+			_tmp_91 = (_tmp_95 > uint64(0))
 		} else {
-			_tmp_93 = false
+			_tmp_91 = false
 		}
-		var v_conflict_detected_98 bool = _tmp_93
-		_ = v_conflict_detected_98
+		var v_conflict_detected_96 bool = _tmp_91
+		_ = v_conflict_detected_96
+		var _tmp_97 bool
+		_ = _tmp_97
+		var _tmp_98 bool
+		_ = _tmp_98
 		var _tmp_99 bool
 		_ = _tmp_99
 		var _tmp_100 bool
@@ -966,107 +733,103 @@ func f5Impl_build_demo_report_verdict(f5Depth int, v_inp_79 DemoReportInput) Dem
 		_ = _tmp_104
 		var _tmp_105 bool
 		_ = _tmp_105
-		var _tmp_106 bool
+		var _tmp_106 uint64
 		_ = _tmp_106
-		var _tmp_107 bool
+		var _tmp_107 string
 		_ = _tmp_107
-		var _tmp_108 uint64
-		_ = _tmp_108
-		var _tmp_109 string
-		_ = _tmp_109
-		_tmp_109 = v_inp_79.FailureDetail
-		_tmp_108 = uint64(len(_tmp_109))
-		_tmp_107 = f5Eq_110(_tmp_108, uint64(0))
-		if _tmp_107 {
-			_tmp_106 = v_inp_79.CommutativityVerified
-		} else {
-			_tmp_106 = false
-		}
-		if _tmp_106 {
-			_tmp_105 = v_inp_79.V1Verified
-		} else {
-			_tmp_105 = false
-		}
+		_tmp_107 = v_inp_77.FailureDetail
+		_tmp_106 = uint64(len(_tmp_107))
+		_tmp_105 = (_tmp_106 == uint64(0))
 		if _tmp_105 {
-			_tmp_104 = v_inp_79.V2Verified
+			_tmp_104 = v_inp_77.CommutativityVerified
 		} else {
 			_tmp_104 = false
 		}
 		if _tmp_104 {
-			_tmp_103 = v_inp_79.ChainVerified
+			_tmp_103 = v_inp_77.V1Verified
 		} else {
 			_tmp_103 = false
 		}
 		if _tmp_103 {
-			_tmp_102 = v_conflict_detected_98
+			_tmp_102 = v_inp_77.V2Verified
 		} else {
 			_tmp_102 = false
 		}
 		if _tmp_102 {
-			_tmp_101 = v_inp_79.StaleAmendmentRejected
+			_tmp_101 = v_inp_77.ChainVerified
 		} else {
 			_tmp_101 = false
 		}
 		if _tmp_101 {
-			_tmp_100 = v_inp_79.MissingValueRejected
+			_tmp_100 = v_conflict_detected_96
 		} else {
 			_tmp_100 = false
 		}
 		if _tmp_100 {
-			var _tmp_111 uint64
-			_ = _tmp_111
-			_tmp_111 = uint64(len(v_missing_92))
-			_tmp_99 = f5Cmp_12(_tmp_111, uint64(0)) > 0
+			_tmp_99 = v_inp_77.StaleAmendmentRejected
 		} else {
 			_tmp_99 = false
 		}
-		var v_all_ok_112 bool = _tmp_99
-		_ = v_all_ok_112
-		var _tmp_113 string
-		_ = _tmp_113
-		if v_all_ok_112 {
-			_tmp_113 = "ok"
+		if _tmp_99 {
+			_tmp_98 = v_inp_77.MissingValueRejected
 		} else {
-			_tmp_113 = "error"
+			_tmp_98 = false
 		}
-		var v_status_114 string = _tmp_113
-		_ = v_status_114
-		var _tmp_115 string
-		_ = _tmp_115
-		if v_all_ok_112 {
-			_tmp_115 = "Negotiated and verified a two-party policy agreement and revision-2 amendment while rejecting conflicting policies, stale amendments, and missing values."
+		if _tmp_98 {
+			var _tmp_108 uint64
+			_ = _tmp_108
+			_tmp_108 = uint64(len(v_missing_90))
+			_tmp_97 = (_tmp_108 > uint64(0))
 		} else {
-			var _tmp_116 bool
-			_ = _tmp_116
-			var _tmp_117 uint64
-			_ = _tmp_117
-			var _tmp_118 string
-			_ = _tmp_118
-			_tmp_118 = v_inp_79.FailureDetail
-			_tmp_117 = uint64(len(_tmp_118))
-			_tmp_116 = f5Cmp_12(_tmp_117, uint64(0)) > 0
-			if _tmp_116 {
-				var _tmp_119 string
-				_ = _tmp_119
-				_tmp_119 = v_inp_79.FailureDetail
-				_tmp_115 = f5Impl_cat512(f5Depth, "Demo failed: ", _tmp_119)
+			_tmp_97 = false
+		}
+		var v_all_ok_109 bool = _tmp_97
+		_ = v_all_ok_109
+		var _tmp_110 string
+		_ = _tmp_110
+		if v_all_ok_109 {
+			_tmp_110 = "ok"
+		} else {
+			_tmp_110 = "error"
+		}
+		var v_status_111 string = _tmp_110
+		_ = v_status_111
+		var _tmp_112 string
+		_ = _tmp_112
+		if v_all_ok_109 {
+			_tmp_112 = "Negotiated and verified a two-party policy agreement and revision-2 amendment while rejecting conflicting policies, stale amendments, and missing values."
+		} else {
+			var _tmp_113 bool
+			_ = _tmp_113
+			var _tmp_114 uint64
+			_ = _tmp_114
+			var _tmp_115 string
+			_ = _tmp_115
+			_tmp_115 = v_inp_77.FailureDetail
+			_tmp_114 = uint64(len(_tmp_115))
+			_tmp_113 = (_tmp_114 > uint64(0))
+			if _tmp_113 {
+				var _tmp_116 string
+				_ = _tmp_116
+				_tmp_116 = v_inp_77.FailureDetail
+				_tmp_112 = f5Impl_cat512(f5Depth, "Demo failed: ", _tmp_116)
 			} else {
-				_tmp_115 = "Demo invariant check failed."
+				_tmp_112 = "Demo invariant check failed."
 			}
 		}
-		var v_summary_120 string = _tmp_115
-		_ = v_summary_120
-		_f5Ret_82 = DemoReportVerdict{Schema: "agent-report/v1", Project: "pactum", Status: v_status_114, Summary: v_summary_120, AutomaticExecution: false, SortedConflicts: v_conflicts_87, SortedMissing: v_missing_92}
+		var v_summary_117 string = _tmp_112
+		_ = v_summary_117
+		_f5Ret_80 = DemoReportVerdict{Schema: "agent-report/v1", Project: "pactum", Status: v_status_111, Summary: v_summary_117, AutomaticExecution: false, SortedConflicts: v_conflicts_85, SortedMissing: v_missing_90}
 	}
-	return _f5Ret_82
+	return _f5Ret_80
 }
 
-func BuildDemoReportVerdict(v_inp_79 DemoReportInput) DemoReportVerdict {
-	return f5Impl_build_demo_report_verdict(0, v_inp_79)
+func BuildDemoReportVerdict(v_inp_77 DemoReportInput) DemoReportVerdict {
+	return f5Impl_build_demo_report_verdict(0, v_inp_77)
 }
 
 // TryBuildDemoReportVerdict validates bounds before evaluation and converts runtime traps to error.
-func TryBuildDemoReportVerdict(v_inp_79 DemoReportInput) (ret DemoReportVerdict, err error) {
+func TryBuildDemoReportVerdict(v_inp_77 DemoReportInput) (ret DemoReportVerdict, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1076,52 +839,52 @@ func TryBuildDemoReportVerdict(v_inp_79 DemoReportInput) (ret DemoReportVerdict,
 			panic(r)
 		}
 	}()
-	return BuildDemoReportVerdict(v_inp_79), nil
+	return BuildDemoReportVerdict(v_inp_77), nil
 }
 
 func f5Impl_demo_spec_parties_distinct(f5Depth int) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_121 bool
-	var _tmp_122 bool
+	var _f5Ret_118 bool
+	var _tmp_119 bool
+	_ = _tmp_119
+	var _tmp_120 bool
+	_ = _tmp_120
+	var _tmp_121 string
+	_ = _tmp_121
+	var _tmp_122 DemoPolicySpec
 	_ = _tmp_122
-	var _tmp_123 bool
+	_tmp_122 = f5Impl_demo_acme_policy(f5Depth)
+	_tmp_121 = _tmp_122.PartyId
+	var _tmp_123 string
 	_ = _tmp_123
-	var _tmp_124 string
+	var _tmp_124 DemoPolicySpec
 	_ = _tmp_124
-	var _tmp_125 DemoPolicySpec
-	_ = _tmp_125
-	_tmp_125 = f5Impl_demo_acme_policy(f5Depth)
-	_tmp_124 = _tmp_125.PartyId
-	var _tmp_126 string
-	_ = _tmp_126
-	var _tmp_127 DemoPolicySpec
-	_ = _tmp_127
-	_tmp_127 = f5Impl_demo_nova_initial_policy(f5Depth)
-	_tmp_126 = _tmp_127.PartyId
-	_tmp_123 = (_tmp_124 == _tmp_126)
-	_tmp_122 = !_tmp_123
-	if _tmp_122 {
-		var _tmp_128 bool
+	_tmp_124 = f5Impl_demo_nova_initial_policy(f5Depth)
+	_tmp_123 = _tmp_124.PartyId
+	_tmp_120 = (_tmp_121 == _tmp_123)
+	_tmp_119 = !_tmp_120
+	if _tmp_119 {
+		var _tmp_125 bool
+		_ = _tmp_125
+		var _tmp_126 string
+		_ = _tmp_126
+		var _tmp_127 DemoPolicySpec
+		_ = _tmp_127
+		_tmp_127 = f5Impl_demo_acme_policy(f5Depth)
+		_tmp_126 = _tmp_127.PartyId
+		var _tmp_128 string
 		_ = _tmp_128
-		var _tmp_129 string
+		var _tmp_129 DemoPolicySpec
 		_ = _tmp_129
-		var _tmp_130 DemoPolicySpec
-		_ = _tmp_130
-		_tmp_130 = f5Impl_demo_acme_policy(f5Depth)
-		_tmp_129 = _tmp_130.PartyId
-		var _tmp_131 string
-		_ = _tmp_131
-		var _tmp_132 DemoPolicySpec
-		_ = _tmp_132
-		_tmp_132 = f5Impl_demo_conflict_policy(f5Depth)
-		_tmp_131 = _tmp_132.PartyId
-		_tmp_128 = (_tmp_129 == _tmp_131)
-		_f5Ret_121 = !_tmp_128
+		_tmp_129 = f5Impl_demo_conflict_policy(f5Depth)
+		_tmp_128 = _tmp_129.PartyId
+		_tmp_125 = (_tmp_126 == _tmp_128)
+		_f5Ret_118 = !_tmp_125
 	} else {
-		_f5Ret_121 = false
+		_f5Ret_118 = false
 	}
-	return _f5Ret_121
+	return _f5Ret_118
 }
 
 func DemoSpecPartiesDistinct() bool {
@@ -1142,63 +905,63 @@ func TryDemoSpecPartiesDistinct() (ret bool, err error) {
 	return DemoSpecPartiesDistinct(), nil
 }
 
-func f5Impl_demo_report_ok_check(f5Depth int, v_flag_133 bool) bool {
+func f5Impl_demo_report_ok_check(f5Depth int, v_flag_130 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_flag_133
-	var _f5Ret_134 bool
+	_ = v_flag_130
+	var _f5Ret_131 bool
 	{
-		var _tmp_135 DemoReportVerdict
+		var _tmp_132 DemoReportVerdict
+		_ = _tmp_132
+		var _tmp_133 DemoReportInput
+		_ = _tmp_133
+		var _tmp_134 []string
+		_ = _tmp_134
+		_tmp_134 = []string{"tools.required", "budget"}
+		var _tmp_135 []string
 		_ = _tmp_135
-		var _tmp_136 DemoReportInput
-		_ = _tmp_136
-		var _tmp_137 []string
+		_tmp_135 = []string{"review.require_independent_witness", "budget.min_cents"}
+		_tmp_133 = DemoReportInput{CommutativityVerified: v_flag_130, ChainVerified: v_flag_130, StaleAmendmentRejected: v_flag_130, MissingValueRejected: v_flag_130, HasConflictResult: v_flag_130, ConflictFeasible: false, ConflictFields: _tmp_134, MissingFields: _tmp_135, V1Verified: v_flag_130, V2Verified: v_flag_130, FailureDetail: ""}
+		_tmp_132 = f5Impl_build_demo_report_verdict(f5Depth, _tmp_133)
+		var v_v_136 DemoReportVerdict = _tmp_132
+		_ = v_v_136
+		var _tmp_137 bool
 		_ = _tmp_137
-		_tmp_137 = []string{"tools.required", "budget"}
-		var _tmp_138 []string
+		var _tmp_138 bool
 		_ = _tmp_138
-		_tmp_138 = []string{"review.require_independent_witness", "budget.min_cents"}
-		_tmp_136 = DemoReportInput{CommutativityVerified: v_flag_133, ChainVerified: v_flag_133, StaleAmendmentRejected: v_flag_133, MissingValueRejected: v_flag_133, HasConflictResult: v_flag_133, ConflictFeasible: false, ConflictFields: _tmp_137, MissingFields: _tmp_138, V1Verified: v_flag_133, V2Verified: v_flag_133, FailureDetail: ""}
-		_tmp_135 = f5Impl_build_demo_report_verdict(f5Depth, _tmp_136)
-		var v_v_139 DemoReportVerdict = _tmp_135
-		_ = v_v_139
-		var _tmp_140 bool
-		_ = _tmp_140
-		var _tmp_141 bool
-		_ = _tmp_141
-		var _tmp_142 string
-		_ = _tmp_142
-		_tmp_142 = v_v_139.Status
-		_tmp_141 = (_tmp_142 == "ok")
-		if _tmp_141 {
-			var _tmp_143 bool
-			_ = _tmp_143
-			_tmp_143 = v_v_139.AutomaticExecution
-			_tmp_140 = !_tmp_143
+		var _tmp_139 string
+		_ = _tmp_139
+		_tmp_139 = v_v_136.Status
+		_tmp_138 = (_tmp_139 == "ok")
+		if _tmp_138 {
+			var _tmp_140 bool
+			_ = _tmp_140
+			_tmp_140 = v_v_136.AutomaticExecution
+			_tmp_137 = !_tmp_140
 		} else {
-			_tmp_140 = false
+			_tmp_137 = false
 		}
-		if _tmp_140 {
-			var _tmp_144 uint64
-			_ = _tmp_144
-			var _tmp_145 []string
-			_ = _tmp_145
-			_tmp_145 = v_v_139.SortedMissing
-			_tmp_144 = uint64(len(_tmp_145))
-			_f5Ret_134 = f5Eq_110(_tmp_144, uint64(2))
+		if _tmp_137 {
+			var _tmp_141 uint64
+			_ = _tmp_141
+			var _tmp_142 []string
+			_ = _tmp_142
+			_tmp_142 = v_v_136.SortedMissing
+			_tmp_141 = uint64(len(_tmp_142))
+			_f5Ret_131 = (_tmp_141 == uint64(2))
 		} else {
-			_f5Ret_134 = false
+			_f5Ret_131 = false
 		}
 	}
-	return _f5Ret_134
+	return _f5Ret_131
 }
 
-func DemoReportOkCheck(v_flag_133 bool) bool {
-	return f5Impl_demo_report_ok_check(0, v_flag_133)
+func DemoReportOkCheck(v_flag_130 bool) bool {
+	return f5Impl_demo_report_ok_check(0, v_flag_130)
 }
 
 // TryDemoReportOkCheck validates bounds before evaluation and converts runtime traps to error.
-func TryDemoReportOkCheck(v_flag_133 bool) (ret bool, err error) {
+func TryDemoReportOkCheck(v_flag_130 bool) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1208,33 +971,33 @@ func TryDemoReportOkCheck(v_flag_133 bool) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return DemoReportOkCheck(v_flag_133), nil
+	return DemoReportOkCheck(v_flag_130), nil
 }
 
-func f5Impl_demo_report_bool_prop(f5Depth int, v_x_146 int64) bool {
+func f5Impl_demo_report_bool_prop(f5Depth int, v_x_143 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_x_146
-	var _f5Ret_147 bool
-	var _tmp_148 bool
-	_ = _tmp_148
-	var _tmp_149 bool
-	_ = _tmp_149
-	_tmp_149 = f5Eq_151(v_x_146, int64(1))
-	_tmp_148 = f5Impl_demo_report_ok_check(f5Depth, _tmp_149)
-	var _tmp_152 bool
-	_ = _tmp_152
-	_tmp_152 = f5Eq_151(v_x_146, int64(1))
-	_f5Ret_147 = f5Eq_154(_tmp_148, _tmp_152)
-	return _f5Ret_147
+	_ = v_x_143
+	var _f5Ret_144 bool
+	var _tmp_145 bool
+	_ = _tmp_145
+	var _tmp_146 bool
+	_ = _tmp_146
+	_tmp_146 = (v_x_143 == int64(1))
+	_tmp_145 = f5Impl_demo_report_ok_check(f5Depth, _tmp_146)
+	var _tmp_147 bool
+	_ = _tmp_147
+	_tmp_147 = (v_x_143 == int64(1))
+	_f5Ret_144 = (_tmp_145 == _tmp_147)
+	return _f5Ret_144
 }
 
-func DemoReportBoolProp(v_x_146 int64) bool {
-	return f5Impl_demo_report_bool_prop(0, v_x_146)
+func DemoReportBoolProp(v_x_143 int64) bool {
+	return f5Impl_demo_report_bool_prop(0, v_x_143)
 }
 
 // TryDemoReportBoolProp validates bounds before evaluation and converts runtime traps to error.
-func TryDemoReportBoolProp(v_x_146 int64) (ret bool, err error) {
+func TryDemoReportBoolProp(v_x_143 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1244,5 +1007,5 @@ func TryDemoReportBoolProp(v_x_146 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return DemoReportBoolProp(v_x_146), nil
+	return DemoReportBoolProp(v_x_143), nil
 }

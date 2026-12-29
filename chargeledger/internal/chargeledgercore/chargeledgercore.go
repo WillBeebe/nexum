@@ -4,8 +4,6 @@ package chargeledgercore
 import (
 	f5json "encoding/json"
 	f5fmt "fmt"
-	f5math "math"
-	f5bits "math/bits"
 )
 
 const (
@@ -32,11 +30,14 @@ type F5Unit struct{}
 const f5MaxCallDepth = 32
 
 func f5AssertDepth(depth int) int {
-	next := depth + 1
-	if next > f5MaxCallDepth {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", next, f5MaxCallDepth)})
+	if depth >= f5MaxCallDepth {
+		f5TrapDepth(depth + 1)
 	}
-	return next
+	return depth + 1
+}
+
+func f5TrapDepth(depth int) {
+	panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", depth, f5MaxCallDepth)})
 }
 
 type F5Option[T any] struct {
@@ -131,212 +132,19 @@ func (t *F5Tuple2[T0, T1]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func f5CheckFloat64(v float64, nanPol, infPol string) float64 {
-	if f5math.IsNaN(v) {
-		switch nanPol {
-		case "canonical":
-			return f5math.Float64frombits(0x7ff8000000000000)
-		case "allow":
-			return v
-		default:
-			panic(F5TrapError{Code: "F5-FLOAT", Message: "NaN rejected by Float64Policy"})
-		}
+func f5AddU64(a, b uint64) uint64 {
+	s := a + b
+	if s < a {
+		panic(F5TrapError{Code: "F5-BOUND", Message: "unsigned integer add overflow"})
 	}
-	if f5math.IsInf(v, 0) && infPol != "allow" {
-		panic(F5TrapError{Code: "F5-FLOAT", Message: "Inf rejected by Float64Policy"})
-	}
-	return v
+	return s
 }
 
-func f5SignedRange[T ~int8 | ~int16 | ~int32 | ~int64]() (int64, int64) {
-	switch any(T(0)).(type) {
-	case int8:
-		return f5math.MinInt8, f5math.MaxInt8
-	case int16:
-		return f5math.MinInt16, f5math.MaxInt16
-	case int32:
-		return f5math.MinInt32, f5math.MaxInt32
-	default:
-		return f5math.MinInt64, f5math.MaxInt64
+func f5SubU64(a, b uint64) uint64 {
+	if a < b {
+		panic(F5TrapError{Code: "F5-BOUND", Message: "unsigned integer sub overflow"})
 	}
-}
-
-func f5UIntMax[T ~uint8 | ~uint16 | ~uint32 | ~uint64]() uint64 {
-	switch any(T(0)).(type) {
-	case uint8:
-		return f5math.MaxUint8
-	case uint16:
-		return f5math.MaxUint16
-	case uint32:
-		return f5math.MaxUint32
-	default:
-		return f5math.MaxUint64
-	}
-}
-
-func f5SignedNeg[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	if int64(v) == minV {
-		if pol == "saturating" {
-			return T(maxV)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: "signed negation overflow"})
-	}
-	return -v
-}
-
-func f5SignedAbs[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	if v < 0 {
-		return f5SignedNeg(v, pol)
-	}
-	return v
-}
-
-func f5ShiftOp[T ~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64](v T, sh int64, bw int, op string) T {
-	if sh < 0 || sh >= int64(bw) {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("shift %d out of range [0, %d)", sh, bw)})
-	}
-	if op == "shl" {
-		return v << uint(sh)
-	}
-	return v >> uint(sh)
-}
-
-func f5SignedBinOp[T ~int8 | ~int16 | ~int32 | ~int64](op string, a, b T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	ai, bi := int64(a), int64(b)
-	var res int64
-	overflow := false
-	switch op {
-	case "add":
-		if (bi > 0 && ai > maxV-bi) || (bi < 0 && ai < minV-bi) {
-			overflow = true
-			if ai > 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai + bi
-		}
-	case "sub":
-		if (bi < 0 && ai > maxV+bi) || (bi > 0 && ai < minV+bi) {
-			overflow = true
-			if ai >= 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai - bi
-		}
-	case "mul":
-		if ai != 0 && bi != 0 {
-			if ai == minV && bi == -1 || bi == minV && ai == -1 {
-				overflow = true
-				res = maxV
-			} else {
-				hi, lo := f5bits.Mul64(uint64(absInt64(ai)), uint64(absInt64(bi)))
-				neg := (ai < 0) != (bi < 0)
-				if hi != 0 || (!neg && lo > uint64(maxV)) || (neg && lo > uint64(maxV)+1) {
-					overflow = true
-					if neg {
-						res = minV
-					} else {
-						res = maxV
-					}
-				} else if neg {
-					res = -int64(lo)
-				} else {
-					res = int64(lo)
-				}
-			}
-		}
-	case "div":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = maxV
-		} else {
-			res = ai / bi
-		}
-	case "mod":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = 0
-		} else {
-			res = ai % bi
-		}
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("signed integer %s overflow", op)})
-	}
-	return T(res)
-}
-
-func absInt64(x int64) uint64 {
-	if x < 0 {
-		return uint64(-(x + 1)) + 1
-	}
-	return uint64(x)
-}
-
-func f5UIntBinOp[T ~uint8 | ~uint16 | ~uint32 | ~uint64](op string, a, b T, pol string) T {
-	maxV := f5UIntMax[T]()
-	au, bu := uint64(a), uint64(b)
-	var res uint64
-	overflow := false
-	switch op {
-	case "add":
-		sum, c := f5bits.Add64(au, bu, 0)
-		if c != 0 || sum > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = sum
-		}
-	case "sub":
-		diff, br := f5bits.Sub64(au, bu, 0)
-		if br != 0 {
-			overflow = true
-			res = 0
-		} else {
-			res = diff
-		}
-	case "mul":
-		hi, lo := f5bits.Mul64(au, bu)
-		if hi != 0 || lo > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = lo
-		}
-	case "div":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		res = au / bu
-	case "mod":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		res = au % bu
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("unsigned integer %s overflow", op)})
-	}
-	return T(res)
+	return a - b
 }
 
 type AccountState struct {
@@ -356,16 +164,6 @@ type MoveOut struct {
 	Dst AccountState `json:"dst"`
 }
 
-func f5Cmp_9(a, b uint64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
 func f5Valid_35(v []uint64) error {
 	if uint64(len(v)) > 256 {
 		return f5fmt.Errorf("seq length %d exceeds max 256", len(v))
@@ -373,20 +171,6 @@ func f5Valid_35(v []uint64) error {
 	_ = v
 	return nil
 }
-
-func f5Eq_83(a, b uint64) bool { return f5Cmp_9(a, b) == 0 }
-
-func f5Cmp_367(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_368(a, b int64) bool { return f5Cmp_367(a, b) == 0 }
 
 func f5Impl_scope_account_total(f5Depth int, v_a_1 AccountState, v_max_charge_2 uint64) F5Result[uint64, string] {
 	f5Depth = f5AssertDepth(f5Depth)
@@ -404,83 +188,83 @@ func f5Impl_scope_account_total(f5Depth int, v_a_1 AccountState, v_max_charge_2 
 		var _tmp_8 uint64
 		_ = _tmp_8
 		_tmp_8 = v_a_1.Available
-		_tmp_7 = f5Cmp_9(_tmp_8, v_max_charge_2) > 0
+		_tmp_7 = (_tmp_8 > v_max_charge_2)
 		if _tmp_7 {
 			_tmp_6 = true
 		} else {
-			var _tmp_10 uint64
-			_ = _tmp_10
-			_tmp_10 = v_a_1.Reserved
-			_tmp_6 = f5Cmp_9(_tmp_10, v_max_charge_2) > 0
+			var _tmp_9 uint64
+			_ = _tmp_9
+			_tmp_9 = v_a_1.Reserved
+			_tmp_6 = (_tmp_9 > v_max_charge_2)
 		}
 		if _tmp_6 {
 			_tmp_5 = true
 		} else {
-			var _tmp_11 uint64
-			_ = _tmp_11
-			_tmp_11 = v_a_1.Spent
-			_tmp_5 = f5Cmp_9(_tmp_11, v_max_charge_2) > 0
+			var _tmp_10 uint64
+			_ = _tmp_10
+			_tmp_10 = v_a_1.Spent
+			_tmp_5 = (_tmp_10 > v_max_charge_2)
 		}
 		if _tmp_5 {
-			var _tmp_12 F5Result[uint64, string]
-			_ = _tmp_12
-			_tmp_12 = F5Result[uint64, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_13 F5Result[uint64, string] = _tmp_12
-			return _retV_13
+			var _tmp_11 F5Result[uint64, string]
+			_ = _tmp_11
+			_tmp_11 = F5Result[uint64, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_12 F5Result[uint64, string] = _tmp_11
+			return _retV_12
 		}
-		var _tmp_14 bool
+		var _tmp_13 bool
+		_ = _tmp_13
+		var _tmp_14 uint64
 		_ = _tmp_14
+		_tmp_14 = v_a_1.Available
 		var _tmp_15 uint64
 		_ = _tmp_15
-		_tmp_15 = v_a_1.Available
 		var _tmp_16 uint64
 		_ = _tmp_16
-		var _tmp_17 uint64
-		_ = _tmp_17
-		_tmp_17 = v_a_1.Reserved
-		_tmp_16 = f5UIntBinOp("sub", v_max_charge_2, _tmp_17, "checked")
-		_tmp_14 = f5Cmp_9(_tmp_15, _tmp_16) > 0
-		if _tmp_14 {
-			var _tmp_18 F5Result[uint64, string]
-			_ = _tmp_18
-			_tmp_18 = F5Result[uint64, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_19 F5Result[uint64, string] = _tmp_18
-			return _retV_19
+		_tmp_16 = v_a_1.Reserved
+		_tmp_15 = f5SubU64(v_max_charge_2, _tmp_16)
+		_tmp_13 = (_tmp_14 > _tmp_15)
+		if _tmp_13 {
+			var _tmp_17 F5Result[uint64, string]
+			_ = _tmp_17
+			_tmp_17 = F5Result[uint64, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_18 F5Result[uint64, string] = _tmp_17
+			return _retV_18
 		}
+		var _tmp_19 uint64
+		_ = _tmp_19
 		var _tmp_20 uint64
 		_ = _tmp_20
+		_tmp_20 = v_a_1.Available
 		var _tmp_21 uint64
 		_ = _tmp_21
-		_tmp_21 = v_a_1.Available
-		var _tmp_22 uint64
-		_ = _tmp_22
-		_tmp_22 = v_a_1.Reserved
-		_tmp_20 = f5UIntBinOp("add", _tmp_21, _tmp_22, "checked")
-		var v_s1_23 uint64 = _tmp_20
-		_ = v_s1_23
-		var _tmp_24 bool
+		_tmp_21 = v_a_1.Reserved
+		_tmp_19 = f5AddU64(_tmp_20, _tmp_21)
+		var v_s1_22 uint64 = _tmp_19
+		_ = v_s1_22
+		var _tmp_23 bool
+		_ = _tmp_23
+		var _tmp_24 uint64
 		_ = _tmp_24
 		var _tmp_25 uint64
 		_ = _tmp_25
-		var _tmp_26 uint64
-		_ = _tmp_26
-		_tmp_26 = v_a_1.Spent
-		_tmp_25 = f5UIntBinOp("sub", v_max_charge_2, _tmp_26, "checked")
-		_tmp_24 = f5Cmp_9(v_s1_23, _tmp_25) > 0
-		if _tmp_24 {
-			var _tmp_27 F5Result[uint64, string]
-			_ = _tmp_27
-			_tmp_27 = F5Result[uint64, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_28 F5Result[uint64, string] = _tmp_27
-			return _retV_28
+		_tmp_25 = v_a_1.Spent
+		_tmp_24 = f5SubU64(v_max_charge_2, _tmp_25)
+		_tmp_23 = (v_s1_22 > _tmp_24)
+		if _tmp_23 {
+			var _tmp_26 F5Result[uint64, string]
+			_ = _tmp_26
+			_tmp_26 = F5Result[uint64, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_27 F5Result[uint64, string] = _tmp_26
+			return _retV_27
 		}
+		var _tmp_28 uint64
+		_ = _tmp_28
 		var _tmp_29 uint64
 		_ = _tmp_29
-		var _tmp_30 uint64
-		_ = _tmp_30
-		_tmp_30 = v_a_1.Spent
-		_tmp_29 = f5UIntBinOp("add", v_s1_23, _tmp_30, "checked")
-		_f5Ret_4 = F5Result[uint64, string]{Ok: true, Val: _tmp_29}
+		_tmp_29 = v_a_1.Spent
+		_tmp_28 = f5AddU64(v_s1_22, _tmp_29)
+		_f5Ret_4 = F5Result[uint64, string]{Ok: true, Val: _tmp_28}
 	}
 	return _f5Ret_4
 }
@@ -519,11 +303,11 @@ func f5Impl_verify_grant_chunk(f5Depth int, v_running_sum_31 uint64, v_root_max_
 		_ = _tmp_37
 		var _tmp_38 bool
 		_ = _tmp_38
-		_tmp_38 = f5Cmp_9(v_root_max_32, v_max_charge_33) > 0
+		_tmp_38 = (v_root_max_32 > v_max_charge_33)
 		if _tmp_38 {
 			_tmp_37 = true
 		} else {
-			_tmp_37 = f5Cmp_9(v_running_sum_31, v_max_charge_33) > 0
+			_tmp_37 = (v_running_sum_31 > v_max_charge_33)
 		}
 		if _tmp_37 {
 			var _tmp_39 F5Result[uint64, string]
@@ -539,7 +323,7 @@ func f5Impl_verify_grant_chunk(f5Depth int, v_running_sum_31 uint64, v_root_max_
 		_ = v_n_42
 		var _tmp_43 bool
 		_ = _tmp_43
-		_tmp_43 = f5Cmp_9(v_n_42, uint64(256)) > 0
+		_tmp_43 = (v_n_42 > uint64(256))
 		if _tmp_43 {
 			var _tmp_44 F5Result[uint64, string]
 			_ = _tmp_44
@@ -565,7 +349,7 @@ func f5Impl_verify_grant_chunk(f5Depth int, v_running_sum_31 uint64, v_root_max_
 					_ = v_cur_54
 					var _tmp_55 bool
 					_ = _tmp_55
-					_tmp_55 = f5Cmp_9(v_idx_53, v_n_42) >= 0
+					_tmp_55 = (v_idx_53 >= v_n_42)
 					if _tmp_55 {
 						var _tmp_56 F5Result[uint64, string]
 						_ = _tmp_56
@@ -596,14 +380,14 @@ func f5Impl_verify_grant_chunk(f5Depth int, v_running_sum_31 uint64, v_root_max_
 					_ = _tmp_61
 					var _tmp_62 bool
 					_ = _tmp_62
-					_tmp_62 = f5Cmp_9(v_amt_60, v_max_charge_33) > 0
+					_tmp_62 = (v_amt_60 > v_max_charge_33)
 					if _tmp_62 {
 						_tmp_61 = true
 					} else {
 						var _tmp_63 uint64
 						_ = _tmp_63
-						_tmp_63 = f5UIntBinOp("sub", v_max_charge_33, v_amt_60, "checked")
-						_tmp_61 = f5Cmp_9(v_cur_54, _tmp_63) > 0
+						_tmp_63 = f5SubU64(v_max_charge_33, v_amt_60)
+						_tmp_61 = (v_cur_54 > _tmp_63)
 					}
 					if _tmp_61 {
 						var _tmp_64 F5Result[uint64, string]
@@ -617,10 +401,10 @@ func f5Impl_verify_grant_chunk(f5Depth int, v_running_sum_31 uint64, v_root_max_
 					}
 					var _tmp_66 uint64
 					_ = _tmp_66
-					_tmp_66 = f5UIntBinOp("add", v_idx_53, uint64(1), "checked")
+					_tmp_66 = f5AddU64(v_idx_53, uint64(1))
 					var _tmp_67 uint64
 					_ = _tmp_67
-					_tmp_67 = f5UIntBinOp("add", v_cur_54, v_amt_60, "checked")
+					_tmp_67 = f5AddU64(v_cur_54, v_amt_60)
 					v_i_46 = _tmp_66
 					v_sum_47 = _tmp_67
 					continue f5Loop_48
@@ -662,7 +446,7 @@ func f5Impl_verify_grant_finalize(f5Depth int, v_sum_68 uint64, v_root_max_69 ui
 	{
 		var _tmp_71 bool
 		_ = _tmp_71
-		_tmp_71 = f5Cmp_9(v_sum_68, v_root_max_69) > 0
+		_tmp_71 = (v_sum_68 > v_root_max_69)
 		if _tmp_71 {
 			var _tmp_72 F5Result[F5Unit, string]
 			_ = _tmp_72
@@ -715,18 +499,18 @@ func f5Impl_check_new_ledger(f5Depth int, v_root_nonempty_74 bool, v_max_tokens_
 		_ = _tmp_81
 		var _tmp_82 bool
 		_ = _tmp_82
-		_tmp_82 = f5Eq_83(v_max_tokens_75, uint64(0))
+		_tmp_82 = (v_max_tokens_75 == uint64(0))
 		if _tmp_82 {
 			_tmp_81 = true
 		} else {
-			_tmp_81 = f5Cmp_9(v_max_tokens_75, v_max_charge_76) > 0
+			_tmp_81 = (v_max_tokens_75 > v_max_charge_76)
 		}
 		if _tmp_81 {
-			var _tmp_84 F5Result[F5Unit, string]
-			_ = _tmp_84
-			_tmp_84 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_85 F5Result[F5Unit, string] = _tmp_84
-			return _retV_85
+			var _tmp_83 F5Result[F5Unit, string]
+			_ = _tmp_83
+			_tmp_83 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_84 F5Result[F5Unit, string] = _tmp_83
+			return _retV_84
 		}
 		_f5Ret_77 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
@@ -751,144 +535,144 @@ func TryCheckNewLedger(v_root_nonempty_74 bool, v_max_tokens_75 uint64, v_max_ch
 	return CheckNewLedger(v_root_nonempty_74, v_max_tokens_75, v_max_charge_76), nil
 }
 
-func f5Impl_plan_reserve(f5Depth int, v_scope_nonempty_86 bool, v_res_id_nonempty_87 bool, v_amount_88 uint64, v_signer_ok_89 bool, v_res_exists_90 bool, v_scope_found_91 bool, v_acct_92 AccountState, v_max_charge_93 uint64) F5Result[AccountState, string] {
+func f5Impl_plan_reserve(f5Depth int, v_scope_nonempty_85 bool, v_res_id_nonempty_86 bool, v_amount_87 uint64, v_signer_ok_88 bool, v_res_exists_89 bool, v_scope_found_90 bool, v_acct_91 AccountState, v_max_charge_92 uint64) F5Result[AccountState, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_scope_nonempty_86
-	_ = v_res_id_nonempty_87
-	_ = v_amount_88
-	_ = v_signer_ok_89
-	_ = v_res_exists_90
-	_ = v_scope_found_91
-	_ = v_acct_92
-	_ = v_max_charge_93
-	var _f5Ret_95 F5Result[AccountState, string]
+	_ = v_scope_nonempty_85
+	_ = v_res_id_nonempty_86
+	_ = v_amount_87
+	_ = v_signer_ok_88
+	_ = v_res_exists_89
+	_ = v_scope_found_90
+	_ = v_acct_91
+	_ = v_max_charge_92
+	var _f5Ret_94 F5Result[AccountState, string]
 	{
+		var _tmp_95 bool
+		_ = _tmp_95
 		var _tmp_96 bool
 		_ = _tmp_96
-		var _tmp_97 bool
-		_ = _tmp_97
-		_tmp_97 = !v_scope_nonempty_86
-		if _tmp_97 {
-			_tmp_96 = true
-		} else {
-			_tmp_96 = !v_res_id_nonempty_87
-		}
+		_tmp_96 = !v_scope_nonempty_85
 		if _tmp_96 {
-			var _tmp_98 F5Result[AccountState, string]
-			_ = _tmp_98
-			_tmp_98 = F5Result[AccountState, string]{Ok: false, Err: "ErrScopeInvalid"}
-			var _retV_99 F5Result[AccountState, string] = _tmp_98
-			return _retV_99
+			_tmp_95 = true
+		} else {
+			_tmp_95 = !v_res_id_nonempty_86
 		}
+		if _tmp_95 {
+			var _tmp_97 F5Result[AccountState, string]
+			_ = _tmp_97
+			_tmp_97 = F5Result[AccountState, string]{Ok: false, Err: "ErrScopeInvalid"}
+			var _retV_98 F5Result[AccountState, string] = _tmp_97
+			return _retV_98
+		}
+		var _tmp_99 bool
+		_ = _tmp_99
 		var _tmp_100 bool
 		_ = _tmp_100
-		var _tmp_101 bool
-		_ = _tmp_101
-		_tmp_101 = f5Eq_83(v_amount_88, uint64(0))
-		if _tmp_101 {
-			_tmp_100 = true
-		} else {
-			_tmp_100 = f5Cmp_9(v_amount_88, v_max_charge_93) > 0
-		}
+		_tmp_100 = (v_amount_87 == uint64(0))
 		if _tmp_100 {
-			var _tmp_102 F5Result[AccountState, string]
-			_ = _tmp_102
-			_tmp_102 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_103 F5Result[AccountState, string] = _tmp_102
-			return _retV_103
+			_tmp_99 = true
+		} else {
+			_tmp_99 = (v_amount_87 > v_max_charge_92)
 		}
-		var _tmp_104 bool
-		_ = _tmp_104
-		_tmp_104 = !v_signer_ok_89
-		if _tmp_104 {
-			var _tmp_105 F5Result[AccountState, string]
-			_ = _tmp_105
-			_tmp_105 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeSignature"}
-			var _retV_106 F5Result[AccountState, string] = _tmp_105
-			return _retV_106
+		if _tmp_99 {
+			var _tmp_101 F5Result[AccountState, string]
+			_ = _tmp_101
+			_tmp_101 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_102 F5Result[AccountState, string] = _tmp_101
+			return _retV_102
 		}
-		if v_res_exists_90 {
-			var _tmp_107 F5Result[AccountState, string]
-			_ = _tmp_107
-			_tmp_107 = F5Result[AccountState, string]{Ok: false, Err: "ErrReservationExists"}
-			var _retV_108 F5Result[AccountState, string] = _tmp_107
-			return _retV_108
+		var _tmp_103 bool
+		_ = _tmp_103
+		_tmp_103 = !v_signer_ok_88
+		if _tmp_103 {
+			var _tmp_104 F5Result[AccountState, string]
+			_ = _tmp_104
+			_tmp_104 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeSignature"}
+			var _retV_105 F5Result[AccountState, string] = _tmp_104
+			return _retV_105
 		}
-		var _tmp_109 bool
-		_ = _tmp_109
-		_tmp_109 = !v_scope_found_91
-		if _tmp_109 {
-			var _tmp_110 F5Result[AccountState, string]
-			_ = _tmp_110
-			_tmp_110 = F5Result[AccountState, string]{Ok: false, Err: "ErrScopeUnknown"}
-			var _retV_111 F5Result[AccountState, string] = _tmp_110
-			return _retV_111
+		if v_res_exists_89 {
+			var _tmp_106 F5Result[AccountState, string]
+			_ = _tmp_106
+			_tmp_106 = F5Result[AccountState, string]{Ok: false, Err: "ErrReservationExists"}
+			var _retV_107 F5Result[AccountState, string] = _tmp_106
+			return _retV_107
 		}
-		var _tmp_112 bool
+		var _tmp_108 bool
+		_ = _tmp_108
+		_tmp_108 = !v_scope_found_90
+		if _tmp_108 {
+			var _tmp_109 F5Result[AccountState, string]
+			_ = _tmp_109
+			_tmp_109 = F5Result[AccountState, string]{Ok: false, Err: "ErrScopeUnknown"}
+			var _retV_110 F5Result[AccountState, string] = _tmp_109
+			return _retV_110
+		}
+		var _tmp_111 bool
+		_ = _tmp_111
+		var _tmp_112 uint64
 		_ = _tmp_112
-		var _tmp_113 uint64
-		_ = _tmp_113
-		_tmp_113 = v_acct_92.Available
-		_tmp_112 = f5Cmp_9(_tmp_113, v_amount_88) < 0
-		if _tmp_112 {
-			var _tmp_114 F5Result[AccountState, string]
-			_ = _tmp_114
-			_tmp_114 = F5Result[AccountState, string]{Ok: false, Err: "ErrBudgetCapacity"}
-			var _retV_115 F5Result[AccountState, string] = _tmp_114
-			return _retV_115
+		_tmp_112 = v_acct_91.Available
+		_tmp_111 = (_tmp_112 < v_amount_87)
+		if _tmp_111 {
+			var _tmp_113 F5Result[AccountState, string]
+			_ = _tmp_113
+			_tmp_113 = F5Result[AccountState, string]{Ok: false, Err: "ErrBudgetCapacity"}
+			var _retV_114 F5Result[AccountState, string] = _tmp_113
+			return _retV_114
 		}
-		var _tmp_116 bool
+		var _tmp_115 bool
+		_ = _tmp_115
+		var _tmp_116 uint64
 		_ = _tmp_116
+		_tmp_116 = v_acct_91.Reserved
 		var _tmp_117 uint64
 		_ = _tmp_117
-		_tmp_117 = v_acct_92.Reserved
-		var _tmp_118 uint64
-		_ = _tmp_118
-		_tmp_118 = f5UIntBinOp("sub", v_max_charge_93, v_amount_88, "checked")
-		_tmp_116 = f5Cmp_9(_tmp_117, _tmp_118) > 0
-		if _tmp_116 {
-			var _tmp_119 F5Result[AccountState, string]
-			_ = _tmp_119
-			_tmp_119 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_120 F5Result[AccountState, string] = _tmp_119
-			return _retV_120
+		_tmp_117 = f5SubU64(v_max_charge_92, v_amount_87)
+		_tmp_115 = (_tmp_116 > _tmp_117)
+		if _tmp_115 {
+			var _tmp_118 F5Result[AccountState, string]
+			_ = _tmp_118
+			_tmp_118 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_119 F5Result[AccountState, string] = _tmp_118
+			return _retV_119
 		}
-		var _tmp_121 AccountState
+		var _tmp_120 AccountState
+		_ = _tmp_120
+		var _tmp_121 uint64
 		_ = _tmp_121
 		var _tmp_122 uint64
 		_ = _tmp_122
+		_tmp_122 = v_acct_91.Available
+		_tmp_121 = f5SubU64(_tmp_122, v_amount_87)
 		var _tmp_123 uint64
 		_ = _tmp_123
-		_tmp_123 = v_acct_92.Available
-		_tmp_122 = f5UIntBinOp("sub", _tmp_123, v_amount_88, "checked")
 		var _tmp_124 uint64
 		_ = _tmp_124
+		_tmp_124 = v_acct_91.Reserved
+		_tmp_123 = f5AddU64(_tmp_124, v_amount_87)
 		var _tmp_125 uint64
 		_ = _tmp_125
-		_tmp_125 = v_acct_92.Reserved
-		_tmp_124 = f5UIntBinOp("add", _tmp_125, v_amount_88, "checked")
+		_tmp_125 = v_acct_91.Spent
 		var _tmp_126 uint64
 		_ = _tmp_126
-		_tmp_126 = v_acct_92.Spent
 		var _tmp_127 uint64
 		_ = _tmp_127
-		var _tmp_128 uint64
-		_ = _tmp_128
-		_tmp_128 = v_acct_92.Revision
-		_tmp_127 = f5UIntBinOp("add", _tmp_128, uint64(1), "checked")
-		_tmp_121 = AccountState{Available: _tmp_122, Reserved: _tmp_124, Spent: _tmp_126, Revision: _tmp_127}
-		_f5Ret_95 = F5Result[AccountState, string]{Ok: true, Val: _tmp_121}
+		_tmp_127 = v_acct_91.Revision
+		_tmp_126 = f5AddU64(_tmp_127, uint64(1))
+		_tmp_120 = AccountState{Available: _tmp_121, Reserved: _tmp_123, Spent: _tmp_125, Revision: _tmp_126}
+		_f5Ret_94 = F5Result[AccountState, string]{Ok: true, Val: _tmp_120}
 	}
-	return _f5Ret_95
+	return _f5Ret_94
 }
 
-func PlanReserve(v_scope_nonempty_86 bool, v_res_id_nonempty_87 bool, v_amount_88 uint64, v_signer_ok_89 bool, v_res_exists_90 bool, v_scope_found_91 bool, v_acct_92 AccountState, v_max_charge_93 uint64) F5Result[AccountState, string] {
-	return f5Impl_plan_reserve(0, v_scope_nonempty_86, v_res_id_nonempty_87, v_amount_88, v_signer_ok_89, v_res_exists_90, v_scope_found_91, v_acct_92, v_max_charge_93)
+func PlanReserve(v_scope_nonempty_85 bool, v_res_id_nonempty_86 bool, v_amount_87 uint64, v_signer_ok_88 bool, v_res_exists_89 bool, v_scope_found_90 bool, v_acct_91 AccountState, v_max_charge_92 uint64) F5Result[AccountState, string] {
+	return f5Impl_plan_reserve(0, v_scope_nonempty_85, v_res_id_nonempty_86, v_amount_87, v_signer_ok_88, v_res_exists_89, v_scope_found_90, v_acct_91, v_max_charge_92)
 }
 
 // TryPlanReserve validates bounds before evaluation and converts runtime traps to error.
-func TryPlanReserve(v_scope_nonempty_86 bool, v_res_id_nonempty_87 bool, v_amount_88 uint64, v_signer_ok_89 bool, v_res_exists_90 bool, v_scope_found_91 bool, v_acct_92 AccountState, v_max_charge_93 uint64) (ret F5Result[AccountState, string], err error) {
+func TryPlanReserve(v_scope_nonempty_85 bool, v_res_id_nonempty_86 bool, v_amount_87 uint64, v_signer_ok_88 bool, v_res_exists_89 bool, v_scope_found_90 bool, v_acct_91 AccountState, v_max_charge_92 uint64) (ret F5Result[AccountState, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -898,7 +682,7 @@ func TryPlanReserve(v_scope_nonempty_86 bool, v_res_id_nonempty_87 bool, v_amoun
 			panic(r)
 		}
 	}()
-	return PlanReserve(v_scope_nonempty_86, v_res_id_nonempty_87, v_amount_88, v_signer_ok_89, v_res_exists_90, v_scope_found_91, v_acct_92, v_max_charge_93), nil
+	return PlanReserve(v_scope_nonempty_85, v_res_id_nonempty_86, v_amount_87, v_signer_ok_88, v_res_exists_89, v_scope_found_90, v_acct_91, v_max_charge_92), nil
 }
 
 func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 uint64, v_signer_ok_131 bool, v_res_found_132 bool, v_res_amount_133 uint64, v_acct_found_134 bool, v_acct_135 AccountState, v_max_charge_136 uint64) F5Result[CommitOut, string] {
@@ -926,7 +710,7 @@ func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 
 		}
 		var _tmp_142 bool
 		_ = _tmp_142
-		_tmp_142 = f5Cmp_9(v_consumed_130, v_max_charge_136) > 0
+		_tmp_142 = (v_consumed_130 > v_max_charge_136)
 		if _tmp_142 {
 			var _tmp_143 F5Result[CommitOut, string]
 			_ = _tmp_143
@@ -956,7 +740,7 @@ func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 
 		}
 		var _tmp_151 bool
 		_ = _tmp_151
-		_tmp_151 = f5Cmp_9(v_consumed_130, v_res_amount_133) > 0
+		_tmp_151 = (v_consumed_130 > v_res_amount_133)
 		if _tmp_151 {
 			var _tmp_152 F5Result[CommitOut, string]
 			_ = _tmp_152
@@ -966,7 +750,7 @@ func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 
 		}
 		var _tmp_154 uint64
 		_ = _tmp_154
-		_tmp_154 = f5UIntBinOp("sub", v_res_amount_133, v_consumed_130, "checked")
+		_tmp_154 = f5SubU64(v_res_amount_133, v_consumed_130)
 		var v_released_155 uint64 = _tmp_154
 		_ = v_released_155
 		var _tmp_156 bool
@@ -980,7 +764,7 @@ func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 
 			var _tmp_158 uint64
 			_ = _tmp_158
 			_tmp_158 = v_acct_135.Reserved
-			_tmp_156 = f5Cmp_9(_tmp_158, v_res_amount_133) < 0
+			_tmp_156 = (_tmp_158 < v_res_amount_133)
 		}
 		if _tmp_156 {
 			var _tmp_159 F5Result[CommitOut, string]
@@ -998,8 +782,8 @@ func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 
 		_tmp_163 = v_acct_135.Spent
 		var _tmp_164 uint64
 		_ = _tmp_164
-		_tmp_164 = f5UIntBinOp("sub", v_max_charge_136, v_consumed_130, "checked")
-		_tmp_162 = f5Cmp_9(_tmp_163, _tmp_164) > 0
+		_tmp_164 = f5SubU64(v_max_charge_136, v_consumed_130)
+		_tmp_162 = (_tmp_163 > _tmp_164)
 		if _tmp_162 {
 			_tmp_161 = true
 		} else {
@@ -1008,8 +792,8 @@ func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 
 			_tmp_165 = v_acct_135.Available
 			var _tmp_166 uint64
 			_ = _tmp_166
-			_tmp_166 = f5UIntBinOp("sub", v_max_charge_136, v_released_155, "checked")
-			_tmp_161 = f5Cmp_9(_tmp_165, _tmp_166) > 0
+			_tmp_166 = f5SubU64(v_max_charge_136, v_released_155)
+			_tmp_161 = (_tmp_165 > _tmp_166)
 		}
 		if _tmp_161 {
 			var _tmp_167 F5Result[CommitOut, string]
@@ -1027,25 +811,25 @@ func f5Impl_plan_commit(f5Depth int, v_res_id_nonempty_129 bool, v_consumed_130 
 		var _tmp_172 uint64
 		_ = _tmp_172
 		_tmp_172 = v_acct_135.Available
-		_tmp_171 = f5UIntBinOp("add", _tmp_172, v_released_155, "checked")
+		_tmp_171 = f5AddU64(_tmp_172, v_released_155)
 		var _tmp_173 uint64
 		_ = _tmp_173
 		var _tmp_174 uint64
 		_ = _tmp_174
 		_tmp_174 = v_acct_135.Reserved
-		_tmp_173 = f5UIntBinOp("sub", _tmp_174, v_res_amount_133, "checked")
+		_tmp_173 = f5SubU64(_tmp_174, v_res_amount_133)
 		var _tmp_175 uint64
 		_ = _tmp_175
 		var _tmp_176 uint64
 		_ = _tmp_176
 		_tmp_176 = v_acct_135.Spent
-		_tmp_175 = f5UIntBinOp("add", _tmp_176, v_consumed_130, "checked")
+		_tmp_175 = f5AddU64(_tmp_176, v_consumed_130)
 		var _tmp_177 uint64
 		_ = _tmp_177
 		var _tmp_178 uint64
 		_ = _tmp_178
 		_tmp_178 = v_acct_135.Revision
-		_tmp_177 = f5UIntBinOp("add", _tmp_178, uint64(1), "checked")
+		_tmp_177 = f5AddU64(_tmp_178, uint64(1))
 		_tmp_170 = AccountState{Available: _tmp_171, Reserved: _tmp_173, Spent: _tmp_175, Revision: _tmp_177}
 		_tmp_169 = CommitOut{Acct: _tmp_170, Released: v_released_155}
 		_f5Ret_138 = F5Result[CommitOut, string]{Ok: true, Val: _tmp_169}
@@ -1071,119 +855,119 @@ func TryPlanCommit(v_res_id_nonempty_129 bool, v_consumed_130 uint64, v_signer_o
 	return PlanCommit(v_res_id_nonempty_129, v_consumed_130, v_signer_ok_131, v_res_found_132, v_res_amount_133, v_acct_found_134, v_acct_135, v_max_charge_136), nil
 }
 
-func f5Impl_plan_release(f5Depth int, v_res_id_nonempty_179 bool, v_signer_ok_180 bool, v_res_found_181 bool, v_res_amount_182 uint64, v_acct_found_183 bool, v_acct_184 AccountState, v_max_charge_185 uint64) F5Result[AccountState, string] {
+func f5Impl_plan_release(f5Depth int, v_res_id_nonempty_180 bool, v_signer_ok_181 bool, v_res_found_182 bool, v_res_amount_183 uint64, v_acct_found_184 bool, v_acct_185 AccountState, v_max_charge_186 uint64) F5Result[AccountState, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_res_id_nonempty_179
-	_ = v_signer_ok_180
-	_ = v_res_found_181
-	_ = v_res_amount_182
-	_ = v_acct_found_183
-	_ = v_acct_184
-	_ = v_max_charge_185
-	var _f5Ret_187 F5Result[AccountState, string]
+	_ = v_res_id_nonempty_180
+	_ = v_signer_ok_181
+	_ = v_res_found_182
+	_ = v_res_amount_183
+	_ = v_acct_found_184
+	_ = v_acct_185
+	_ = v_max_charge_186
+	var _f5Ret_188 F5Result[AccountState, string]
 	{
-		var _tmp_188 bool
-		_ = _tmp_188
-		_tmp_188 = !v_res_id_nonempty_179
-		if _tmp_188 {
-			var _tmp_189 F5Result[AccountState, string]
-			_ = _tmp_189
-			_tmp_189 = F5Result[AccountState, string]{Ok: false, Err: "ErrScopeInvalid"}
-			var _retV_190 F5Result[AccountState, string] = _tmp_189
-			return _retV_190
+		var _tmp_189 bool
+		_ = _tmp_189
+		_tmp_189 = !v_res_id_nonempty_180
+		if _tmp_189 {
+			var _tmp_190 F5Result[AccountState, string]
+			_ = _tmp_190
+			_tmp_190 = F5Result[AccountState, string]{Ok: false, Err: "ErrScopeInvalid"}
+			var _retV_191 F5Result[AccountState, string] = _tmp_190
+			return _retV_191
 		}
-		var _tmp_191 bool
-		_ = _tmp_191
-		_tmp_191 = !v_signer_ok_180
-		if _tmp_191 {
-			var _tmp_192 F5Result[AccountState, string]
-			_ = _tmp_192
-			_tmp_192 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeSignature"}
-			var _retV_193 F5Result[AccountState, string] = _tmp_192
-			return _retV_193
+		var _tmp_192 bool
+		_ = _tmp_192
+		_tmp_192 = !v_signer_ok_181
+		if _tmp_192 {
+			var _tmp_193 F5Result[AccountState, string]
+			_ = _tmp_193
+			_tmp_193 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeSignature"}
+			var _retV_194 F5Result[AccountState, string] = _tmp_193
+			return _retV_194
 		}
-		var _tmp_194 bool
-		_ = _tmp_194
-		_tmp_194 = !v_res_found_181
-		if _tmp_194 {
-			var _tmp_195 F5Result[AccountState, string]
-			_ = _tmp_195
-			_tmp_195 = F5Result[AccountState, string]{Ok: false, Err: "ErrReservationNotFnd"}
-			var _retV_196 F5Result[AccountState, string] = _tmp_195
-			return _retV_196
+		var _tmp_195 bool
+		_ = _tmp_195
+		_tmp_195 = !v_res_found_182
+		if _tmp_195 {
+			var _tmp_196 F5Result[AccountState, string]
+			_ = _tmp_196
+			_tmp_196 = F5Result[AccountState, string]{Ok: false, Err: "ErrReservationNotFnd"}
+			var _retV_197 F5Result[AccountState, string] = _tmp_196
+			return _retV_197
 		}
-		var _tmp_197 bool
-		_ = _tmp_197
 		var _tmp_198 bool
 		_ = _tmp_198
-		_tmp_198 = !v_acct_found_183
-		if _tmp_198 {
-			_tmp_197 = true
+		var _tmp_199 bool
+		_ = _tmp_199
+		_tmp_199 = !v_acct_found_184
+		if _tmp_199 {
+			_tmp_198 = true
 		} else {
-			var _tmp_199 uint64
-			_ = _tmp_199
-			_tmp_199 = v_acct_184.Reserved
-			_tmp_197 = f5Cmp_9(_tmp_199, v_res_amount_182) < 0
-		}
-		if _tmp_197 {
-			var _tmp_200 F5Result[AccountState, string]
+			var _tmp_200 uint64
 			_ = _tmp_200
-			_tmp_200 = F5Result[AccountState, string]{Ok: false, Err: "ErrConservation"}
-			var _retV_201 F5Result[AccountState, string] = _tmp_200
-			return _retV_201
+			_tmp_200 = v_acct_185.Reserved
+			_tmp_198 = (_tmp_200 < v_res_amount_183)
 		}
-		var _tmp_202 bool
-		_ = _tmp_202
-		var _tmp_203 uint64
+		if _tmp_198 {
+			var _tmp_201 F5Result[AccountState, string]
+			_ = _tmp_201
+			_tmp_201 = F5Result[AccountState, string]{Ok: false, Err: "ErrConservation"}
+			var _retV_202 F5Result[AccountState, string] = _tmp_201
+			return _retV_202
+		}
+		var _tmp_203 bool
 		_ = _tmp_203
-		_tmp_203 = v_acct_184.Available
 		var _tmp_204 uint64
 		_ = _tmp_204
-		_tmp_204 = f5UIntBinOp("sub", v_max_charge_185, v_res_amount_182, "checked")
-		_tmp_202 = f5Cmp_9(_tmp_203, _tmp_204) > 0
-		if _tmp_202 {
-			var _tmp_205 F5Result[AccountState, string]
-			_ = _tmp_205
-			_tmp_205 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_206 F5Result[AccountState, string] = _tmp_205
-			return _retV_206
+		_tmp_204 = v_acct_185.Available
+		var _tmp_205 uint64
+		_ = _tmp_205
+		_tmp_205 = f5SubU64(v_max_charge_186, v_res_amount_183)
+		_tmp_203 = (_tmp_204 > _tmp_205)
+		if _tmp_203 {
+			var _tmp_206 F5Result[AccountState, string]
+			_ = _tmp_206
+			_tmp_206 = F5Result[AccountState, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_207 F5Result[AccountState, string] = _tmp_206
+			return _retV_207
 		}
-		var _tmp_207 AccountState
-		_ = _tmp_207
-		var _tmp_208 uint64
+		var _tmp_208 AccountState
 		_ = _tmp_208
 		var _tmp_209 uint64
 		_ = _tmp_209
-		_tmp_209 = v_acct_184.Available
-		_tmp_208 = f5UIntBinOp("add", _tmp_209, v_res_amount_182, "checked")
 		var _tmp_210 uint64
 		_ = _tmp_210
+		_tmp_210 = v_acct_185.Available
+		_tmp_209 = f5AddU64(_tmp_210, v_res_amount_183)
 		var _tmp_211 uint64
 		_ = _tmp_211
-		_tmp_211 = v_acct_184.Reserved
-		_tmp_210 = f5UIntBinOp("sub", _tmp_211, v_res_amount_182, "checked")
 		var _tmp_212 uint64
 		_ = _tmp_212
-		_tmp_212 = v_acct_184.Spent
+		_tmp_212 = v_acct_185.Reserved
+		_tmp_211 = f5SubU64(_tmp_212, v_res_amount_183)
 		var _tmp_213 uint64
 		_ = _tmp_213
+		_tmp_213 = v_acct_185.Spent
 		var _tmp_214 uint64
 		_ = _tmp_214
-		_tmp_214 = v_acct_184.Revision
-		_tmp_213 = f5UIntBinOp("add", _tmp_214, uint64(1), "checked")
-		_tmp_207 = AccountState{Available: _tmp_208, Reserved: _tmp_210, Spent: _tmp_212, Revision: _tmp_213}
-		_f5Ret_187 = F5Result[AccountState, string]{Ok: true, Val: _tmp_207}
+		var _tmp_215 uint64
+		_ = _tmp_215
+		_tmp_215 = v_acct_185.Revision
+		_tmp_214 = f5AddU64(_tmp_215, uint64(1))
+		_tmp_208 = AccountState{Available: _tmp_209, Reserved: _tmp_211, Spent: _tmp_213, Revision: _tmp_214}
+		_f5Ret_188 = F5Result[AccountState, string]{Ok: true, Val: _tmp_208}
 	}
-	return _f5Ret_187
+	return _f5Ret_188
 }
 
-func PlanRelease(v_res_id_nonempty_179 bool, v_signer_ok_180 bool, v_res_found_181 bool, v_res_amount_182 uint64, v_acct_found_183 bool, v_acct_184 AccountState, v_max_charge_185 uint64) F5Result[AccountState, string] {
-	return f5Impl_plan_release(0, v_res_id_nonempty_179, v_signer_ok_180, v_res_found_181, v_res_amount_182, v_acct_found_183, v_acct_184, v_max_charge_185)
+func PlanRelease(v_res_id_nonempty_180 bool, v_signer_ok_181 bool, v_res_found_182 bool, v_res_amount_183 uint64, v_acct_found_184 bool, v_acct_185 AccountState, v_max_charge_186 uint64) F5Result[AccountState, string] {
+	return f5Impl_plan_release(0, v_res_id_nonempty_180, v_signer_ok_181, v_res_found_182, v_res_amount_183, v_acct_found_184, v_acct_185, v_max_charge_186)
 }
 
 // TryPlanRelease validates bounds before evaluation and converts runtime traps to error.
-func TryPlanRelease(v_res_id_nonempty_179 bool, v_signer_ok_180 bool, v_res_found_181 bool, v_res_amount_182 uint64, v_acct_found_183 bool, v_acct_184 AccountState, v_max_charge_185 uint64) (ret F5Result[AccountState, string], err error) {
+func TryPlanRelease(v_res_id_nonempty_180 bool, v_signer_ok_181 bool, v_res_found_182 bool, v_res_amount_183 uint64, v_acct_found_184 bool, v_acct_185 AccountState, v_max_charge_186 uint64) (ret F5Result[AccountState, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1193,87 +977,87 @@ func TryPlanRelease(v_res_id_nonempty_179 bool, v_signer_ok_180 bool, v_res_foun
 			panic(r)
 		}
 	}()
-	return PlanRelease(v_res_id_nonempty_179, v_signer_ok_180, v_res_found_181, v_res_amount_182, v_acct_found_183, v_acct_184, v_max_charge_185), nil
+	return PlanRelease(v_res_id_nonempty_180, v_signer_ok_181, v_res_found_182, v_res_amount_183, v_acct_found_184, v_acct_185, v_max_charge_186), nil
 }
 
-func f5Impl_plan_move_pre(f5Depth int, v_from_nonempty_215 bool, v_to_nonempty_216 bool, v_same_scope_217 bool, v_amount_218 uint64, v_check_amount_219 bool, v_signer_ok_220 bool, v_max_charge_221 uint64) F5Result[F5Unit, string] {
+func f5Impl_plan_move_pre(f5Depth int, v_from_nonempty_217 bool, v_to_nonempty_218 bool, v_same_scope_219 bool, v_amount_220 uint64, v_check_amount_221 bool, v_signer_ok_222 bool, v_max_charge_223 uint64) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_from_nonempty_215
-	_ = v_to_nonempty_216
-	_ = v_same_scope_217
-	_ = v_amount_218
-	_ = v_check_amount_219
-	_ = v_signer_ok_220
-	_ = v_max_charge_221
-	var _f5Ret_222 F5Result[F5Unit, string]
+	_ = v_from_nonempty_217
+	_ = v_to_nonempty_218
+	_ = v_same_scope_219
+	_ = v_amount_220
+	_ = v_check_amount_221
+	_ = v_signer_ok_222
+	_ = v_max_charge_223
+	var _f5Ret_224 F5Result[F5Unit, string]
 	{
-		var _tmp_223 bool
-		_ = _tmp_223
-		var _tmp_224 bool
-		_ = _tmp_224
 		var _tmp_225 bool
 		_ = _tmp_225
-		_tmp_225 = !v_from_nonempty_215
+		var _tmp_226 bool
+		_ = _tmp_226
+		var _tmp_227 bool
+		_ = _tmp_227
+		_tmp_227 = !v_from_nonempty_217
+		if _tmp_227 {
+			_tmp_226 = true
+		} else {
+			_tmp_226 = !v_to_nonempty_218
+		}
+		if _tmp_226 {
+			_tmp_225 = true
+		} else {
+			_tmp_225 = v_same_scope_219
+		}
 		if _tmp_225 {
-			_tmp_224 = true
-		} else {
-			_tmp_224 = !v_to_nonempty_216
+			var _tmp_228 F5Result[F5Unit, string]
+			_ = _tmp_228
+			_tmp_228 = F5Result[F5Unit, string]{Ok: false, Err: "ErrScopeInvalid"}
+			var _retV_229 F5Result[F5Unit, string] = _tmp_228
+			return _retV_229
 		}
-		if _tmp_224 {
-			_tmp_223 = true
-		} else {
-			_tmp_223 = v_same_scope_217
-		}
-		if _tmp_223 {
-			var _tmp_226 F5Result[F5Unit, string]
-			_ = _tmp_226
-			_tmp_226 = F5Result[F5Unit, string]{Ok: false, Err: "ErrScopeInvalid"}
-			var _retV_227 F5Result[F5Unit, string] = _tmp_226
-			return _retV_227
-		}
-		var _tmp_228 bool
-		_ = _tmp_228
-		if v_check_amount_219 {
-			var _tmp_229 bool
-			_ = _tmp_229
-			_tmp_229 = f5Eq_83(v_amount_218, uint64(0))
-			if _tmp_229 {
-				_tmp_228 = true
+		var _tmp_230 bool
+		_ = _tmp_230
+		if v_check_amount_221 {
+			var _tmp_231 bool
+			_ = _tmp_231
+			_tmp_231 = (v_amount_220 == uint64(0))
+			if _tmp_231 {
+				_tmp_230 = true
 			} else {
-				_tmp_228 = f5Cmp_9(v_amount_218, v_max_charge_221) > 0
+				_tmp_230 = (v_amount_220 > v_max_charge_223)
 			}
 		} else {
-			_tmp_228 = false
+			_tmp_230 = false
 		}
-		if _tmp_228 {
-			var _tmp_230 F5Result[F5Unit, string]
-			_ = _tmp_230
-			_tmp_230 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_231 F5Result[F5Unit, string] = _tmp_230
-			return _retV_231
+		if _tmp_230 {
+			var _tmp_232 F5Result[F5Unit, string]
+			_ = _tmp_232
+			_tmp_232 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_233 F5Result[F5Unit, string] = _tmp_232
+			return _retV_233
 		}
-		var _tmp_232 bool
-		_ = _tmp_232
-		_tmp_232 = !v_signer_ok_220
-		if _tmp_232 {
-			var _tmp_233 F5Result[F5Unit, string]
-			_ = _tmp_233
-			_tmp_233 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeSignature"}
-			var _retV_234 F5Result[F5Unit, string] = _tmp_233
-			return _retV_234
+		var _tmp_234 bool
+		_ = _tmp_234
+		_tmp_234 = !v_signer_ok_222
+		if _tmp_234 {
+			var _tmp_235 F5Result[F5Unit, string]
+			_ = _tmp_235
+			_tmp_235 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeSignature"}
+			var _retV_236 F5Result[F5Unit, string] = _tmp_235
+			return _retV_236
 		}
-		_f5Ret_222 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_224 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_222
+	return _f5Ret_224
 }
 
-func PlanMovePre(v_from_nonempty_215 bool, v_to_nonempty_216 bool, v_same_scope_217 bool, v_amount_218 uint64, v_check_amount_219 bool, v_signer_ok_220 bool, v_max_charge_221 uint64) F5Result[F5Unit, string] {
-	return f5Impl_plan_move_pre(0, v_from_nonempty_215, v_to_nonempty_216, v_same_scope_217, v_amount_218, v_check_amount_219, v_signer_ok_220, v_max_charge_221)
+func PlanMovePre(v_from_nonempty_217 bool, v_to_nonempty_218 bool, v_same_scope_219 bool, v_amount_220 uint64, v_check_amount_221 bool, v_signer_ok_222 bool, v_max_charge_223 uint64) F5Result[F5Unit, string] {
+	return f5Impl_plan_move_pre(0, v_from_nonempty_217, v_to_nonempty_218, v_same_scope_219, v_amount_220, v_check_amount_221, v_signer_ok_222, v_max_charge_223)
 }
 
 // TryPlanMovePre validates bounds before evaluation and converts runtime traps to error.
-func TryPlanMovePre(v_from_nonempty_215 bool, v_to_nonempty_216 bool, v_same_scope_217 bool, v_amount_218 uint64, v_check_amount_219 bool, v_signer_ok_220 bool, v_max_charge_221 uint64) (ret F5Result[F5Unit, string], err error) {
+func TryPlanMovePre(v_from_nonempty_217 bool, v_to_nonempty_218 bool, v_same_scope_219 bool, v_amount_220 uint64, v_check_amount_221 bool, v_signer_ok_222 bool, v_max_charge_223 uint64) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1283,140 +1067,140 @@ func TryPlanMovePre(v_from_nonempty_215 bool, v_to_nonempty_216 bool, v_same_sco
 			panic(r)
 		}
 	}()
-	return PlanMovePre(v_from_nonempty_215, v_to_nonempty_216, v_same_scope_217, v_amount_218, v_check_amount_219, v_signer_ok_220, v_max_charge_221), nil
+	return PlanMovePre(v_from_nonempty_217, v_to_nonempty_218, v_same_scope_219, v_amount_220, v_check_amount_221, v_signer_ok_222, v_max_charge_223), nil
 }
 
-func f5Impl_plan_move_locked(f5Depth int, v_is_reclaim_235 bool, v_src_found_236 bool, v_src_237 AccountState, v_dst_found_238 bool, v_dst_239 AccountState, v_amount_240 uint64, v_max_charge_241 uint64) F5Result[MoveOut, string] {
+func f5Impl_plan_move_locked(f5Depth int, v_is_reclaim_237 bool, v_src_found_238 bool, v_src_239 AccountState, v_dst_found_240 bool, v_dst_241 AccountState, v_amount_242 uint64, v_max_charge_243 uint64) F5Result[MoveOut, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_is_reclaim_235
-	_ = v_src_found_236
-	_ = v_src_237
-	_ = v_dst_found_238
-	_ = v_dst_239
-	_ = v_amount_240
-	_ = v_max_charge_241
-	var _f5Ret_244 F5Result[MoveOut, string]
+	_ = v_is_reclaim_237
+	_ = v_src_found_238
+	_ = v_src_239
+	_ = v_dst_found_240
+	_ = v_dst_241
+	_ = v_amount_242
+	_ = v_max_charge_243
+	var _f5Ret_246 F5Result[MoveOut, string]
 	{
-		var _tmp_245 bool
-		_ = _tmp_245
-		_tmp_245 = !v_src_found_236
-		if _tmp_245 {
-			var _tmp_246 F5Result[MoveOut, string]
-			_ = _tmp_246
-			_tmp_246 = F5Result[MoveOut, string]{Ok: false, Err: "ErrScopeUnknown"}
-			var _retV_247 F5Result[MoveOut, string] = _tmp_246
-			return _retV_247
+		var _tmp_247 bool
+		_ = _tmp_247
+		_tmp_247 = !v_src_found_238
+		if _tmp_247 {
+			var _tmp_248 F5Result[MoveOut, string]
+			_ = _tmp_248
+			_tmp_248 = F5Result[MoveOut, string]{Ok: false, Err: "ErrScopeUnknown"}
+			var _retV_249 F5Result[MoveOut, string] = _tmp_248
+			return _retV_249
 		}
-		var _tmp_248 bool
-		_ = _tmp_248
-		var _tmp_249 bool
-		_ = _tmp_249
-		_tmp_249 = f5Eq_83(v_amount_240, uint64(0))
-		if _tmp_249 {
-			_tmp_248 = true
+		var _tmp_250 bool
+		_ = _tmp_250
+		var _tmp_251 bool
+		_ = _tmp_251
+		_tmp_251 = (v_amount_242 == uint64(0))
+		if _tmp_251 {
+			_tmp_250 = true
 		} else {
-			var _tmp_250 uint64
-			_ = _tmp_250
-			_tmp_250 = v_src_237.Available
-			_tmp_248 = f5Cmp_9(_tmp_250, v_amount_240) < 0
+			var _tmp_252 uint64
+			_ = _tmp_252
+			_tmp_252 = v_src_239.Available
+			_tmp_250 = (_tmp_252 < v_amount_242)
 		}
-		if _tmp_248 {
-			var _tmp_251 F5Result[MoveOut, string]
-			_ = _tmp_251
-			_tmp_251 = F5Result[MoveOut, string]{Ok: false, Err: "ErrBudgetCapacity"}
-			var _retV_252 F5Result[MoveOut, string] = _tmp_251
-			return _retV_252
+		if _tmp_250 {
+			var _tmp_253 F5Result[MoveOut, string]
+			_ = _tmp_253
+			_tmp_253 = F5Result[MoveOut, string]{Ok: false, Err: "ErrBudgetCapacity"}
+			var _retV_254 F5Result[MoveOut, string] = _tmp_253
+			return _retV_254
 		}
-		var _tmp_253 bool
-		_ = _tmp_253
-		var _tmp_254 bool
-		_ = _tmp_254
-		_tmp_254 = !v_dst_found_238
-		if _tmp_254 {
-			_tmp_253 = v_is_reclaim_235
+		var _tmp_255 bool
+		_ = _tmp_255
+		var _tmp_256 bool
+		_ = _tmp_256
+		_tmp_256 = !v_dst_found_240
+		if _tmp_256 {
+			_tmp_255 = v_is_reclaim_237
 		} else {
-			_tmp_253 = false
+			_tmp_255 = false
 		}
-		if _tmp_253 {
-			var _tmp_255 F5Result[MoveOut, string]
-			_ = _tmp_255
-			_tmp_255 = F5Result[MoveOut, string]{Ok: false, Err: "ErrScopeUnknown"}
-			var _retV_256 F5Result[MoveOut, string] = _tmp_255
-			return _retV_256
+		if _tmp_255 {
+			var _tmp_257 F5Result[MoveOut, string]
+			_ = _tmp_257
+			_tmp_257 = F5Result[MoveOut, string]{Ok: false, Err: "ErrScopeUnknown"}
+			var _retV_258 F5Result[MoveOut, string] = _tmp_257
+			return _retV_258
 		}
-		var _tmp_257 bool
-		_ = _tmp_257
-		var _tmp_258 uint64
-		_ = _tmp_258
-		_tmp_258 = v_dst_239.Available
-		var _tmp_259 uint64
+		var _tmp_259 bool
 		_ = _tmp_259
-		_tmp_259 = f5UIntBinOp("sub", v_max_charge_241, v_amount_240, "checked")
-		_tmp_257 = f5Cmp_9(_tmp_258, _tmp_259) > 0
-		if _tmp_257 {
-			var _tmp_260 F5Result[MoveOut, string]
-			_ = _tmp_260
-			_tmp_260 = F5Result[MoveOut, string]{Ok: false, Err: "ErrChargeAmount"}
-			var _retV_261 F5Result[MoveOut, string] = _tmp_260
-			return _retV_261
+		var _tmp_260 uint64
+		_ = _tmp_260
+		_tmp_260 = v_dst_241.Available
+		var _tmp_261 uint64
+		_ = _tmp_261
+		_tmp_261 = f5SubU64(v_max_charge_243, v_amount_242)
+		_tmp_259 = (_tmp_260 > _tmp_261)
+		if _tmp_259 {
+			var _tmp_262 F5Result[MoveOut, string]
+			_ = _tmp_262
+			_tmp_262 = F5Result[MoveOut, string]{Ok: false, Err: "ErrChargeAmount"}
+			var _retV_263 F5Result[MoveOut, string] = _tmp_262
+			return _retV_263
 		}
-		var _tmp_262 MoveOut
-		_ = _tmp_262
-		var _tmp_263 AccountState
-		_ = _tmp_263
-		var _tmp_264 uint64
+		var _tmp_264 MoveOut
 		_ = _tmp_264
-		var _tmp_265 uint64
+		var _tmp_265 AccountState
 		_ = _tmp_265
-		_tmp_265 = v_src_237.Available
-		_tmp_264 = f5UIntBinOp("sub", _tmp_265, v_amount_240, "checked")
 		var _tmp_266 uint64
 		_ = _tmp_266
-		_tmp_266 = v_src_237.Reserved
 		var _tmp_267 uint64
 		_ = _tmp_267
-		_tmp_267 = v_src_237.Spent
+		_tmp_267 = v_src_239.Available
+		_tmp_266 = f5SubU64(_tmp_267, v_amount_242)
 		var _tmp_268 uint64
 		_ = _tmp_268
+		_tmp_268 = v_src_239.Reserved
 		var _tmp_269 uint64
 		_ = _tmp_269
-		_tmp_269 = v_src_237.Revision
-		_tmp_268 = f5UIntBinOp("add", _tmp_269, uint64(1), "checked")
-		_tmp_263 = AccountState{Available: _tmp_264, Reserved: _tmp_266, Spent: _tmp_267, Revision: _tmp_268}
-		var _tmp_270 AccountState
+		_tmp_269 = v_src_239.Spent
+		var _tmp_270 uint64
 		_ = _tmp_270
 		var _tmp_271 uint64
 		_ = _tmp_271
-		var _tmp_272 uint64
+		_tmp_271 = v_src_239.Revision
+		_tmp_270 = f5AddU64(_tmp_271, uint64(1))
+		_tmp_265 = AccountState{Available: _tmp_266, Reserved: _tmp_268, Spent: _tmp_269, Revision: _tmp_270}
+		var _tmp_272 AccountState
 		_ = _tmp_272
-		_tmp_272 = v_dst_239.Available
-		_tmp_271 = f5UIntBinOp("add", _tmp_272, v_amount_240, "checked")
 		var _tmp_273 uint64
 		_ = _tmp_273
-		_tmp_273 = v_dst_239.Reserved
 		var _tmp_274 uint64
 		_ = _tmp_274
-		_tmp_274 = v_dst_239.Spent
+		_tmp_274 = v_dst_241.Available
+		_tmp_273 = f5AddU64(_tmp_274, v_amount_242)
 		var _tmp_275 uint64
 		_ = _tmp_275
+		_tmp_275 = v_dst_241.Reserved
 		var _tmp_276 uint64
 		_ = _tmp_276
-		_tmp_276 = v_dst_239.Revision
-		_tmp_275 = f5UIntBinOp("add", _tmp_276, uint64(1), "checked")
-		_tmp_270 = AccountState{Available: _tmp_271, Reserved: _tmp_273, Spent: _tmp_274, Revision: _tmp_275}
-		_tmp_262 = MoveOut{Src: _tmp_263, Dst: _tmp_270}
-		_f5Ret_244 = F5Result[MoveOut, string]{Ok: true, Val: _tmp_262}
+		_tmp_276 = v_dst_241.Spent
+		var _tmp_277 uint64
+		_ = _tmp_277
+		var _tmp_278 uint64
+		_ = _tmp_278
+		_tmp_278 = v_dst_241.Revision
+		_tmp_277 = f5AddU64(_tmp_278, uint64(1))
+		_tmp_272 = AccountState{Available: _tmp_273, Reserved: _tmp_275, Spent: _tmp_276, Revision: _tmp_277}
+		_tmp_264 = MoveOut{Src: _tmp_265, Dst: _tmp_272}
+		_f5Ret_246 = F5Result[MoveOut, string]{Ok: true, Val: _tmp_264}
 	}
-	return _f5Ret_244
+	return _f5Ret_246
 }
 
-func PlanMoveLocked(v_is_reclaim_235 bool, v_src_found_236 bool, v_src_237 AccountState, v_dst_found_238 bool, v_dst_239 AccountState, v_amount_240 uint64, v_max_charge_241 uint64) F5Result[MoveOut, string] {
-	return f5Impl_plan_move_locked(0, v_is_reclaim_235, v_src_found_236, v_src_237, v_dst_found_238, v_dst_239, v_amount_240, v_max_charge_241)
+func PlanMoveLocked(v_is_reclaim_237 bool, v_src_found_238 bool, v_src_239 AccountState, v_dst_found_240 bool, v_dst_241 AccountState, v_amount_242 uint64, v_max_charge_243 uint64) F5Result[MoveOut, string] {
+	return f5Impl_plan_move_locked(0, v_is_reclaim_237, v_src_found_238, v_src_239, v_dst_found_240, v_dst_241, v_amount_242, v_max_charge_243)
 }
 
 // TryPlanMoveLocked validates bounds before evaluation and converts runtime traps to error.
-func TryPlanMoveLocked(v_is_reclaim_235 bool, v_src_found_236 bool, v_src_237 AccountState, v_dst_found_238 bool, v_dst_239 AccountState, v_amount_240 uint64, v_max_charge_241 uint64) (ret F5Result[MoveOut, string], err error) {
+func TryPlanMoveLocked(v_is_reclaim_237 bool, v_src_found_238 bool, v_src_239 AccountState, v_dst_found_240 bool, v_dst_241 AccountState, v_amount_242 uint64, v_max_charge_243 uint64) (ret F5Result[MoveOut, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1426,66 +1210,66 @@ func TryPlanMoveLocked(v_is_reclaim_235 bool, v_src_found_236 bool, v_src_237 Ac
 			panic(r)
 		}
 	}()
-	return PlanMoveLocked(v_is_reclaim_235, v_src_found_236, v_src_237, v_dst_found_238, v_dst_239, v_amount_240, v_max_charge_241), nil
+	return PlanMoveLocked(v_is_reclaim_237, v_src_found_238, v_src_239, v_dst_found_240, v_dst_241, v_amount_242, v_max_charge_243), nil
 }
 
-func f5Impl_conservation_add_res(f5Depth int, v_cur_sum_277 uint64, v_amount_278 uint64, v_scope_exists_279 bool, v_max_charge_280 uint64) F5Result[uint64, string] {
+func f5Impl_conservation_add_res(f5Depth int, v_cur_sum_281 uint64, v_amount_282 uint64, v_scope_exists_283 bool, v_max_charge_284 uint64) F5Result[uint64, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_cur_sum_277
-	_ = v_amount_278
-	_ = v_scope_exists_279
-	_ = v_max_charge_280
-	var _f5Ret_281 F5Result[uint64, string]
+	_ = v_cur_sum_281
+	_ = v_amount_282
+	_ = v_scope_exists_283
+	_ = v_max_charge_284
+	var _f5Ret_285 F5Result[uint64, string]
 	{
-		var _tmp_282 bool
-		_ = _tmp_282
-		var _tmp_283 bool
-		_ = _tmp_283
-		var _tmp_284 bool
-		_ = _tmp_284
-		var _tmp_285 bool
-		_ = _tmp_285
-		_tmp_285 = f5Eq_83(v_amount_278, uint64(0))
-		if _tmp_285 {
-			_tmp_284 = true
-		} else {
-			_tmp_284 = f5Cmp_9(v_amount_278, v_max_charge_280) > 0
-		}
-		if _tmp_284 {
-			_tmp_283 = true
-		} else {
-			_tmp_283 = !v_scope_exists_279
-		}
-		if _tmp_283 {
-			_tmp_282 = true
-		} else {
-			var _tmp_286 uint64
-			_ = _tmp_286
-			_tmp_286 = f5UIntBinOp("sub", v_max_charge_280, v_amount_278, "checked")
-			_tmp_282 = f5Cmp_9(v_cur_sum_277, _tmp_286) > 0
-		}
-		if _tmp_282 {
-			var _tmp_287 F5Result[uint64, string]
-			_ = _tmp_287
-			_tmp_287 = F5Result[uint64, string]{Ok: false, Err: "ErrConservation"}
-			var _retV_288 F5Result[uint64, string] = _tmp_287
-			return _retV_288
-		}
-		var _tmp_289 uint64
+		var _tmp_286 bool
+		_ = _tmp_286
+		var _tmp_287 bool
+		_ = _tmp_287
+		var _tmp_288 bool
+		_ = _tmp_288
+		var _tmp_289 bool
 		_ = _tmp_289
-		_tmp_289 = f5UIntBinOp("add", v_cur_sum_277, v_amount_278, "checked")
-		_f5Ret_281 = F5Result[uint64, string]{Ok: true, Val: _tmp_289}
+		_tmp_289 = (v_amount_282 == uint64(0))
+		if _tmp_289 {
+			_tmp_288 = true
+		} else {
+			_tmp_288 = (v_amount_282 > v_max_charge_284)
+		}
+		if _tmp_288 {
+			_tmp_287 = true
+		} else {
+			_tmp_287 = !v_scope_exists_283
+		}
+		if _tmp_287 {
+			_tmp_286 = true
+		} else {
+			var _tmp_290 uint64
+			_ = _tmp_290
+			_tmp_290 = f5SubU64(v_max_charge_284, v_amount_282)
+			_tmp_286 = (v_cur_sum_281 > _tmp_290)
+		}
+		if _tmp_286 {
+			var _tmp_291 F5Result[uint64, string]
+			_ = _tmp_291
+			_tmp_291 = F5Result[uint64, string]{Ok: false, Err: "ErrConservation"}
+			var _retV_292 F5Result[uint64, string] = _tmp_291
+			return _retV_292
+		}
+		var _tmp_293 uint64
+		_ = _tmp_293
+		_tmp_293 = f5AddU64(v_cur_sum_281, v_amount_282)
+		_f5Ret_285 = F5Result[uint64, string]{Ok: true, Val: _tmp_293}
 	}
-	return _f5Ret_281
+	return _f5Ret_285
 }
 
-func ConservationAddRes(v_cur_sum_277 uint64, v_amount_278 uint64, v_scope_exists_279 bool, v_max_charge_280 uint64) F5Result[uint64, string] {
-	return f5Impl_conservation_add_res(0, v_cur_sum_277, v_amount_278, v_scope_exists_279, v_max_charge_280)
+func ConservationAddRes(v_cur_sum_281 uint64, v_amount_282 uint64, v_scope_exists_283 bool, v_max_charge_284 uint64) F5Result[uint64, string] {
+	return f5Impl_conservation_add_res(0, v_cur_sum_281, v_amount_282, v_scope_exists_283, v_max_charge_284)
 }
 
 // TryConservationAddRes validates bounds before evaluation and converts runtime traps to error.
-func TryConservationAddRes(v_cur_sum_277 uint64, v_amount_278 uint64, v_scope_exists_279 bool, v_max_charge_280 uint64) (ret F5Result[uint64, string], err error) {
+func TryConservationAddRes(v_cur_sum_281 uint64, v_amount_282 uint64, v_scope_exists_283 bool, v_max_charge_284 uint64) (ret F5Result[uint64, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1495,142 +1279,142 @@ func TryConservationAddRes(v_cur_sum_277 uint64, v_amount_278 uint64, v_scope_ex
 			panic(r)
 		}
 	}()
-	return ConservationAddRes(v_cur_sum_277, v_amount_278, v_scope_exists_279, v_max_charge_280), nil
+	return ConservationAddRes(v_cur_sum_281, v_amount_282, v_scope_exists_283, v_max_charge_284), nil
 }
 
-func f5Impl_conservation_check_acct(f5Depth int, v_acct_290 AccountState, v_name_matches_291 bool, v_expected_reserved_292 uint64, v_is_root_293 bool, v_cur_total_294 uint64, v_cur_child_295 uint64, v_max_charge_296 uint64) F5Result[F5Tuple2[uint64, uint64], string] {
+func f5Impl_conservation_check_acct(f5Depth int, v_acct_294 AccountState, v_name_matches_295 bool, v_expected_reserved_296 uint64, v_is_root_297 bool, v_cur_total_298 uint64, v_cur_child_299 uint64, v_max_charge_300 uint64) F5Result[F5Tuple2[uint64, uint64], string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_acct_290
-	_ = v_name_matches_291
-	_ = v_expected_reserved_292
-	_ = v_is_root_293
-	_ = v_cur_total_294
-	_ = v_cur_child_295
-	_ = v_max_charge_296
-	var _f5Ret_298 F5Result[F5Tuple2[uint64, uint64], string]
+	_ = v_acct_294
+	_ = v_name_matches_295
+	_ = v_expected_reserved_296
+	_ = v_is_root_297
+	_ = v_cur_total_298
+	_ = v_cur_child_299
+	_ = v_max_charge_300
+	var _f5Ret_302 F5Result[F5Tuple2[uint64, uint64], string]
 	{
-		var _tmp_299 bool
-		_ = _tmp_299
-		_tmp_299 = !v_name_matches_291
-		if _tmp_299 {
-			var _tmp_300 F5Result[F5Tuple2[uint64, uint64], string]
-			_ = _tmp_300
-			_tmp_300 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservation"}
-			var _retV_301 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_300
-			return _retV_301
-		}
-		var _tmp_302 bool
-		_ = _tmp_302
-		var _tmp_303 uint64
+		var _tmp_303 bool
 		_ = _tmp_303
-		_tmp_303 = v_acct_290.Reserved
-		_tmp_302 = !f5Eq_83(_tmp_303, v_expected_reserved_292)
-		if _tmp_302 {
+		_tmp_303 = !v_name_matches_295
+		if _tmp_303 {
 			var _tmp_304 F5Result[F5Tuple2[uint64, uint64], string]
 			_ = _tmp_304
-			_tmp_304 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservationReserved"}
+			_tmp_304 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservation"}
 			var _retV_305 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_304
 			return _retV_305
 		}
-		var _tmp_306 uint64
+		var _tmp_306 bool
 		_ = _tmp_306
-		var _tmp_307 F5Result[uint64, string]
+		var _tmp_307 uint64
 		_ = _tmp_307
-		_tmp_307 = f5Impl_scope_account_total(f5Depth, v_acct_290, v_max_charge_296)
-		_scrut_308 := _tmp_307
-		_ = _scrut_308
-		_matched_309 := false
-		if !_matched_309 {
-			if _scrut_308.Ok {
-				_okV_310 := _scrut_308.Val
-				_ = _okV_310
-				var v_v_311 uint64 = _okV_310
-				_ = v_v_311
-				_matched_309 = true
-				_tmp_306 = v_v_311
+		_tmp_307 = v_acct_294.Reserved
+		_tmp_306 = (_tmp_307 != v_expected_reserved_296)
+		if _tmp_306 {
+			var _tmp_308 F5Result[F5Tuple2[uint64, uint64], string]
+			_ = _tmp_308
+			_tmp_308 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservationReserved"}
+			var _retV_309 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_308
+			return _retV_309
+		}
+		var _tmp_310 uint64
+		_ = _tmp_310
+		var _tmp_311 F5Result[uint64, string]
+		_ = _tmp_311
+		_tmp_311 = f5Impl_scope_account_total(f5Depth, v_acct_294, v_max_charge_300)
+		_scrut_312 := _tmp_311
+		_ = _scrut_312
+		_matched_313 := false
+		if !_matched_313 {
+			if _scrut_312.Ok {
+				_okV_314 := _scrut_312.Val
+				_ = _okV_314
+				var v_v_315 uint64 = _okV_314
+				_ = v_v_315
+				_matched_313 = true
+				_tmp_310 = v_v_315
 			}
 		}
-		if !_matched_309 {
-			if !_scrut_308.Ok {
-				_errV_312 := _scrut_308.Err
-				_ = _errV_312
-				_matched_309 = true
+		if !_matched_313 {
+			if !_scrut_312.Ok {
+				_errV_316 := _scrut_312.Err
+				_ = _errV_316
+				_matched_313 = true
 				{
-					var _tmp_313 F5Result[F5Tuple2[uint64, uint64], string]
-					_ = _tmp_313
-					_tmp_313 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservationAcct"}
-					var _retV_314 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_313
-					return _retV_314
+					var _tmp_317 F5Result[F5Tuple2[uint64, uint64], string]
+					_ = _tmp_317
+					_tmp_317 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservationAcct"}
+					var _retV_318 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_317
+					return _retV_318
 				}
 			}
 		}
-		if !_matched_309 {
+		if !_matched_313 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
-		var v_acct_total_315 uint64 = _tmp_306
-		_ = v_acct_total_315
-		var _tmp_316 bool
-		_ = _tmp_316
-		var _tmp_317 uint64
-		_ = _tmp_317
-		_tmp_317 = f5UIntBinOp("sub", v_max_charge_296, v_acct_total_315, "checked")
-		_tmp_316 = f5Cmp_9(v_cur_total_294, _tmp_317) > 0
-		if _tmp_316 {
-			var _tmp_318 F5Result[F5Tuple2[uint64, uint64], string]
-			_ = _tmp_318
-			_tmp_318 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservation"}
-			var _retV_319 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_318
-			return _retV_319
-		}
-		var _tmp_320 uint64
+		var v_acct_total_319 uint64 = _tmp_310
+		_ = v_acct_total_319
+		var _tmp_320 bool
 		_ = _tmp_320
-		_tmp_320 = f5UIntBinOp("add", v_cur_total_294, v_acct_total_315, "checked")
-		var v_next_total_321 uint64 = _tmp_320
-		_ = v_next_total_321
-		var _tmp_322 bool
-		_ = _tmp_322
-		_tmp_322 = !v_is_root_293
-		if _tmp_322 {
-			var _tmp_323 bool
-			_ = _tmp_323
-			var _tmp_324 uint64
-			_ = _tmp_324
-			_tmp_324 = f5UIntBinOp("sub", v_max_charge_296, v_acct_total_315, "checked")
-			_tmp_323 = f5Cmp_9(v_cur_child_295, _tmp_324) > 0
-			if _tmp_323 {
-				var _tmp_325 F5Result[F5Tuple2[uint64, uint64], string]
-				_ = _tmp_325
-				_tmp_325 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservation"}
-				var _retV_326 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_325
-				return _retV_326
-			}
-			var _tmp_327 F5Result[F5Tuple2[uint64, uint64], string]
-			_ = _tmp_327
-			var _tmp_328 F5Tuple2[uint64, uint64]
-			_ = _tmp_328
-			var _tmp_329 uint64
-			_ = _tmp_329
-			_tmp_329 = f5UIntBinOp("add", v_cur_child_295, v_acct_total_315, "checked")
-			_tmp_328 = F5Tuple2[uint64, uint64]{F0: v_next_total_321, F1: _tmp_329}
-			_tmp_327 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: true, Val: _tmp_328}
-			var _retV_330 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_327
-			return _retV_330
+		var _tmp_321 uint64
+		_ = _tmp_321
+		_tmp_321 = f5SubU64(v_max_charge_300, v_acct_total_319)
+		_tmp_320 = (v_cur_total_298 > _tmp_321)
+		if _tmp_320 {
+			var _tmp_322 F5Result[F5Tuple2[uint64, uint64], string]
+			_ = _tmp_322
+			_tmp_322 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservation"}
+			var _retV_323 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_322
+			return _retV_323
 		}
-		var _tmp_331 F5Tuple2[uint64, uint64]
-		_ = _tmp_331
-		_tmp_331 = F5Tuple2[uint64, uint64]{F0: v_next_total_321, F1: v_cur_child_295}
-		_f5Ret_298 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: true, Val: _tmp_331}
+		var _tmp_324 uint64
+		_ = _tmp_324
+		_tmp_324 = f5AddU64(v_cur_total_298, v_acct_total_319)
+		var v_next_total_325 uint64 = _tmp_324
+		_ = v_next_total_325
+		var _tmp_326 bool
+		_ = _tmp_326
+		_tmp_326 = !v_is_root_297
+		if _tmp_326 {
+			var _tmp_327 bool
+			_ = _tmp_327
+			var _tmp_328 uint64
+			_ = _tmp_328
+			_tmp_328 = f5SubU64(v_max_charge_300, v_acct_total_319)
+			_tmp_327 = (v_cur_child_299 > _tmp_328)
+			if _tmp_327 {
+				var _tmp_329 F5Result[F5Tuple2[uint64, uint64], string]
+				_ = _tmp_329
+				_tmp_329 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: false, Err: "ErrConservation"}
+				var _retV_330 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_329
+				return _retV_330
+			}
+			var _tmp_331 F5Result[F5Tuple2[uint64, uint64], string]
+			_ = _tmp_331
+			var _tmp_332 F5Tuple2[uint64, uint64]
+			_ = _tmp_332
+			var _tmp_333 uint64
+			_ = _tmp_333
+			_tmp_333 = f5AddU64(v_cur_child_299, v_acct_total_319)
+			_tmp_332 = F5Tuple2[uint64, uint64]{F0: v_next_total_325, F1: _tmp_333}
+			_tmp_331 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: true, Val: _tmp_332}
+			var _retV_334 F5Result[F5Tuple2[uint64, uint64], string] = _tmp_331
+			return _retV_334
+		}
+		var _tmp_335 F5Tuple2[uint64, uint64]
+		_ = _tmp_335
+		_tmp_335 = F5Tuple2[uint64, uint64]{F0: v_next_total_325, F1: v_cur_child_299}
+		_f5Ret_302 = F5Result[F5Tuple2[uint64, uint64], string]{Ok: true, Val: _tmp_335}
 	}
-	return _f5Ret_298
+	return _f5Ret_302
 }
 
-func ConservationCheckAcct(v_acct_290 AccountState, v_name_matches_291 bool, v_expected_reserved_292 uint64, v_is_root_293 bool, v_cur_total_294 uint64, v_cur_child_295 uint64, v_max_charge_296 uint64) F5Result[F5Tuple2[uint64, uint64], string] {
-	return f5Impl_conservation_check_acct(0, v_acct_290, v_name_matches_291, v_expected_reserved_292, v_is_root_293, v_cur_total_294, v_cur_child_295, v_max_charge_296)
+func ConservationCheckAcct(v_acct_294 AccountState, v_name_matches_295 bool, v_expected_reserved_296 uint64, v_is_root_297 bool, v_cur_total_298 uint64, v_cur_child_299 uint64, v_max_charge_300 uint64) F5Result[F5Tuple2[uint64, uint64], string] {
+	return f5Impl_conservation_check_acct(0, v_acct_294, v_name_matches_295, v_expected_reserved_296, v_is_root_297, v_cur_total_298, v_cur_child_299, v_max_charge_300)
 }
 
 // TryConservationCheckAcct validates bounds before evaluation and converts runtime traps to error.
-func TryConservationCheckAcct(v_acct_290 AccountState, v_name_matches_291 bool, v_expected_reserved_292 uint64, v_is_root_293 bool, v_cur_total_294 uint64, v_cur_child_295 uint64, v_max_charge_296 uint64) (ret F5Result[F5Tuple2[uint64, uint64], string], err error) {
+func TryConservationCheckAcct(v_acct_294 AccountState, v_name_matches_295 bool, v_expected_reserved_296 uint64, v_is_root_297 bool, v_cur_total_298 uint64, v_cur_child_299 uint64, v_max_charge_300 uint64) (ret F5Result[F5Tuple2[uint64, uint64], string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1640,48 +1424,48 @@ func TryConservationCheckAcct(v_acct_290 AccountState, v_name_matches_291 bool, 
 			panic(r)
 		}
 	}()
-	return ConservationCheckAcct(v_acct_290, v_name_matches_291, v_expected_reserved_292, v_is_root_293, v_cur_total_294, v_cur_child_295, v_max_charge_296), nil
+	return ConservationCheckAcct(v_acct_294, v_name_matches_295, v_expected_reserved_296, v_is_root_297, v_cur_total_298, v_cur_child_299, v_max_charge_300), nil
 }
 
-func f5Impl_conservation_finalize(f5Depth int, v_total_332 uint64, v_child_total_333 uint64, v_root_max_334 uint64) F5Result[F5Unit, string] {
+func f5Impl_conservation_finalize(f5Depth int, v_total_337 uint64, v_child_total_338 uint64, v_root_max_339 uint64) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_total_332
-	_ = v_child_total_333
-	_ = v_root_max_334
-	var _f5Ret_335 F5Result[F5Unit, string]
+	_ = v_total_337
+	_ = v_child_total_338
+	_ = v_root_max_339
+	var _f5Ret_340 F5Result[F5Unit, string]
 	{
-		var _tmp_336 bool
-		_ = _tmp_336
-		_tmp_336 = !f5Eq_83(v_total_332, v_root_max_334)
-		if _tmp_336 {
-			var _tmp_337 F5Result[F5Unit, string]
-			_ = _tmp_337
-			_tmp_337 = F5Result[F5Unit, string]{Ok: false, Err: "ErrConservationSupply"}
-			var _retV_338 F5Result[F5Unit, string] = _tmp_337
-			return _retV_338
+		var _tmp_341 bool
+		_ = _tmp_341
+		_tmp_341 = (v_total_337 != v_root_max_339)
+		if _tmp_341 {
+			var _tmp_342 F5Result[F5Unit, string]
+			_ = _tmp_342
+			_tmp_342 = F5Result[F5Unit, string]{Ok: false, Err: "ErrConservationSupply"}
+			var _retV_343 F5Result[F5Unit, string] = _tmp_342
+			return _retV_343
 		}
-		var _tmp_339 bool
-		_ = _tmp_339
-		_tmp_339 = f5Cmp_9(v_child_total_333, v_root_max_334) > 0
-		if _tmp_339 {
-			var _tmp_340 F5Result[F5Unit, string]
-			_ = _tmp_340
-			_tmp_340 = F5Result[F5Unit, string]{Ok: false, Err: "ErrConservationChild"}
-			var _retV_341 F5Result[F5Unit, string] = _tmp_340
-			return _retV_341
+		var _tmp_344 bool
+		_ = _tmp_344
+		_tmp_344 = (v_child_total_338 > v_root_max_339)
+		if _tmp_344 {
+			var _tmp_345 F5Result[F5Unit, string]
+			_ = _tmp_345
+			_tmp_345 = F5Result[F5Unit, string]{Ok: false, Err: "ErrConservationChild"}
+			var _retV_346 F5Result[F5Unit, string] = _tmp_345
+			return _retV_346
 		}
-		_f5Ret_335 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_340 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_335
+	return _f5Ret_340
 }
 
-func ConservationFinalize(v_total_332 uint64, v_child_total_333 uint64, v_root_max_334 uint64) F5Result[F5Unit, string] {
-	return f5Impl_conservation_finalize(0, v_total_332, v_child_total_333, v_root_max_334)
+func ConservationFinalize(v_total_337 uint64, v_child_total_338 uint64, v_root_max_339 uint64) F5Result[F5Unit, string] {
+	return f5Impl_conservation_finalize(0, v_total_337, v_child_total_338, v_root_max_339)
 }
 
 // TryConservationFinalize validates bounds before evaluation and converts runtime traps to error.
-func TryConservationFinalize(v_total_332 uint64, v_child_total_333 uint64, v_root_max_334 uint64) (ret F5Result[F5Unit, string], err error) {
+func TryConservationFinalize(v_total_337 uint64, v_child_total_338 uint64, v_root_max_339 uint64) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1691,103 +1475,64 @@ func TryConservationFinalize(v_total_332 uint64, v_child_total_333 uint64, v_roo
 			panic(r)
 		}
 	}()
-	return ConservationFinalize(v_total_332, v_child_total_333, v_root_max_334), nil
+	return ConservationFinalize(v_total_337, v_child_total_338, v_root_max_339), nil
 }
 
-func f5Impl_check_receipt_step(f5Depth int, v_idx_342 uint64, v_receipt_seq_343 uint64, v_prev_hash_eq_344 bool, v_sig_ok_345 bool) F5Result[F5Unit, string] {
+func f5Impl_check_receipt_step(f5Depth int, v_idx_347 uint64, v_receipt_seq_348 uint64, v_prev_hash_eq_349 bool, v_sig_ok_350 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_idx_342
-	_ = v_receipt_seq_343
-	_ = v_prev_hash_eq_344
-	_ = v_sig_ok_345
-	var _f5Ret_346 F5Result[F5Unit, string]
+	_ = v_idx_347
+	_ = v_receipt_seq_348
+	_ = v_prev_hash_eq_349
+	_ = v_sig_ok_350
+	var _f5Ret_351 F5Result[F5Unit, string]
 	{
-		var _tmp_347 uint64
-		_ = _tmp_347
-		_tmp_347 = f5UIntBinOp("add", v_idx_342, uint64(1), "checked")
-		var v_want_seq_348 uint64 = _tmp_347
-		_ = v_want_seq_348
-		var _tmp_349 bool
-		_ = _tmp_349
-		_tmp_349 = !f5Eq_83(v_receipt_seq_343, v_want_seq_348)
-		if _tmp_349 {
-			var _tmp_350 F5Result[F5Unit, string]
-			_ = _tmp_350
-			_tmp_350 = F5Result[F5Unit, string]{Ok: false, Err: "ErrHistorySeq"}
-			var _retV_351 F5Result[F5Unit, string] = _tmp_350
-			return _retV_351
-		}
-		var _tmp_352 bool
+		var _tmp_352 uint64
 		_ = _tmp_352
-		_tmp_352 = !v_prev_hash_eq_344
-		if _tmp_352 {
-			var _tmp_353 F5Result[F5Unit, string]
-			_ = _tmp_353
-			_tmp_353 = F5Result[F5Unit, string]{Ok: false, Err: "ErrHistoryChain"}
-			var _retV_354 F5Result[F5Unit, string] = _tmp_353
-			return _retV_354
+		_tmp_352 = f5AddU64(v_idx_347, uint64(1))
+		var v_want_seq_353 uint64 = _tmp_352
+		_ = v_want_seq_353
+		var _tmp_354 bool
+		_ = _tmp_354
+		_tmp_354 = (v_receipt_seq_348 != v_want_seq_353)
+		if _tmp_354 {
+			var _tmp_355 F5Result[F5Unit, string]
+			_ = _tmp_355
+			_tmp_355 = F5Result[F5Unit, string]{Ok: false, Err: "ErrHistorySeq"}
+			var _retV_356 F5Result[F5Unit, string] = _tmp_355
+			return _retV_356
 		}
-		var _tmp_355 bool
-		_ = _tmp_355
-		_tmp_355 = !v_sig_ok_345
-		if _tmp_355 {
-			var _tmp_356 F5Result[F5Unit, string]
-			_ = _tmp_356
-			_tmp_356 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeSignature"}
-			var _retV_357 F5Result[F5Unit, string] = _tmp_356
-			return _retV_357
+		var _tmp_357 bool
+		_ = _tmp_357
+		_tmp_357 = !v_prev_hash_eq_349
+		if _tmp_357 {
+			var _tmp_358 F5Result[F5Unit, string]
+			_ = _tmp_358
+			_tmp_358 = F5Result[F5Unit, string]{Ok: false, Err: "ErrHistoryChain"}
+			var _retV_359 F5Result[F5Unit, string] = _tmp_358
+			return _retV_359
 		}
-		_f5Ret_346 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
-	}
-	return _f5Ret_346
-}
-
-func CheckReceiptStep(v_idx_342 uint64, v_receipt_seq_343 uint64, v_prev_hash_eq_344 bool, v_sig_ok_345 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_receipt_step(0, v_idx_342, v_receipt_seq_343, v_prev_hash_eq_344, v_sig_ok_345)
-}
-
-// TryCheckReceiptStep validates bounds before evaluation and converts runtime traps to error.
-func TryCheckReceiptStep(v_idx_342 uint64, v_receipt_seq_343 uint64, v_prev_hash_eq_344 bool, v_sig_ok_345 bool) (ret F5Result[F5Unit, string], err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			if te, ok := r.(F5TrapError); ok {
-				err = te
-				return
-			}
-			panic(r)
-		}
-	}()
-	return CheckReceiptStep(v_idx_342, v_receipt_seq_343, v_prev_hash_eq_344, v_sig_ok_345), nil
-}
-
-func f5Impl_check_receipt_head(f5Depth int, v_head_eq_358 bool) F5Result[F5Unit, string] {
-	f5Depth = f5AssertDepth(f5Depth)
-	_ = f5Depth
-	_ = v_head_eq_358
-	var _f5Ret_359 F5Result[F5Unit, string]
-	{
 		var _tmp_360 bool
 		_ = _tmp_360
-		_tmp_360 = !v_head_eq_358
+		_tmp_360 = !v_sig_ok_350
 		if _tmp_360 {
 			var _tmp_361 F5Result[F5Unit, string]
 			_ = _tmp_361
-			_tmp_361 = F5Result[F5Unit, string]{Ok: false, Err: "ErrHistoryHead"}
+			_tmp_361 = F5Result[F5Unit, string]{Ok: false, Err: "ErrChargeSignature"}
 			var _retV_362 F5Result[F5Unit, string] = _tmp_361
 			return _retV_362
 		}
-		_f5Ret_359 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
+		_f5Ret_351 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
-	return _f5Ret_359
+	return _f5Ret_351
 }
 
-func CheckReceiptHead(v_head_eq_358 bool) F5Result[F5Unit, string] {
-	return f5Impl_check_receipt_head(0, v_head_eq_358)
+func CheckReceiptStep(v_idx_347 uint64, v_receipt_seq_348 uint64, v_prev_hash_eq_349 bool, v_sig_ok_350 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_receipt_step(0, v_idx_347, v_receipt_seq_348, v_prev_hash_eq_349, v_sig_ok_350)
 }
 
-// TryCheckReceiptHead validates bounds before evaluation and converts runtime traps to error.
-func TryCheckReceiptHead(v_head_eq_358 bool) (ret F5Result[F5Unit, string], err error) {
+// TryCheckReceiptStep validates bounds before evaluation and converts runtime traps to error.
+func TryCheckReceiptStep(v_idx_347 uint64, v_receipt_seq_348 uint64, v_prev_hash_eq_349 bool, v_sig_ok_350 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1797,250 +1542,36 @@ func TryCheckReceiptHead(v_head_eq_358 bool) (ret F5Result[F5Unit, string], err 
 			panic(r)
 		}
 	}()
-	return CheckReceiptHead(v_head_eq_358), nil
+	return CheckReceiptStep(v_idx_347, v_receipt_seq_348, v_prev_hash_eq_349, v_sig_ok_350), nil
 }
 
-func f5Impl_prop_conservation_overflow_safe(f5Depth int, v_idx_363 int64) bool {
+func f5Impl_check_receipt_head(f5Depth int, v_head_eq_363 bool) F5Result[F5Unit, string] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_idx_363
-	var _f5Ret_364 bool
+	_ = v_head_eq_363
+	var _f5Ret_364 F5Result[F5Unit, string]
 	{
-		var v_max_c_365 uint64 = uint64(1152921504606846976)
-		_ = v_max_c_365
-		var _tmp_366 bool
-		_ = _tmp_366
-		_tmp_366 = f5Eq_368(v_idx_363, int64(0))
-		if _tmp_366 {
-			var _tmp_369 bool
-			_ = _tmp_369
-			var _tmp_370 F5Result[uint64, string]
-			_ = _tmp_370
-			var _tmp_371 AccountState
-			_ = _tmp_371
-			_tmp_371 = AccountState{Available: v_max_c_365, Reserved: uint64(0), Spent: uint64(0), Revision: uint64(0)}
-			_tmp_370 = f5Impl_scope_account_total(f5Depth, _tmp_371, v_max_c_365)
-			_scrut_372 := _tmp_370
-			_ = _scrut_372
-			_matched_373 := false
-			if !_matched_373 {
-				if _scrut_372.Ok {
-					_okV_374 := _scrut_372.Val
-					_ = _okV_374
-					var v_v_375 uint64 = _okV_374
-					_ = v_v_375
-					_matched_373 = true
-					_tmp_369 = f5Eq_83(v_v_375, v_max_c_365)
-				}
-			}
-			if !_matched_373 {
-				if !_scrut_372.Ok {
-					_errV_376 := _scrut_372.Err
-					_ = _errV_376
-					_matched_373 = true
-					_tmp_369 = false
-				}
-			}
-			if !_matched_373 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_ok_tot_377 bool = _tmp_369
-			_ = v_ok_tot_377
-			var _tmp_378 bool
-			_ = _tmp_378
-			var _tmp_379 F5Result[uint64, string]
-			_ = _tmp_379
-			var _tmp_380 AccountState
-			_ = _tmp_380
-			_tmp_380 = AccountState{Available: v_max_c_365, Reserved: uint64(1), Spent: uint64(0), Revision: uint64(0)}
-			_tmp_379 = f5Impl_scope_account_total(f5Depth, _tmp_380, v_max_c_365)
-			_scrut_381 := _tmp_379
-			_ = _scrut_381
-			_matched_382 := false
-			if !_matched_382 {
-				if _scrut_381.Ok {
-					_okV_383 := _scrut_381.Val
-					_ = _okV_383
-					_matched_382 = true
-					_tmp_378 = false
-				}
-			}
-			if !_matched_382 {
-				if !_scrut_381.Ok {
-					_errV_384 := _scrut_381.Err
-					_ = _errV_384
-					var v_e_385 string = _errV_384
-					_ = v_e_385
-					_matched_382 = true
-					_tmp_378 = (v_e_385 == "ErrChargeAmount")
-				}
-			}
-			if !_matched_382 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_ov_tot_386 bool = _tmp_378
-			_ = v_ov_tot_386
-			var _tmp_387 bool
-			_ = _tmp_387
-			if v_ok_tot_377 {
-				_tmp_387 = v_ov_tot_386
-			} else {
-				_tmp_387 = false
-			}
-			var _retV_388 bool = _tmp_387
-			return _retV_388
+		var _tmp_365 bool
+		_ = _tmp_365
+		_tmp_365 = !v_head_eq_363
+		if _tmp_365 {
+			var _tmp_366 F5Result[F5Unit, string]
+			_ = _tmp_366
+			_tmp_366 = F5Result[F5Unit, string]{Ok: false, Err: "ErrHistoryHead"}
+			var _retV_367 F5Result[F5Unit, string] = _tmp_366
+			return _retV_367
 		}
-		var _tmp_389 bool
-		_ = _tmp_389
-		_tmp_389 = f5Eq_368(v_idx_363, int64(1))
-		if _tmp_389 {
-			var _tmp_390 uint64
-			_ = _tmp_390
-			var _tmp_391 F5Result[uint64, string]
-			_ = _tmp_391
-			var _tmp_392 []uint64
-			_ = _tmp_392
-			_tmp_392 = []uint64{uint64(600), uint64(400)}
-			_tmp_391 = f5Impl_verify_grant_chunk(f5Depth, uint64(0), v_max_c_365, v_max_c_365, _tmp_392)
-			_scrut_393 := _tmp_391
-			_ = _scrut_393
-			_matched_394 := false
-			if !_matched_394 {
-				if _scrut_393.Ok {
-					_okV_395 := _scrut_393.Val
-					_ = _okV_395
-					var v_v_396 uint64 = _okV_395
-					_ = v_v_396
-					_matched_394 = true
-					_tmp_390 = v_v_396
-				}
-			}
-			if !_matched_394 {
-				if !_scrut_393.Ok {
-					_errV_397 := _scrut_393.Err
-					_ = _errV_397
-					_matched_394 = true
-					{
-						var _retV_398 bool = false
-						return _retV_398
-					}
-				}
-			}
-			if !_matched_394 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_s_399 uint64 = _tmp_390
-			_ = v_s_399
-			var _tmp_400 bool
-			_ = _tmp_400
-			var _tmp_401 F5Result[F5Unit, string]
-			_ = _tmp_401
-			_tmp_401 = f5Impl_verify_grant_finalize(f5Depth, v_s_399, uint64(1000))
-			_scrut_402 := _tmp_401
-			_ = _scrut_402
-			_matched_403 := false
-			if !_matched_403 {
-				if _scrut_402.Ok {
-					_okV_404 := _scrut_402.Val
-					_ = _okV_404
-					_matched_403 = true
-					_tmp_400 = true
-				}
-			}
-			if !_matched_403 {
-				if !_scrut_402.Ok {
-					_errV_405 := _scrut_402.Err
-					_ = _errV_405
-					_matched_403 = true
-					_tmp_400 = false
-				}
-			}
-			if !_matched_403 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_g_ok_406 bool = _tmp_400
-			_ = v_g_ok_406
-			var _tmp_407 bool
-			_ = _tmp_407
-			var _tmp_408 F5Result[F5Unit, string]
-			_ = _tmp_408
-			_tmp_408 = f5Impl_verify_grant_finalize(f5Depth, v_s_399, uint64(999))
-			_scrut_409 := _tmp_408
-			_ = _scrut_409
-			_matched_410 := false
-			if !_matched_410 {
-				if _scrut_409.Ok {
-					_okV_411 := _scrut_409.Val
-					_ = _okV_411
-					_matched_410 = true
-					_tmp_407 = false
-				}
-			}
-			if !_matched_410 {
-				if !_scrut_409.Ok {
-					_errV_412 := _scrut_409.Err
-					_ = _errV_412
-					var v_e_413 string = _errV_412
-					_ = v_e_413
-					_matched_410 = true
-					_tmp_407 = (v_e_413 == "ErrConservation")
-				}
-			}
-			if !_matched_410 {
-				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-			}
-			var v_g_bad_414 bool = _tmp_407
-			_ = v_g_bad_414
-			var _tmp_415 bool
-			_ = _tmp_415
-			if v_g_ok_406 {
-				_tmp_415 = v_g_bad_414
-			} else {
-				_tmp_415 = false
-			}
-			var _retV_416 bool = _tmp_415
-			return _retV_416
-		}
-		var _tmp_417 F5Result[uint64, string]
-		_ = _tmp_417
-		var _tmp_418 []uint64
-		_ = _tmp_418
-		_tmp_418 = []uint64{v_max_c_365, uint64(1)}
-		_tmp_417 = f5Impl_verify_grant_chunk(f5Depth, uint64(0), v_max_c_365, v_max_c_365, _tmp_418)
-		_scrut_419 := _tmp_417
-		_ = _scrut_419
-		_matched_420 := false
-		if !_matched_420 {
-			if _scrut_419.Ok {
-				_okV_421 := _scrut_419.Val
-				_ = _okV_421
-				_matched_420 = true
-				_f5Ret_364 = false
-			}
-		}
-		if !_matched_420 {
-			if !_scrut_419.Ok {
-				_errV_422 := _scrut_419.Err
-				_ = _errV_422
-				var v_e_423 string = _errV_422
-				_ = v_e_423
-				_matched_420 = true
-				_f5Ret_364 = (v_e_423 == "ErrChargeAmount")
-			}
-		}
-		if !_matched_420 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
+		_f5Ret_364 = F5Result[F5Unit, string]{Ok: true, Val: F5Unit{}}
 	}
 	return _f5Ret_364
 }
 
-func PropConservationOverflowSafe(v_idx_363 int64) bool {
-	return f5Impl_prop_conservation_overflow_safe(0, v_idx_363)
+func CheckReceiptHead(v_head_eq_363 bool) F5Result[F5Unit, string] {
+	return f5Impl_check_receipt_head(0, v_head_eq_363)
 }
 
-// TryPropConservationOverflowSafe validates bounds before evaluation and converts runtime traps to error.
-func TryPropConservationOverflowSafe(v_idx_363 int64) (ret bool, err error) {
+// TryCheckReceiptHead validates bounds before evaluation and converts runtime traps to error.
+func TryCheckReceiptHead(v_head_eq_363 bool) (ret F5Result[F5Unit, string], err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -2050,366 +1581,250 @@ func TryPropConservationOverflowSafe(v_idx_363 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return PropConservationOverflowSafe(v_idx_363), nil
+	return CheckReceiptHead(v_head_eq_363), nil
 }
 
-func f5Impl_sample_chargeledger_lifecycle(f5Depth int, v__tick_424 int64) bool {
+func f5Impl_prop_conservation_overflow_safe(f5Depth int, v_idx_368 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v__tick_424
-	var _f5Ret_425 bool
+	_ = v_idx_368
+	var _f5Ret_369 bool
 	{
-		var v_max_c_426 uint64 = uint64(1152921504606846976)
-		_ = v_max_c_426
-		var _tmp_427 F5Unit
-		_ = _tmp_427
-		var _tmp_428 F5Result[F5Unit, string]
-		_ = _tmp_428
-		_tmp_428 = f5Impl_check_new_ledger(f5Depth, true, uint64(1000), v_max_c_426)
-		_scrut_429 := _tmp_428
-		_ = _scrut_429
-		_matched_430 := false
-		if !_matched_430 {
-			if _scrut_429.Ok {
-				_okV_431 := _scrut_429.Val
-				_ = _okV_431
-				_matched_430 = true
-				_tmp_427 = F5Unit{}
-			}
-		}
-		if !_matched_430 {
-			if !_scrut_429.Ok {
-				_errV_432 := _scrut_429.Err
-				_ = _errV_432
-				_matched_430 = true
-				{
-					var _retV_433 bool = false
-					return _retV_433
+		var v_max_c_370 uint64 = uint64(1152921504606846976)
+		_ = v_max_c_370
+		var _tmp_371 bool
+		_ = _tmp_371
+		_tmp_371 = (v_idx_368 == int64(0))
+		if _tmp_371 {
+			var _tmp_372 bool
+			_ = _tmp_372
+			var _tmp_373 F5Result[uint64, string]
+			_ = _tmp_373
+			var _tmp_374 AccountState
+			_ = _tmp_374
+			_tmp_374 = AccountState{Available: v_max_c_370, Reserved: uint64(0), Spent: uint64(0), Revision: uint64(0)}
+			_tmp_373 = f5Impl_scope_account_total(f5Depth, _tmp_374, v_max_c_370)
+			_scrut_375 := _tmp_373
+			_ = _scrut_375
+			_matched_376 := false
+			if !_matched_376 {
+				if _scrut_375.Ok {
+					_okV_377 := _scrut_375.Val
+					_ = _okV_377
+					var v_v_378 uint64 = _okV_377
+					_ = v_v_378
+					_matched_376 = true
+					_tmp_372 = (v_v_378 == v_max_c_370)
 				}
 			}
-		}
-		if !_matched_430 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		_ = _tmp_427
-		var _tmp_434 AccountState
-		_ = _tmp_434
-		_tmp_434 = AccountState{Available: uint64(1000), Reserved: uint64(0), Spent: uint64(0), Revision: uint64(0)}
-		var v_root0_435 AccountState = _tmp_434
-		_ = v_root0_435
-		var _tmp_436 AccountState
-		_ = _tmp_436
-		_tmp_436 = AccountState{Available: uint64(0), Reserved: uint64(0), Spent: uint64(0), Revision: uint64(0)}
-		var v_empty_a_437 AccountState = _tmp_436
-		_ = v_empty_a_437
-		var _tmp_438 MoveOut
-		_ = _tmp_438
-		var _tmp_439 F5Result[MoveOut, string]
-		_ = _tmp_439
-		_tmp_439 = f5Impl_plan_move_locked(f5Depth, false, true, v_root0_435, false, v_empty_a_437, uint64(400), v_max_c_426)
-		_scrut_440 := _tmp_439
-		_ = _scrut_440
-		_matched_441 := false
-		if !_matched_441 {
-			if _scrut_440.Ok {
-				_okV_442 := _scrut_440.Val
-				_ = _okV_442
-				var v_m_443 MoveOut = _okV_442
-				_ = v_m_443
-				_matched_441 = true
-				_tmp_438 = v_m_443
-			}
-		}
-		if !_matched_441 {
-			if !_scrut_440.Ok {
-				_errV_444 := _scrut_440.Err
-				_ = _errV_444
-				_matched_441 = true
-				{
-					var _retV_445 bool = false
-					return _retV_445
+			if !_matched_376 {
+				if !_scrut_375.Ok {
+					_errV_379 := _scrut_375.Err
+					_ = _errV_379
+					_matched_376 = true
+					_tmp_372 = false
 				}
 			}
-		}
-		if !_matched_441 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		var v_m1_446 MoveOut = _tmp_438
-		_ = v_m1_446
-		var _tmp_447 AccountState
-		_ = _tmp_447
-		var _tmp_448 F5Result[AccountState, string]
-		_ = _tmp_448
-		var _tmp_449 AccountState
-		_ = _tmp_449
-		_tmp_449 = v_m1_446.Dst
-		_tmp_448 = f5Impl_plan_reserve(f5Depth, true, true, uint64(150), true, false, true, _tmp_449, v_max_c_426)
-		_scrut_450 := _tmp_448
-		_ = _scrut_450
-		_matched_451 := false
-		if !_matched_451 {
-			if _scrut_450.Ok {
-				_okV_452 := _scrut_450.Val
-				_ = _okV_452
-				var v_a_453 AccountState = _okV_452
-				_ = v_a_453
-				_matched_451 = true
-				_tmp_447 = v_a_453
+			if !_matched_376 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 			}
-		}
-		if !_matched_451 {
-			if !_scrut_450.Ok {
-				_errV_454 := _scrut_450.Err
-				_ = _errV_454
-				_matched_451 = true
-				{
-					var _retV_455 bool = false
-					return _retV_455
+			var v_ok_tot_380 bool = _tmp_372
+			_ = v_ok_tot_380
+			var _tmp_381 bool
+			_ = _tmp_381
+			var _tmp_382 F5Result[uint64, string]
+			_ = _tmp_382
+			var _tmp_383 AccountState
+			_ = _tmp_383
+			_tmp_383 = AccountState{Available: v_max_c_370, Reserved: uint64(1), Spent: uint64(0), Revision: uint64(0)}
+			_tmp_382 = f5Impl_scope_account_total(f5Depth, _tmp_383, v_max_c_370)
+			_scrut_384 := _tmp_382
+			_ = _scrut_384
+			_matched_385 := false
+			if !_matched_385 {
+				if _scrut_384.Ok {
+					_okV_386 := _scrut_384.Val
+					_ = _okV_386
+					_matched_385 = true
+					_tmp_381 = false
 				}
 			}
-		}
-		if !_matched_451 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		var v_c_res_456 AccountState = _tmp_447
-		_ = v_c_res_456
-		var _tmp_457 CommitOut
-		_ = _tmp_457
-		var _tmp_458 F5Result[CommitOut, string]
-		_ = _tmp_458
-		_tmp_458 = f5Impl_plan_commit(f5Depth, true, uint64(90), true, true, uint64(150), true, v_c_res_456, v_max_c_426)
-		_scrut_459 := _tmp_458
-		_ = _scrut_459
-		_matched_460 := false
-		if !_matched_460 {
-			if _scrut_459.Ok {
-				_okV_461 := _scrut_459.Val
-				_ = _okV_461
-				var v_c_462 CommitOut = _okV_461
-				_ = v_c_462
-				_matched_460 = true
-				_tmp_457 = v_c_462
-			}
-		}
-		if !_matched_460 {
-			if !_scrut_459.Ok {
-				_errV_463 := _scrut_459.Err
-				_ = _errV_463
-				_matched_460 = true
-				{
-					var _retV_464 bool = false
-					return _retV_464
+			if !_matched_385 {
+				if !_scrut_384.Ok {
+					_errV_387 := _scrut_384.Err
+					_ = _errV_387
+					var v_e_388 string = _errV_387
+					_ = v_e_388
+					_matched_385 = true
+					_tmp_381 = (v_e_388 == "ErrChargeAmount")
 				}
 			}
-		}
-		if !_matched_460 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		var v_c_com_465 CommitOut = _tmp_457
-		_ = v_c_com_465
-		var _tmp_466 MoveOut
-		_ = _tmp_466
-		var _tmp_467 F5Result[MoveOut, string]
-		_ = _tmp_467
-		var _tmp_468 AccountState
-		_ = _tmp_468
-		_tmp_468 = v_c_com_465.Acct
-		var _tmp_469 AccountState
-		_ = _tmp_469
-		_tmp_469 = v_m1_446.Src
-		_tmp_467 = f5Impl_plan_move_locked(f5Depth, true, true, _tmp_468, true, _tmp_469, uint64(100), v_max_c_426)
-		_scrut_470 := _tmp_467
-		_ = _scrut_470
-		_matched_471 := false
-		if !_matched_471 {
-			if _scrut_470.Ok {
-				_okV_472 := _scrut_470.Val
-				_ = _okV_472
-				var v_m_473 MoveOut = _okV_472
-				_ = v_m_473
-				_matched_471 = true
-				_tmp_466 = v_m_473
+			if !_matched_385 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 			}
+			var v_ov_tot_389 bool = _tmp_381
+			_ = v_ov_tot_389
+			var _tmp_390 bool
+			_ = _tmp_390
+			if v_ok_tot_380 {
+				_tmp_390 = v_ov_tot_389
+			} else {
+				_tmp_390 = false
+			}
+			var _retV_391 bool = _tmp_390
+			return _retV_391
 		}
-		if !_matched_471 {
-			if !_scrut_470.Ok {
-				_errV_474 := _scrut_470.Err
-				_ = _errV_474
-				_matched_471 = true
-				{
-					var _retV_475 bool = false
-					return _retV_475
+		var _tmp_392 bool
+		_ = _tmp_392
+		_tmp_392 = (v_idx_368 == int64(1))
+		if _tmp_392 {
+			var _tmp_393 uint64
+			_ = _tmp_393
+			var _tmp_394 F5Result[uint64, string]
+			_ = _tmp_394
+			var _tmp_395 []uint64
+			_ = _tmp_395
+			_tmp_395 = []uint64{uint64(600), uint64(400)}
+			_tmp_394 = f5Impl_verify_grant_chunk(f5Depth, uint64(0), v_max_c_370, v_max_c_370, _tmp_395)
+			_scrut_396 := _tmp_394
+			_ = _scrut_396
+			_matched_397 := false
+			if !_matched_397 {
+				if _scrut_396.Ok {
+					_okV_398 := _scrut_396.Val
+					_ = _okV_398
+					var v_v_399 uint64 = _okV_398
+					_ = v_v_399
+					_matched_397 = true
+					_tmp_393 = v_v_399
 				}
 			}
-		}
-		if !_matched_471 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		var v_r_rec_476 MoveOut = _tmp_466
-		_ = v_r_rec_476
-		var _tmp_477 F5Tuple2[uint64, uint64]
-		_ = _tmp_477
-		var _tmp_478 F5Result[F5Tuple2[uint64, uint64], string]
-		_ = _tmp_478
-		var _tmp_479 AccountState
-		_ = _tmp_479
-		_tmp_479 = v_r_rec_476.Dst
-		_tmp_478 = f5Impl_conservation_check_acct(f5Depth, _tmp_479, true, uint64(0), true, uint64(0), uint64(0), v_max_c_426)
-		_scrut_480 := _tmp_478
-		_ = _scrut_480
-		_matched_481 := false
-		if !_matched_481 {
-			if _scrut_480.Ok {
-				_okV_482 := _scrut_480.Val
-				_ = _okV_482
-				var v_v_483 F5Tuple2[uint64, uint64] = _okV_482
-				_ = v_v_483
-				_matched_481 = true
-				_tmp_477 = v_v_483
-			}
-		}
-		if !_matched_481 {
-			if !_scrut_480.Ok {
-				_errV_484 := _scrut_480.Err
-				_ = _errV_484
-				_matched_481 = true
-				{
-					var _retV_485 bool = false
-					return _retV_485
+			if !_matched_397 {
+				if !_scrut_396.Ok {
+					_errV_400 := _scrut_396.Err
+					_ = _errV_400
+					_matched_397 = true
+					{
+						var _retV_401 bool = false
+						return _retV_401
+					}
 				}
 			}
-		}
-		if !_matched_481 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		var v_t0_486 F5Tuple2[uint64, uint64] = _tmp_477
-		_ = v_t0_486
-		var _tmp_487 F5Tuple2[uint64, uint64]
-		_ = _tmp_487
-		var _tmp_488 F5Result[F5Tuple2[uint64, uint64], string]
-		_ = _tmp_488
-		var _tmp_489 AccountState
-		_ = _tmp_489
-		_tmp_489 = v_r_rec_476.Src
-		var _tmp_490 uint64
-		_ = _tmp_490
-		_tmp_490 = v_t0_486.F0
-		var _tmp_491 uint64
-		_ = _tmp_491
-		_tmp_491 = v_t0_486.F1
-		_tmp_488 = f5Impl_conservation_check_acct(f5Depth, _tmp_489, true, uint64(0), false, _tmp_490, _tmp_491, v_max_c_426)
-		_scrut_492 := _tmp_488
-		_ = _scrut_492
-		_matched_493 := false
-		if !_matched_493 {
-			if _scrut_492.Ok {
-				_okV_494 := _scrut_492.Val
-				_ = _okV_494
-				var v_v_495 F5Tuple2[uint64, uint64] = _okV_494
-				_ = v_v_495
-				_matched_493 = true
-				_tmp_487 = v_v_495
+			if !_matched_397 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 			}
-		}
-		if !_matched_493 {
-			if !_scrut_492.Ok {
-				_errV_496 := _scrut_492.Err
-				_ = _errV_496
-				_matched_493 = true
-				{
-					var _retV_497 bool = false
-					return _retV_497
+			var v_s_402 uint64 = _tmp_393
+			_ = v_s_402
+			var _tmp_403 bool
+			_ = _tmp_403
+			var _tmp_404 F5Result[F5Unit, string]
+			_ = _tmp_404
+			_tmp_404 = f5Impl_verify_grant_finalize(f5Depth, v_s_402, uint64(1000))
+			_scrut_405 := _tmp_404
+			_ = _scrut_405
+			_matched_406 := false
+			if !_matched_406 {
+				if _scrut_405.Ok {
+					_okV_407 := _scrut_405.Val
+					_ = _okV_407
+					_matched_406 = true
+					_tmp_403 = true
 				}
 			}
-		}
-		if !_matched_493 {
-			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
-		}
-		var v_t1_498 F5Tuple2[uint64, uint64] = _tmp_487
-		_ = v_t1_498
-		var _tmp_499 F5Result[F5Unit, string]
-		_ = _tmp_499
-		var _tmp_500 uint64
-		_ = _tmp_500
-		_tmp_500 = v_t1_498.F0
-		var _tmp_501 uint64
-		_ = _tmp_501
-		_tmp_501 = v_t1_498.F1
-		_tmp_499 = f5Impl_conservation_finalize(f5Depth, _tmp_500, _tmp_501, uint64(1000))
-		_scrut_502 := _tmp_499
-		_ = _scrut_502
-		_matched_503 := false
-		if !_matched_503 {
-			if _scrut_502.Ok {
-				_okV_504 := _scrut_502.Val
-				_ = _okV_504
-				_matched_503 = true
-				var _tmp_505 bool
-				_ = _tmp_505
-				var _tmp_506 bool
-				_ = _tmp_506
-				var _tmp_507 bool
-				_ = _tmp_507
-				var _tmp_508 uint64
-				_ = _tmp_508
-				_tmp_508 = v_c_com_465.Released
-				_tmp_507 = f5Eq_83(_tmp_508, uint64(60))
-				if _tmp_507 {
-					var _tmp_509 uint64
-					_ = _tmp_509
-					var _tmp_510 AccountState
-					_ = _tmp_510
-					_tmp_510 = v_r_rec_476.Dst
-					_tmp_509 = _tmp_510.Available
-					_tmp_506 = f5Eq_83(_tmp_509, uint64(700))
-				} else {
-					_tmp_506 = false
-				}
-				if _tmp_506 {
-					var _tmp_511 uint64
-					_ = _tmp_511
-					var _tmp_512 AccountState
-					_ = _tmp_512
-					_tmp_512 = v_r_rec_476.Src
-					_tmp_511 = _tmp_512.Available
-					_tmp_505 = f5Eq_83(_tmp_511, uint64(210))
-				} else {
-					_tmp_505 = false
-				}
-				if _tmp_505 {
-					var _tmp_513 uint64
-					_ = _tmp_513
-					var _tmp_514 AccountState
-					_ = _tmp_514
-					_tmp_514 = v_r_rec_476.Src
-					_tmp_513 = _tmp_514.Spent
-					_f5Ret_425 = f5Eq_83(_tmp_513, uint64(90))
-				} else {
-					_f5Ret_425 = false
+			if !_matched_406 {
+				if !_scrut_405.Ok {
+					_errV_408 := _scrut_405.Err
+					_ = _errV_408
+					_matched_406 = true
+					_tmp_403 = false
 				}
 			}
+			if !_matched_406 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+			}
+			var v_g_ok_409 bool = _tmp_403
+			_ = v_g_ok_409
+			var _tmp_410 bool
+			_ = _tmp_410
+			var _tmp_411 F5Result[F5Unit, string]
+			_ = _tmp_411
+			_tmp_411 = f5Impl_verify_grant_finalize(f5Depth, v_s_402, uint64(999))
+			_scrut_412 := _tmp_411
+			_ = _scrut_412
+			_matched_413 := false
+			if !_matched_413 {
+				if _scrut_412.Ok {
+					_okV_414 := _scrut_412.Val
+					_ = _okV_414
+					_matched_413 = true
+					_tmp_410 = false
+				}
+			}
+			if !_matched_413 {
+				if !_scrut_412.Ok {
+					_errV_415 := _scrut_412.Err
+					_ = _errV_415
+					var v_e_416 string = _errV_415
+					_ = v_e_416
+					_matched_413 = true
+					_tmp_410 = (v_e_416 == "ErrConservation")
+				}
+			}
+			if !_matched_413 {
+				panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+			}
+			var v_g_bad_417 bool = _tmp_410
+			_ = v_g_bad_417
+			var _tmp_418 bool
+			_ = _tmp_418
+			if v_g_ok_409 {
+				_tmp_418 = v_g_bad_417
+			} else {
+				_tmp_418 = false
+			}
+			var _retV_419 bool = _tmp_418
+			return _retV_419
 		}
-		if !_matched_503 {
-			if !_scrut_502.Ok {
-				_errV_515 := _scrut_502.Err
-				_ = _errV_515
-				_matched_503 = true
-				_f5Ret_425 = false
+		var _tmp_420 F5Result[uint64, string]
+		_ = _tmp_420
+		var _tmp_421 []uint64
+		_ = _tmp_421
+		_tmp_421 = []uint64{v_max_c_370, uint64(1)}
+		_tmp_420 = f5Impl_verify_grant_chunk(f5Depth, uint64(0), v_max_c_370, v_max_c_370, _tmp_421)
+		_scrut_422 := _tmp_420
+		_ = _scrut_422
+		_matched_423 := false
+		if !_matched_423 {
+			if _scrut_422.Ok {
+				_okV_424 := _scrut_422.Val
+				_ = _okV_424
+				_matched_423 = true
+				_f5Ret_369 = false
 			}
 		}
-		if !_matched_503 {
+		if !_matched_423 {
+			if !_scrut_422.Ok {
+				_errV_425 := _scrut_422.Err
+				_ = _errV_425
+				var v_e_426 string = _errV_425
+				_ = v_e_426
+				_matched_423 = true
+				_f5Ret_369 = (v_e_426 == "ErrChargeAmount")
+			}
+		}
+		if !_matched_423 {
 			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
 		}
 	}
-	return _f5Ret_425
+	return _f5Ret_369
 }
 
-func SampleChargeledgerLifecycle(v__tick_424 int64) bool {
-	return f5Impl_sample_chargeledger_lifecycle(0, v__tick_424)
+func PropConservationOverflowSafe(v_idx_368 int64) bool {
+	return f5Impl_prop_conservation_overflow_safe(0, v_idx_368)
 }
 
-// TrySampleChargeledgerLifecycle validates bounds before evaluation and converts runtime traps to error.
-func TrySampleChargeledgerLifecycle(v__tick_424 int64) (ret bool, err error) {
+// TryPropConservationOverflowSafe validates bounds before evaluation and converts runtime traps to error.
+func TryPropConservationOverflowSafe(v_idx_368 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -2419,5 +1834,374 @@ func TrySampleChargeledgerLifecycle(v__tick_424 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SampleChargeledgerLifecycle(v__tick_424), nil
+	return PropConservationOverflowSafe(v_idx_368), nil
+}
+
+func f5Impl_sample_chargeledger_lifecycle(f5Depth int, v__tick_427 int64) bool {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v__tick_427
+	var _f5Ret_428 bool
+	{
+		var v_max_c_429 uint64 = uint64(1152921504606846976)
+		_ = v_max_c_429
+		var _tmp_430 F5Unit
+		_ = _tmp_430
+		var _tmp_431 F5Result[F5Unit, string]
+		_ = _tmp_431
+		_tmp_431 = f5Impl_check_new_ledger(f5Depth, true, uint64(1000), v_max_c_429)
+		_scrut_432 := _tmp_431
+		_ = _scrut_432
+		_matched_433 := false
+		if !_matched_433 {
+			if _scrut_432.Ok {
+				_okV_434 := _scrut_432.Val
+				_ = _okV_434
+				_matched_433 = true
+				_tmp_430 = F5Unit{}
+			}
+		}
+		if !_matched_433 {
+			if !_scrut_432.Ok {
+				_errV_435 := _scrut_432.Err
+				_ = _errV_435
+				_matched_433 = true
+				{
+					var _retV_436 bool = false
+					return _retV_436
+				}
+			}
+		}
+		if !_matched_433 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		_ = _tmp_430
+		var _tmp_437 AccountState
+		_ = _tmp_437
+		_tmp_437 = AccountState{Available: uint64(1000), Reserved: uint64(0), Spent: uint64(0), Revision: uint64(0)}
+		var v_root0_438 AccountState = _tmp_437
+		_ = v_root0_438
+		var _tmp_439 AccountState
+		_ = _tmp_439
+		_tmp_439 = AccountState{Available: uint64(0), Reserved: uint64(0), Spent: uint64(0), Revision: uint64(0)}
+		var v_empty_a_440 AccountState = _tmp_439
+		_ = v_empty_a_440
+		var _tmp_441 MoveOut
+		_ = _tmp_441
+		var _tmp_442 F5Result[MoveOut, string]
+		_ = _tmp_442
+		_tmp_442 = f5Impl_plan_move_locked(f5Depth, false, true, v_root0_438, false, v_empty_a_440, uint64(400), v_max_c_429)
+		_scrut_443 := _tmp_442
+		_ = _scrut_443
+		_matched_444 := false
+		if !_matched_444 {
+			if _scrut_443.Ok {
+				_okV_445 := _scrut_443.Val
+				_ = _okV_445
+				var v_m_446 MoveOut = _okV_445
+				_ = v_m_446
+				_matched_444 = true
+				_tmp_441 = v_m_446
+			}
+		}
+		if !_matched_444 {
+			if !_scrut_443.Ok {
+				_errV_447 := _scrut_443.Err
+				_ = _errV_447
+				_matched_444 = true
+				{
+					var _retV_448 bool = false
+					return _retV_448
+				}
+			}
+		}
+		if !_matched_444 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_m1_449 MoveOut = _tmp_441
+		_ = v_m1_449
+		var _tmp_450 AccountState
+		_ = _tmp_450
+		var _tmp_451 F5Result[AccountState, string]
+		_ = _tmp_451
+		var _tmp_452 AccountState
+		_ = _tmp_452
+		_tmp_452 = v_m1_449.Dst
+		_tmp_451 = f5Impl_plan_reserve(f5Depth, true, true, uint64(150), true, false, true, _tmp_452, v_max_c_429)
+		_scrut_453 := _tmp_451
+		_ = _scrut_453
+		_matched_454 := false
+		if !_matched_454 {
+			if _scrut_453.Ok {
+				_okV_455 := _scrut_453.Val
+				_ = _okV_455
+				var v_a_456 AccountState = _okV_455
+				_ = v_a_456
+				_matched_454 = true
+				_tmp_450 = v_a_456
+			}
+		}
+		if !_matched_454 {
+			if !_scrut_453.Ok {
+				_errV_457 := _scrut_453.Err
+				_ = _errV_457
+				_matched_454 = true
+				{
+					var _retV_458 bool = false
+					return _retV_458
+				}
+			}
+		}
+		if !_matched_454 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_c_res_459 AccountState = _tmp_450
+		_ = v_c_res_459
+		var _tmp_460 CommitOut
+		_ = _tmp_460
+		var _tmp_461 F5Result[CommitOut, string]
+		_ = _tmp_461
+		_tmp_461 = f5Impl_plan_commit(f5Depth, true, uint64(90), true, true, uint64(150), true, v_c_res_459, v_max_c_429)
+		_scrut_462 := _tmp_461
+		_ = _scrut_462
+		_matched_463 := false
+		if !_matched_463 {
+			if _scrut_462.Ok {
+				_okV_464 := _scrut_462.Val
+				_ = _okV_464
+				var v_c_465 CommitOut = _okV_464
+				_ = v_c_465
+				_matched_463 = true
+				_tmp_460 = v_c_465
+			}
+		}
+		if !_matched_463 {
+			if !_scrut_462.Ok {
+				_errV_466 := _scrut_462.Err
+				_ = _errV_466
+				_matched_463 = true
+				{
+					var _retV_467 bool = false
+					return _retV_467
+				}
+			}
+		}
+		if !_matched_463 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_c_com_468 CommitOut = _tmp_460
+		_ = v_c_com_468
+		var _tmp_469 MoveOut
+		_ = _tmp_469
+		var _tmp_470 F5Result[MoveOut, string]
+		_ = _tmp_470
+		var _tmp_471 AccountState
+		_ = _tmp_471
+		_tmp_471 = v_c_com_468.Acct
+		var _tmp_472 AccountState
+		_ = _tmp_472
+		_tmp_472 = v_m1_449.Src
+		_tmp_470 = f5Impl_plan_move_locked(f5Depth, true, true, _tmp_471, true, _tmp_472, uint64(100), v_max_c_429)
+		_scrut_473 := _tmp_470
+		_ = _scrut_473
+		_matched_474 := false
+		if !_matched_474 {
+			if _scrut_473.Ok {
+				_okV_475 := _scrut_473.Val
+				_ = _okV_475
+				var v_m_476 MoveOut = _okV_475
+				_ = v_m_476
+				_matched_474 = true
+				_tmp_469 = v_m_476
+			}
+		}
+		if !_matched_474 {
+			if !_scrut_473.Ok {
+				_errV_477 := _scrut_473.Err
+				_ = _errV_477
+				_matched_474 = true
+				{
+					var _retV_478 bool = false
+					return _retV_478
+				}
+			}
+		}
+		if !_matched_474 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_r_rec_479 MoveOut = _tmp_469
+		_ = v_r_rec_479
+		var _tmp_480 F5Tuple2[uint64, uint64]
+		_ = _tmp_480
+		var _tmp_481 F5Result[F5Tuple2[uint64, uint64], string]
+		_ = _tmp_481
+		var _tmp_482 AccountState
+		_ = _tmp_482
+		_tmp_482 = v_r_rec_479.Dst
+		_tmp_481 = f5Impl_conservation_check_acct(f5Depth, _tmp_482, true, uint64(0), true, uint64(0), uint64(0), v_max_c_429)
+		_scrut_483 := _tmp_481
+		_ = _scrut_483
+		_matched_484 := false
+		if !_matched_484 {
+			if _scrut_483.Ok {
+				_okV_485 := _scrut_483.Val
+				_ = _okV_485
+				var v_v_486 F5Tuple2[uint64, uint64] = _okV_485
+				_ = v_v_486
+				_matched_484 = true
+				_tmp_480 = v_v_486
+			}
+		}
+		if !_matched_484 {
+			if !_scrut_483.Ok {
+				_errV_487 := _scrut_483.Err
+				_ = _errV_487
+				_matched_484 = true
+				{
+					var _retV_488 bool = false
+					return _retV_488
+				}
+			}
+		}
+		if !_matched_484 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_t0_489 F5Tuple2[uint64, uint64] = _tmp_480
+		_ = v_t0_489
+		var _tmp_490 F5Tuple2[uint64, uint64]
+		_ = _tmp_490
+		var _tmp_491 F5Result[F5Tuple2[uint64, uint64], string]
+		_ = _tmp_491
+		var _tmp_492 AccountState
+		_ = _tmp_492
+		_tmp_492 = v_r_rec_479.Src
+		var _tmp_493 uint64
+		_ = _tmp_493
+		_tmp_493 = v_t0_489.F0
+		var _tmp_494 uint64
+		_ = _tmp_494
+		_tmp_494 = v_t0_489.F1
+		_tmp_491 = f5Impl_conservation_check_acct(f5Depth, _tmp_492, true, uint64(0), false, _tmp_493, _tmp_494, v_max_c_429)
+		_scrut_495 := _tmp_491
+		_ = _scrut_495
+		_matched_496 := false
+		if !_matched_496 {
+			if _scrut_495.Ok {
+				_okV_497 := _scrut_495.Val
+				_ = _okV_497
+				var v_v_498 F5Tuple2[uint64, uint64] = _okV_497
+				_ = v_v_498
+				_matched_496 = true
+				_tmp_490 = v_v_498
+			}
+		}
+		if !_matched_496 {
+			if !_scrut_495.Ok {
+				_errV_499 := _scrut_495.Err
+				_ = _errV_499
+				_matched_496 = true
+				{
+					var _retV_500 bool = false
+					return _retV_500
+				}
+			}
+		}
+		if !_matched_496 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+		var v_t1_501 F5Tuple2[uint64, uint64] = _tmp_490
+		_ = v_t1_501
+		var _tmp_502 F5Result[F5Unit, string]
+		_ = _tmp_502
+		var _tmp_503 uint64
+		_ = _tmp_503
+		_tmp_503 = v_t1_501.F0
+		var _tmp_504 uint64
+		_ = _tmp_504
+		_tmp_504 = v_t1_501.F1
+		_tmp_502 = f5Impl_conservation_finalize(f5Depth, _tmp_503, _tmp_504, uint64(1000))
+		_scrut_505 := _tmp_502
+		_ = _scrut_505
+		_matched_506 := false
+		if !_matched_506 {
+			if _scrut_505.Ok {
+				_okV_507 := _scrut_505.Val
+				_ = _okV_507
+				_matched_506 = true
+				var _tmp_508 bool
+				_ = _tmp_508
+				var _tmp_509 bool
+				_ = _tmp_509
+				var _tmp_510 bool
+				_ = _tmp_510
+				var _tmp_511 uint64
+				_ = _tmp_511
+				_tmp_511 = v_c_com_468.Released
+				_tmp_510 = (_tmp_511 == uint64(60))
+				if _tmp_510 {
+					var _tmp_512 uint64
+					_ = _tmp_512
+					var _tmp_513 AccountState
+					_ = _tmp_513
+					_tmp_513 = v_r_rec_479.Dst
+					_tmp_512 = _tmp_513.Available
+					_tmp_509 = (_tmp_512 == uint64(700))
+				} else {
+					_tmp_509 = false
+				}
+				if _tmp_509 {
+					var _tmp_514 uint64
+					_ = _tmp_514
+					var _tmp_515 AccountState
+					_ = _tmp_515
+					_tmp_515 = v_r_rec_479.Src
+					_tmp_514 = _tmp_515.Available
+					_tmp_508 = (_tmp_514 == uint64(210))
+				} else {
+					_tmp_508 = false
+				}
+				if _tmp_508 {
+					var _tmp_516 uint64
+					_ = _tmp_516
+					var _tmp_517 AccountState
+					_ = _tmp_517
+					_tmp_517 = v_r_rec_479.Src
+					_tmp_516 = _tmp_517.Spent
+					_f5Ret_428 = (_tmp_516 == uint64(90))
+				} else {
+					_f5Ret_428 = false
+				}
+			}
+		}
+		if !_matched_506 {
+			if !_scrut_505.Ok {
+				_errV_518 := _scrut_505.Err
+				_ = _errV_518
+				_matched_506 = true
+				_f5Ret_428 = false
+			}
+		}
+		if !_matched_506 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+	}
+	return _f5Ret_428
+}
+
+func SampleChargeledgerLifecycle(v__tick_427 int64) bool {
+	return f5Impl_sample_chargeledger_lifecycle(0, v__tick_427)
+}
+
+// TrySampleChargeledgerLifecycle validates bounds before evaluation and converts runtime traps to error.
+func TrySampleChargeledgerLifecycle(v__tick_427 int64) (ret bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return SampleChargeledgerLifecycle(v__tick_427), nil
 }
