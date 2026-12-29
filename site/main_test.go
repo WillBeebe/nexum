@@ -471,9 +471,13 @@ func TestCoordinationOutput(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "run", "./examples/coordination")
 	cmd.Dir = repoRoot
-	out, err := cmd.CombinedOutput()
+	// Read stdout alone: on a cold module cache go run reports downloads on
+	// stderr, which would corrupt the JSON.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("go run ./examples/coordination failed: %v\n%s", err, out)
+		t.Fatalf("go run ./examples/coordination failed: %v\n%s%s", err, out, stderr.String())
 	}
 
 	var wantJSON, gotJSON map[string]any
