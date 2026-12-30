@@ -681,7 +681,7 @@
   },
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
-    "sha256": "2c10df896cf8adaf44cf85e6c317a75a99caddf7967b22ea381b3de09cdd0221"
+    "sha256": "09e24b9ca2186c97db6df8b4b24a892d724772f3c625ba36302b0f05541d4c8a"
   },
   {
     "path": "docs/PHASE2_CONTRACTS.md",
@@ -697,7 +697,7 @@
   },
   {
     "path": "docs/TECHNICAL_DESIGN.md",
-    "sha256": "041cba5663b4d126ac423c18c8d92a0dfd83529cbf01831ab65128cdc6fc2fa7"
+    "sha256": "f73cce8aa43b2270efed24873a28c4543a1c012c4a24804051b0c814994e10eb"
   },
   {
     "path": "event/event.go",
