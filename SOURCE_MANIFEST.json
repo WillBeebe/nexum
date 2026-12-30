@@ -17,7 +17,7 @@
   },
   {
     "path": "DEPENDENCIES.json",
-    "sha256": "9af6d25915ebb2abab24663f3e2f39c0284409c1daca008cadee7fbc3e5c0687"
+    "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
   },
   {
     "path": "LICENSE",
@@ -29,7 +29,7 @@
   },
   {
     "path": "README.md",
-    "sha256": "f9536e2f0f2983a2b480a3e8256312fbac11c1db6eadd4ad23fdd94ddcc7c667"
+    "sha256": "59371678a86458ef7aeed7041c2c50d74abe392f737df169269021b2cf6f304f"
   },
   {
     "path": "THIRD_PARTY.md",
@@ -681,7 +681,7 @@
   },
   {
     "path": "docs/NEXUM_V3_ARCHITECTURE.md",
-    "sha256": "de8affd6e6ae383290a0f5bd368ab13df2ce4d82b910d1b39e26312e6efcb9bc"
+    "sha256": "2c10df896cf8adaf44cf85e6c317a75a99caddf7967b22ea381b3de09cdd0221"
   },
   {
     "path": "docs/PHASE2_CONTRACTS.md",
@@ -2117,7 +2117,7 @@
   },
   {
     "path": "site/agents.md",
-    "sha256": "2dbb0d4d92a9a8d5c6c7fdcdb5cfb99939ba24c6b7c2173343a29a0f9fce941e"
+    "sha256": "e2e954622acd0578218ec8c1106185797cf52d67baee6914af146a4122a333b8"
   },
   {
     "path": "site/blueprint.css",
@@ -2141,7 +2141,7 @@
   },
   {
     "path": "site/engineering.html",
-    "sha256": "b8bf910aa3dba91bb7d304c75c9fca12a22788145b5022d1f0fdb671c6dfc616"
+    "sha256": "7acbda5af7f5973139d7febccb6460a1515e859ad37dcb8b89e36a4bef30a9cd"
   },
   {
     "path": "site/favicon.ico",
@@ -2205,7 +2205,7 @@
   },
   {
     "path": "site/index.html",
-    "sha256": "46976d7b69b41301679d165fd3b86a9a74cfd5a34016dfcbeb3027ac5f5e31f0"
+    "sha256": "fff57177f47a5a32f96f453a67df1a26ed224bf08396eeba044a9360742b7f9e"
   },
   {
     "path": "site/main.go",
@@ -2213,7 +2213,7 @@
   },
   {
     "path": "site/main_test.go",
-    "sha256": "5cac75627d9820050d333e568dcd0b411ab4ba5cc8b0586c9ce1b421a1997620"
+    "sha256": "38e216c7723919d6288352adc782d85167d93969249651329623d94b44f5680a"
   },
   {
     "path": "site/shell.css",

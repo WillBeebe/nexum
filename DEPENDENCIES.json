@@ -1,10 +1,1 @@
-[
-  {
-    "module": "golang.org/x/sys",
-    "version": "v0.47.0",
-    "notices": [
-      "third_party/golang.org/x/sys@v0.47.0/LICENSE",
-      "third_party/golang.org/x/sys@v0.47.0/PATENTS"
-    ]
-  }
-]
+[]

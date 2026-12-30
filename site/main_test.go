@@ -149,7 +149,7 @@ func TestPublicFilesAndBrief(t *testing.T) {
 	if !bytes.Equal([]byte(html.UnescapeString(brief)), agentsBytes) {
 		t.Fatal("#agent-instructions textarea does not match agents.md bytes")
 	}
-	for _, needle := range []string{"v3.10.1", "engineering.html", "GenerateThresholdKey"} {
+	for _, needle := range []string{"v3.13.0", "engineering.html", "GenerateThresholdKey"} {
 		if !strings.Contains(brief, needle) {
 			t.Errorf("agent brief missing %q", needle)
 		}
@@ -327,7 +327,7 @@ func TestTruthGuardrailsAndNoPrivateOrMockClaims(t *testing.T) {
 	}
 	for _, required := range []string{
 		"not yet received an independent third-party",
-		"golang.org/x/sys",
+		"Mater is the sole direct module requirement",
 	} {
 		if !strings.Contains(combined, required) {
 			t.Errorf("combined site missing %q", required)
