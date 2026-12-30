@@ -4,22 +4,21 @@ package nex
 
 import (
 	"os"
-
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 func lockStoreFile(f *os.File) error {
-	return flockStoreFile(f, unix.LOCK_EX)
+	return flockStoreFile(f, syscall.LOCK_EX)
 }
 
 func lockStoreFileShared(f *os.File) error {
-	return flockStoreFile(f, unix.LOCK_SH)
+	return flockStoreFile(f, syscall.LOCK_SH)
 }
 
 func flockStoreFile(f *os.File, how int) error {
 	for {
-		err := unix.Flock(int(f.Fd()), how)
-		if err != unix.EINTR {
+		err := syscall.Flock(int(f.Fd()), how)
+		if err != syscall.EINTR {
 			return err
 		}
 	}

@@ -26,7 +26,6 @@ func TestPactumStdlibOnlyAndZeroNewExternalDeps(t *testing.T) {
 	allowedExternal := map[string]bool{
 		"github.com/WillBeebe/mater":  true,
 		"github.com/WillBeebe/pgwire": true,
-		"golang.org/x/sys":            true,
 	}
 	inRequireBlock := false
 	for rawLine := range strings.SplitSeq(string(goModBytes), "\n") {

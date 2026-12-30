@@ -4,10 +4,9 @@ package adapter
 
 import (
 	"os"
-
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 func lockFile(f *os.File) error {
-	return unix.Flock(int(f.Fd()), unix.LOCK_EX)
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 }

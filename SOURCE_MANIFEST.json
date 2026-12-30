@@ -141,7 +141,7 @@
   },
   {
     "path": "adapter/lock_unix.go",
-    "sha256": "618b0e72e1fd04d9e9ef1b1fb14431dde5f708dcbeb020aef12db783c3f84054"
+    "sha256": "b020d09f42e0d1b9ade75fbcddf39782ae6115683b45d929b16def4de2e5ad79"
   },
   {
     "path": "adapter/outbox.go",
@@ -857,11 +857,11 @@
   },
   {
     "path": "go.mod",
-    "sha256": "5e38b0e5b04ede8909ebfbe95fae6b6ab3b777df25c8bf521a54c36d1e75d5f0"
+    "sha256": "832dca7419c03bb5afe50150937b35d6342d0b7d3701bcfe76e31d2c516c5041"
   },
   {
     "path": "go.sum",
-    "sha256": "9c9cd455a1444bf3fb5793ca57a569125e93a682417891d06712dcc524ba8c66"
+    "sha256": "18bc6619a99d93b702d5b050555958d92e9f571a7437507aacee0c0efde9d090"
   },
   {
     "path": "identity/binding.go",
@@ -1701,7 +1701,7 @@
   },
   {
     "path": "nex/store_lock_unix.go",
-    "sha256": "6f886a5765df9d8b3a9746def0f30d406fcab9ac2faaebad74d852de0adf5938"
+    "sha256": "5da58389dea67df5ae319374f0986f68d534abf4813366646471d6537c3f0068"
   },
   {
     "path": "nex/store_test.go",
@@ -1813,7 +1813,7 @@
   },
   {
     "path": "obligation/lock_unix.go",
-    "sha256": "2814b73740c64e1d7410d8138cae12062a0733adfc5c93284ad5252ee60c2f6b"
+    "sha256": "b493c9e1c08877dc0c1d6839085995e8db1b52c2fb9d738ca5a42b0b3df4e42f"
   },
   {
     "path": "obligation/store.go",
@@ -1853,7 +1853,7 @@
   },
   {
     "path": "pactum/dep_test.go",
-    "sha256": "8a16395e85d3a17f039665f9feca130d41d8103c42fbe8fc7b9bd8d2e2af6dd7"
+    "sha256": "9d9c063a4da81aba27045b6d84f87748fe1369ff002d9701f9901d697cb68aba"
   },
   {
     "path": "pactum/digest.go",
